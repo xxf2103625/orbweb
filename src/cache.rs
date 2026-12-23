@@ -21,6 +21,7 @@ use http::StatusCode;
 use pingora::cache::cache_control::CacheControl;
 use pingora::cache::filters::calculate_expires_header_time;
 use pingora::cache::key::{CacheHashKey, CacheKey};
+use pingora::cache::lock::{CacheKeyLockImpl, CacheLock};
 use pingora::cache::storage::{
     HandleHit, HandleMiss, HitHandler, MissFinishType, MissHandler, PurgeOutcome, PurgeTarget,
     PurgeType,
@@ -110,11 +111,28 @@ pub fn decide(
         .and_then(|c| c.s_maxage().ok().flatten())
         .or_else(|| control.as_ref().and_then(|c| c.max_age().ok().flatten()))
         .map(|secs| Duration::from_secs(secs as u64));
-    let origin_said = origin_ttl.is_some();
     let must_revalidate = control
         .as_ref()
         .is_some_and(|c| c.no_cache() || c.must_revalidate());
-    let ttl = match origin_ttl.or(policy.default_ttl) {
+    // RFC 9111 gives `Cache-Control` precedence, so `Expires` is only consulted when the origin
+    // said nothing with `max-age`/`s-maxage`. It is not a bonus on top of `default_ttl`: a
+    // response that carries only `Expires: <future>` has stated its own freshness and should be
+    // stored that long even where the location set no default, and one whose `Expires` has passed
+    // (or does not parse, which the RFC says to treat as already expired) has said it is stale —
+    // honouring that beats assuming the location's default and serving it for an hour.
+    let mut ttl = origin_ttl;
+    if ttl.is_none() {
+        if let Some(expires) = calculate_expires_header_time(resp) {
+            let until = expires
+                .duration_since(SystemTime::now())
+                .unwrap_or(Duration::ZERO);
+            if until.is_zero() && !must_revalidate {
+                return uncacheable("expired");
+            }
+            ttl = Some(until);
+        }
+    }
+    let ttl = match ttl.or(policy.default_ttl) {
         Some(ttl) => ttl,
         // `no-cache`/`must-revalidate` is the origin speaking *to* a cache: the response is
         // storable, it just has to be revalidated before it is reused. Storing it is what makes
@@ -122,26 +140,24 @@ pub fn decide(
         None if must_revalidate && control.is_some() => Duration::ZERO,
         None => return RespCacheable::Uncacheable(NoCacheReason::OriginNotCache),
     };
-    // `Expires` can only extend what `Cache-Control` did not say; RFC 9111 gives Cache-Control
-    // precedence, so it is consulted only when there is no max-age/s-maxage.
-    let ttl = match (origin_said, calculate_expires_header_time(resp)) {
-        (false, Some(expires)) => expires
-            .duration_since(SystemTime::now())
-            .unwrap_or(Duration::ZERO)
-            .max(ttl),
-        _ => ttl,
-    };
     let fresh_for = if must_revalidate {
         Duration::ZERO
     } else {
         ttl.min(policy.max_ttl)
     };
-    let stale_while_revalidate = control
-        .as_ref()
-        .and_then(|c| c.stale_while_revalidate().ok().flatten())
-        .map(|secs| Duration::from_secs(secs as u64))
-        .unwrap_or(policy.stale_while_revalidate)
-        .min(policy.max_ttl);
+    // `must-revalidate` says the entry may not be reused without checking with the origin, and
+    // serving it while revalidating in the background *is* reusing it without checking: RFC 9111
+    // §4.2.4 lets `must-revalidate` win over `stale-while-revalidate`.
+    let stale_while_revalidate = if must_revalidate {
+        Duration::ZERO
+    } else {
+        control
+            .as_ref()
+            .and_then(|c| c.stale_while_revalidate().ok().flatten())
+            .map(|secs| Duration::from_secs(secs as u64))
+            .unwrap_or(policy.stale_while_revalidate)
+            .min(policy.max_ttl)
+    };
 
     let now = SystemTime::now();
     RespCacheable::Cacheable(CacheMeta::new(
@@ -346,6 +362,24 @@ pub fn global(max_bytes: usize, max_object_bytes: usize) -> Option<&'static Memo
         return None;
     }
     Some(GLOBAL.get_or_init(|| MemoryCache::new(max_bytes, max_object_bytes)))
+}
+
+/// The cache-key lock, created once per process like the store.
+///
+/// Without it pingora never enters the serve-stale / background-refresh branch at all: both
+/// `is_cache_lock_writer()` and `is_cache_lock_reader()` read a handle out of the lock context,
+/// and `HttpCache::enable` leaves that context empty when no lock is passed. So the
+/// `stale-while-revalidate` window computed in [`decide`] would be dead weight, and every request
+/// that arrives the moment an entry expires would go to the origin instead of one refetching
+/// while the rest wait for it.
+pub fn lock() -> &'static CacheKeyLockImpl {
+    static LOCK: OnceLock<&'static CacheKeyLockImpl> = OnceLock::new();
+    *LOCK.get_or_init(|| {
+        // The age timeout bounds how long one stalled writer can keep every other request for the
+        // same key from filling it: longer than any upstream we expect to answer, short enough
+        // that a wedged fetch does not pin the key for a minute.
+        Box::leak(CacheLock::new_boxed(Duration::from_secs(30)))
+    })
 }
 
 /// The live store, if one was created.
@@ -572,6 +606,30 @@ mod tests {
         decide(policy, resp, false)
     }
 
+    /// An HTTP date `offset_secs` from now, negative for the past. The `GMT` spelling is not
+    /// cosmetic: `httpdate` only parses the three formats RFC 7231 allows, so the `+0000` that
+    /// `to_rfc2822` emits would read as an invalid — that is, already expired — header.
+    fn http_date(offset_secs: i64) -> String {
+        let now = SystemTime::now();
+        let when = if offset_secs < 0 {
+            now - Duration::from_secs((-offset_secs) as u64)
+        } else {
+            now + Duration::from_secs(offset_secs as u64)
+        };
+        chrono::DateTime::<chrono::Utc>::from(when)
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string()
+    }
+
+    fn meta_of(cached: RespCacheable) -> CacheMeta {
+        match cached {
+            RespCacheable::Cacheable(meta) => meta,
+            RespCacheable::Uncacheable(reason) => {
+                panic!("expected a cacheable response, got {reason:?}")
+            }
+        }
+    }
+
     fn fresh_seconds(cached: &RespCacheable) -> u64 {
         match cached {
             RespCacheable::Cacheable(meta) => meta
@@ -768,6 +826,90 @@ mod tests {
         );
         assert_eq!(refused, 0, "an entry over the budget is not admitted");
         assert_eq!(store.bytes_held(), 0, "a refused entry must not be counted");
+    }
+
+    /// `Expires` on its own is freshness information. RFC 9111 lets it decide when the origin sent
+    /// no `Cache-Control`, so a location with no `default_ttl` must still store the response —
+    /// otherwise `Expires: <future>` from the origin would mean "never cacheable here".
+    #[test]
+    fn expires_alone_decides_freshness() {
+        let policy = CachePolicy::default(); // no `default_ttl`: the origin has to say something
+        let future = http_date(120);
+        let cached = decide_with(&policy, &response(200, &[("expires", &future)]));
+        assert!(cached.is_cacheable(), "a future `Expires` is freshness");
+        let secs = fresh_seconds(&cached);
+        assert!(
+            (60..=120).contains(&secs),
+            "should live about two minutes, got {secs}"
+        );
+    }
+
+    /// A past or unparseable `Expires` says "already stale" — RFC 9111 §4.2.1 says to treat an
+    /// invalid one as expired — and that must not be papered over by the location's
+    /// `default_ttl`, which would serve a response the origin already retired for an hour.
+    #[test]
+    fn a_past_or_unparseable_expires_is_not_stored() {
+        let policy = CachePolicy {
+            default_ttl: Some(Duration::from_secs(3_600)),
+            ..Default::default()
+        };
+        let past = http_date(-30);
+        assert!(
+            !decide_with(&policy, &response(200, &[("expires", &past)])).is_cacheable(),
+            "an `Expires` in the past is not freshness"
+        );
+        assert!(
+            !decide_with(&policy, &response(200, &[("expires", "not a date")])).is_cacheable(),
+            "an unparseable `Expires` counts as expired"
+        );
+        // `Cache-Control` still wins when both are present.
+        assert!(
+            decide_with(
+                &policy,
+                &response(200, &[("cache-control", "max-age=60"), ("expires", &past)])
+            )
+            .is_cacheable(),
+            "max-age outranks a past Expires"
+        );
+    }
+
+    /// Serving an entry stale-while-revalidating *is* reusing it without checking with the origin,
+    /// which is exactly what `must-revalidate` forbids (RFC 9111 §4.2.4).
+    #[test]
+    fn must_revalidate_closes_the_stale_window() {
+        let policy = CachePolicy::default();
+        let meta = meta_of(decide_with(
+            &policy,
+            &response(
+                200,
+                &[(
+                    "cache-control",
+                    "max-age=60, must-revalidate, stale-while-revalidate=30",
+                )],
+            ),
+        ));
+        assert_eq!(
+            meta.stale_while_revalidate_sec(),
+            0,
+            "must-revalidate has to win over stale-while-revalidate"
+        );
+        assert!(
+            meta.fresh_until() <= SystemTime::now(),
+            "and the entry is stored already expired"
+        );
+
+        let meta = meta_of(decide_with(
+            &policy,
+            &response(
+                200,
+                &[("cache-control", "max-age=60, stale-while-revalidate=30")],
+            ),
+        ));
+        assert_eq!(
+            meta.stale_while_revalidate_sec(),
+            30,
+            "without must-revalidate the origin's window is kept"
+        );
     }
 
     /// One admission can need several victims, and they have to go in LRU order: the index is the

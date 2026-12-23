@@ -20,7 +20,7 @@
 | `allow`/`deny`、Basic Auth | 已实现 | htpasswd 明文 + bcrypt |
 | 访问日志 | 已实现 | text / JSON、按站点分文件、慢请求阈值、1s flush |
 | 请求体上限 | 已实现 | `max_body_size`,站点级 + location 级,`0` 解除 |
-| 响应缓存 | 已实现 | location 级 `cache`,`pingora-cache` + 自带内存存储(字节预算 + LRU);遵循上游 `Cache-Control`,`X-Cache` 头 |
+| 响应缓存 | 已实现 | location 级 `cache`,`pingora-cache` + 自带内存存储(字节预算 + LRU);遵循上游 `Cache-Control`/`Expires` 与请求侧 `no-cache`,支持 `stale-while-revalidate`,`X-Cache` 头 |
 | 配置热加载 | 已实现 | `SIGHUP` / `orbweb reload`,校验后原子换路由表 |
 | 零停机二进制升级 | 已实现(仅 Linux) | pingora 的 fd 继承,非 Linux 启动即说明原因 |
 | Admin API / 不重启改后端 | 未开始 | M3,见 [07-admin-api.md](07-admin-api.md) |

@@ -152,6 +152,36 @@ r1=$(fetches)
 want "no-cache revalidates instead of refetching" "$(cache_state '/hit?cc=no-cache&etag=1')" "REVALIDATED"
 want "the revalidation was a 304, not a new body" "$(fetches)" "$r1"
 
+# --- the client's own Cache-Control -----------------------------------------
+# A browser refresh sends `Cache-Control: no-cache`: the stored body must not answer it.
+cache_state '/hit?cc=max-age=600' >/dev/null
+want "the object is cached first" "$(cache_state '/hit?cc=max-age=600')" "HIT"
+c1=$(fetches)
+want "a client saying no-cache bypasses the store" "$(cache_state '/hit?cc=max-age=600' 'Cache-Control: no-cache')" "BYPASS"
+[ "$(fetches)" != "$c1" ] && ok "no-cache reached the origin" || bad "no-cache reached the origin" "fetches stayed $(fetches)"
+want "max-age=0 from the client also bypasses" "$(cache_state '/hit?cc=max-age=600' 'Cache-Control: max-age=0')" "BYPASS"
+want "the next plain request hits again" "$(cache_state '/hit?cc=max-age=600')" "HIT"
+
+# --- Expires without Cache-Control ------------------------------------------
+# `cache: true` sets no `default_ttl`, so before this the response was never storable even though
+# the origin had said when it expires.
+want "an Expires-only response misses first" "$(cache_state '/hit?cc=&expires=600')" "MISS"
+e1=$(fetches)
+want "and then hits" "$(cache_state '/hit?cc=&expires=600')" "HIT"
+want "the Expires entry came from the store" "$(fetches)" "$e1"
+
+# --- stale-while-revalidate -------------------------------------------------
+# Only reachable with a cache-key lock: without one pingora never enters the serve-stale branch.
+swr='/hit?cc=max-age=1,stale-while-revalidate=30'
+want "a short-lived object misses" "$(cache_state "$swr")" "MISS"
+want "and hits while fresh" "$(cache_state "$swr")" "HIT"
+s1=$(fetches)
+sleep 1.4
+want "expired but inside the stale window is served stale" "$(cache_state "$swr")" "STALE"
+sleep 0.6
+want "the background refresh refilled it" "$(cache_state "$swr")" "HIT"
+want "the refreshed entry came from the origin once more" "$(fetches)" "$((s1 + 1))"
+
 # --- what the location decides ---------------------------------------------
 want "no Cache-Control is not stored by default" "$(cache_state /hit)" "MISS"
 want "no Cache-Control misses again" "$(cache_state /hit)" "MISS"

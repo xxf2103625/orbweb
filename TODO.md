@@ -94,7 +94,7 @@
 - [x] 静态文件服务:`root`/`alias`、`index`、`autoindex`、`ETag`/`Last-Modified`/`If-None-Match`/`If-Modified-Since`/`If-Range`、`Range`(206/416)、目录先补斜杠 301;location 匹配与文件查找都走解码后的路径;能看不能读的文件回 403
 - [x] 限速:令牌桶 `rate`+`burst`、并发数 `concurrent`,超限状态码与 `Retry-After` 可配;闲置键由后台服务回收
 - [x] 访问控制:IP/CIDR `allow`/`deny`(自上而下首次命中)、Basic Auth(htpasswd,明文 + bcrypt)
-- [x] 响应缓存(内存部分):location 级 `cache`,`pingora-cache` + 自带内存存储(`server.cache.max_bytes` 预算,满了按 LRU 淘汰);准入完全跟随上游 `Cache-Control`(`s-maxage` 优先、`no-store`/`private`/`Vary`/带 `Authorization` 的请求不存,`no-cache`/`must-revalidate` 存下来但每次回源校验),`max_ttl` 封顶,`default_ttl` 兜底,`stale-while-revalidate` 可配;`X-Cache: HIT/MISS/STALE/REVALIDATED/BYPASS` 便于排查。未做:磁盘后端、`purge` 接口(需要 Admin API)、`Vary` 变体键
+- [x] 响应缓存(内存部分):location 级 `cache`,`pingora-cache` + 自带内存存储(`server.cache.max_bytes` 预算,满了按 LRU 淘汰);准入跟随上游 `Cache-Control`(`s-maxage` 优先、`no-store`/`private`/`Vary`/带 `Authorization` 的请求不存,`no-cache`/`must-revalidate` 存下来但每次回源校验)与 `Expires`(只它一个也按它存,已过期或无法解析则不存),`max_ttl` 封顶,`default_ttl` 兜底,`stale-while-revalidate` 可配(上游 `must-revalidate` 时关闭);请求带 `Cache-Control: no-cache`/`max-age=0` 一律 BYPASS 回源;同键回源由 cache-key 锁合并,等锁上限 1s,过期条目在 stale 窗口内由一个请求后台刷新、其余吃旧 body;`X-Cache: HIT/MISS/STALE/REVALIDATED/BYPASS` 便于排查。未做:磁盘后端、`purge` 接口(需要 Admin API)、`Vary` 变体键
 - [ ] 压缩:gzip/brotli(见「待决策」:首版交给上游应用)
 - [x] `proxy_next_upstream` 语义:`statuses` 列表 + `non_idempotent` 开关,配合 `retries`/`max_retries`
 - [x] 热加载:配置校验通过后原子替换路由表(`ArcSwap`),存量连接不断;`SIGHUP` 或 `orbweb reload` 触发
@@ -103,7 +103,7 @@
 
 ## 2.1 M2 验证记录(已执行)
 
-- 单元:`cargo test` 62 项全绿(limits 10、logging 13、access 16、staticfile 13、router 1、cache 8、admin 1);`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
+- 单元:`cargo test` 65 项全绿(limits 10、logging 13、access 16、staticfile 13、router 1、cache 11、admin 1);`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 - 端到端:`tmp/m2_check.sh` 97 项 curl 断言全通过(脚本自带 echo 后端、静态目录、htpasswd、自签证书、独立配置,跑完自清理),分段覆盖:
   - `check`:接受本配置与重复的 `listen` 项;拒绝 `threads: 0`、未知键、没有任何 action 的 location、坏 bcrypt 哈希、含控制字符的 realm、正则 location 配 `alias`、省略 `status` 的绝对 URL 重写
   - 路由与改写:`return` 本地响应、兜底站点 404、`request_headers`/`response_headers`、XFF
@@ -119,10 +119,13 @@
   - `max_body_size: 1k`:2KB 请求体 → 413,10B → 200;同站点内 `max_body_size: 0` 的 location 收 2KB
   - TLS listener:自签证书握手成功,ALPN 协商到 HTTP/2
   - 热加载:`orbweb reload` 追加的站点立即生效,期间老站点照常响应
-- 响应缓存(补做,`tmp/cache_check.sh` 52 项断言全通过,配置 `tmp/cache.yaml`、预算 48k / 单对象 24k):
+- 响应缓存(补做,`tmp/cache_check.sh` 65 项断言全通过,配置 `tmp/cache.yaml`、预算 48k / 单对象 24k):
   - `check`:接受 `server.cache` 与 location `cache`;拒绝 `default_ttl > max_ttl`、坏字节数;`return` location 上的 `cache` 给告警
   - 准入:`max-age` 命中(第二次 `X-Cache: HIT` 且后端计数不变)、`no-store`/`private`/`max-age=0`/`Vary`/500 每次都 MISS、`Age` 头出现
   - 回源校验:`no-cache` + `ETag` 第二次为 `REVALIDATED`,后端 `fetches` 不变(证明是 304 而非重新取体)
+  - 请求侧 `Cache-Control`:已缓存的对象,带 `no-cache` 或 `max-age=0` 的请求 `BYPASS` 且真的回源(`fetches` 变化),随后的普通请求照常 `HIT`
+  - `Expires`:上游只给 `Expires: +600s` 时先 MISS 后 HIT;`Expires` 已过期的响应不入库(单元覆盖,含无法解析的日期)
+  - stale-while-revalidate:`max-age=1,stale-while-revalidate=30` 的对象过期后 1.4s 请求回 `STALE`(旧 body、`fetches` 不变),后台刷新完成后下一次请求 `HIT` 且 `fetches + 1`
   - location 决定:上游不说话时 `cache: true` 不存、`default_ttl` 存;`Authorization` 请求 `BYPASS` 且每次都回源、也不会污染缓存;POST `BYPASS`;没开 `cache` 的 location 与 `return` location 不发 `X-Cache`
   - 键:query 不同是不同条目(各自先 MISS 后 HIT)、`Host` 不同是不同条目(同名路径的孪生站点仍 MISS)
   - 上限与淘汰:40k 对象超过 `max_object_size` 两次都 MISS;三个 20k 对象撑爆 48k 预算后最冷的 slot 被逐出(再请求 MISS),最新的仍在(HIT)
@@ -148,6 +151,11 @@
 | 重写链走到上限时,拿上一个 location 的动作配新路径把请求发出去 | 计数到 `MAX_REWRITES` 直接 500 并写明站点 | `rewrite cycle ends in 500` |
 | `rewrite: https://cdn/x` 省略 `status` 时静默退化为内部重写,host 被扔掉 | `check` 拒绝并给出正确写法 | `check rejects an absolute rewrite without a status` |
 | `match: regex` 配 `alias` 静默退化成 `root`,整站 404 | `check` 拒绝,提示改用 `root` | `check rejects alias on a regex location` |
+| `enable()` 没传 cache-key 锁:`stale-while-revalidate` 窗口算出来了但永远走不到(pingora 的 serve-stale 分支要求请求持有锁),过期条目每个请求各自回源 | 进程级 `CacheLock`(写锁 30s 过期)传进 `enable`,并用 `CacheOptionOverrides.wait_timeout: 1s` 限定等待,等价于 nginx 的 `proxy_cache_lock_timeout` | `expired but inside the stale window is served stale`、`the background refresh refilled it` |
+| pingora 的 `should_serve_stale` 默认对「过期后刷新」返回 false(只在上游报错时才给旧 body),锁接上后依然每次都 MISS | orbweb 覆写该钩子:窗口本身就是上游/location 给过的许可(pingora 调用前已按 meta 校验过边界),stale-if-error 路径保留默认的上游错误判断 | 同上两项 |
+| `Expires` 被当成 `default_ttl` 之外的加分项:两者取 `max`,于是 `Expires: 过去` 也能按 `default_ttl` 存一小时,而 RFC 9111 要求把过期/无法解析的 `Expires` 当作已过期 | 只在没有 `max-age`/`s-maxage` 时才看 `Expires`,它说了算;已过期且非 `no-cache` 就判定不可缓存 | 单元 `expires_alone_decides_freshness`、`a_past_or_unparseable_expires_is_not_stored` |
+| 请求带 `Cache-Control: no-cache`(浏览器刷新)照样拿旧 body:pingora 的请求过滤器只看方法 | `cache_eligible` 增加请求侧判断,`no-cache`/`max-age=0` 直接 BYPASS | `a client saying no-cache bypasses the store`、`max-age=0 from the client also bypasses` |
+| 上游写 `no-cache, stale-while-revalidate=30` 时仍会发 stale body:`must-revalidate` 只把新鲜期压成 0,stale 窗口照用 | `must-revalidate` 时 stale 窗口一并归零(RFC 9111 §4.2.4) | 单元 `must_revalidate_closes_the_stale_window` |
 | `listen: [web, web]` 且 `default_site: true` 时报「多个默认站点」,把同一个站点当成冲突 | 每个 listener 的默认站点名单先去重再判定 | `check accepts a repeated listen id` |
 | 大写正则 `server_name`(如 `~^API\\.Example\\.`)永不命中:待匹配主机已转小写 | 按大小写不敏感编译 | 单元 `server_name_regex_ignores_case` |
 | `autoindex` 里非 UTF-8 文件名的链接指向 U+FFFD,点开 404 | href 用 OS 原始字节编码,只有显示名用 lossy | 单元 `autoindex_links_a_name_by_its_bytes`(macOS 连这种文件名都建不出来,只能单元验) |
