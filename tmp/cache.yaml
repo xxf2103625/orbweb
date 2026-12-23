@@ -9,6 +9,10 @@ server:
   cache:
     max_bytes: 48k
     max_object_size: 24k
+  # `POST /cache/purge` and the cache block of `GET /status` are exercised at the end.
+  admin:
+    listen: 127.0.0.1:18188
+    token: cachetoken
 
 listen:
   - id: web

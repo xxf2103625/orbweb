@@ -212,6 +212,10 @@ struct Entry {
     /// `Clone`, so a store that hands the value to each reader has to keep the bytes and rebuild
     /// it — which is also what pingora's own disk backends keep.
     meta: (Vec<u8>, Vec<u8>),
+    /// The unhashed cache key — `scheme://host/path?query`, as
+    /// [`crate::proxy::Orbweb::cache_key_callback`] builds it. The map key is its hash, which
+    /// cannot be turned back into a URL, and `POST /cache/purge` is asked for a URL.
+    primary: Box<str>,
     body: Bytes,
     /// Both halves of the meta plus the body: what this entry actually costs the process.
     bytes: usize,
@@ -273,8 +277,8 @@ impl MemoryCache {
 
     /// Store one response, dropping least-recently-used entries to make room. Returns the bytes
     /// the entry takes, or `0` when it was refused because it cannot fit the budget at all.
-    fn put(&self, key: MapKey, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> usize {
-        let bytes = meta.0.len() + meta.1.len() + body.len();
+    fn put(&self, key: MapKey, primary: String, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> usize {
+        let bytes = meta.0.len() + meta.1.len() + body.len() + primary.len();
         if bytes > self.budget {
             // It could not live alongside anything else, and would be the first thing evicted.
             return 0;
@@ -282,6 +286,7 @@ impl MemoryCache {
         let used = self.tick();
         let entry = Arc::new(Entry {
             meta,
+            primary: primary.into_boxed_str(),
             body,
             bytes,
             used: AtomicU64::new(used),
@@ -339,6 +344,47 @@ impl MemoryCache {
         }
     }
 
+    /// Drop the entries stored under `url` — the exact key, or every key starting with it when
+    /// `prefix` — and report how many went and how many bytes came back.
+    ///
+    /// A scan, not a hash lookup: the map is keyed by the hash of this string, so asking "what
+    /// did you store under `/img/logo.png`?" has to look at the strings. An admin purge runs once
+    /// per deploy, not per request, and it holds the same lock every mutation does.
+    pub fn purge(&self, url: &str, prefix: bool) -> (usize, usize) {
+        let Ok(mut table) = self.entries.lock() else {
+            return (0, 0);
+        };
+        let victims: Vec<MapKey> = table
+            .map
+            .iter()
+            .filter(|(_, entry)| {
+                if prefix {
+                    entry.primary.starts_with(url)
+                } else {
+                    &*entry.primary == url
+                }
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut freed = 0;
+        for key in &victims {
+            if let Some(entry) = table.map.remove(key) {
+                table.lru.remove(&entry.used.load(Ordering::Relaxed));
+                freed += entry.bytes;
+                self.held.fetch_sub(entry.bytes, Ordering::Relaxed);
+            }
+        }
+        (victims.len(), freed)
+    }
+
+    /// How many responses are stored, for the status view and for a purge that says what it did.
+    pub fn entry_count(&self) -> usize {
+        self.entries
+            .lock()
+            .map(|table| table.map.len())
+            .unwrap_or(0)
+    }
+
     /// Swap an entry's meta, keeping its body: how a revalidation records new freshness.
     fn replace_meta(&self, key: &MapKey, meta: &CacheMeta) -> bool {
         let meta = match meta.serialize() {
@@ -369,6 +415,7 @@ impl MemoryCache {
                 // same slot: a revalidation refreshes freshness, it is not a read.
                 *slot = Arc::new(Entry {
                     meta,
+                    primary: previous.primary.clone(),
                     body: previous.body.clone(),
                     bytes,
                     used: AtomicU64::new(previous.used.load(Ordering::Relaxed)),
@@ -472,6 +519,7 @@ impl Storage for MemoryCache {
         let meta = meta.serialize()?;
         Ok(Box::new(Miss {
             key: map_key(key),
+            primary: String::from_utf8_lossy(key.primary_key()).into_owned(),
             meta,
             body: Vec::new(),
             too_big: false,
@@ -570,6 +618,8 @@ impl HandleHit for Hit {
 /// Collects one response body; nothing is visible to readers until `finish` runs.
 struct Miss {
     key: MapKey,
+    /// The key before hashing, kept so `POST /cache/purge` can find this entry by URL.
+    primary: String,
     meta: (Vec<u8>, Vec<u8>),
     body: Vec<u8>,
     /// Set once the body has passed `max_object`: the rest is dropped instead of copied.
@@ -611,7 +661,9 @@ impl HandleMiss for Miss {
         body.shrink_to_fit();
         // `0` is the store's own refusal (over the byte budget): nothing was admitted, which is
         // also what `Created(0)` tells the cache layer.
-        let stored = self.store.put(self.key, self.meta, Bytes::from(body));
+        let stored = self
+            .store
+            .put(self.key, self.primary, self.meta, Bytes::from(body));
         Ok(MissFinishType::Created(stored))
     }
 }
@@ -816,6 +868,7 @@ mod tests {
 
         let stored = store.put(
             key.clone(),
+            "https://a.test/round-trip".to_string(),
             meta.serialize().expect("serialisable meta"),
             Bytes::from_static(b"hello world"),
         );
@@ -860,11 +913,17 @@ mod tests {
         // Over the budget: the entry not touched most recently goes, the read one stays.
         let cold = map_key(&CacheKey::new(b"https://a.test/cold".to_vec(), ""));
         let meta_bytes = || meta.serialize().expect("serialisable meta");
-        store.put(cold.clone(), meta_bytes(), Bytes::from(vec![b'x'; 400]));
+        store.put(
+            cold.clone(),
+            "https://a.test/cold".to_string(),
+            meta_bytes(),
+            Bytes::from(vec![b'x'; 400]),
+        );
         assert!(store.get(&cold).is_some());
         store.get(&key); // touch, so `cold` is now the least recently used
         store.put(
             map_key(&CacheKey::new(b"https://a.test/hot".to_vec(), "")),
+            "https://a.test/hot".to_string(),
             meta_bytes(),
             Bytes::from(vec![b'y'; 1_800]),
         );
@@ -898,6 +957,7 @@ mod tests {
         );
         let refused = store.put(
             map_key(&CacheKey::new(b"https://a.test/big".to_vec(), "")),
+            "https://a.test/big".to_string(),
             meta.serialize().expect("serialisable meta"),
             Bytes::from(vec![b'z'; 5_000]),
         );
@@ -999,11 +1059,23 @@ mod tests {
         let key = |name: &str| map_key(&CacheKey::new(name.as_bytes().to_vec(), ""));
         let store = MemoryCache::new(500, 400);
         for name in ["a", "b", "c", "d"] {
-            assert!(store.put(key(name), meta(), Bytes::from(vec![b'x'; 100])) > 0);
+            assert!(
+                store.put(
+                    key(name),
+                    String::new(),
+                    meta(),
+                    Bytes::from(vec![b'x'; 100])
+                ) > 0
+            );
         }
         assert_eq!(store.bytes_held(), 400);
         store.get(&key("a")); // `b` is now the least recently used
-        store.put(key("big"), meta(), Bytes::from(vec![b'z'; 300]));
+        store.put(
+            key("big"),
+            String::new(),
+            meta(),
+            Bytes::from(vec![b'z'; 300]),
+        );
         assert!(store.bytes_held() <= 500, "the budget must be honoured");
         assert!(
             store.get(&key("b")).is_none(),
@@ -1021,6 +1093,60 @@ mod tests {
         );
     }
 
+    /// A purge finds entries by the URL they were stored under, not by the hash they are keyed
+    /// by: an operator says "this deploy changed everything under `/img/`", not a 128-bit digest.
+    #[test]
+    fn purge_takes_entries_by_url_or_prefix() {
+        let store = MemoryCache::new(4_096, 1_024);
+        let meta = || (Vec::new(), Vec::new());
+        let key = |url: &str| map_key(&CacheKey::new(url.as_bytes().to_vec(), ""));
+        for url in [
+            "https://a.test/img/logo.png",
+            "https://a.test/img/logo@2x.png",
+            "https://a.test/index.html",
+            "https://b.test/img/logo.png",
+        ] {
+            assert!(
+                store.put(
+                    key(url),
+                    url.to_string(),
+                    meta(),
+                    Bytes::from(vec![b'x'; 100])
+                ) > 0
+            );
+        }
+        assert_eq!(store.entry_count(), 4);
+
+        let (count, freed) = store.purge("https://a.test/img/logo.png", false);
+        assert_eq!(
+            count, 1,
+            "the exact key only: not the sibling under the same directory, not the other host"
+        );
+        assert!(freed >= 100 + "https://a.test/img/logo.png".len());
+        assert!(store.get(&key("https://a.test/img/logo@2x.png")).is_some());
+        assert!(store.get(&key("https://b.test/img/logo.png")).is_some());
+
+        let (count, _) = store.purge("https://a.test/img/", true);
+        assert_eq!(count, 1, "the prefix takes what is left under it");
+        assert_eq!(store.entry_count(), 2);
+
+        let (count, freed) = store.purge("https://a.test/", true);
+        assert_eq!(count, 1, "and reaches the entry that was not under /img/");
+        assert_eq!(freed, 100 + "https://a.test/index.html".len());
+        assert_eq!(
+            store.bytes_held(),
+            100 + "https://b.test/img/logo.png".len(),
+            "the budget accounting follows the purge"
+        );
+
+        assert_eq!(
+            store.purge("https://a.test/never-stored", false),
+            (0, 0),
+            "purging something that is not there says so"
+        );
+    }
+
+    /// The miss path stops buffering as soon as a body passes `max_object_size`.
     /// The miss path stops buffering as soon as a body passes `max_object_size`. The client is
     /// being streamed to from upstream either way, so a body collected past the cap is memory
     /// spent only to be thrown away at `finish` — the one way the object cap could still cost the
@@ -1030,6 +1156,7 @@ mod tests {
         let store: &'static MemoryCache = Box::leak(Box::new(MemoryCache::new(4_096, 64)));
         let mut miss = Box::new(Miss {
             key: map_key(&CacheKey::new(b"https://a.test/big".to_vec(), "")),
+            primary: "https://a.test/big".to_string(),
             meta: (Vec::new(), Vec::new()),
             body: Vec::new(),
             too_big: false,

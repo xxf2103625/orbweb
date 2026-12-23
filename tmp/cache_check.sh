@@ -219,6 +219,41 @@ get '/size?n=20000&slot=3' >/dev/null
 want "the budget evicted the coldest entry" "$(cache_state '/size?n=20000&slot=1')" "MISS"
 want "the newest entry survived eviction" "$(cache_state '/size?n=20000&slot=3')" "HIT"
 
+# --- purge ------------------------------------------------------------------
+ADMIN=http://127.0.0.1:18188
+AUTH='Authorization: Bearer cachetoken'
+purge() { # purge JSON -> response body
+  curl -sS -m 10 -X POST "$ADMIN/cache/purge" -H "$AUTH" -H 'Content-Type: application/json' -d "$1" 2>/dev/null
+}
+purge_code() {
+  curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST "$ADMIN/cache/purge" -H "$AUTH" \
+    -H 'Content-Type: application/json' -d "$1" 2>/dev/null
+}
+purged() { echo "$1" | sed -n 's/.*"purged":\([0-9]*\).*/\1/p'; }
+
+get '/hit?cc=max-age=60&slot=purge' >/dev/null
+want "the purge target is stored first" "$(cache_state '/hit?cc=max-age=60&slot=purge')" "HIT"
+want "a purge reports the entry it took" \
+  "$(purged "$(purge '{"url":"http://cache.test/hit?cc=max-age=60&slot=purge"}')")" "1"
+want "a purged URL goes back to the origin" "$(cache_state '/hit?cc=max-age=60&slot=purge')" "MISS"
+
+get '/hit?cc=max-age=60&slot=purge' >/dev/null
+want "a prefix purge takes the subtree" \
+  "$(purged "$(purge '{"prefix":"http://cache.test/hit?cc=max-age=60&slot="}')")" "1"
+want "and the entry really went" "$(cache_state '/hit?cc=max-age=60&slot=purge')" "MISS"
+
+want "purging a URL that was never stored says zero" \
+  "$(purged "$(purge '{"url":"http://cache.test/nothing-stored-here"}')")" "0"
+want "a target without a scheme is refused" "$(purge_code '{"url":"/hit"}')" "422"
+has  "and says what a key looks like" "$(purge '{"url":"/hit"}')" 'has to start with'
+want "url and prefix together is refused" "$(purge_code '{"url":"http://cache.test/","prefix":"http://cache.test/"}')" "422"
+want "an empty body is refused" "$(purge_code '{}')" "422"
+want "a purge without the token is 401" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST "$ADMIN/cache/purge" -H 'Content-Type: application/json' -d '{"prefix":"http://cache.test/"}' 2>/dev/null)" "401"
+
+want "status reports what the cache holds" \
+  "$(curl -sS -m 10 "$ADMIN/status" -H "$AUTH" 2>/dev/null | sed -n 's/.*"budget":\([0-9]*\).*/\1/p')" "49152"
+
 # --- the budget is a start-up setting ---------------------------------------
 # Changing it must be refused by name, not silently applied to a live store.
 sed -i '' 's/^    max_bytes: 48k$/    max_bytes: 64k/' $CFG
