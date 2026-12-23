@@ -1,19 +1,19 @@
 # Web 配置页面(M5,未实现)
 
-本文范围:管理页面的形态、表单与 YAML 的关系、实时视图的数据来源、认证与静态资源打包。[TODO.md](../TODO.md) 第 5 节全部条目未勾选;页面依赖的 Admin API 本身也未实现([07-admin-api.md](07-admin-api.md)),所以本文没有「现状」可写,只有设计。
+本文范围:管理页面的形态、表单与 YAML 的关系、实时视图的数据来源、认证与静态资源打包。[TODO.md](../TODO.md) 第 5 节全部条目未勾选。它依赖的 Admin API 已经有一半了 —— 配置读写、`ETag`/`If-Match`、审计、回滚、状态视图都在([07-admin-api.md](07-admin-api.md)),站点级与后端级接口还没有,所以本文基本是设计。
 
 ## 形态
 
 单二进制内嵌:前端产物用 `include_dir` 编进可执行文件,与 Admin API 同进程、同 listener(`axum`)。
 
 ```text
-GET  /                 → index.html(内嵌)
-GET  /assets/*         → 前端静态资源(内嵌,带内容哈希的长缓存)
-GET  /api/*            → Admin API
-GET  /api/logs/stream  → SSE
+GET  /ui/              → index.html(内嵌)
+GET  /ui/assets/*      → 前端静态资源(内嵌,带内容哈希的长缓存)
+GET  /config /status … → Admin API(已实现,路径没有 /api 前缀)
+GET  /logs/stream      → SSE(计划)
 ```
 
-UI 自身可以走 orbweb 的证书体系:内置一个站点(`ui.orbweb.local` 之类),于是管理页面也是 HTTPS,不需要为它单独准备证书。代价是要小心「UI 挂了自己改不了自己」,所以 Admin listener 允许 `admin.listen: 127.0.0.1:8080` 明文兜底,内置站点只是可选加成。
+UI 自身可以走 orbweb 的证书体系:内置一个站点(`ui.orbweb.local` 之类),于是管理页面也是 HTTPS,不需要为它单独准备证书。代价是要小心「UI 挂了自己改不了自己」,所以 Admin listener 允许 `server.admin.listen: 127.0.0.1:8088` 明文兜底(已实现,见 [07-admin-api.md](07-admin-api.md)),内置站点只是可选加成。
 
 ## 页面范围
 
@@ -21,11 +21,11 @@ UI 自身可以走 orbweb 的证书体系:内置一个站点(`ui.orbweb.local` �
 
 | 页面 | 内容 | 依赖接口 | 首版 |
 | --- | --- | --- | --- |
-| 站点列表 | 启停、绑定的 listener、location 数、证书到期、后端健康摘要 | `GET /api/sites`、`GET /api/status` | 是 |
-| 站点编辑器 | 表单 + YAML 双向,保存前校验,diff 预览后应用 | `POST /api/check`、`PUT /api/sites/{name}` | 是 |
-| upstream 视图 | 每个后端健康状态、摘除原因、手动摘除/恢复 | `GET /api/upstreams`、`PUT /api/upstreams/{name}/servers` | 是 |
-| 证书页 | 列表、到期时间、手动续签、ACME 事件日志 | `GET /api/certs`(M4) | 是 |
-| 日志页 | access/error log 尾部实时流 | `GET /api/logs/stream` | 后置 |
+| 站点列表 | 启停、绑定的 listener、location 数、证书到期、后端健康摘要 | `GET /sites`(计划)、`GET /status`(已有) | 是 |
+| 站点编辑器 | 表单 + YAML 双向,保存前校验,diff 预览后应用 | `POST /check`(已有)、`PUT /sites/{name}`(计划) | 是 |
+| upstream 视图 | 每个后端健康状态、摘除原因、手动摘除/恢复 | `GET /upstreams`(计划)、`PUT /upstreams/{name}/servers`(计划) | 是 |
+| 证书页 | 列表、到期时间、手动续签、ACME 事件日志 | `GET /certs`(M4) | 是 |
+| 日志页 | access/error log 尾部实时流 | `GET /logs/stream` | 后置 |
 | 指标页 | QPS、P99、错误率、缓存命中率 | 读 `/metrics` 快照([10-metrics.md](10-metrics.md)) | 后置 |
 
 ## 表单与 YAML 的关系
@@ -34,14 +34,14 @@ UI 自身可以走 orbweb 的证书体系:内置一个站点(`ui.orbweb.local` �
 
 - 表单的 schema 由配置模型的元数据生成,字段说明与默认值只写一处。
 - 表单改动落到 YAML 文本时做**定点修改**:改哪个键就只重写那个键所在的行区间,注释、键顺序、`include` 结构都保留。整篇反序列化再序列化会把注释洗掉,而注释是配置可读性的一半。
-- 直接编辑 YAML 后,表单按解析结果重新渲染;解析失败时表单只读并显示 `POST /api/check` 的 `errors`。
+- 直接编辑 YAML 后,表单按解析结果重新渲染;解析失败时表单只读并显示 `POST /check` 的 `errors`。
 - 「同步」的定义是两边产生同一份文本,不是各自维护一份状态。
 
 ## 预览后应用
 
 保存不直接生效:
 
-1. `POST /api/check` 拿 `Report{errors, warnings}`;有 error 就地停住。
+1. `POST /check` 拿 `errors`(现在只有 error,warning 不拦);有 error 就地停住。
 2. 本地算 unified diff 展示,连同目标 `ETag`。
 3. 确认按钮发 `PUT` + `If-Match`。412 说明别人在这期间改过:重新拉取、重算 diff、让用户确认合并,不静默覆盖。
 
@@ -83,4 +83,4 @@ SSE 尾随 `access_log.file` 与 `server.error_log`:按 1s 轮询 inode + offset
 - 两个人同时打开同一站点的编辑器,后保存者看到 412 提示与合并视图,谁的改动都不丢。
 - 表单改一个键之后保存,`git diff` 只显示那一行(注释与顺序未被打乱)。
 - 杀掉一个后端,upstream 视图在 `health_check.interval` 内变红并给出原因;手动摘除的后端不参与选择但仍在列表里,可一键恢复。
-- 未登录访问 `/api/*` 回 401,`viewer` 角色发 `PUT` 回 403。
+- 未登录访问写接口回 401,`viewer` 角色发 `PUT` 回 403。
