@@ -130,6 +130,10 @@ impl ReloadService {
 
     /// Reload once. Returns `Ok(true)` when the routing tables were replaced.
     pub fn reload_once(&self) -> Result<bool, String> {
+        // Reopen the log files first, before anything can bail out: logrotate's `postrotate` step
+        // only sends `orbweb reload`, and the moved-away file keeps the old fd until this runs. A
+        // rejected structural change or a broken configuration must not stop the rotation.
+        crate::logging::files().reopen();
         let cfg = match Config::load(&self.path) {
             Ok(cfg) => cfg,
             Err(errors) => return Err(errors.join("; ")),
@@ -165,9 +169,6 @@ impl ReloadService {
                 after
             );
         }
-        // Log files are reopened as well, which is what logrotate's `postrotate` step needs:
-        // the moved-away file keeps the old fd, the next write opens the new one.
-        crate::logging::files().reopen();
         // The store is not rebuilt by a reload (its budget is a `--upgrade` setting), so say what
         // it still holds: an operator who just changed sites should see whether that changed
         // anything the cache is holding.
