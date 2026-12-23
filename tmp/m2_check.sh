@@ -56,6 +56,16 @@ PY
 # written before the first `check`, which validates that the file exists and parses. `alice` is
 # the plain entry, `bob` the bcrypt one (cost 04, so hashing costs the suite nothing).
 printf 'alice:secret\nbob:$2b$04$6y2SKI/OzxfM2q054vzPTOGiQAhX8OB.4O6PkZvB.1DPKZouBcGEi\n' > tmp/htpasswd
+# The self-signed pair the TLS listener points at, same reason: `check` loads and validates it.
+mkdir -p tmp/tls
+# Regenerated when it is missing or will not outlive the run: `check` loads the pair and refuses an
+# expired certificate now, so a fixture older than its own 30 days would fail the suite for a
+# reason that has nothing to do with the change under test.
+if ! openssl x509 -checkend 864000 -noout -in tmp/tls/tls.test.crt >/dev/null 2>&1; then
+  openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout tmp/tls/tls.test.key -out tmp/tls/tls.test.crt -days 30 \
+    -subj '/CN=tls.test' -addext 'subjectAltName=DNS:tls.test' >/dev/null 2>&1
+fi
 
 # --- config validation -------------------------------------------------------
 [ "$($BIN check -c $CFG >/dev/null 2>&1; echo $?)" = 0 ] && ok "check accepts $CFG" || bad "check accepts $CFG" "non-zero exit"
@@ -124,10 +134,6 @@ rm -f tmp/bad.yaml tmp/bad2.yaml tmp/bad3.yaml tmp/bad4.yaml tmp/bad5.yaml tmp/b
       tmp/bad7.yaml tmp/bad8.yaml tmp/dup.yaml tmp/htpasswd-bad tmp/htpasswd-ok
 
 # --- servers ----------------------------------------------------------------
-mkdir -p tmp/tls
-[ -f tmp/tls/tls.test.crt ] || openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout tmp/tls/tls.test.key -out tmp/tls/tls.test.crt -days 30 \
-  -subj '/CN=tls.test' -addext 'subjectAltName=DNS:tls.test' >/dev/null 2>&1
 want "run --test preflights and exits" "$($BIN run -c $CFG --test >/dev/null 2>&1; echo $?)" "0"
 # The doc root is rebuilt every run, so the check runs the same way on a clean tree: a directory
 # behind a guard, a non-ASCII directory name, and a file the worker may stat but not read.

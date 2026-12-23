@@ -29,7 +29,7 @@
 - [x] 工程骨架:`Server` + `http_proxy_service`,`daemon` / `pid_file` / `threads` / `upgrade_sock` / `error_log` / `grace_period` 由 `orbweb.yaml` 的 `server` 段映射到 `ServerConf`
 - [x] 配置模型(YAML):`server` + `listen` + `upstreams` + `sites`;主配置 `conf/orbweb.yaml` + `include: conf.d`(目录按文件名排序合并,递归 include,重名即报错)
 - [x] `listen` 定义:`id` + `addr` + 可选 `tls{cert,key,h2}`;站点用 `listen: [id]` 绑定监听口,`default_site: true` 兜底未匹配 Host
-- [x] 站点匹配:`server_names` 精确 / 通配 `*.example.com` / 正则 `~^api\.`;Host 归一化(小写、去端口、去尾点)。**SNI 选证书未做**,M1 一个 listener 一张证书,见「已知限制」
+- [x] 站点匹配:`server_names` 精确 / 通配 `*.example.com` / 正则 `~^api\.`;Host 归一化(小写、去端口、去尾点);TLS 握手按 SNI 选证书(精确名 → 通配名 → listener 自带的默认证书),见 [docs/08-tls-acme.md](docs/08-tls-acme.md)
 - [x] `location` 匹配:`exact` > `prefix_stop`(`^~`) > `regex`(声明顺序) > 最长 `prefix`,与 nginx 一致
 - [x] upstream:`servers`(字符串或 `{addr, weight}`)+ `round_robin` / `random` / `ip_hash`;前两者尊重 `weight`(1:2 权重实测 10:20 分配)
 - [x] 健康检查:主动 `tcp`/`http`(path、host、interval、fall、rise、port、tls/sni)+ 被动(连续 `fall` 次连接失败摘除 `fail_timeout`,收到响应即恢复);实测摘除与恢复均生效
@@ -80,7 +80,7 @@
 
 ## 1.2 已知限制(M1)
 
-- **一个 listener 一张证书**:同端口多域名需要 SNI 选证,走 `TlsAccept::certificate_callback`(openssl 支持 `SSL_use_certificate` 逐连接换证),与 M4 ACME 一起做
+- 一个 listener 一张默认证书 + 按 SNI 换证已实现;但除 listener 自带那张外,目前还没有别的来源能往证书表里放证(ACME 未做),所以同端口多域名要各自一张证还得等 M4 的签发
 - `least_conn` 不可用(pingora 0.9 未提供),用加权 `random` 近似;真要精确再做 `BackendSelection`
 - 配置热加载已可用(`SIGHUP` / `orbweb reload`),但改 listener 地址、加 listener、加 upstream 仍需 `run --upgrade` 重启进程
 - 零停机升级依赖 pingora 的 fd 继承,**仅 Linux**;开发机上 `--upgrade` 会直接报错退出
@@ -188,12 +188,12 @@
   - [x] `GET/PUT /sites/{name}` 站点级读改写:在运行配置真正读过的文件里定位那一个条目,只替换它占的那几行(注释与其余条目不动);diff 预览由调用方做(`GET` 旧文 + 本地拼接 + `POST /check`,与应用同源校验)
   - [x] `PUT /upstreams/{name}/servers` 后端摘除/恢复:写定义该 upstream 的那个文件再走同一条 `apply`,被拒不留在盘上;空数组 `422`
   - [x] `POST /cache/purge`:按完整 URL 精确清,或按前缀清一整棵子树;存储里记下键的原文(`scheme://host/path?query`)才认得出「`/img/` 下面都清掉」,响应回 `purged`/`bytes_freed`;没开缓存 `409`,目标不像 URL 或两个键都给 `422`
-  - [ ] `GET /certs`(M4 后)
+  - [x] `GET /certs`:SNI 表里每个名字用哪张证(issuer、序列号、`not_after`、剩余秒数),外加 `sni_unmatched`(握手要了这个名字但表里没有,于是回落到 listener 自带的证书);签发来源与续期错误等 ACME 落地后再加
   - [ ] unix socket 监听、来源白名单、只读角色
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);99 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);102 项端到端断言在 `tmp/m3_check.sh`。
 
 ### 3.1 后端池运行时更新验证(已执行)
 
@@ -265,7 +265,7 @@
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
-| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **进行中**:站点级改动、乐观锁、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(64 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
+| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **进行中**:站点级改动、乐观锁、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(102 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | 未开始 |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | 未开始 |
 
@@ -300,7 +300,7 @@ orbweb/
 ./tmp/m2_check.sh                                 # 97 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 12 项断言,约 28s
-./tmp/m3_check.sh                                 # Admin API 99 项断言,约 13s
+./tmp/m3_check.sh                                 # Admin API 102 项断言,约 13s
 ```
 
 常用命令:

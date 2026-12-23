@@ -102,6 +102,12 @@ want "GET /status without a token is 401" "$(curl -sS -m 5 -o /dev/null -w '%{ht
 want "a wrong token is 401" "$(api GET /status '' 'Authorization: Bearer nope' | code_of)" "401"
 want "the bare token without the scheme is 401" "$(api GET /status '' 'Authorization: m3token' | code_of)" "401"
 want "GET /status with the token is 200" "$(api GET /status '' | code_of)" "200"
+want "GET /certs with the token is 200" "$(api GET /certs '' | code_of)" "200"
+want "GET /certs without a token is 401" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/certs" 2>/dev/null)" "401"
+# No TLS listener in this configuration, so SNI has nothing to offer and says so rather than
+# pretending there is a certificate somewhere.
+has "GET /certs is an empty store, not a guess" "$(api GET /certs '' | body_of)" '"certificates":[]'
 has "status names the configuration file" "$(api GET /status '' | body_of)" "m3-live.yaml"
 has "status lists the upstream" "$(api GET /status '' | body_of)" '"name":"app-a"'
 want "status starts with nothing marked down" "$(api GET /status '' | field '[.upstreams[].backends[]|select(.marked_down)|.addr]|length')" "0"
