@@ -12,7 +12,7 @@
 | ACME 客户端与账户 | 未实现(M4) | 新增 `src/acme.rs`,后台服务 |
 | challenge handler | 未实现(M4) | `proxy.rs::request_filter` 最前面 |
 | 续期循环与退避 | 未实现(M4) | `src/acme.rs` |
-| `GET /api/certs` | 未实现(M3/M4) | [07-admin-api.md](07-admin-api.md) |
+| `GET /certs` | 未实现(M3/M4) | [07-admin-api.md](07-admin-api.md) |
 | OCSP stapling | 未定 | 取决于 openssl 侧能力 |
 
 ## SNI 逐连接选证
@@ -47,7 +47,7 @@ pingora 提供 `TlsAccept` trait(`pingora-core/src/listeners/mod.rs`),`certifica
 后台服务 `acme` 每分钟扫一次仓库:
 
 - `not_after - now < 30d` 触发续签;`auto_tls: true` 的站点首次见到就发起签发(计划字段,`src/config.rs` 里还没有;显式配了 `listen.tls.cert/key` 时手动证书优先,不自动覆盖)。
-- 失败指数退避 `1m → 2m → … → 6h` 封顶;连续 3 次失败 `log::error!` 一次(不是每次失败都刷日志),并把原因存进 `/api/certs` 的 `renew_error` 字段。
+- 失败指数退避 `1m → 2m → … → 6h` 封顶;连续 3 次失败 `log::error!` 一次(不是每次失败都刷日志),并把原因存进 `/certs` 的 `renew_error` 字段。
 - 签发失败继续用旧证书,绝不因为「新证没拿到」把旧证从仓库里摘掉。
 - 新站点首次签发期间:先用自签或只服务 HTTP,签发成功后下一次握手自然切过去。
 - 账户密钥 `state/acme/account.key`(0600)持久化,注册与 ToS 接受只做一次;CA 端点可配,默认 Let's Encrypt 生产,可切 staging 避免踩速率限制。
@@ -72,6 +72,6 @@ pingora 提供 `TlsAccept` trait(`pingora-core/src/listeners/mod.rs`),`certifica
 - 同端口挂两个域名两张证,断言各自拿到自己的证书、无 SNI 拿到默认证书。
 - 把 CA 时间推到续期窗口,断言续期后证书序列号变化,期间对同一域名的打流请求 0 失败(证明是热替换)。
 - 给该站点配 `limits.rate: 1` 与一条 `rewrite`,断言 challenge 仍 200 —— 这条断言防的就是「用户配置挡住签发」的回归。
-- CA 挂掉时断言旧证书继续服务,`/api/certs` 里 `renew_error` 非空且到期倒计时在减少。
+- CA 挂掉时断言旧证书继续服务,`/certs` 里 `renew_error` 非空且到期倒计时在减少。
 
 真实域名的签发 + 自动续期是 M4 的退出标准(见 [11-roadmap.md](11-roadmap.md)),pebble 只证明协议与热替换正确,不证明速率限制处理正确。
