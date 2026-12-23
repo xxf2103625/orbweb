@@ -220,6 +220,73 @@ want "adding a health check is structural too" \
   "$(api PUT /config "$probe" 'If-Match: "6"' | code_of)" "409"
 has "the refused pool is untouched" "$(req one.test /)" '"backend": "a2"'
 
+# --- one site, read and written on its own -----------------------------------
+# The whole-file PUT works, but a UI editing one site should not have to hold the whole file:
+# these two endpoints replace exactly one entry of `sites:` and leave the rest of the file,
+# comments included, byte for byte as it was.
+ver=$(api GET /status '' | field .version)
+r=$(api GET /sites/one)
+want "GET /sites/{name} returns the site" "$(printf '%s' "$r" | code_of)" "200"
+has "as the file's own entry" "$(printf '%s' "$r" | body_of)" "- name: one"
+has "and it says which file it came from" \
+  "$(curl -sS -m 10 -D - -o /dev/null -H "$AUTH" "$ADMIN/sites/one" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" \
+  'x-orbweb-file: tmp/m3-live.yaml'
+want "a stale If-Match is refused on a site too" \
+  "$(api PUT /sites/one 'name: one' "If-Match: \"99\"" | code_of)" "412"
+want "an unknown site is 404, naming the files it searched" \
+  "$(api PUT /sites/nosuch 'name: nosuch' 'If-Match: *' | code_of)" "404"
+has "  with the file list in the message" "$(api PUT /sites/nosuch 'name: nosuch' 'If-Match: *' | body_of)" 'm3-live.yaml'
+want "a body naming another site is refused, not a rename" \
+  "$(api PUT /sites/one 'name: other' "If-Match: \"$ver\"" | code_of)" "422"
+
+edited='name: one
+server_names: [one.test, alias.test]
+listen: [web]
+locations:
+  - path: /
+    upstream: app-a
+'
+r=$(api PUT /sites/one "$edited" "If-Match: $ver")
+want "PUT /sites/{name} applies" "$(printf '%s' "$r" | code_of)" "200"
+want "and answers with the version it wrote" "$(printf '%s' "$r" | field .version)" "$((ver + 1))"
+ver=$((ver + 1))
+want "the site answers on its new name" "$(req alias.test / | code_of)" "200"
+has "the rewritten entry is what the file says" "$(api GET /sites/one | body_of)" 'alias.test'
+has "the other site is still there" "$(grep -c 'name: gone' $CFG)" "1"
+has "and the file's own comments survived" "$(grep -c '# Nothing listens here' $CFG)" "1"
+
+# --- backends, without a YAML editor -----------------------------------------
+# `PUT /upstreams/{name}/servers` is the "take this backend out" button: same file-first rule,
+# and the same refusal semantics as any other write.
+want "an empty pool is refused before anything moves" \
+  "$(api PUT /upstreams/app-a/servers '{"servers":[]}' 'Content-Type: application/json' "If-Match: $ver" | code_of)" "422"
+want "an unknown pool is 404" \
+  "$(api PUT /upstreams/nosuch/servers '{"servers":["127.0.0.1:19101"]}' 'Content-Type: application/json' 'If-Match: *' | code_of)" "404"
+want "and a write needs the version like every other write" \
+  "$(api PUT /upstreams/app-a/servers '{"servers":["127.0.0.1:19101"]}' 'Content-Type: application/json' 'If-Match: "1"' | code_of)" "412"
+r=$(api PUT /upstreams/app-a/servers '{"servers":["127.0.0.1:19101",{"addr":"127.0.0.1:19102","weight":2}]}' 'Content-Type: application/json' "If-Match: $ver")
+want "PUT /upstreams/{name}/servers applies" "$(printf '%s' "$r" | code_of)" "200"
+want "and reports the pool it wrote" "$(printf '%s' "$r" | field '.servers|join(",")')" "127.0.0.1:19101,127.0.0.1:19102"
+sleep 0.3
+want "the status view shows both backends" \
+  "$(api GET /status '' | field '[.upstreams[]|select(.name=="app-a").backends[].addr]|join(",")')" \
+  "127.0.0.1:19101,127.0.0.1:19102"
+has "the file holds the list in block form" "$(sed -n '/^  app-a:/,/^  app-b:/p' $CFG)" '- "127.0.0.1:19101"'
+has "with the weight written out" "$(sed -n '/^  app-a:/,/^  app-b:/p' $CFG)" 'weight: 2'
+has "and the neighbouring pool untouched" "$(grep -c 'servers: \["127.0.0.1:19102"\]' $CFG)" "1"
+# Both echo backends answer, so a weighted pool has to reach both of them.
+seen=$(for _ in 1 2 3 4 5 6; do req one.test / | grep -o '"backend": "a[12]"'; done | sed 's/.*"\(a[12]\)".*/\1/' | sort -u | tr '\n' ' ')
+want "both backends serve" "$seen" "a1 a2 "
+
+ver=$(api GET /status '' | field .version)
+want "an address the configuration rejects is refused" \
+  "$(api PUT /upstreams/app-a/servers '{"servers":["not-an-address:"]}' 'Content-Type: application/json' "If-Match: $ver" | code_of)" "422"
+want "and the refused text is not left on disk" \
+  "$(grep -c 'not-an-address' $CFG)" "0"
+want "the pool is still the one that applied" \
+  "$(api GET /status '' | field '[.upstreams[]|select(.name=="app-a").backends[].addr]|join(",")')" \
+  "127.0.0.1:19101,127.0.0.1:19102"
+
 kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
 grep -q 'admin api on http://127.0.0.1:18088' tmp/m3-run.log \
   && ok "start-up logs the admin address" || bad "start-up logs the admin address" "$(grep -c admin tmp/m3-run.log)"

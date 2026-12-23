@@ -6,6 +6,7 @@ mod access;
 mod admin;
 mod cache;
 mod config;
+mod edit;
 mod limits;
 mod logging;
 mod pool;

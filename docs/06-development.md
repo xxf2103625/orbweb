@@ -23,7 +23,7 @@ rustfmt --edition 2024 --check src/*.rs
 | 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
 | 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限与淘汰;缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
 | 端到端 | `tmp/watch_check.sh` | 起真进程 + `watch_config: 1s`,断言 fragment 改动无信号生效、坏文件被拒一次且不重复刷、修好后继续应用 |
-| 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API,断言鉴权、`ETag`/`If-Match`、先验后写、API 与 `SIGHUP` 共用一条应用路径、回滚、审计行、状态视图;配置写在 `tmp/m3-live.yaml`(每次从 `tmp/m3.yaml` 复制,API 只改副本) |
+| 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API,断言鉴权、`ETag`/`If-Match`、先验后写、API 与 `SIGHUP` 共用一条应用路径、回滚、审计行、状态视图、条目级写入(只改那一个条目,注释与邻居不动);配置写在 `tmp/m3-live.yaml`(每次从 `tmp/m3.yaml` 复制,API 只改副本) |
 
 约定:
 

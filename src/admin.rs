@@ -13,21 +13,23 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use serde::Deserialize;
 use serde_json::json;
+use serde_yaml_ng::Value as Yaml;
 use tokio::net::TcpListener;
 
-use crate::config::AdminConfig;
+use crate::config::{AdminConfig, ServerEntry};
+use crate::edit;
 use crate::pool::Pools;
-use crate::reload::{Applier, Reject, Source};
+use crate::reload::{Applier, EditError, Reject, Source};
 
 /// Who changed the configuration, from `X-Orbweb-Actor`; the audit log is near useless without it.
 const ACTOR_HEADER: &str = "x-orbweb-actor";
@@ -99,6 +101,8 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/config/rollback", post(rollback))
         .route("/check", post(check))
         .route("/reload", post(reload))
+        .route("/sites/{name}", get(get_site).put(put_site))
+        .route("/upstreams/{name}/servers", put(put_servers))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             authenticate,
@@ -263,6 +267,16 @@ async fn put_config(
     headers: HeaderMap,
     body: String,
 ) -> Response {
+    if let Some(stale) = precondition(&state, &headers) {
+        return stale;
+    }
+    apply(&state, Source::Text(&body), "PUT /config", &actor(&headers))
+}
+
+/// The `If-Match` every write needs: `Some(response)` when the caller is holding a stale copy.
+/// The version is the one `GET /config` returned as its `ETag`, so a UI's read-modify-write
+/// either lands on the configuration it read or is refused instead of overwriting someone else.
+fn precondition(state: &Arc<AdminState>, headers: &HeaderMap) -> Option<Response> {
     let current = state.applier.version();
     let given = headers
         .get(header::IF_MATCH)
@@ -270,19 +284,340 @@ async fn put_config(
         .map(str::trim);
     match given {
         // `*` means "I know the file may have moved, write it anyway".
-        Some("*") => {}
-        Some(value) if value.trim_matches('"') == current.to_string() => {}
-        Some(_) | None => {
+        Some("*") => None,
+        Some(value) if value.trim_matches('"') == current.to_string() => None,
+        Some(_) | None => Some(err(
+            StatusCode::PRECONDITION_FAILED,
+            &format!(
+                "this write needs `If-Match` with the current version (now {current}); \
+                 GET /config first, or send `If-Match: *` to overwrite regardless"
+            ),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct ServersBody {
+    servers: Vec<ServerEntry>,
+}
+
+/// `PUT /upstreams/{name}/servers` `{"servers": ["127.0.0.1:9001",
+/// {"addr": "127.0.0.1:9002", "weight": 2}]}` — take backends out of a pool or put them back.
+///
+/// The file that defines the upstream is edited, not the running memory alone: the next
+/// `--upgrade` or restart has to come up with the same pool the operator just asked for. Only
+/// that one list's lines are rewritten, so the comments and the other keys of the entry stay as
+/// they were written.
+async fn put_servers(
+    State(state): State<Arc<AdminState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ServersBody>,
+) -> Response {
+    if let Some(stale) = precondition(&state, &headers) {
+        return stale;
+    }
+    if body.servers.is_empty() {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "`servers` needs at least one address: an empty pool answers 502 for every request",
+        );
+    }
+    let found = match locate(
+        &state,
+        "upstream",
+        &name,
+        |text, name| defines_key(text, name, "upstreams"),
+        edit::servers_span,
+    ) {
+        Ok(Some(found)) => found,
+        Ok(None) => return not_found(&state, "upstream", &name),
+        Err(response) => return response,
+    };
+    let (path, text, span) = found;
+    let block = edit::servers_block(&body.servers, span.key_indent, span.item_indent);
+    let edited = edit::splice(&text, &span.span, &block);
+    let what = format!("PUT /upstreams/{name}/servers");
+    let response = if path == state.applier.path() {
+        apply(&state, Source::Text(&edited), &what, &actor(&headers))
+    } else {
+        apply_edit(&state, &path, &edited, &what, &actor(&headers))
+    };
+    // Say what the pool is now, so the caller does not need a second round trip to confirm it.
+    match response {
+        response if response.status().is_success() => {
+            let version = state.applier.version();
+            Json(json!({
+                "ok": true,
+                "version": version,
+                "upstream": name,
+                "servers": body.servers.iter().map(ServerEntry::addr).collect::<Vec<_>>(),
+            }))
+            .into_response()
+        }
+        other => other,
+    }
+}
+
+/// `GET /sites/{name}` — one site, as its own YAML document, with the file that defines it in
+/// `X-Orbweb-File`. The text is the file's own lines, so comments the operator left inside the
+/// entry are still there; the `ETag` is the configuration version `PUT` will need.
+async fn get_site(State(state): State<Arc<AdminState>>, Path(name): Path<String>) -> Response {
+    let (path, text, span) = match locate(&state, "site", &name, defines_site, edit::site_span) {
+        Ok(Some(found)) => found,
+        Ok(None) => return not_found(&state, "site", &name),
+        Err(response) => return response,
+    };
+    let block = text
+        .lines()
+        .skip(span.span.start)
+        .take(span.span.end - span.span.start)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let version = etag(state.applier.version());
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/yaml")),
+            (
+                header::ETAG,
+                HeaderValue::from_str(&version)
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            ),
+            (
+                HEADER_FILE,
+                HeaderValue::from_str(&path.display().to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("?")),
+            ),
+        ],
+        format!("{block}\n"),
+    )
+        .into_response()
+}
+
+/// `PUT /sites/{name}` — one site's YAML, replacing that site's entry in the file that defines it.
+///
+/// The body is re-serialized into the file, so key order and values survive but a comment in the
+/// request body does not; the rest of the file, comments included, is not rewritten. A preview is
+/// the caller's job: splice the new entry into the text from `GET` and post that to `POST /check`.
+async fn put_site(
+    State(state): State<Arc<AdminState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    if let Some(stale) = precondition(&state, &headers) {
+        return stale;
+    }
+    let doc: Yaml = match serde_yaml_ng::from_str(&body) {
+        Ok(doc) => doc,
+        Err(e) => {
             return err(
-                StatusCode::PRECONDITION_FAILED,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &format!("the body is not a YAML document: {e}"),
+            );
+        }
+    };
+    // Accept a bare mapping (`name: …`) or the one-item list `GET /sites/{name}` returns, so the
+    // text a client read is the text it can write back.
+    let site = match &doc {
+        Yaml::Mapping(map) => Yaml::Mapping(map.clone()),
+        Yaml::Sequence(items) if items.len() == 1 => items[0].clone(),
+        Yaml::Sequence(items) => {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
                 &format!(
-                    "PUT /config needs `If-Match` with the current version (now {current}); \
-                     GET /config first, or send `If-Match: *` to overwrite regardless"
+                    "the body is {} sites; PUT /sites/{{name}} takes one, PUT /config takes the file",
+                    items.len()
                 ),
             );
         }
+        _ => {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the body must be a site mapping (`name: …`) or a list holding exactly one",
+            );
+        }
+    };
+    match site.get("name").and_then(Yaml::as_str) {
+        Some(found) if found == name => {}
+        Some(found) => {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &format!(
+                    "the body's `name` is `{found}`, the path says `{name}`: renaming a site means \
+                     writing the new one and removing the old, not editing this one"
+                ),
+            );
+        }
+        None => {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the body has no `name`, which is how the site to replace is chosen",
+            );
+        }
     }
-    apply(&state, Source::Text(&body), "PUT /config", &actor(&headers))
+
+    let (path, text, span) = match locate(&state, "site", &name, defines_site, edit::site_span) {
+        Ok(Some(found)) => found,
+        Ok(None) => return not_found(&state, "site", &name),
+        Err(response) => return response,
+    };
+    let block = edit::site_block(&site, span.item_indent);
+    let edited = edit::splice(&text, &span.span, &block);
+    let what = format!("PUT /sites/{name}");
+    let response = if path == state.applier.path() {
+        apply(&state, Source::Text(&edited), &what, &actor(&headers))
+    } else {
+        apply_edit(&state, &path, &edited, &what, &actor(&headers))
+    };
+    if response.status().is_success() {
+        Json(json!({
+            "ok": true,
+            "version": state.applier.version(),
+            "site": name,
+            "file": path.display().to_string(),
+        }))
+        .into_response()
+    } else {
+        response
+    }
+}
+
+/// Find the file that defines `name`, and where in it the entry to replace is.
+///
+/// Membership is decided by parsing the file, not by matching text: a `name:` that appears inside
+/// some other entry's body must not be mistaken for the definition. The locator's own error is
+/// then worth reporting — it explains what is wrong with the file the entry really lives in.
+fn locate<S>(
+    state: &Arc<AdminState>,
+    what: &str,
+    name: &str,
+    holds: impl Fn(&str, &str) -> bool,
+    span_of: impl Fn(&str, &str) -> Result<S, String>,
+) -> Result<Option<(std::path::PathBuf, String, S)>, Response> {
+    let mut found: Option<(std::path::PathBuf, String, S)> = None;
+    for file in state.applier.files() {
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) => {
+                return Err(err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("{}: {e}", file.display()),
+                ));
+            }
+        };
+        if !holds(&text, name) {
+            continue;
+        }
+        let span = match span_of(&text, name) {
+            Ok(span) => span,
+            Err(e) => return Err(err(StatusCode::UNPROCESSABLE_ENTITY, &e)),
+        };
+        if found.is_some() {
+            return Err(err(
+                StatusCode::CONFLICT,
+                &format!(
+                    "{what} `{name}` is defined in more than one of the files the running \
+                     configuration reads; edit it in the file directly"
+                ),
+            ));
+        }
+        found = Some((file, text, span));
+    }
+    Ok(found)
+}
+
+/// `404` with the files that were searched, because "no such site" and "the running configuration
+/// reads a different directory than you think" look the same otherwise.
+fn not_found(state: &Arc<AdminState>, what: &str, name: &str) -> Response {
+    err(
+        StatusCode::NOT_FOUND,
+        &format!(
+            "no {what} named `{name}` in the files the running configuration reads ({})",
+            state
+                .applier
+                .files()
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    )
+}
+
+/// Does this file's own YAML define `name` directly under the top-level `section`?
+fn defines_key(text: &str, name: &str, section: &str) -> bool {
+    serde_yaml_ng::from_str::<Yaml>(text)
+        .ok()
+        .and_then(|doc| {
+            doc.get(section)
+                .and_then(|entries| entries.get(name))
+                .map(|_| ())
+        })
+        .is_some()
+}
+
+/// Does this file's own `sites:` list carry an entry named `name`?
+fn defines_site(text: &str, name: &str) -> bool {
+    serde_yaml_ng::from_str::<Yaml>(text)
+        .ok()
+        .and_then(|doc| {
+            doc.get("sites").and_then(Yaml::as_sequence).map(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("name").and_then(Yaml::as_str) == Some(name))
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Which file an entry came from; `GET /sites/{name}` answers with it so a `PUT` can be checked
+/// against the file the operator expected.
+const HEADER_FILE: HeaderName = HeaderName::from_static("x-orbweb-file");
+
+/// Apply a change to one of the configuration's own files, which is the entry file or a fragment
+/// it includes, and turn the outcome into a response.
+fn apply_edit(
+    state: &Arc<AdminState>,
+    path: &std::path::Path,
+    text: &str,
+    what: &str,
+    actor: &str,
+) -> Response {
+    match state.applier.apply_file_edit(path, text, actor) {
+        Ok(applied) => {
+            log::info!(
+                "admin {what}: configuration {version} applied by `{actor}`",
+                version = applied.version
+            );
+            accepted(applied.version, applied.sites_before, applied.sites_after)
+        }
+        Err(EditError::Io(message)) => err(StatusCode::INTERNAL_SERVER_ERROR, &message),
+        Err(EditError::NoChange(message)) => Json(json!({
+            "ok": true,
+            "unchanged": true,
+            "version": state.applier.version(),
+            "note": message,
+        }))
+        .into_response(),
+        Err(EditError::Refused { reject, restored }) => {
+            let status = match reject {
+                Reject::Structural(_) => StatusCode::CONFLICT,
+                Reject::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            let mut message = reject.message();
+            if !restored {
+                message.push_str(&format!(
+                    "; {} could not be written back and now holds the refused text, \
+                     fix it by hand or PUT /config",
+                    path.display()
+                ));
+            }
+            log::warn!("admin {what} refused: {message}");
+            err(status, &message)
+        }
+    }
 }
 
 /// `POST /reload` — re-read the entry file, i.e. the same thing `SIGHUP` does.
