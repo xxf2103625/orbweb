@@ -1,0 +1,706 @@
+# 配置全量参考
+
+本文是字段全表:每个字段的类型、默认值、校验与取值范围、生效方式。功能语义(匹配规则、状态码、响应头、日志字段)见 [04-features.md](04-features.md),调优建议与热加载/升级的操作步骤见 [05-operations.md](05-operations.md)。`orbweb check -c <file>` 会做本文「校验」列写到的全部检查,一次列出所有错误再退出 1。
+
+所有字段名、默认值、报错原文都取自 `src/config.rs`(以及 `src/router.rs`、`src/main.rs` 里 `check` 会跑到的那两段),不是从别处推的。
+
+**生效方式只有三种**,判定依据是 `src/reload.rs::structural_parts` 与 `src/pool.rs::Pools::apply` 实际覆盖的字段:
+
+| 标记 | 含义 |
+| --- | --- |
+| 热加载 | `SIGHUP` / `orbweb reload` / Admin API 换表即生效,存量连接下一个请求就看到新值 |
+| `--upgrade` | 在结构指纹里,reload 会拒绝并点名是哪几项;必须 `orbweb run --upgrade`(见 [05-operations.md](05-operations.md) 的热加载一节) |
+| 启动 | **不在**结构指纹里,但承载它的服务对象只在启动时建立 —— reload 既不拒绝也不生效,只有新进程会读到它 |
+
+## 文件与 include
+
+一个入口文件(`orbweb.yaml`)+ 若干 fragment(`conf.d/*.yaml`)。每个 YAML 文件的顶层只有五个键(`config.rs::FileConfig`,带 `deny_unknown_fields`),全部可省略,所以 fragment 可以只写 `sites:`:
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `server` | 映射 | `{}`(= 各项默认值) | 只有**入口文件**里的 `server:` 生效;fragment 里写了会 warn `…: \`server\` is only honoured in the entry file, ignored here` 并整块丢弃 | 见 `server:` |
+| `include` | 路径列表 | `[]` | 每项必须存在(文件或目录);见下 | 热加载 |
+| `listen` | 列表 | `[]` | 全空 → error `no \`listen\` endpoint defined` | `--upgrade` |
+| `upstreams` | 映射(名字 → 配置) | `{}` | 名字被 `locations[].upstream` 引用 | 见 `upstreams:` |
+| `sites` | 列表 | `[]` | 全空 → error `no \`sites\` defined` | 热加载 |
+
+`include` 的规则(`Config::load` + `expand_include`):
+
+- **形态只有「路径列表」一种**。写成标量是解析错误:`orbweb: <file>: include: invalid type: string "conf.d", expected a sequence at line 3 column 10`。
+- **没有 glob**。`conf.d/*.yaml` 会被当成一个字面文件名:`orbweb: <file>: include conf.d/*.yaml: No such file or directory (os error 2)`。要通配就写目录。
+- 相对路径按**所在文件**的目录解析(不是 CWD),所以 systemd/Docker 从任何工作目录启动都找到同一批文件。绝对路径原样使用。
+- 目标是**目录** → 取该目录下的 `*.yaml` 与 `*.yml`,按文件名排序,**不递归**子目录;非 YAML 后缀的文件被忽略。目标是**文件** → 就是它自己。
+- fragment 里可以再写 `include:`,递归展开,同样相对它自己解析。
+- 合并顺序是 BFS:入口文件先,它 include 的文件按声明顺序追加到队尾,每个文件处理时再把自己的 include 追加到队尾。因此**入口文件自己的 `sites` 排在任何 fragment 之前**,`conf.d/10-a.yaml` 排在 `conf.d/20-b.yaml` 之前(排序决定重复报错点名哪个文件)。
+- 每个文件只处理一次,判据是路径本身(`a/./b` 与 `a/b` 视为同一个)。不做 canonicalize:同一个文件经两条不同拼写的路径被 include,会被读两遍,于是它声明的站点/upstream 报重复。
+- 读不到、解析失败、include 展开失败 → **立刻返回,不再跑语义校验**(否则每条错误后面还要跟一串 `no \`listen\` endpoint defined` 噪音)。
+- `Config::files` 记录贡献过配置的所有文件(入口在前),配置 watcher 轮询的正是这一份清单,没被任何 `include` 引用的文件改了不会触发重载。
+
+重复与冲突(合并阶段,错误都带文件名前缀):
+
+| 情况 | 结果 |
+| --- | --- |
+| 两个文件声明同一个 `listen.id` | error `<file>: duplicate listen id \`web\``,保留先读到的那个 |
+| 两个文件声明同一个 upstream 名 | error `<file>: duplicate upstream \`app\``。与下面两条不同,`BTreeMap::insert` 让**后**读到的那份留在表里 —— 但这是错误,启动照样失败 |
+| 两个文件声明同一个站点名 | error `<file>: duplicate site \`app\``,保留先读到的那个 |
+| fragment 里写 `server:` | warning,整块忽略 |
+
+`deny_unknown_fields` 的后果:每个配置结构体都拒绝未知键,生产里的拼写错误是启动错误而不是悄悄用默认值。报错形态:
+
+```text
+orbweb: conf/orbweb.yaml: unknown field `servr`, expected one of `server`, `include`, `listen`, `upstreams`, `sites`
+orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `watch_config`, `access_log`, `cache`, `admin` at line 2 column 3
+orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of `rate`, `burst`, `key`, `concurrent`, `status`, `retry_after` at line 4 column 7
+```
+
+两个坑:
+
+- 五处 `untagged` enum 里的键错**不点名**拼错的键,只报「不匹配任何变体」:`servers` 的元素(`ServerEntry`)、`return` 的映射(`ReturnRule`)、`rewrite` 的映射(`RewriteRule`)、location 的 `cache` 映射(`LocationCache`)、站点 `access_log` 的映射(`AccessLogSetting`)。例:`orbweb: …: sites[0].locations[0]: data did not match any variant of untagged enum LocationCache at line 9 column 9`。这是 `serde` 的限制:untagged 变体上 `deny_unknown_fields` 不生效,所以 `wieght: 5`、`{statuz: 418}`、`{max_tll: 1h}` 都落到这条。
+- 路径前缀偶尔指错节点(实测:同一文件里 `listen:` 块在前时,`sites[0].limits` 的错被报成 `listen[0]`)。按 `unknown field \`…\`` 里的键名找更可靠。
+
+## `server:`
+
+进程级设置,喂给 pingora 的 `ServerConf`。除 `access_log`/`cache`/`admin` 外全在结构指纹里。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `threads` | 整数 | `4`(`DEFAULT_THREADS`) | 无校验;`0` 不报错,运行期按 1 用 | `--upgrade` |
+| `daemon` | bool | `false` | 无 | `--upgrade` |
+| `pid_file` | 路径 | 未配 = `/tmp/orbweb.pid`(`DEFAULT_PID_FILE`) | 无校验;`orbweb reload` 靠它找进程 | `--upgrade` |
+| `upgrade_sock` | 路径 | 未配 = `/tmp/orbweb.sock`(`DEFAULT_UPGRADE_SOCK`) | 无校验;只被 `--upgrade` 用 | `--upgrade` |
+| `error_log` | 路径 | 未配 = stderr | 无校验;只在 `daemon: true` 时被 pingora 读,前景模式会 warn | `--upgrade` |
+| `user` | 字符串 | 未配 = 不换账号 | 无校验;只在 `daemon: true` 时生效 | `--upgrade` |
+| `group` | 字符串 | 未配 = 不换组 | 同上 | `--upgrade` |
+| `grace_period` | 时长 | `15s` | 无上下限校验;systemd 的 `TimeoutStopSec` 必须明显大于它 | `--upgrade` |
+| `max_retries` | 整数 | `3` | **含第一次尝试**,`>= 1`;`0` → error。upstream 的 `retries + 1` 超过它会 warn | `--upgrade` |
+| `upstream_keepalive_pool_size` | 整数 | `128` | 无校验 | `--upgrade` |
+| `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | `--upgrade` |
+| `access_log` | 映射 | 见下 | 见下 | **热加载** |
+| `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` | 见 `server.cache` | `--upgrade` |
+| `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 启动 |
+
+### `server.access_log`
+
+整块刻意**不在**结构指纹里:它由 `SiteTable::build` 逐站点合并进站点表,所以 reload 就能换 —— 包括换 `file`(日志轮转正是靠这个)。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` | 无 | 热加载 |
+| `format` | `text` \| `json` | `text` | 只有这两个值;两种格式的字段表见 [04-features.md](04-features.md) | 热加载 |
+| `file` | 路径 | 未配 = 走 log target `access`(stderr 或 `error_log`) | 相对路径按所在文件解析;**不校验存在性**,目录不可写要到第一次写入才暴露 | 热加载 |
+| `slow` | 时长 | 未配 = 不单独记慢请求 | 无下限校验 | 热加载 |
+
+## `listen:`
+
+一个监听端点;站点用 `listen: [<id>]` 挂上去。整块在结构指纹里(指纹是 `(addr, tls)` 加上条目本身的增删)。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `id` | 字符串 | 必填(缺省空串 → error) | 非空;全局唯一;改 id = 删一个再加一个 | `--upgrade` |
+| `addr` | `IP:port` | 必填 | 必须能解析成 `SocketAddr`:**数字 IP + 端口**,不接受域名、不接受省略端口、不接受 `unix:`;同一 `addr` 只能有一个 listener | `--upgrade` |
+| `tls` | 映射 | 未配 = 明文 | 见下 | `--upgrade` |
+| `tls.cert` | 路径 | 未配 = error | 相对所在文件解析;必须存在;`check` 还会用 `TlsSettings::intermediate` 真解析一次 | `--upgrade` |
+| `tls.key` | 路径 | 未配 = error | 同上 | `--upgrade` |
+| `tls.h2` | bool | `true` | 无 | `--upgrade` |
+
+一个 listener 一张证书:同一 `addr` 上的多个 TLS 站点共用它。站点级**没有** TLS 字段,SNI 逐连接选证随 ACME 一起来,见 [08-tls-acme.md](08-tls-acme.md)。
+
+## `upstreams:`
+
+映射:键是 upstream 名,值是该组的配置。`locations[].upstream` 按名字引用;引用了不存在的名字是 error。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `servers` | 条目列表 | `[]` | 空 → error `no servers`;见下 | **热加载** |
+| `algorithm` | `round_robin` \| `random` \| `ip_hash` | `round_robin` | 只有这三个值,没有 `weighted`/`least_conn`;单后端配 `ip_hash` 只 warn | `--upgrade` |
+| `tls` | bool | `false` | 与后端讲 TLS | 热加载 |
+| `sni` | 字符串 | 未配 = 第一个后端的主机名(去端口) | `tls: true` 且无 `sni` → warn(RFC 6066 禁止 IP 字面量当 SNI);`tls: false` 时配了 → warn 忽略 | 热加载 |
+| `verify_cert` | bool | `false` | `tls: true` 且 `verify_cert: true` 而 `sni` 未显式给出 → error | 热加载 |
+| `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`) | 热加载 |
+| `connect_timeout` | 时长 | `3s` | `0s` → error | 热加载 |
+| `read_timeout` | 时长 | `30s` | `0s` → error | 热加载 |
+| `write_timeout` | 时长 | `30s` | `0s` → error | 热加载 |
+| `retries` | 整数 | `2` | `0..=10`,超出 error;`retries + 1 > server.max_retries` → warn(全局上限赢);配了 `next_upstream.statuses` 而 `retries: 0` → warn「has no effect」 | 热加载 |
+| `health_check` | 映射 | 未配 = **没有主动检查**(warn) | 见下 | `--upgrade` |
+| `passive` | 映射 | 未配 = `{enabled: true, fall: 3, fail_timeout: 10s}` | 见下 | 热加载 |
+| `next_upstream` | 映射 | 未配 = 不因状态换后端 | 见下 | 热加载 |
+
+upstream 名本身(增、删)是 `--upgrade`:池是一个服务对象,`Pools::apply` 遇到新名字直接回 `upstream \`app\` is new; apply with \`orbweb run --upgrade\``,遇到消失的名字回 `upstream \`app\` was removed; apply with \`orbweb run --upgrade\``。
+
+### `servers` 的两种写法
+
+```yaml
+servers:
+  - "10.0.0.11:8080"            # 等价于 weight: 1
+  - addr: "10.0.0.12:8080"
+    weight: 3
+```
+
+| 写法 | 字段 | 默认 | 校验 |
+| --- | --- | --- | --- |
+| 字符串 | 整个条目 = `addr` | — | 必须是数字 `IP:port`;同池内地址重复 → error |
+| 映射 | `addr` | 必填 | 同上 |
+| 映射 | `weight` | `1` | `1..=1000`,越界(含 `0`)→ error |
+
+没有域名(必须能 `parse::<SocketAddr>()`)、没有 unix 套接字、没有备份后端(`backup`)、没有 `max_conns`。`weight` 由 `round_robin` 与 `random` 直接生效,`ip_hash` 按 ketama 虚拟点分布。
+
+### `health_check`
+
+整块(含 `enabled` 与其中任意一个字段)在结构指纹里:探针由后端池那个后台服务持有。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` | `false` 时其余字段一概不校验,也不发探针 | `--upgrade` |
+| `type` | `tcp` \| `http` | `tcp` | 配置键是 `type`(对应 `HealthCheckConfig.kind`) | `--upgrade` |
+| `path` | 字符串 | `/` | `type: http` 时必须 `/` 开头,且能作为请求目标解析(含空格或 `#` 的会在这里被拦下,而不是等 `run` 建池时挂) | `--upgrade` |
+| `host` | 字符串 | 未配 = `sni`,再退到第一个后端的主机名 | 无 | `--upgrade` |
+| `interval` | 时长 | `10s` | `>= 100ms` | `--upgrade` |
+| `fall` | 整数 | `2` | `>= 1` | `--upgrade` |
+| `rise` | 整数 | `1` | `>= 1` | `--upgrade` |
+| `tls` | bool | `false` | `type: tcp` 且 `tls: true` 而无 `sni` → warn | `--upgrade` |
+| `sni` | 字符串 | 未配 | 无 | `--upgrade` |
+| `port` | 整数 | 未配 = 用后端自身端口 | `1..=65535`(`0` → error) | `--upgrade` |
+
+探测语义、与 `verify_cert` 的关系、摘除/恢复计数见 [04-features.md](04-features.md) 的主动健康检查。
+
+### `passive`
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `true` | 关掉后 `fall` 不再被校验 | 热加载 |
+| `fall` | 整数 | `3` | `enabled` 时 `>= 1` | 热加载 |
+| `fail_timeout` | 时长 | `10s` | 无下限校验 | 热加载 |
+
+### `next_upstream`
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `statuses` | 状态码列表 | `[]` | 每项 `400..=599`;空 = 不因状态换后端 | 热加载 |
+| `non_idempotent` | bool | `false` | 开了才重试 `POST`/`PATCH` | 热加载 |
+
+## `sites:`
+
+站点是**列表**(不是以站点名为键的映射):写成映射报 `sites: invalid type: map, expected a sequence`。整个 `sites` 不在结构指纹里,增删站点、改任何站点内字段都是热加载。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `name` | 字符串 | 必填(空串 → error) | 全局唯一;报错里空名显示为 `<unnamed>` | 热加载 |
+| `server_names` | 字符串列表 | `[]` | 空且非 `default_site` → error;精确名、`*.example.com`(后缀必须含 `.`)、`~^api\.`(必须能编译)、字面量 `*` 四类;同一 listener 上两个站点抢同一个名字 → error | 热加载 |
+| `listen` | listener id 列表 | `[]` | 非空;每个都必须指向已定义的 listener | 热加载 |
+| `default_site` | bool | `false` | 同一 listener 上最多一个 | 热加载 |
+| `locations` | 列表 | `[]` | 空 → error | 热加载 |
+| `access_log` | `false`/`true` 或映射 | 未配 = 整体继承 `server.access_log` | 见下 | 热加载 |
+| `access` | 规则列表 | `[]` = 全允许 | 每条恰好一个 `allow` 或 `deny`;值是 IP、CIDR 或 `all`/`any` | 热加载 |
+| `basic_auth` | 映射 | 未配 = 不认证 | `realm` 非空且不含控制字符;`file` 必须存在 | 热加载 |
+| `limits` | 映射 | 未配 = 不限 | 见 `limits:` | 热加载 |
+| `max_body_size` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限 | 热加载 |
+
+站点级**没有** TLS 字段(证书在 listener 上),也**没有** location 级的 `limits`/`basic_auth`/`access`(未实现,见 [04-features.md](04-features.md) 的未实现表)。
+
+### `sites[].access_log`
+
+`false` = 该站点不记访问日志;`true` = 全部继承 `server.access_log`。写成映射时逐字段继承:没写的字段用 `server.access_log` 的值,所以只写 `file:` 不会把 `format` 悄悄打回 `text`。未知键会撞上 `data did not match any variant of untagged enum AccessLogSetting`。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | 继承 `server.access_log.enabled` | 无 | 热加载 |
+| `format` | `text` \| `json` | 继承 | 同上 | 热加载 |
+| `file` | 路径 | 继承 | 相对所在文件解析;不校验存在性 | 热加载 |
+| `slow` | 时长 | 继承 | 无 | 热加载 |
+
+### `sites[].access`
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `allow` | 字符串 | — | 与 `deny` 二选一;`IP`、`CIDR`(`ipnet::IpNet`)或 `all`/`any`;裸 IP 变成 `/32` 或 `/128` | 热加载 |
+| `deny` | 字符串 | — | 同上 | 热加载 |
+
+自上而下第一条网络匹配的规则决定结果,没有一条命中 = 允许;被拒 → 403。语义见 [04-features.md](04-features.md)。
+
+### `sites[].basic_auth`
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `realm` | 字符串 | 必填 | `trim` 后非空;不得含 ASCII 控制字符(`\t` 除外)与 `0x7F` —— realm 原样进 `WWW-Authenticate`,含控制字符会让整个头非法 | 热加载 |
+| `file` | 路径 | 必填 | 相对所在文件解析;**必须存在**,否则 error;启动与 reload 时读进内存 | 热加载 |
+
+htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features.md)。
+
+## `sites[].locations[]`
+
+一个 location 的全部键(`config.rs::LocationConfig`)。动作键 `upstream` / `return` / `root`|`alias` 三者**互斥且至少有一个**,或者只写 `rewrite`(重写后再匹配)。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `match` | `prefix` \| `exact` \| `prefix_stop` \| `regex` | `prefix` | 四个取值;优先级 `exact` > `prefix_stop` > `regex` > `prefix`,见 [04-features.md](04-features.md) | 热加载 |
+| `path` | 字符串 | `/` | 非 `regex` 时必须 `/` 开头;`regex` 时必须能编译;同一站点内 `(match, path)` 组合不能重复 | 热加载 |
+| `upstream` | 字符串 | 未配 | 必须指向已定义的 upstream | 热加载 |
+| `return` | 整数 或 映射 | 未配 | 整数 = 状态码;映射 = `{status, body, content_type}`;状态 `200..=599`;`content_type` 必须是合法 header value | 热加载 |
+| `request_headers` | 映射 | `{}` | 头名合法(见下);按名字**替换** | 热加载 |
+| `append_request_headers` | 映射 | `{}` | 同上;按名字**追加** | 热加载 |
+| `clear_request_headers` | 字符串列表 | `[]` | 头名合法 | 热加载 |
+| `response_headers` | 映射 | `{}` | 头名合法;按名字替换,只在 2xx/3xx 上生效 | 热加载 |
+| `clear_response_headers` | 字符串列表 | `[]` | 头名合法 | 热加载 |
+| `proxy_headers` | bool | `true` | 追加 `X-Forwarded-For/-Proto/-Host` | 热加载 |
+| `host_rewrite` | 字符串 | 未配 | 非空、长度 < 254、不含空白/`\r`/`\n`/`/`、能作 header value | 热加载 |
+| `root` | 路径 | 未配 | 与 `alias` 互斥;相对所在文件解析;**不校验存在性**(不存在就是运行期 404) | 热加载 |
+| `alias` | 路径 | 未配 | 与 `root` 互斥;不能配 `match: regex`(正则没有可替换的前缀) | 热加载 |
+| `autoindex` | bool | `false` | 必须有 `root` 或 `alias` | 热加载 |
+| `index` | 字符串列表 | `["index.html", "index.htm"]` | 清空且 `autoindex: false` → warn(目录请求必然 404) | 热加载 |
+| `rewrite` | 字符串 或 映射 | 未配 | 字符串 = 内部重写;映射 = `{to, status}` 跳转。目标非空且 `/` 开头或含 `://`;内部重写含 `://` → error;`status` 只能 301/302/303/307/308;相对目标 → warn | 热加载 |
+| `max_body_size` | 字节大小 | 未配 = 用站点值 | `parse_byte_size`;`0` = 解除站点上限 | 热加载 |
+| `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
+
+头名的合法定义(`valid_header_name`):非空、长度 < 200、只含字母数字与 `-` `_` `.` `!`、不以 `:` 开头。头值在**建表时**解析成 `HeaderValue`,非法值是 `check`/启动错误而不是运行期丢头。
+
+### `locations[].cache`
+
+`cache: true` = 「完全按源站说的,上限一天」;`cache: false` 与不写等价;映射形式设定边界。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `default_ttl` | 时长 | 未配 = 源站没说新鲜度就**不存** | 大于 `max_ttl` → error | 热加载 |
+| `max_ttl` | 时长 | `86400s`(一天) | 无 | 热加载 |
+| `stale_while_revalidate` | 时长 | 未配 = 0(不开这个窗口) | 大于 `max_ttl` → warn(会被压到 `max_ttl`) | 热加载 |
+
+只有 `upstream` location 有缓存策略:在 `return` 或 `root`/`alias` 的 location 上开 `cache` 是 warning(`cache has no effect here, only upstream responses are stored`),并且建表时被丢弃。缓存预算在 `server.cache`,准入规则见 [04-features.md](04-features.md) 的响应缓存。
+
+## `limits:`
+
+只有站点级(`sites[].limits`)。整块不写 = 不限速。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `rate` | 整数 | 未配 = 不限 | `>= 1`,`0` → error;每秒每 key 的请求数(令牌桶,允许突发) | 热加载 |
+| `burst` | 整数 | 未配 = `rate` | 无校验;桶容量 | 热加载 |
+| `key` | `client_ip` \| `server_name` | `client_ip` | 只有这两个值;桶是**进程内全局共享**的,跨 listener 跨站点 | 热加载 |
+| `concurrent` | 整数 | 未配 = 不限 | `>= 1`,`0` → error;每 key 同时在途的请求数 | 热加载 |
+| `status` | 整数 | `429` | `400..=599` | 热加载 |
+| `retry_after` | 时长 | 未配 = 按「还差多少令牌 ÷ rate」向上取整秒,最少 1s | 无校验 | 热加载 |
+
+`rate` 与 `concurrent` 必须至少给一个,否则 error。被拒响应的 body 与 `Retry-After` 规则见 [04-features.md](04-features.md)。
+
+## `server.cache`
+
+响应缓存的内存预算。整块在结构指纹里:预算随服务一次性分配,热加载不会重建缓存(所以 reload 日志里会打一条 `cache: N of M bytes held` 告诉你现在占了多少)。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `max_bytes` | 字节大小 | `256m` | `parse_byte_size`;`0` = 全局关掉响应缓存;满了按 LRU 淘汰 | `--upgrade` |
+| `max_object_size` | 字节大小 | `4m` | `parse_byte_size`;**必须 <= `max_bytes`**,否则 error;超过它的响应照常流式转发、只是不存 | `--upgrade` |
+
+## `server.admin`
+
+控制 API。整块不写 = 一个监听口都不开。`listen`/`token`/`audit_log` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),而 `server.admin` **不在**结构指纹里 —— 改了它 reload 不会拒绝,但也确实不生效,只有 `orbweb run --upgrade` 或重启才换。语义与端点见 [07-admin-api.md](07-admin-api.md)。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `listen` | `IP:port` | `127.0.0.1:8088` | 必须能解析成 `SocketAddr`;与任一 `listen[].addr` 相同 → error | 启动 |
+| `token` | 字符串 | 未配 = 不认证(warn) | 空串(`""`)→ error,要匿名就别写这个键 | 启动 |
+| `audit_log` | 路径 | 未配 = 不记 | 不校验存在性;追加写,交给日志轮转归档 | 启动 |
+
+## 单位与格式
+
+### 时长
+
+`humantime_serde` 解析,即 humantime 的写法:单位有 `ns`/`us`/`ms`/`s`/`sec`/`min`/`h`/`hours`/`day` 这类拼法,可以带空格与多段拼接。实测可用的写法:`500ms`、`15s`、`1min`、`1.5s`、`1h30m`、`"1h 30m"`、`"15 seconds"`、`"1 day"`。**裸数字不行** —— 秒数不会自动补单位:
+
+```text
+orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expected a duration at line 2 column 17
+```
+
+带时长字段(全部):`server.grace_period`、`server.watch_config`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`。
+
+### 字节大小
+
+`config.rs::parse_byte_size`,nginx 风格。规则:先去掉空格与下划线并转小写,所以 `10 mb`、`1_000`、`4MB` 都能读;数字部分必须是纯 ASCII 数字(小数点不行);后缀大小写不敏感,**按 1024 的幂**:
+
+| 后缀 | 乘数 |
+| --- | --- |
+| 无后缀、`b` | 1 |
+| `k`、`kb`、`kib` | 1024 |
+| `m`、`mb`、`mib` | 1024² |
+| `g`、`gb`、`gib` | 1024³ |
+| `t`、`tb`、`tib` | 1024⁴ |
+
+三条报错原文(`{字段}` 前缀见校验一节):
+
+| 输入 | 原文 |
+| --- | --- |
+| `10x`、`1.5m` | `` `max_body_size` unknown size unit `x` in `10x` `` / `` unknown size unit `.5m` in `1.5m` `` |
+| `mb`、``(空串)``、`99999999999999999999` | `` `max_body_size` `mb` is not a size ``(数字为空或超出 u64) |
+| 乘完溢出 u64 | `` `max_body_size` `…` is too large `` |
+
+带字节大小的字段只有四个:`server.cache.max_bytes`、`server.cache.max_object_size`、`sites[].max_body_size`、`sites[].locations[].max_body_size`。
+
+### `0` 与「不写」
+
+| 字段 | 不写 | `0` |
+| --- | --- | --- |
+| `sites[].max_body_size` | 不限 | 不限(两者同义;location 的 `0` 用来**解除**站点设的上限) |
+| `server.cache.max_bytes` | `256m` | 全局关掉响应缓存 |
+| `server.cache.max_object_size` | `4m` | 任何非空 body 都不再存储 |
+| `limits.rate` | 不限速 | **配置错误**(`must be >= 1`) |
+| `limits.concurrent` | 不限并发 | **配置错误** |
+| `limits.burst` | 取 `rate` | 合法但无意义:运行期按 `max(1)` 当 1 用 |
+| `upstreams.*.connect_timeout` 等三个 | 默认值 | **配置错误**(`must be > 0`) |
+| `upstreams.*.retries` | `2` | 合法:不重试 |
+| `server.max_retries` | `3` | **配置错误**(它含第一次尝试,`0` 会让请求拿到空回复) |
+| `server.threads` | `4` | 不报错,运行期按 `1` 用 |
+| `server.watch_config` | 关 | **配置错误**(`must be >= 250ms`) |
+| `health_check.fall` / `rise` / `port` | `2` / `1` / 用后端端口 | 三个都是配置错误 |
+| `passive.fall` | `3` | 配置错误(`enabled` 时) |
+| `next_upstream.statuses` | `[]` | 空列表与不写同义 |
+| `locations[].index` | `["index.html","index.htm"]` | 空列表 → warn(目录请求必然 404) |
+
+## 校验规则
+
+`orbweb check -c <file>` 依次跑四道:解析 + include 合并(`Config::load`)→ 语义校验(`Config::validate` + `validate_features` + `validate_limits`)→ 每个 listener 建一次路由表(`SiteTable::build`,与运行时同一份代码)→ 解析每个 listener 的证书(`main.rs::preflight(cfg, false)`,**不绑端口**,因为运行中的实例已经占着)。
+
+输出形态:
+
+- **stdout** 是摘要,每个 listener 一行 `listen <id>  <addr>  plain|tls`,每个 upstream 一行 `upstream <name>  <N> server(s)  <RoundRobin|Random|IpHash>  health check <Http|Tcp>|passive only`,再每个 listener 一行 `listener <id> routes <N> site(s)`,最后一行 `<S> site(s), <U> upstream(s), <L> listener(s): configuration is valid`。
+- **stderr**:warning 走日志,形如 `[2026-12-23T21:52:49Z WARN  orbweb::config] upstream \`app\`: no active health check, …`;error 每行统一前缀 `orbweb: `。
+- **退出码**:只有 `0`(有效)与 `1`(至少一条 error)。校验是收集式的,一次跑完列出**全部** error;warning 不影响退出码,`check` 通过但有 warning 照样退出 0。
+
+### 解析与合并阶段
+
+| 触发 | 原文(带 `orbweb: ` 前缀) |
+| --- | --- |
+| 文件读不到 | `<file>: <io 错误>` |
+| YAML 解析失败 / 未知顶层键 / 类型不对 | `<file>: <serde 报文>`(见「`deny_unknown_fields` 的后果」) |
+| include 目标不存在或不是目录/不可读 | `<file>: include <inc>: No such file or directory (os error 2)` |
+| 两个文件同一个 listener id | `<file>: duplicate listen id \`web\`` |
+| 两个文件同一个 upstream 名 | `<file>: duplicate upstream \`app\`` |
+| 两个文件同一个站点名 | `<file>: duplicate site \`app\`` |
+
+### `validate()`
+
+| 触发 | 原文 |
+| --- | --- |
+| 没有任何 listener | ``no `listen` endpoint defined`` |
+| 没有任何站点 | ``no `sites` defined`` |
+| `server.max_retries` 为 0 | `server.max_retries counts attempts including the first, so it must be >= 1` |
+| `server.watch_config` < 250ms | `server.watch_config must be >= 250ms` |
+| listener 缺 `id` | `` `listen` entry needs a non-empty `id` `` |
+| listener id 重复 | ``duplicate listen id `web` `` |
+| `addr` 不是数字 `IP:port` | ``listen `web`: `addr` must be a numeric IP:port, got `example.com:80` `` |
+| 两个 listener 同一个 `addr` | ``listen `web`: `addr` `0.0.0.0:80` is already used by another listener`` |
+| `tls` 里 `cert`/`key` 为空 | ``listen `web`: tls `cert` is required`` |
+| `tls` 的证书文件不存在 | ``listen `web`: tls cert file not found: /etc/orbweb/certs/example.crt`` |
+| upstream 没有后端 | ``upstream `app`: no servers`` |
+| 同池内后端地址重复 | ``upstream `app`: duplicate server `10.0.0.11:8080` `` |
+| 后端地址不是数字 `IP:port` | ``upstream `app`: server `backend.internal:8080` must be a numeric IP:port`` |
+| `weight` 越界 | ``upstream `app`: weight must be 1..=1000, got 0`` |
+| `verify_cert` 而无显式 `sni` | ``upstream `app`: `verify_cert` needs an explicit `sni` to check against`` |
+| `retries` 越界 | ``upstream `app`: `retries` must be 0..=10`` |
+| 某个超时为 0 | ``upstream `app`: `connect_timeout` must be > 0``(`read_timeout`/`write_timeout` 同形) |
+| 探针周期太短 | ``upstream `app`: health check `interval` must be >= 100ms`` |
+| `fall`/`rise` 为 0 | ``upstream `app`: health check `fall`/`rise` must be >= 1`` |
+| HTTP 探针 `path` 不以 `/` 开头 | ``upstream `app`: health check `path` must start with `/` `` |
+| HTTP 探针 `path` 不能作请求目标 | ``upstream `app`: health check `path` `/a b` is not a usable request target`` |
+| 探针端口为 0 | ``upstream `app`: health check `port` must be 1..=65535`` |
+| 被动 `fall` 为 0 | ``upstream `app`: passive `fall` must be >= 1`` |
+| 站点没有 `name` | ``a `sites` entry needs a `name` `` |
+| 站点名重复 | ``duplicate site `app` `` |
+| 站点既无 `server_names` 也非兜底 | ``site `app`: needs `server_names`, or `default_site: true` to catch unmatched hosts`` |
+| 站点没绑 listener | ``site `app`: `listen` must name at least one listener`` |
+| 站点引用了不存在的 listener id | ``site `app`: unknown listen id `web443` `` |
+| 通配名不合法(`*.`、`*x`) | ``site `app`: bad wildcard server name `*.example`` |
+| 正则名编译失败 | ``site `app`: bad regex server name `~^api(`: <regex 错误>`` |
+| 站点没有 location | ``site `app`: no `locations` `` |
+| location 的正则编译失败 | ``site `app` location #2: bad regex `^/v[0-9+`: <regex 错误>`` |
+| 非正则 location 的 `path` 不以 `/` 开头 | ``site `app` location #0: `path` must start with `/`, got `assets/` `` |
+| 同站点内 `(match, path)` 重复 | ``site `app` location #1: duplicate `match`/`path` pair `PrefixStop /api` ``(`match` 用 `Prefix`/`Exact`/`PrefixStop`/`Regex` 拼写) |
+| `upstream` 与 `return` 同时写 | ``site `app` location #0: `upstream` and `return` are mutually exclusive`` |
+| 四个动作一个都没有 | ``site `app` location #0: one of `upstream`, `return`, `root`/`alias` or `rewrite` is required`` |
+| `upstream` 名字不存在 | ``site `app` location #0: unknown upstream `app` `` |
+| `return` 状态越界 | ``site `app` location #0: `return` status must be 200..=599, got 100`` |
+| `return.content_type` 非法 | ``site `app` location #0: `return` `content_type` `a`` + 换行 + ``b` is not a valid header value``(值里的控制字符会原样打进报文) |
+| 任一头名非法 | ``site `app` location #0: `X Header` is not a valid header name`` |
+| `host_rewrite` 非法 | ``site `app` location #0: `host_rewrite` value `a b` is not a valid host`` |
+| 同一 listener 上多个兜底站点 | ``listener `web` has more than one default site: a, b`` |
+
+### `validate_features()`
+
+| 触发 | 原文 |
+| --- | --- |
+| 站点 `max_body_size` 解析失败 | ``site `app`: `max_body_size` unknown size unit `x` in `10x` `` |
+| location `max_body_size` 解析失败 | ``site `app` location #3: `max_body_size` `1.5m` is not a size`` |
+| `access` 条目不是恰好一个 `allow`/`deny` | ``site `app`: each `access` entry needs exactly one of `allow` or `deny` `` |
+| `access` 值不是 IP/CIDR/`all`/`any` | ``site `app`: `access` value `10.0.0/8` is not an IP, a CIDR like 10.0.0.0/8, or `all` `` |
+| `basic_auth.realm` 为空 | ``site `app`: `basic_auth.realm` is required`` |
+| `basic_auth.realm` 含控制字符 | ``site `app`: `basic_auth.realm` must not contain control characters`` |
+| `basic_auth.file` 不存在 | ``site `app`: `basic_auth.file` not found: /etc/orbweb/htpasswd`` |
+| `root` 与 `alias` 同时写 | ``site `app` location #3: `root` and `alias` are mutually exclusive`` |
+| 动作键一个都没有(`validate_features` 侧的同一判定) | ``site `app` location #3: needs one of `upstream`, `return`, `root`/`alias` or `rewrite` `` |
+| 动作键写了两个以上 | ``site `app` location #3: `upstream`, `return` and `root`/`alias` are mutually exclusive`` |
+| `autoindex` 没有 `root`/`alias` | ``site `app` location #3: `autoindex` needs `root` or `alias` `` |
+| `cache.default_ttl` > `cache.max_ttl` | ``site `app` location #1: `cache.default_ttl` 7200s exceeds `cache.max_ttl` 3600s, entries will live at most the shorter of the two`` |
+| `alias` 配 `match: regex` | ``site `app` location #3: `alias` cannot be used with `match: regex`, the matched pattern is not a prefix to replace; use `root` `` |
+| `rewrite` 目标为空 | ``site `app` location #3: `rewrite` target is empty`` |
+| `rewrite` 目标既不以 `/` 开头也无 scheme | ``site `app` location #3: `rewrite` target `example.com/x` must start with `/` or a scheme`` |
+| 内部重写的目标带了主机名 | ``site `app` location #3: `rewrite: https://x/y` names a host, which only a redirect can honour; write `rewrite: {to: https://x/y, status: 302}` `` |
+| `rewrite.status` 不是跳转码 | ``site `app` location #3: `rewrite.status` must be 301/302/303/307/308, got 300`` |
+| `cache.max_bytes` 解析失败 | ``server.cache: `max_bytes` unknown size unit `x` in `256x` `` |
+| `cache.max_object_size` 解析失败 | ``server.cache: `max_object_size` `8.5m` is not a size`` |
+| `max_object_size` > `max_bytes` | ``server.cache: `max_object_size` 8m exceeds `max_bytes` 4m, so no response of that size can ever be stored`` |
+| `admin.listen` 不是数字 `IP:port` | ``server.admin: `listen` must be a numeric IP:port, got `localhost:8088` `` |
+| `admin.listen` 撞上某个 listener | ``server.admin: `0.0.0.0:80` is already bound by listen `web` `` |
+| `admin.token` 是空串 | ``server.admin: `token` is empty; drop the key to run unauthenticated`` |
+| `next_upstream.statuses` 里有越界状态 | ``upstream `app`: `next_upstream.statuses` entry 302 must be 400..=599`` |
+
+### `validate_limits()`
+
+`{站点}` 是 `site \`名字\``。
+
+| 触发 | 原文 |
+| --- | --- |
+| `limits.rate: 0` | ``site `app`: `limits.rate` must be >= 1`` |
+| `limits.concurrent: 0` | ``site `app`: `limits.concurrent` must be >= 1`` |
+| `limits.status` 越界 | ``site `app`: `limits.status` must be 400..=599, got 200`` |
+| `limits` 里 `rate`/`concurrent` 都没给 | ``site `app`: `limits` needs at least one of `rate` or `concurrent` `` |
+
+### 建表与预检(`check` 专属)
+
+| 触发 | 原文 |
+| --- | --- |
+| 同一 listener 上两个站点抢同一个名字 | ``listener `web`: server name `*.example.com` is claimed by both `a` and `b` ``(精确名直接是名字,正则带 `~` 前缀) |
+| 站点名为空(在 listener 上) | ``site on listener `web` has an empty name`` |
+| 头值在建表时被拒 | ``site `app`: response_headers: header `X-Bad` has an invalid value: failed to parse header value``(前缀是出问题的键名:`request_headers`/`append_request_headers`/`response_headers`/`clear_*` 之一) |
+| 证书/key 解析失败 | `listen web: tls settings: <rustls/pingora 报文>` |
+
+### warning 全表
+
+warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置和运维以为的效果不一样」:
+
+| 触发 | 原文 |
+| --- | --- |
+| fragment 里写了 `server:` | `<file>: `server` is only honoured in the entry file, ignored here` |
+| 单后端配 `ip_hash` | ``upstream `app`: algorithm `ip_hash` with a single server`` |
+| `tls: true` 而无 `sni` | ``upstream `app`: tls without `sni`, falling back to the backend address (RFC 6066 forbids IP literals as SNI)`` |
+| `retries` 超过全局上限 | ``upstream `app`: `retries: 4` only takes effect with `server.max_retries` >= 5 (it counts attempts, first included), the global cap wins`` |
+| 非 tls 配了 `sni` | ``upstream `app`: `sni` is ignored unless `tls: true` `` |
+| tcp + tls 探针没有 `sni` | ``upstream `app`: tls tcp health check without `sni` will not verify a name`` |
+| 某个 upstream 没有主动检查 | ``upstream `app`: no active health check, only passive connect-failure marking`` |
+| **所有** upstream 都没有主动检查 | `no upstream has an active health check: a dead backend keeps receiving traffic until a request fails` |
+| `stale_while_revalidate` > `max_ttl` | ``site `app` location #0: `cache.stale_while_revalidate` 10800s exceeds `cache.max_ttl` 3600s: a stored entry is never older than `max_ttl`, so the window is effectively the shorter of the two`` |
+| 非 upstream location 上开了 `cache` | ``site `app` location #1: `cache` has no effect here, only `upstream` responses are stored`` |
+| `index` 清空且 `autoindex` 关 | ``site `app` location #5: no `index` file and `autoindex` off, directory requests will 404`` |
+| 跳转目标是相对路径 | ``site `app` location #4: redirect target `/new` is relative, some clients require an absolute URL`` |
+| `next_upstream.statuses` 配了但 `retries: 0` | ``upstream `app`: `next_upstream.statuses` has no effect with `retries: 0` `` |
+| `admin` 没配 `token` | ``server.admin: no `token`, anyone who can reach the port can change the configuration`` |
+
+另外两条与配置有关但只在**运行时**出现(`server.error_log`、`server.user`/`group` 在前景模式下不生效),原文与原因见 [05-operations.md](05-operations.md) 的前台与 daemon。
+
+## 示例
+
+### 最小可用
+
+一个 listener、一个 upstream、一个静态目录加一个反代 location。`orbweb check -c conf/orbweb.yaml` 之外,这份也能直接过 `check`(会有两条「没有主动健康检查」的 warning,不影响退出码):
+
+```yaml
+server:
+  threads: 4
+
+listen:
+  - id: web
+    addr: "0.0.0.0:80"
+
+upstreams:
+  app:
+    servers: ["10.0.0.11:8080", "10.0.0.12:8080"]
+
+sites:
+  - name: app
+    server_names: [app.example.com]
+    listen: [web]
+    locations:
+      - path: /assets/
+        root: /srv/app/assets
+      - path: /
+        upstream: app
+```
+
+### 带注释的完整示例
+
+每个块都出现一次。相对路径(`include`、`tls` 的 `cert`/`key`、`basic_auth.file`、`root`/`alias`)一律按**所在文件**解析,所以下面假定本文件与 `conf.d/`、`certs/`、`htpasswd`、`htdocs` 同级。
+
+```yaml
+server:
+  threads: 8
+  daemon: false
+  pid_file: /run/orbweb.pid
+  upgrade_sock: /run/orbweb.sock
+  error_log: /var/log/orbweb/error.log
+  grace_period: 30s
+  max_retries: 3
+  upstream_keepalive_pool_size: 256
+  watch_config: 5s
+
+  access_log:
+    enabled: true
+    format: text
+    file: /var/log/orbweb/access.log
+    slow: 500ms
+
+  cache:
+    max_bytes: 512m
+    max_object_size: 8m
+
+  admin:
+    listen: 127.0.0.1:8088
+    token: "change-me"
+    audit_log: /var/log/orbweb/audit.jsonl
+
+include:
+  - conf.d
+
+listen:
+  - id: web
+    addr: "0.0.0.0:80"
+
+  - id: web-tls
+    addr: "0.0.0.0:443"
+    tls:
+      cert: certs/example.crt
+      key: certs/example.key
+      h2: true
+
+upstreams:
+  app:
+    servers:
+      - "10.0.0.11:8080"
+      - addr: "10.0.0.12:8080"
+        weight: 3
+    algorithm: round_robin
+    connect_timeout: 3s
+    read_timeout: 30s
+    write_timeout: 30s
+    retries: 2
+    next_upstream:
+      statuses: [500, 502, 503, 504]
+      non_idempotent: false
+    health_check:
+      enabled: true
+      type: http
+      path: /healthz
+      host: app.example.com
+      interval: 5s
+      fall: 2
+      rise: 1
+    passive:
+      enabled: true
+      fall: 3
+      fail_timeout: 10s
+
+  legacy:
+    servers: ["10.0.0.21:8080", "10.0.0.22:8080"]
+    algorithm: ip_hash
+    tls: true
+    sni: legacy.internal
+    verify_cert: true
+    h2: false
+    retries: 0
+    health_check:
+      type: tcp
+      interval: 10s
+
+sites:
+  - name: app
+    server_names: ["app.example.com", "*.app.example.com", "~^api\\."]
+    listen: [web, web-tls]
+    access:
+      - allow: 10.0.0.0/8
+      - allow: ::1
+      - deny: all
+    basic_auth:
+      realm: app
+      file: htpasswd
+    limits:
+      rate: 50
+      burst: 100
+      key: client_ip
+      concurrent: 64
+      status: 429
+      retry_after: 2s
+    max_body_size: 10m
+    access_log:
+      format: json
+      slow: 1s
+    locations:
+      - match: exact
+        path: /healthz
+        return:
+          status: 200
+          body: "ok\n"
+          content_type: text/plain
+
+      - match: prefix_stop
+        path: /api
+        upstream: app
+        proxy_headers: true
+        host_rewrite: app.internal
+        request_headers:
+          X-Orbweb: "1"
+        append_request_headers:
+          X-Trace: appended
+        clear_request_headers: [Postman-Token]
+        response_headers:
+          X-Served-By: orbweb
+        clear_response_headers: [Server]
+        cache:
+          default_ttl: 10m
+          max_ttl: 1h
+          stale_while_revalidate: 30s
+
+      - match: regex
+        path: "^/v[0-9]+/"
+        upstream: legacy
+        max_body_size: 1m
+
+      - match: prefix
+        path: /old/
+        rewrite:
+          to: https://$host/
+          status: 301
+
+      - path: /legacy/
+        rewrite: /healthz
+
+      - path: /assets/
+        root: htdocs
+        index: [index.html, index.htm]
+        autoindex: false
+        response_headers:
+          Cache-Control: "public, max-age=86400"
+
+      - path: /files/
+        alias: htdocs
+        autoindex: true
+
+  - name: catchall
+    server_names: []
+    default_site: true
+    listen: [web, web-tls]
+    access_log: false
+    locations:
+      - path: /
+        return:
+          status: 503
+          body: "no virtual host configured for this Host\n"
+```
+
+它的 `check` 输出(0 error、0 warning):
+
+```text
+listen web  0.0.0.0:80  plain
+listen web-tls  0.0.0.0:443  tls
+upstream app  2 server(s)  RoundRobin  health check Http
+upstream legacy  2 server(s)  IpHash  health check Tcp
+listener web routes 2 site(s)
+listener web-tls routes 2 site(s)
+2 site(s), 2 upstream(s), 2 listener(s): configuration is valid
+```
+
+仓库自带的 `conf/orbweb.yaml` + `conf/conf.d/example.yaml` 是同一套字段的可跑实例,后端指向 `127.0.0.1:9001/9002`。
