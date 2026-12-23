@@ -1,0 +1,418 @@
+//! Host → site and path → location resolution.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue};
+use regex::{Regex, RegexBuilder};
+
+use crate::access::{Acl, BasicAuth};
+use crate::config::{
+    AccessLog, Config, LimitsConfig, LocationConfig, MatchKind, ReturnRule, RewriteRule,
+    SiteConfig, parse_byte_size,
+};
+use crate::staticfile::StaticSite;
+
+/// One `server_name` entry.
+pub enum NamePattern {
+    Exact(String),
+    /// `*.example.com` stored as the lowercase suffix `.example.com`.
+    Wildcard(String),
+    Regex(Regex),
+}
+
+/// A compiled `rewrite:` entry. `target` may still hold `$host`-style variables, expanded
+/// per request.
+pub struct Rewrite {
+    pub target: String,
+    /// `Some` sends a redirect with this status instead of rewriting the path.
+    pub status: Option<u16>,
+}
+
+/// A compiled `locations` entry.
+pub struct Location {
+    pub matching: MatchKind,
+    pub path: String,
+    pub regex: Option<Regex>,
+    pub upstream: Option<Arc<str>>,
+    pub ret: Option<ReturnRule>,
+    /// `root`/`alias` file serving, `None` for proxying and `return` locations.
+    pub static_site: Option<StaticSite>,
+    pub rewrite: Option<Rewrite>,
+    /// Parsed `max_body_size`; `None` falls back to the site value, `Some(0)` means no cap.
+    pub max_body_size: Option<u64>,
+    /// Parsed once so a bad header name or value is a configuration error, not a runtime one.
+    /// `wire` keeps the spelling from the file so responses look the way they were written.
+    pub request_headers: Vec<HeaderEdit>,
+    pub append_request_headers: Vec<HeaderEdit>,
+    pub clear_request_headers: Vec<HeaderName>,
+    pub response_headers: Vec<HeaderEdit>,
+    pub clear_response_headers: Vec<HeaderName>,
+    pub proxy_headers: bool,
+    pub host_rewrite: Option<String>,
+}
+
+/// One configured header override.
+pub struct HeaderEdit {
+    pub wire: Bytes,
+    pub value: HeaderValue,
+}
+
+pub struct Site {
+    pub name: Arc<str>,
+    pub patterns: Vec<NamePattern>,
+    pub locations: Vec<Location>,
+    /// Site setting already merged with the `server.access_log` default.
+    pub access_log: AccessLog,
+    /// Compiled `access:` list; empty allows everything.
+    pub acl: Acl,
+    pub basic_auth: Option<Arc<BasicAuth>>,
+    pub limits: Option<Arc<LimitsConfig>>,
+    /// Parsed site-wide request body cap; `Some(0)` means no cap.
+    pub max_body_size: Option<u64>,
+}
+
+/// Routing table for a single listener.
+#[derive(Default)]
+pub struct SiteTable {
+    exact: HashMap<String, Arc<Site>>,
+    /// (suffix, site) sorted by descending suffix length so the most specific wins.
+    wildcard: Vec<(String, Arc<Site>)>,
+    regex: Vec<(Regex, Arc<Site>)>,
+    default: Option<Arc<Site>>,
+}
+
+impl SiteTable {
+    /// Collect the sites bound to `listen_id`. Config errors are assumed already reported
+    /// by [`Config::validate`]; only regex compilation can still fail here.
+    pub fn build(cfg: &Config, listen_id: &str) -> Result<SiteTable, Vec<String>> {
+        let mut table = SiteTable::default();
+        let mut errors = Vec::new();
+        // Pattern key -> site, so two sites claiming the same name on this listener are
+        // reported instead of the later definition silently winning (nginx's
+        // "conflicting server name" equivalent).
+        let mut claimed: HashMap<String, Arc<Site>> = HashMap::new();
+        for sc in cfg
+            .sites
+            .iter()
+            .filter(|s| s.listen.iter().any(|l| l == listen_id))
+        {
+            match build_site(sc, &cfg.server.access_log) {
+                Ok(site) => {
+                    let site = Arc::new(site);
+                    for p in &site.patterns {
+                        let key = match p {
+                            NamePattern::Exact(n) => n.clone(),
+                            NamePattern::Wildcard(sfx) => format!("*{sfx}"),
+                            NamePattern::Regex(re) => format!("~{}", re.as_str()),
+                        };
+                        match claimed.get(&key) {
+                            Some(prev) if prev.name != site.name => errors.push(format!(
+                                "listener `{listen_id}`: server name `{key}` is claimed by both `{}` and `{}`",
+                                prev.name, site.name
+                            )),
+                            _ => {
+                                claimed.insert(key, site.clone());
+                            }
+                        }
+                        match p {
+                            NamePattern::Exact(n) => {
+                                table.exact.insert(n.clone(), site.clone());
+                            }
+                            NamePattern::Wildcard(sfx) => {
+                                table.wildcard.push((sfx.clone(), site.clone()));
+                            }
+                            NamePattern::Regex(re) => table.regex.push((re.clone(), site.clone())),
+                        }
+                    }
+                    if site.name.is_empty() {
+                        errors.push(format!("site on listener `{listen_id}` has an empty name"));
+                    }
+                    if sc.default_site && table.default.is_some() {
+                        // validate() reports this too; keep the first one and move on
+                    } else if sc.default_site {
+                        table.default = Some(site);
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        table.wildcard.sort_by_key(|entry| Reverse(entry.0.len()));
+        if errors.is_empty() {
+            Ok(table)
+        } else {
+            Err(errors)
+        }
+    }
+
+    pub fn find(&self, host: &str) -> Option<Arc<Site>> {
+        let host = normalize_host(host);
+        if let Some(site) = self.exact.get(&host) {
+            return Some(site.clone());
+        }
+        for (suffix, site) in &self.wildcard {
+            if host.ends_with(suffix.as_str()) && host.len() > suffix.len() {
+                return Some(site.clone());
+            }
+        }
+        for (re, site) in &self.regex {
+            if re.is_match(&host) {
+                return Some(site.clone());
+            }
+        }
+        if self.exact.contains_key("*") {
+            return self.exact.get("*").cloned();
+        }
+        self.default.clone()
+    }
+
+    pub fn site_count(&self) -> usize {
+        let mut names: Vec<&str> = Vec::new();
+        for site in self.exact.values() {
+            names.push(site.name.as_ref());
+        }
+        for (_, site) in &self.wildcard {
+            names.push(site.name.as_ref());
+        }
+        for (_, site) in &self.regex {
+            names.push(site.name.as_ref());
+        }
+        if let Some(site) = &self.default {
+            names.push(site.name.as_ref());
+        }
+        names.sort_unstable();
+        names.dedup();
+        names.len()
+    }
+}
+
+fn build_site(sc: &SiteConfig, defaults: &AccessLog) -> Result<Site, String> {
+    let mut patterns = Vec::with_capacity(sc.server_names.len());
+    for name in &sc.server_names {
+        if let Some(pat) = name.strip_prefix('~') {
+            // Hostnames are case-insensitive and the host is lowercased before matching, so a
+            // pattern written with capitals has to match case-insensitively or it never fires.
+            patterns.push(NamePattern::Regex(
+                RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .build()
+                    .map_err(|e| format!("site `{}`: bad server name `{name}`: {e}", sc.name))?,
+            ));
+        } else if let Some(suffix) = name.strip_prefix("*.") {
+            patterns.push(NamePattern::Wildcard(format!(
+                ".{}",
+                suffix.to_ascii_lowercase()
+            )));
+        } else if name == "*" {
+            patterns.push(NamePattern::Exact("*".into()));
+        } else {
+            patterns.push(NamePattern::Exact(normalize_host(name)));
+        }
+    }
+    let mut locations = Vec::with_capacity(sc.locations.len());
+    for lc in &sc.locations {
+        locations.push(build_location(lc).map_err(|e| format!("site `{}`: {e}", sc.name))?);
+    }
+    let acl = Acl::compile(&sc.access)
+        .map_err(|errs| format!("site `{}`: {}", sc.name, errs.join("; ")))?;
+    // The htpasswd file is read here, so `orbweb reload` also picks up password changes.
+    let basic_auth = sc
+        .basic_auth
+        .as_ref()
+        .map(BasicAuth::load)
+        .transpose()
+        .map_err(|e| format!("site `{}`: {e}", sc.name))?
+        .map(Arc::new);
+    let max_body_size = sc
+        .max_body_size
+        .as_deref()
+        .map(parse_byte_size)
+        .transpose()
+        .map_err(|e| format!("site `{}`: `max_body_size` {e}", sc.name))?;
+    Ok(Site {
+        name: sc.name.as_str().into(),
+        patterns,
+        locations,
+        access_log: sc.effective_access_log(defaults),
+        acl,
+        basic_auth,
+        limits: sc.limits.clone().map(Arc::new),
+        max_body_size,
+    })
+}
+
+fn build_location(lc: &LocationConfig) -> Result<Location, String> {
+    let regex = if lc.matching == MatchKind::Regex {
+        Some(Regex::new(&lc.path).map_err(|e| format!("location `{}`: bad regex: {e}", lc.path))?)
+    } else {
+        None
+    };
+    Ok(Location {
+        matching: lc.matching,
+        path: lc.path.clone(),
+        regex,
+        upstream: lc.upstream.as_deref().map(Arc::from),
+        ret: lc.r#return.clone(),
+        request_headers: header_pairs(&lc.request_headers, "request_headers")?,
+        append_request_headers: header_pairs(&lc.append_request_headers, "append_request_headers")?,
+        clear_request_headers: header_names(&lc.clear_request_headers, "clear_request_headers")?,
+        response_headers: header_pairs(&lc.response_headers, "response_headers")?,
+        clear_response_headers: header_names(&lc.clear_response_headers, "clear_response_headers")?,
+        proxy_headers: lc.proxy_headers,
+        host_rewrite: lc.host_rewrite.clone(),
+        static_site: build_static(lc),
+        rewrite: build_rewrite(lc)?,
+        max_body_size: lc
+            .max_body_size
+            .as_deref()
+            .map(parse_byte_size)
+            .transpose()
+            .map_err(|e| format!("location `{}`: `max_body_size` {e}", lc.path))?,
+    })
+}
+
+fn build_static(lc: &LocationConfig) -> Option<StaticSite> {
+    if lc.root.is_none() && lc.alias.is_none() {
+        return None;
+    }
+    Some(StaticSite {
+        root: lc.root.clone(),
+        alias: lc.alias.clone(),
+        autoindex: lc.autoindex,
+        index: lc.index.clone(),
+    })
+}
+
+fn build_rewrite(lc: &LocationConfig) -> Result<Option<Rewrite>, String> {
+    let rule = match &lc.rewrite {
+        Some(rule) => rule,
+        None => return Ok(None),
+    };
+    // `validate` already checked the shape; this only resolves the redirect default.
+    let status = match rule {
+        RewriteRule::Internal(_) => None,
+        RewriteRule::External(_) => Some(rule.status().unwrap_or(302)),
+    };
+    Ok(Some(Rewrite {
+        target: rule.to().to_string(),
+        status,
+    }))
+}
+
+fn header_pairs(map: &BTreeMap<String, String>, what: &str) -> Result<Vec<HeaderEdit>, String> {
+    map.iter()
+        .map(|(name, value)| {
+            HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| format!("{what}: header name `{name}`: {e}"))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|e| format!("{what}: header `{name}` has an invalid value: {e}"))?;
+            Ok(HeaderEdit {
+                wire: Bytes::copy_from_slice(name.as_bytes()),
+                value,
+            })
+        })
+        .collect()
+}
+
+fn header_names(names: &[String], what: &str) -> Result<Vec<HeaderName>, String> {
+    names
+        .iter()
+        .map(|name| {
+            HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| format!("{what}: header name `{name}`: {e}"))
+        })
+        .collect()
+}
+
+/// nginx-style location precedence: `exact` wins, then `prefix_stop` (`^~`) on the longest
+/// matching prefix, then `regex` in declaration order, then the longest plain prefix.
+///
+/// Returns the index into [`Site::locations`].
+pub fn match_location(site: &Site, path: &str) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut best_len = 0usize;
+
+    for (i, loc) in site.locations.iter().enumerate() {
+        match loc.matching {
+            MatchKind::Exact => {
+                if loc.path == path {
+                    return Some(i);
+                }
+            }
+            MatchKind::Prefix | MatchKind::PrefixStop => {
+                if loc.path.len() > best_len
+                    && path.len() >= loc.path.len()
+                    && path.as_bytes()[..loc.path.len()] == *loc.path.as_bytes()
+                {
+                    best = Some(i);
+                    best_len = loc.path.len();
+                }
+            }
+            MatchKind::Regex => {}
+        }
+    }
+
+    if let Some(i) = best
+        && site.locations[i].matching == MatchKind::PrefixStop
+    {
+        return Some(i);
+    }
+
+    for (i, loc) in site.locations.iter().enumerate() {
+        if loc.matching == MatchKind::Regex
+            && let Some(re) = &loc.regex
+            && re.is_match(path)
+        {
+            return Some(i);
+        }
+    }
+
+    best
+}
+
+/// Lowercase, drop the port, drop the root dot: `API.Example.com:8443` → `api.example.com`.
+pub fn normalize_host(host: &str) -> String {
+    let host = host.trim();
+    let without_port = if let Some(rest) = host.strip_prefix('[') {
+        // IPv6 literal: [::1] or [::1]:8443
+        match rest.find(']') {
+            Some(end) => &rest[..end],
+            None => rest,
+        }
+    } else {
+        match host.rfind(':') {
+            Some(pos) if host[pos + 1..].bytes().all(|b| b.is_ascii_digit()) => &host[..pos],
+            _ => host,
+        }
+    };
+    let mut h = without_port.to_ascii_lowercase();
+    if h.ends_with('.') {
+        h.pop();
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Routing compares the lowercased host, so a pattern written with capitals has to match the
+    /// lowercase spelling or it can never fire.
+    #[test]
+    fn server_name_regex_ignores_case() {
+        let sc = SiteConfig {
+            name: "api".into(),
+            server_names: vec!["~^API\\.Example\\.".into()],
+            listen: vec!["web".into()],
+            ..Default::default()
+        };
+        let site = build_site(&sc, &AccessLog::default()).expect("the site builds");
+        let NamePattern::Regex(pattern) = &site.patterns[0] else {
+            panic!("a `~` server name compiles to a regex pattern");
+        };
+        assert!(pattern.is_match("api.example.com"));
+        assert!(pattern.is_match("API.EXAMPLE.COM"));
+    }
+}

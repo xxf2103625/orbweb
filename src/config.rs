@@ -1,0 +1,1300 @@
+//! Configuration model and static validation.
+//!
+//! Layout: one entry file (`orbweb.yaml`) plus `include:`d fragments (`conf.d/*.yaml`).
+//! Unknown keys are rejected so that a typo in production is a start-up error, not a silent default.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+pub const DEFAULT_PID_FILE: &str = "/tmp/orbweb.pid";
+pub const DEFAULT_UPGRADE_SOCK: &str = "/tmp/orbweb.sock";
+pub const DEFAULT_THREADS: usize = 4;
+
+/// What one YAML file may declare. Every key is optional so a `conf.d` fragment can hold
+/// only `sites`, while the entry file owns `server`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct FileConfig {
+    server: Option<ServerConfig>,
+    include: Vec<PathBuf>,
+    listen: Vec<ListenConfig>,
+    upstreams: BTreeMap<String, UpstreamConfig>,
+    sites: Vec<SiteConfig>,
+}
+
+/// Process level settings, mapped onto pingora's `ServerConf`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerConfig {
+    pub threads: usize,
+    pub daemon: bool,
+    pub pid_file: Option<String>,
+    pub upgrade_sock: Option<String>,
+    pub error_log: Option<String>,
+    pub user: Option<String>,
+    pub group: Option<String>,
+    #[serde(with = "humantime_serde")]
+    pub grace_period: Option<Duration>,
+    pub max_retries: usize,
+    pub upstream_keepalive_pool_size: usize,
+    /// Default access log for every site; a site can override it.
+    pub access_log: AccessLog,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig {
+            threads: DEFAULT_THREADS,
+            daemon: false,
+            pid_file: None,
+            upgrade_sock: None,
+            error_log: None,
+            user: None,
+            group: None,
+            grace_period: Some(Duration::from_secs(15)),
+            max_retries: 3,
+            upstream_keepalive_pool_size: 128,
+            access_log: AccessLog::default(),
+        }
+    }
+}
+
+/// Where and how access lines are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    /// One nginx-ish line: `ip - "GET / HTTP/1.1" 200 123 "-" "ua" rt=... ut=...`.
+    #[default]
+    Text,
+    /// One JSON object per request.
+    Json,
+}
+
+/// `access_log: false` turns logging off; a mapping tunes format, file and slow threshold.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum AccessLogSetting {
+    Off(bool),
+    Settings(AccessLogOverride),
+}
+
+/// A site's `access_log:` mapping. Every field is optional and inherits the `server.access_log`
+/// value when unset, so `file:` alone does not silently reset `format` to text.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AccessLogOverride {
+    pub enabled: Option<bool>,
+    pub format: Option<LogFormat>,
+    pub file: Option<PathBuf>,
+    #[serde(with = "humantime_serde")]
+    pub slow: Option<Duration>,
+}
+
+impl AccessLogOverride {
+    /// Resolve relative paths against the file that names them.
+    fn absolutize_against(&mut self, dir: Option<&Path>) {
+        if let Some(file) = &self.file {
+            self.file = Some(absolutize(file, dir));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AccessLog {
+    pub enabled: bool,
+    pub format: LogFormat,
+    /// Write to this file instead of the `log` target `access`.
+    pub file: Option<PathBuf>,
+    /// Log requests at least this slow with the `slow` target as well.
+    #[serde(with = "humantime_serde")]
+    pub slow: Option<Duration>,
+}
+
+impl Default for AccessLog {
+    fn default() -> Self {
+        AccessLog {
+            enabled: true,
+            format: LogFormat::default(),
+            file: None,
+            slow: None,
+        }
+    }
+}
+
+impl AccessLog {
+    /// Resolve a relative `file` against the file that names it, like every other configured
+    /// path, so a service started from another CWD still finds its log.
+    fn absolutize_against(&mut self, dir: Option<&Path>) {
+        if let Some(file) = &self.file {
+            self.file = Some(absolutize(file, dir));
+        }
+    }
+}
+
+/// One `allow`/`deny` entry, evaluated top to bottom, first match wins (nginx semantics).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AccessRule {
+    pub allow: Option<String>,
+    pub deny: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BasicAuthConfig {
+    pub realm: String,
+    /// htpasswd file: bcrypt (`$2y$`), Apache `{SHA}` or plain text entries.
+    pub file: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKey {
+    #[default]
+    ClientIp,
+    ServerName,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    /// Requests per second per key; token bucket, so short bursts are allowed.
+    pub rate: Option<u32>,
+    /// Tokens that may accumulate between requests, defaults to `rate`.
+    pub burst: Option<u32>,
+    pub key: LimitKey,
+    /// In-flight requests allowed per key at the same time.
+    pub concurrent: Option<usize>,
+    /// Status returned when a limit trips (425..=599).
+    pub status: Option<u16>,
+    /// `Retry-After` value sent with the rejection.
+    #[serde(with = "humantime_serde")]
+    pub retry_after: Option<Duration>,
+}
+
+/// `rewrite: /new` rewrites the path in place; `{to, status}` answers with a redirect.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum RewriteRule {
+    Internal(String),
+    External(RewriteTarget),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RewriteTarget {
+    pub to: String,
+    pub status: Option<u16>,
+}
+
+impl RewriteRule {
+    pub fn to(&self) -> &str {
+        match self {
+            RewriteRule::Internal(to) => to,
+            RewriteRule::External(t) => &t.to,
+        }
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            RewriteRule::Internal(_) => None,
+            RewriteRule::External(t) => t.status,
+        }
+    }
+}
+
+/// Which upstream failures make orbweb try the next backend.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NextUpstreamConfig {
+    /// Response statuses that count as a failure, e.g. `[500, 502, 503, 504]`.
+    pub statuses: Vec<u16>,
+    /// Retry `POST`/`PATCH` as well. Off by default: the body may already be processed.
+    pub non_idempotent: bool,
+}
+
+/// A listening endpoint; sites attach to it by `id`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ListenConfig {
+    pub id: String,
+    pub addr: String,
+    pub tls: Option<TlsConfig>,
+}
+
+/// TLS material for a listener. One certificate per listener in M1: several TLS sites on
+/// the same `addr` share this certificate. SNI-based certificate selection arrives with ACME.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TlsConfig {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub h2: bool,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        TlsConfig {
+            cert: PathBuf::new(),
+            key: PathBuf::new(),
+            h2: true,
+        }
+    }
+}
+
+/// Backend selection. `round_robin` and `random` both honour `weight`; `ip_hash` hashes the
+/// client address onto a ketama ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LbAlgorithm {
+    #[default]
+    RoundRobin,
+    Random,
+    IpHash,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ServerEntry {
+    Plain(String),
+    Detailed(DetailedServer),
+}
+
+/// serde rejects `deny_unknown_fields` on an untagged variant, but honours it on the type the
+/// variant wraps — so `wieght: 5` is a start-up error instead of a silent weight of 1.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailedServer {
+    pub addr: String,
+    #[serde(default = "default_weight")]
+    pub weight: usize,
+}
+
+fn default_weight() -> usize {
+    1
+}
+
+impl ServerEntry {
+    pub fn addr(&self) -> &str {
+        match self {
+            ServerEntry::Plain(a) => a,
+            ServerEntry::Detailed(d) => &d.addr,
+        }
+    }
+
+    pub fn weight(&self) -> usize {
+        match self {
+            ServerEntry::Plain(_) => 1,
+            ServerEntry::Detailed(d) => d.weight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthCheckKind {
+    #[default]
+    Tcp,
+    Http,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HealthCheckConfig {
+    pub enabled: bool,
+    #[serde(rename = "type")]
+    pub kind: HealthCheckKind,
+    pub path: String,
+    pub host: Option<String>,
+    #[serde(with = "humantime_serde")]
+    pub interval: Duration,
+    /// Consecutive failures before a backend is marked down.
+    pub fall: usize,
+    /// Consecutive successes before a backend is marked up again.
+    pub rise: usize,
+    pub tls: bool,
+    pub sni: Option<String>,
+    pub port: Option<u16>,
+}
+
+impl Default for HealthCheckConfig {
+    fn default() -> Self {
+        HealthCheckConfig {
+            enabled: true,
+            kind: HealthCheckKind::default(),
+            path: "/".into(),
+            host: None,
+            interval: Duration::from_secs(10),
+            fall: 2,
+            rise: 1,
+            tls: false,
+            sni: None,
+            port: None,
+        }
+    }
+}
+
+/// Passive (traffic driven) health: mark a backend down after `fall` connect failures.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PassiveConfig {
+    pub enabled: bool,
+    pub fall: usize,
+    #[serde(with = "humantime_serde")]
+    pub fail_timeout: Duration,
+}
+
+impl Default for PassiveConfig {
+    fn default() -> Self {
+        PassiveConfig {
+            enabled: true,
+            fall: 3,
+            fail_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpstreamConfig {
+    pub servers: Vec<ServerEntry>,
+    pub algorithm: LbAlgorithm,
+    /// Talk HTTP/TLS to the backends.
+    pub tls: bool,
+    /// SNI and certificate name for TLS upstreams; defaults to the first backend host.
+    pub sni: Option<String>,
+    pub verify_cert: bool,
+    /// Allow HTTP/2 to the backends.
+    pub h2: bool,
+    #[serde(with = "humantime_serde")]
+    pub connect_timeout: Option<Duration>,
+    #[serde(with = "humantime_serde")]
+    pub read_timeout: Option<Duration>,
+    #[serde(with = "humantime_serde")]
+    pub write_timeout: Option<Duration>,
+    pub retries: usize,
+    pub health_check: Option<HealthCheckConfig>,
+    pub passive: Option<PassiveConfig>,
+    pub next_upstream: Option<NextUpstreamConfig>,
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        UpstreamConfig {
+            servers: Vec::new(),
+            algorithm: LbAlgorithm::default(),
+            tls: false,
+            sni: None,
+            verify_cert: false,
+            h2: false,
+            connect_timeout: Some(Duration::from_secs(3)),
+            read_timeout: Some(Duration::from_secs(30)),
+            write_timeout: Some(Duration::from_secs(30)),
+            retries: 2,
+            health_check: None,
+            passive: Some(PassiveConfig::default()),
+            next_upstream: None,
+        }
+    }
+}
+
+/// Location matching, mirroring nginx precedence: `exact` > `prefix_stop` (`^~`) >
+/// `regex` (declaration order) > longest `prefix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchKind {
+    #[default]
+    Prefix,
+    Exact,
+    PrefixStop,
+    Regex,
+}
+
+/// A local response, e.g. `return: 503` or `return: {status: 418, body: "nope"}`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ReturnRule {
+    Status(u16),
+    Response(ReturnResponse),
+}
+
+/// Same reason as [`DetailedServer`]: a typo'd key here must not become an empty body.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnResponse {
+    pub status: u16,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+impl ReturnRule {
+    pub fn status(&self) -> u16 {
+        match self {
+            ReturnRule::Status(s) => *s,
+            ReturnRule::Response(r) => r.status,
+        }
+    }
+
+    pub fn body(&self) -> Option<&str> {
+        match self {
+            ReturnRule::Status(_) => None,
+            ReturnRule::Response(r) => r.body.as_deref(),
+        }
+    }
+
+    pub fn content_type(&self) -> Option<&str> {
+        match self {
+            ReturnRule::Status(_) => None,
+            ReturnRule::Response(r) => r.content_type.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LocationConfig {
+    #[serde(rename = "match")]
+    pub matching: MatchKind,
+    /// Path prefix (or pattern when `match: regex`).
+    pub path: String,
+    pub upstream: Option<String>,
+    pub r#return: Option<ReturnRule>,
+    /// Set (replace) request headers before forwarding.
+    pub request_headers: BTreeMap<String, String>,
+    /// Append to request headers before forwarding.
+    pub append_request_headers: BTreeMap<String, String>,
+    pub clear_request_headers: Vec<String>,
+    /// Set (replace) response headers on the way back to the client: an upstream response, and
+    /// one orbweb generated itself (`return`, a static file, a redirect). As with nginx's
+    /// `add_header`, only 2xx/3xx answers carry them.
+    pub response_headers: BTreeMap<String, String>,
+    pub clear_response_headers: Vec<String>,
+    /// Append X-Forwarded-For / -Proto / -Host.
+    pub proxy_headers: bool,
+    /// Rewrite the request `Host` header.
+    pub host_rewrite: Option<String>,
+    /// Serve files from disk: `root` keeps the request path, `alias` replaces the matched
+    /// location prefix.
+    pub root: Option<PathBuf>,
+    pub alias: Option<PathBuf>,
+    /// Render a directory listing when no index file exists.
+    pub autoindex: bool,
+    /// Files to try for a directory request.
+    pub index: Vec<String>,
+    /// Internal path rewrite, or a redirect when `status` is set.
+    pub rewrite: Option<RewriteRule>,
+    /// Per-location request body cap, overrides the site value; `0` means no cap.
+    pub max_body_size: Option<String>,
+}
+
+impl Default for LocationConfig {
+    fn default() -> Self {
+        LocationConfig {
+            matching: MatchKind::default(),
+            path: "/".into(),
+            upstream: None,
+            r#return: None,
+            request_headers: BTreeMap::new(),
+            append_request_headers: BTreeMap::new(),
+            clear_request_headers: Vec::new(),
+            response_headers: BTreeMap::new(),
+            clear_response_headers: Vec::new(),
+            proxy_headers: true,
+            host_rewrite: None,
+            root: None,
+            alias: None,
+            autoindex: false,
+            index: vec!["index.html".into(), "index.htm".into()],
+            rewrite: None,
+            max_body_size: None,
+        }
+    }
+}
+
+/// Parse an nginx style byte size: `512`, `8k`, `10m`, `2g` (binary units, case insensitive).
+pub fn parse_byte_size(text: &str) -> Result<u64, String> {
+    let norm = text.trim().replace([' ', '_'], "").to_ascii_lowercase();
+    let split = norm
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(norm.len());
+    let (digits, unit) = norm.split_at(split);
+    let multiplier: u64 = match unit {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
+        other => return Err(format!("unknown size unit `{other}` in `{text}`")),
+    };
+    if digits.is_empty() {
+        return Err(format!("`{text}` is not a size"));
+    }
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| format!("`{text}` is not a size"))?;
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("`{text}` is too large"))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SiteConfig {
+    pub name: String,
+    /// Exact (`api.example.com`), wildcard (`*.example.com`) or regex (`~^api\.`).
+    pub server_names: Vec<String>,
+    /// `id`s of the listeners this site answers on.
+    pub listen: Vec<String>,
+    /// Fallback when no site on this listener matches the Host.
+    pub default_site: bool,
+    pub locations: Vec<LocationConfig>,
+    pub access_log: Option<AccessLogSetting>,
+    /// Top to bottom, first match wins. Empty means "allow everything".
+    pub access: Vec<AccessRule>,
+    pub basic_auth: Option<BasicAuthConfig>,
+    pub limits: Option<LimitsConfig>,
+    /// Request body cap for the whole site, e.g. `10m`; `0` means no cap.
+    pub max_body_size: Option<String>,
+}
+
+impl SiteConfig {
+    /// Field by field: a site setting wins, anything it leaves out comes from
+    /// `server.access_log`.
+    pub fn effective_access_log(&self, global: &AccessLog) -> AccessLog {
+        match &self.access_log {
+            None => global.clone(),
+            Some(AccessLogSetting::Off(false)) => AccessLog {
+                enabled: false,
+                ..global.clone()
+            },
+            Some(AccessLogSetting::Off(true)) => global.clone(),
+            Some(AccessLogSetting::Settings(s)) => AccessLog {
+                enabled: s.enabled.unwrap_or(global.enabled),
+                format: s.format.unwrap_or(global.format),
+                file: s.file.clone().or_else(|| global.file.clone()),
+                slow: s.slow.or(global.slow),
+            },
+        }
+    }
+}
+
+/// Fully merged configuration.
+#[derive(Debug)]
+pub struct Config {
+    pub path: PathBuf,
+    pub server: ServerConfig,
+    pub listen: Vec<ListenConfig>,
+    pub upstreams: BTreeMap<String, UpstreamConfig>,
+    pub sites: Vec<SiteConfig>,
+}
+
+/// Validation output.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl Config {
+    /// Read the entry file and every file it includes (transitively).
+    pub fn load(path: &Path) -> Result<Config, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        // Set when a file could not be read, parsed, or expanded: whatever it declared is
+        // missing, so the semantic pass would only add "no listen endpoint defined" noise.
+        let mut unreadable = false;
+        let mut out = Config {
+            path: path.to_path_buf(),
+            server: ServerConfig::default(),
+            listen: Vec::new(),
+            upstreams: BTreeMap::new(),
+            sites: Vec::new(),
+        };
+
+        // FIFO so that files are merged in include order: `conf.d/10-a.yaml` before
+        // `conf.d/20-b.yaml`, which decides which file a duplicate-name error points at.
+        let mut queue: VecDeque<PathBuf> = VecDeque::from([path.to_path_buf()]);
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut first = true;
+
+        while let Some(file) = queue.pop_front() {
+            if !seen.insert(file.clone()) {
+                continue;
+            }
+            let text = match fs::read_to_string(&file) {
+                Ok(t) => t,
+                Err(e) => {
+                    unreadable = true;
+                    errors.push(format!("{}: {e}", file.display()));
+                    continue;
+                }
+            };
+            let parsed: FileConfig = match serde_yaml_ng::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    unreadable = true;
+                    errors.push(format!("{}: {e}", file.display()));
+                    continue;
+                }
+            };
+
+            let dir = entry_dir(&file);
+            for inc in parsed.include {
+                let target = absolutize(&inc, Some(&dir));
+                match expand_include(&target) {
+                    Ok(files) => queue.extend(files),
+                    Err(e) => {
+                        unreadable = true;
+                        errors.push(format!(
+                            "{}: include {}: {e}",
+                            file.display(),
+                            inc.display()
+                        ));
+                    }
+                }
+            }
+
+            if let Some(mut server) = parsed.server {
+                if first {
+                    server.access_log.absolutize_against(Some(&dir));
+                    out.server = server;
+                } else {
+                    warnings.push(format!(
+                        "{}: `server` is only honoured in the entry file, ignored here",
+                        file.display()
+                    ));
+                }
+            }
+
+            for mut l in parsed.listen {
+                if out.listen.iter().any(|e| e.id == l.id) {
+                    errors.push(format!(
+                        "{}: duplicate listen id `{}`",
+                        file.display(),
+                        l.id
+                    ));
+                } else {
+                    // Relative cert/key paths resolve against the file that names them, like
+                    // `include` does, so a service started from another CWD still finds them.
+                    if let Some(tls) = &mut l.tls {
+                        tls.cert = absolutize(&tls.cert, Some(&dir));
+                        tls.key = absolutize(&tls.key, Some(&dir));
+                    }
+                    out.listen.push(l);
+                }
+            }
+            for (name, u) in parsed.upstreams {
+                if out.upstreams.insert(name.clone(), u).is_some() {
+                    errors.push(format!("{}: duplicate upstream `{name}`", file.display()));
+                }
+            }
+            for mut s in parsed.sites {
+                // Filesystem paths in a site resolve against the file that names them.
+                if let Some(auth) = &mut s.basic_auth {
+                    auth.file = absolutize(&auth.file, Some(&dir));
+                }
+                if let Some(AccessLogSetting::Settings(log)) = &mut s.access_log {
+                    log.absolutize_against(Some(&dir));
+                }
+                for loc in &mut s.locations {
+                    if let Some(root) = &mut loc.root {
+                        *root = absolutize(root, Some(&dir));
+                    }
+                    if let Some(alias) = &mut loc.alias {
+                        *alias = absolutize(alias, Some(&dir));
+                    }
+                }
+                if out.sites.iter().any(|e| e.name == s.name) {
+                    errors.push(format!("{}: duplicate site `{}`", file.display(), s.name));
+                } else {
+                    out.sites.push(s);
+                }
+            }
+            first = false;
+        }
+
+        if unreadable {
+            return Err(errors);
+        }
+        // Merge problems (duplicate names) and semantic problems are reported together: one
+        // `check` run should surface everything that is wrong.
+        let Report {
+            errors: semantic,
+            warnings: semantic_warnings,
+        } = out.validate();
+        warnings.extend(semantic_warnings);
+        for w in &warnings {
+            log::warn!("{w}");
+        }
+        errors.extend(semantic);
+        if errors.is_empty() {
+            Ok(out)
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Static checks that can be answered without binding a socket.
+    pub fn validate(&self) -> Report {
+        let mut errors: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut err = |m: String| errors.push(m);
+
+        if self.listen.is_empty() {
+            err("no `listen` endpoint defined".into());
+        }
+        if self.sites.is_empty() {
+            err("no `sites` defined".into());
+        }
+        if self.server.max_retries < 1 {
+            // Pingora's loop is `while retries < max_retries`, so 0 means "never contact an
+            // upstream": the request gets an empty reply instead of a 502.
+            err(
+                "server.max_retries counts attempts including the first, so it must be >= 1".into(),
+            );
+        }
+        let mut listen_ids: HashSet<&str> = HashSet::new();
+        let mut listen_addrs: HashSet<String> = HashSet::new();
+        for l in &self.listen {
+            if l.id.is_empty() {
+                err("`listen` entry needs a non-empty `id`".into());
+            } else if !listen_ids.insert(l.id.as_str()) {
+                err(format!("duplicate listen id `{}`", l.id));
+            }
+            if l.addr.parse::<SocketAddr>().is_err() {
+                err(format!(
+                    "listen `{}`: `addr` must be a numeric IP:port, got `{}`",
+                    or_unknown(&l.id),
+                    l.addr
+                ));
+            } else if !listen_addrs.insert(l.addr.clone()) {
+                // Two services would bind the same port: pingora retries the bind for 30 s
+                // and then panics inside the service, long after start-up looked fine.
+                err(format!(
+                    "listen `{}`: `addr` `{}` is already used by another listener",
+                    or_unknown(&l.id),
+                    l.addr
+                ));
+            }
+            if let Some(tls) = &l.tls {
+                for (what, p) in [("cert", &tls.cert), ("key", &tls.key)] {
+                    if p.as_os_str().is_empty() {
+                        err(format!(
+                            "listen `{}`: tls `{what}` is required",
+                            or_unknown(&l.id)
+                        ));
+                    } else if !p.exists() {
+                        err(format!(
+                            "listen `{}`: tls {what} file not found: {}",
+                            or_unknown(&l.id),
+                            p.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut hc_backends: usize = 0;
+        for (name, u) in &self.upstreams {
+            if u.servers.is_empty() {
+                err(format!("upstream `{name}`: no servers"));
+            }
+            let mut addrs: HashSet<SocketAddr> = HashSet::new();
+            for s in &u.servers {
+                match s.addr().parse::<SocketAddr>() {
+                    Ok(a) => {
+                        if !addrs.insert(a) {
+                            err(format!(
+                                "upstream `{name}`: duplicate server `{}`",
+                                s.addr()
+                            ));
+                        }
+                    }
+                    Err(_) => err(format!(
+                        "upstream `{name}`: server `{}` must be a numeric IP:port",
+                        s.addr()
+                    )),
+                }
+                if s.weight() == 0 || s.weight() > 1000 {
+                    err(format!(
+                        "upstream `{name}`: weight must be 1..=1000, got {}",
+                        s.weight()
+                    ));
+                }
+            }
+            if u.algorithm == LbAlgorithm::IpHash && u.servers.len() < 2 {
+                warnings.push(format!(
+                    "upstream `{name}`: algorithm `ip_hash` with a single server"
+                ));
+            }
+            if u.tls && u.verify_cert && u.sni.is_none() {
+                err(format!(
+                    "upstream `{name}`: `verify_cert` needs an explicit `sni` to check against"
+                ));
+            }
+            if u.tls && u.sni.is_none() {
+                warnings.push(format!(
+                    "upstream `{name}`: tls without `sni`, falling back to the backend address (RFC 6066 forbids IP literals as SNI)"
+                ));
+            }
+            if u.retries.saturating_add(1) > self.server.max_retries {
+                warnings.push(format!(
+                    "upstream `{name}`: `retries: {}` only takes effect with `server.max_retries` >= {} (it counts attempts, first included), the global cap wins",
+                    u.retries,
+                    u.retries.saturating_add(1)
+                ));
+            }
+            if !u.tls && u.sni.is_some() {
+                warnings.push(format!(
+                    "upstream `{name}`: `sni` is ignored unless `tls: true`"
+                ));
+            }
+            if u.retries > 10 {
+                err(format!("upstream `{name}`: `retries` must be 0..=10"));
+            }
+            for (field, v) in [
+                ("connect_timeout", u.connect_timeout),
+                ("read_timeout", u.read_timeout),
+                ("write_timeout", u.write_timeout),
+            ] {
+                if v == Some(Duration::ZERO) {
+                    err(format!("upstream `{name}`: `{field}` must be > 0"));
+                }
+            }
+            if let Some(hc) = &u.health_check {
+                if hc.enabled {
+                    hc_backends += 1;
+                    if hc.interval < Duration::from_millis(100) {
+                        err(format!(
+                            "upstream `{name}`: health check `interval` must be >= 100ms"
+                        ));
+                    }
+                    if hc.fall == 0 || hc.rise == 0 {
+                        err(format!(
+                            "upstream `{name}`: health check `fall`/`rise` must be >= 1"
+                        ));
+                    }
+                    if hc.kind == HealthCheckKind::Http {
+                        if !hc.path.starts_with('/') {
+                            err(format!(
+                                "upstream `{name}`: health check `path` must start with `/`"
+                            ));
+                        } else if pingora::http::RequestHeader::build(
+                            "GET",
+                            hc.path.as_bytes(),
+                            Some(1),
+                        )
+                        .is_err()
+                        {
+                            // The probe request is built from this string when the pool is
+                            // built, which `check` does not do: without the same parse here a
+                            // path with a space or a `#` passes `check` and kills `run`.
+                            err(format!(
+                                "upstream `{name}`: health check `path` `{}` is not a usable request target",
+                                hc.path
+                            ));
+                        }
+                    }
+                    if let Some(port) = hc.port {
+                        if port == 0 {
+                            err(format!(
+                                "upstream `{name}`: health check `port` must be 1..=65535"
+                            ));
+                        }
+                    }
+                    if hc.tls && hc.kind == HealthCheckKind::Tcp && hc.sni.is_none() {
+                        warnings.push(format!(
+                            "upstream `{name}`: tls tcp health check without `sni` will not verify a name"
+                        ));
+                    }
+                }
+            } else {
+                warnings.push(format!(
+                    "upstream `{name}`: no active health check, only passive connect-failure marking"
+                ));
+            }
+            if let Some(p) = &u.passive {
+                if p.enabled && p.fall == 0 {
+                    err(format!("upstream `{name}`: passive `fall` must be >= 1"));
+                }
+            }
+        }
+        if !self.upstreams.is_empty() && hc_backends == 0 {
+            warnings.push(
+                "no upstream has an active health check: a dead backend keeps receiving traffic until a request fails"
+                    .into(),
+            );
+        }
+
+        let mut site_names: HashSet<&str> = HashSet::new();
+        let mut defaults: HashMap<&str, Vec<String>> = HashMap::new();
+        for s in &self.sites {
+            if s.name.is_empty() {
+                err("a `sites` entry needs a `name`".into());
+            } else if !site_names.insert(s.name.as_str()) {
+                err(format!("duplicate site `{}`", s.name));
+            }
+            if s.server_names.is_empty() && !s.default_site {
+                err(format!(
+                    "site `{}`: needs `server_names`, or `default_site: true` to catch unmatched hosts",
+                    or_unknown(&s.name)
+                ));
+            }
+            if s.listen.is_empty() {
+                err(format!(
+                    "site `{}`: `listen` must name at least one listener",
+                    s.name
+                ));
+            }
+            for id in &s.listen {
+                if !listen_ids.contains(id.as_str()) {
+                    err(format!("site `{}`: unknown listen id `{id}`", s.name));
+                } else if s.default_site {
+                    let names = defaults.entry(id.as_str()).or_default();
+                    // `listen: [web, web]` must not make one site its own conflict.
+                    if !names.iter().any(|n| n == &s.name) {
+                        names.push(s.name.clone());
+                    }
+                }
+            }
+            for n in &s.server_names {
+                if n == "*" {
+                    continue;
+                }
+                if let Some(suffix) = n.strip_prefix("*.") {
+                    if suffix.is_empty() || !suffix.contains('.') {
+                        err(format!("site `{}`: bad wildcard server name `{n}`", s.name));
+                    }
+                } else if let Some(pat) = n.strip_prefix('~') {
+                    if let Err(e) = regex::Regex::new(pat) {
+                        err(format!(
+                            "site `{}`: bad regex server name `{n}`: {e}",
+                            s.name
+                        ));
+                    }
+                }
+            }
+            if s.locations.is_empty() {
+                err(format!("site `{}`: no `locations`", s.name));
+            }
+            let mut seen_loc: HashSet<(MatchKind, String)> = HashSet::new();
+            for (i, loc) in s.locations.iter().enumerate() {
+                let where_id = format!("site `{}` location #{i}", s.name);
+                if loc.matching == MatchKind::Regex {
+                    if let Err(e) = regex::Regex::new(&loc.path) {
+                        err(format!("{where_id}: bad regex `{}`: {e}", loc.path));
+                    }
+                } else if !loc.path.starts_with('/') {
+                    err(format!(
+                        "{where_id}: `path` must start with `/`, got `{}`",
+                        loc.path
+                    ));
+                }
+                if !seen_loc.insert((loc.matching, loc.path.clone())) {
+                    err(format!(
+                        "{where_id}: duplicate `match`/`path` pair `{:?} {}`",
+                        loc.matching, loc.path
+                    ));
+                }
+                match (&loc.upstream, &loc.r#return) {
+                    (Some(_), Some(_)) => err(format!(
+                        "{where_id}: `upstream` and `return` are mutually exclusive"
+                    )),
+                    // `root`/`alias` is the third action and `rewrite` the fourth: a location
+                    // that only rewrites hands the request to whatever matches the new path.
+                    // `validate_features` reports a location with none of them.
+                    (None, None)
+                        if loc.root.is_none() && loc.alias.is_none() && loc.rewrite.is_none() =>
+                    {
+                        err(format!(
+                            "{where_id}: one of `upstream`, `return`, `root`/`alias` or `rewrite` is required"
+                        ))
+                    }
+                    (None, None) => {}
+                    (Some(up), None) => {
+                        if !self.upstreams.contains_key(up.as_str()) {
+                            err(format!("{where_id}: unknown upstream `{up}`"));
+                        }
+                    }
+                    (None, Some(ret)) => {
+                        let status = ret.status();
+                        if !(200..=599).contains(&status) {
+                            err(format!(
+                                "{where_id}: `return` status must be 200..=599, got {status}"
+                            ));
+                        }
+                        if let Some(ct) = ret.content_type()
+                            && http::HeaderValue::from_str(ct).is_err()
+                        {
+                            err(format!(
+                                "{where_id}: `return` `content_type` `{ct}` is not a valid header value"
+                            ));
+                        }
+                    }
+                }
+                for h in loc
+                    .request_headers
+                    .keys()
+                    .chain(loc.append_request_headers.keys())
+                    .chain(loc.response_headers.keys())
+                    .chain(&loc.clear_request_headers)
+                    .chain(&loc.clear_response_headers)
+                {
+                    if !valid_header_name(h) {
+                        err(format!("{where_id}: `{h}` is not a valid header name"));
+                    }
+                }
+                if let Some(h) = &loc.host_rewrite {
+                    if !valid_host_value(h) {
+                        err(format!(
+                            "{where_id}: `host_rewrite` value `{h}` is not a valid host"
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, names) in defaults {
+            if names.len() > 1 {
+                errors.push(format!(
+                    "listener `{id}` has more than one default site: {}",
+                    names.join(", ")
+                ));
+            }
+        }
+        validate_features(self, &mut errors, &mut warnings);
+        Report { errors, warnings }
+    }
+}
+
+/// Checks for the request-handling features: body caps, ACLs, basic auth, limits, static
+/// file serving, rewrites and `next_upstream`.
+fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
+    for site in &cfg.sites {
+        let at = format!("site `{}`", or_unknown(&site.name));
+        if let Some(size) = &site.max_body_size
+            && let Err(e) = parse_byte_size(size)
+        {
+            errors.push(format!("{at}: `max_body_size` {e}"));
+        }
+        for rule in &site.access {
+            let value = match (&rule.allow, &rule.deny) {
+                (Some(v), None) | (None, Some(v)) => v.clone(),
+                _ => {
+                    errors.push(format!(
+                        "{at}: each `access` entry needs exactly one of `allow` or `deny`"
+                    ));
+                    continue;
+                }
+            };
+            if !matches!(value.as_str(), "all" | "any")
+                && value.parse::<ipnet::IpNet>().is_err()
+                && value.parse::<std::net::IpAddr>().is_err()
+            {
+                errors.push(format!(
+                    "{at}: `access` value `{value}` is not an IP, a CIDR like 10.0.0.0/8, or `all`"
+                ));
+            }
+        }
+        if let Some(auth) = &site.basic_auth {
+            if auth.realm.trim().is_empty() {
+                errors.push(format!("{at}: `basic_auth.realm` is required"));
+            } else if auth
+                .realm
+                .chars()
+                .any(|ch| (ch.is_ascii_control() && ch != '\t') || ch == '\u{7f}')
+            {
+                // The realm goes out verbatim inside `WWW-Authenticate`; a control character
+                // (a YAML block scalar will do it) makes the header illegal and the challenge
+                // would simply vanish from every 401.
+                errors.push(format!(
+                    "{at}: `basic_auth.realm` must not contain control characters"
+                ));
+            }
+            if auth.file.as_os_str().is_empty() || !auth.file.exists() {
+                errors.push(format!(
+                    "{at}: `basic_auth.file` not found: {}",
+                    auth.file.display()
+                ));
+            }
+        }
+        if let Some(limits) = &site.limits {
+            validate_limits(limits, &at, errors);
+        }
+        for (i, loc) in site.locations.iter().enumerate() {
+            let at = format!("{at} location #{i}");
+            if let Some(size) = &loc.max_body_size
+                && let Err(e) = parse_byte_size(size)
+            {
+                errors.push(format!("{at}: `max_body_size` {e}"));
+            }
+            let files = loc.root.is_some() || loc.alias.is_some();
+            if loc.root.is_some() && loc.alias.is_some() {
+                errors.push(format!("{at}: `root` and `alias` are mutually exclusive"));
+            }
+            // `rewrite` is not part of the mutually exclusive set: it runs first and then the
+            // location's own action serves the rewritten request.
+            let actions = [loc.upstream.is_some(), loc.r#return.is_some(), files]
+                .iter()
+                .filter(|a| **a)
+                .count();
+            if actions == 0 && loc.rewrite.is_none() {
+                errors.push(format!(
+                    "{at}: needs one of `upstream`, `return`, `root`/`alias` or `rewrite`"
+                ));
+            } else if actions > 1 {
+                errors.push(format!(
+                    "{at}: `upstream`, `return` and `root`/`alias` are mutually exclusive"
+                ));
+            }
+            if loc.autoindex && !files {
+                errors.push(format!("{at}: `autoindex` needs `root` or `alias`"));
+            }
+            if loc.alias.is_some() && loc.matching == MatchKind::Regex {
+                // `alias` replaces the matched prefix with the base directory; a regex location
+                // has no prefix to replace, so the request would keep its whole path and 404.
+                // `exact` is fine: the matched path *is* the location path.
+                errors.push(format!(
+                    "{at}: `alias` cannot be used with `match: regex`, the matched pattern is not \
+                     a prefix to replace; use `root`"
+                ));
+            }
+            if files && loc.index.is_empty() && !loc.autoindex {
+                warnings.push(format!(
+                    "{at}: no `index` file and `autoindex` off, directory requests will 404"
+                ));
+            }
+            if let Some(rule) = &loc.rewrite {
+                let to = rule.to();
+                if to.is_empty() {
+                    errors.push(format!("{at}: `rewrite` target is empty"));
+                } else if !to.starts_with('/') && !to.contains("://") {
+                    errors.push(format!(
+                        "{at}: `rewrite` target `{to}` must start with `/` or a scheme"
+                    ));
+                } else if matches!(rule, RewriteRule::Internal(_)) && to.contains("://") {
+                    // An internal rewrite only ever changes the path, so the host in the target
+                    // would be thrown away and the request served locally.
+                    errors.push(format!(
+                        "{at}: `rewrite: {to}` names a host, which only a redirect can honour; \
+                         write `rewrite: {{to: {to}, status: 302}}`"
+                    ));
+                }
+                if let Some(s) = rule.status() {
+                    if !matches!(s, 301 | 302 | 303 | 307 | 308) {
+                        errors.push(format!(
+                            "{at}: `rewrite.status` must be 301/302/303/307/308, got {s}"
+                        ));
+                    } else if to.starts_with('/') {
+                        warnings.push(format!(
+                            "{at}: redirect target `{to}` is relative, some clients require an absolute URL"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (name, u) in &cfg.upstreams {
+        let Some(nu) = &u.next_upstream else { continue };
+        for s in &nu.statuses {
+            if !(400..=599).contains(s) {
+                errors.push(format!(
+                    "upstream `{name}`: `next_upstream.statuses` entry {s} must be 400..=599"
+                ));
+            }
+        }
+        if !nu.statuses.is_empty() && u.retries == 0 {
+            warnings.push(format!(
+                "upstream `{name}`: `next_upstream.statuses` has no effect with `retries: 0`"
+            ));
+        }
+    }
+}
+
+fn validate_limits(limits: &LimitsConfig, at: &str, errors: &mut Vec<String>) {
+    if let Some(rate) = limits.rate
+        && rate == 0
+    {
+        errors.push(format!("{at}: `limits.rate` must be >= 1"));
+    }
+    if let Some(concurrent) = limits.concurrent
+        && concurrent == 0
+    {
+        errors.push(format!("{at}: `limits.concurrent` must be >= 1"));
+    }
+    if let Some(status) = limits.status
+        && !(400..=599).contains(&status)
+    {
+        errors.push(format!(
+            "{at}: `limits.status` must be 400..=599, got {status}"
+        ));
+    }
+    if limits.rate.is_none() && limits.concurrent.is_none() {
+        errors.push(format!(
+            "{at}: `limits` needs at least one of `rate` or `concurrent`"
+        ));
+    }
+}
+
+fn or_unknown(s: &str) -> &str {
+    if s.is_empty() { "<unnamed>" } else { s }
+}
+
+fn entry_dir(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn absolutize(path: &Path, base: Option<&Path>) -> PathBuf {
+    if path.is_absolute() || base.is_none() {
+        return path.to_path_buf();
+    }
+    base.unwrap().join(path)
+}
+
+/// Expand an `include` entry: a directory contributes its `*.yaml`/`*.yml` files in
+/// sorted order, a file contributes itself.
+fn expand_include(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(path)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "yaml" || e == "yml")
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 200
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!'))
+        && !name.starts_with(':')
+}
+
+fn valid_host_value(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() < 254
+        && !host.contains(char::is_whitespace)
+        && !host.contains(['\r', '\n', '/'])
+        // Reject what the header layer would reject at request time (a non-ASCII byte from a
+        // paste, for instance), so the failure is here and not a silently dropped rewrite.
+        && http::HeaderValue::from_str(host).is_ok()
+}

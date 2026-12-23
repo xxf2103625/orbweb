@@ -1,0 +1,142 @@
+# Example sites: weighted backends with health checks, static files, rewrites, admission
+# control and rate limits, plus a fallback site.
+
+upstreams:
+  app-a:
+    servers:
+      - "127.0.0.1:9001"
+      - addr: "127.0.0.1:9002"
+        weight: 2
+    algorithm: round_robin
+    connect_timeout: 3s
+    read_timeout: 30s
+    write_timeout: 30s
+    retries: 2
+    # Try another backend when the current one answers like this. `non_idempotent: true`
+    # would retry POSTs and PATCHes as well; leave it off unless the upstream is idempotent.
+    next_upstream:
+      statuses: [500, 502, 503, 504]
+      non_idempotent: false
+    health_check:
+      type: http
+      path: /healthz
+      host: health.local
+      interval: 5s
+      fall: 2
+      rise: 1
+    passive:
+      enabled: true
+      fall: 3
+      fail_timeout: 10s
+
+  app-b:
+    servers: ["127.0.0.1:9101"]
+    algorithm: round_robin
+    health_check:
+      type: tcp
+      interval: 5s
+
+  uploads:
+    servers: ["127.0.0.1:9001"]
+    # A big upload that fails halfway should not be replayed to another backend.
+    retries: 0
+
+sites:
+  - name: demo
+    server_names: ["demo.local", "*.demo.local"]
+    listen: [web]
+    # First match wins, top to bottom. Anything not listed is allowed, so a list that only
+    # has `allow` entries locks everyone else out.
+    access:
+      - allow: 127.0.0.0/8
+      - allow: ::1
+      - deny: all
+    # Site-wide: every location of this site needs the credentials. The htpasswd file is read
+    # at start-up and on `orbweb reload`.
+    basic_auth:
+      realm: demo
+      file: htpasswd
+    # 20 requests per second per client address, with a burst of 40, and at most 32 requests
+    # from one address in flight.
+    limits:
+      rate: 20
+      burst: 40
+      key: client_ip
+      concurrent: 32
+      status: 429
+      retry_after: 2s
+    # Request bodies larger than this get a 413 before anything is forwarded.
+    max_body_size: 10m
+    # Per-site access log settings; unset fields fall back to `server.access_log`.
+    access_log:
+      format: json
+      slow: 1s
+    locations:
+      # exact match wins over every other rule
+      - match: exact
+        path: /api/ping
+        return:
+          status: 200
+          body: "pong\n"
+
+      # stop location search on this prefix, do not fall through to the regex below
+      - match: prefix_stop
+        path: /api
+        upstream: app-a
+        host_rewrite: api.internal
+        request_headers:
+          X-Orbweb: "1"
+        response_headers:
+          X-Served-By: orbweb
+        clear_response_headers:
+          - Server
+
+      - match: regex
+        path: "^/v[0-9]+/"
+        upstream: app-b
+
+      # Internal rewrite: the path is replaced and location matching runs again with it, so
+      # `/legacy/anything` is served by the `/api` location above.
+      - match: regex
+        path: "^/legacy/(.*)$"
+        rewrite: /api/ping
+        upstream: app-a
+
+      # Redirect: a `rewrite` with a `status` answers that status with `Location` instead of
+      # proxying; `$host`, `$scheme`, `$uri`, `$query` and `$request_uri` are expanded.
+      - match: regex
+        path: "^/old-site$"
+        rewrite:
+          to: https://$host/
+          status: 301
+        upstream: app-a
+
+      # Static files: `root` keeps the request path, so /assets/app.css is
+      # conf/htdocs/assets/app.css. `alias` would replace the matched prefix instead.
+      - path: /assets/
+        root: htdocs
+        index: [index.html]
+        autoindex: false
+        max_body_size: 1m
+
+      # A directory listing, and a smaller body cap for the upload behind it.
+      - path: /files/
+        alias: htdocs
+        autoindex: true
+
+      - path: /upload
+        upstream: uploads
+        max_body_size: 64m
+
+      - path: /
+        upstream: app-a
+
+  - name: catchall
+    server_names: []
+    default_site: true
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 503
+          body: "no virtual host configured for this Host\n"
