@@ -177,7 +177,7 @@
 ## 3. 动态配置(不 reload 生效)
 
 - [x] 配置分层:文件为唯一真源,内存快照按 listener 一份 `ArcSwap<SiteTable>`,读侧无锁
-- [ ] 后端池运行时增删:`Backends::update` + 自己的 `Discovery` 实现,不重建监听(pingora 0.9.1 没有 `Notification` 类型,`pool.rs` 现在用的 `Static` 集合建好即不变)
+- [x] 后端池运行时更新:自己的 `ServiceDiscovery` 实现 `pool.rs::BackendSet`(`ArcSwap<BTreeSet<Backend>>`,pingora 0.9.1 的 `Static::set/add/remove` 是 crate 私有),`Pools::apply` 换集合与逐请求选项(`UpstreamOptions` 快照),`Pools::refresh` 立刻重跑 discovery;监听、保活连接、留下后端的健康状态都不动。池的集合、`algorithm`、`health_check` 仍属启动期(服务持有),reload 点名拒绝
 - [x] 路由表原子替换:站点增/删/改,新请求立即生效(证书换绑等 M4)
 - [ ] 配置 watcher:文件变更检测 + 手动 `reload` 双通道
 - [x] 应用路径统一:`SIGHUP` 与 Admin API 都走 `reload.rs::Applier::apply`,两条通道接受同一套配置、拒绝同一套改动、留同一种日志
@@ -192,7 +192,17 @@
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);64 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);73 项端到端断言在 `tmp/m3_check.sh`。
+
+### 3.1 后端池运行时更新验证(已执行)
+
+- 单元 `cargo test` 新增 4 项(`pool::tests`):
+  - `a_reload_moves_the_pool_to_the_new_backends`:`Pools::apply` 之后选择器仍是旧集合(证明两阶段),`refresh` 之后同一 `UpstreamGroup` 平衡到新后端,`select` 不再返回被删掉的后端
+  - `a_reload_changes_what_a_request_sends_to_the_backend`:`tls`/`sni`/`read_timeout`/`retries` 改完后 `peer()` 立即反映(30s → 7s)
+  - `passive_marking_follows_the_reloaded_thresholds`:reload 后 `fall: 2` 用已有计数立即摘除后端;`enabled: false` 立刻解除摘除
+  - `a_refused_change_leaves_the_pools_exactly_as_they_were`:新增池被拒时点名该池,且没有任何池被半移动
+- 端到端 `tmp/m3_check.sh` 新增 9 项:改 `servers:` 不是结构改动(`PUT /config` 200)、同一池子随后打到新后端(`"backend": "a2"`)、`GET /status` 跟着变、改 `algorithm` 与新增 `health_check` 仍是 409 且点名 `upstream \`app\``、被拒后池子原样服务
+- `cargo test` 69 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 65 项、`tmp/m3_check.sh` 73 项全绿;`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 
 ## 4. 进阶:HTTPS 证书自动申请与续期(ACME)
 

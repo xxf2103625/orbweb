@@ -83,7 +83,9 @@ RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 
 
 ## 热加载
 
-`SIGHUP`(或 `orbweb reload`、`systemctl reload orbweb`)触发 `reload.rs::Applier::apply(Source::File)`:重读入口文件与全部 include → 全量校验 → 比对结构指纹 → 为每个 listener 建新 `SiteTable` → `ArcSwap::store` 换表。存量连接继续用它开始时拿到的那张表,新请求立刻看到新表,所以换表期间不会看到半新半旧的状态。
+`SIGHUP`(或 `orbweb reload`、`systemctl reload orbweb`)触发 `reload.rs::Applier::apply(Source::File)`:重读入口文件与全部 include → 全量校验 → 比对结构指纹 → `Pools::apply` 把后端池原地挪到新配置 → 为每个 listener 建新 `SiteTable` → `ArcSwap::store` 换表。存量连接继续用它开始时拿到的那张表,新请求立刻看到新表,所以换表期间不会看到半新半旧的状态。
+
+后端池不换服务对象。`pool.rs::BackendSet` 是 orbweb 自己的服务发现(pingora 的 `Static` 建好即冻结,`set`/`add`/`remove` 是 crate 私有),`Pools::apply` 换掉它持有的后端集合与逐请求选项(超时、`tls`/`sni`、`retries`、`next_upstream`、`passive`),随后 `Pools::refresh` 让每个 `LoadBalancer` 立刻重跑一次 discovery。留下的后端保住健康状态与保活连接,被换掉的下一次 `select` 就不再出现。
 
 同一个 `apply` 也是 Admin API 的写入口(见下节),所以「改文件再 reload」与「从 API 推一份配置」接受同一套配置、拒绝同一套改动。
 
@@ -91,19 +93,21 @@ RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 
 | --- | --- |
 | `sites` 全部内容与增删(站点、location、限速、认证、`allow/deny`、`rewrite`、`return`、静态目录、`cache`、`max_body_size`、响应头改写) | `server.*` 其余字段:喂给 `ServerConf`,pingora 只在启动读一次;`server.cache` 的预算随服务一次性分配 |
 | `server.access_log`(含 `file`/`format`/`slow`):被 `SiteTable::build` 合并进每个站点,所以刻意**不在**结构指纹里 | `listen` 的增删、`addr`、`tls` 的 cert/key/h2 |
-| 站点级 `access_log` 覆盖 | `upstreams` 的任何改动(整份 `{u:?}` 指纹):后端列表、算法、超时、`retries`、健康检查、被动健康 |
+| 站点级 `access_log` 覆盖 | `upstreams` 的增删(池的集合)、`algorithm`(换一个 `BackendSelection` 就是换一个服务)、`health_check`(探针由那个服务持有) |
+| `upstreams` 的 `servers` 与权重、`tls`/`sni`/`verify_cert`/`h2`、三个超时、`retries`、`next_upstream`、`passive`:池原地更新 | |
 
 被拒绝时报文点名是哪几项(逐项指纹,不是整体哈希),`added`/`removed` 也会标出来:
 
 ```text
 [ERROR orbweb::reload] reload failed, keeping the running configuration:
   upstream `app` changed, listen `web-tls` (added) changed;
-  apply with `orbweb run --upgrade` (only sites can be hot-reloaded)
+  apply with `orbweb run --upgrade` (a reload applies sites, backend membership and per-upstream options)
 ```
 
 旧配置原样继续服务,进程不受影响。改完站点想确认换没换成功,看这条 info:
 
 ```text
+[INFO orbweb::pool] upstream `app`: backends now 10.0.4.11:8080, 10.0.4.12:8080
 [INFO orbweb::reload] listener web: configuration 4 applied, 4 site(s)
 [INFO orbweb::reload] cache: 1048576 of 268435456 bytes held
 ```

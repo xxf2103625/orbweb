@@ -456,11 +456,12 @@ impl ProxyHttp for Orbweb {
             // `next_upstream.statuses`: discard this response and try another backend.
             // Nothing has reached the client yet — `response_filter` runs before the header is
             // flushed — so only the last attempt is ever visible.
+            let opts = group.options();
             let status = upstream_response.status.as_u16();
             if !ctx.fallback
-                && ctx.attempts <= group.retries
+                && ctx.attempts <= opts.retries
                 && group.backend_count() > 1
-                && group.next_upstream.statuses.contains(&status)
+                && opts.next_upstream.statuses.contains(&status)
             {
                 if let Some(backend) = &ctx.backend {
                     // nginx counts this against `max_fails`: a backend that keeps answering
@@ -610,7 +611,7 @@ impl ProxyHttp for Orbweb {
         if let (Some(group), Some(backend)) = (&ctx.group, &ctx.backend) {
             group.note_failure(backend);
         }
-        let budget = ctx.group.as_ref().map(|g| g.retries).unwrap_or(0);
+        let budget = ctx.group.as_ref().map(|g| g.options().retries).unwrap_or(0);
         // The fallback pick is a backend that was just rejected: retrying it repeats the same
         // connect timeout instead of answering the client, so only the first attempt runs.
         e.set_retry(ctx.attempts <= budget && !ctx.fallback);
@@ -675,7 +676,7 @@ impl ProxyHttp for Orbweb {
         let allowed = ctx
             .group
             .as_ref()
-            .is_some_and(|g| g.next_upstream.non_idempotent);
+            .is_some_and(|g| g.options().next_upstream.non_idempotent);
         if session.retry_buffer_truncated() || (!idempotent && !allowed) {
             e.set_retry(false);
         } else {

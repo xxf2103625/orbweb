@@ -2,11 +2,14 @@
 //!
 //! `SIGHUP` (or `orbweb reload`) re-reads the entry file and its includes, validates the
 //! result and, when nothing structural changed, replaces every listener's [`SiteTable`]
-//! behind an [`ArcSwap`]. Existing connections keep running on the table they started with;
-//! new requests immediately see the new one.
+//! behind an [`ArcSwap`] and moves the backend pools onto the new `upstreams:` entries in
+//! place. Existing connections keep running on the table they started with; new requests
+//! immediately see the new one.
 //!
-//! Structural changes — threads, listeners, TLS material, upstream topology — need a new
-//! process, i.e. `orbweb run --upgrade`, because their services are built at start-up.
+//! Structural changes — threads, listeners, TLS material, the set of pools, a pool's balancer
+//! algorithm or active health check — need a new process, i.e. `orbweb run --upgrade`, because
+//! their services are built at start-up. Backend membership, weights, timeouts and retry policy
+//! do not: [`crate::pool::Pools::apply`] moves them under the running pools.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -91,7 +94,16 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
         ));
     }
     for (name, u) in &cfg.upstreams {
-        parts.push((format!("upstream `{name}`"), format!("{u:?}")));
+        // Only the parts a live pool cannot take. The pool set itself is covered by the entry's
+        // name (an added or removed upstream shows as `(added)`/`(removed)`), the algorithm
+        // because a different `BackendSelection` is a different service, and the health check
+        // because that service owns the probe. Everything else in `upstreams:` — `servers:`,
+        // weights, timeouts, TLS to the backend, retries, passive marking — is applied in place
+        // by `Pools::apply`.
+        parts.push((
+            format!("upstream `{name}`"),
+            format!("{:?}", (&u.algorithm, &u.health_check)),
+        ));
     }
     parts
 }
@@ -129,7 +141,8 @@ impl Reject {
         match self {
             Reject::Invalid(errors) => errors.join("; "),
             Reject::Structural(changed) => format!(
-                "{} changed; apply with `orbweb run --upgrade` (only sites can be hot-reloaded)",
+                "{} changed; apply with `orbweb run --upgrade` (a reload applies sites, backend \
+                 membership and per-upstream options)",
                 if changed.is_empty() {
                     "the configuration".to_string()
                 } else {
@@ -165,6 +178,9 @@ pub enum Source<'a> {
 pub struct Applier {
     path: PathBuf,
     tables: Vec<Arc<ReloadableTable>>,
+    /// Backend pools to move along with the tables. They outlive every reload; only the data
+    /// they read changes.
+    pools: Arc<crate::pool::Pools>,
     /// Structural fingerprint of the configuration now live.
     key: Mutex<Vec<(String, String)>>,
     /// Bumped on every accepted change; the Admin API's `ETag`.
@@ -182,6 +198,7 @@ impl Applier {
     pub fn new(
         path: PathBuf,
         tables: Vec<Arc<ReloadableTable>>,
+        pools: Arc<crate::pool::Pools>,
         cfg: &Config,
         audit: Option<PathBuf>,
     ) -> Arc<Self> {
@@ -191,6 +208,7 @@ impl Applier {
         Arc::new(Applier {
             path,
             tables,
+            pools,
             key: Mutex::new(structural_parts(cfg)),
             version: AtomicU64::new(1),
             history: Mutex::new(VecDeque::from([(1u64, text)])),
@@ -314,6 +332,10 @@ impl Applier {
             )]));
         }
 
+        // Backends and per-upstream options move in place, and `Pools::apply` refuses before it
+        // touches anything, so a configuration it dislikes still leaves this one intact.
+        self.pools.apply(&cfg).map_err(Reject::Invalid)?;
+
         // The file goes first: what is on disk must not lag behind what is serving, or the next
         // start-up would silently roll the change back.
         if matches!(source, Source::Text(_)) {
@@ -333,6 +355,14 @@ impl Applier {
             sites_before += table.site_count();
             sites_after += next.site_count();
             table.replace(next);
+        }
+        // A pool only re-reads its backends when a load balancer runs discovery, so nudge it:
+        // a changed `servers:` line should move traffic with the reload, not on the next refresh
+        // cycle. Outside a runtime (a unit test) the new membership is simply picked up whenever a
+        // balancer next updates.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let pools = self.pools.clone();
+            tokio::spawn(async move { pools.refresh().await });
         }
         let version = self.version.fetch_add(1, Ordering::AcqRel) + 1;
         *self
