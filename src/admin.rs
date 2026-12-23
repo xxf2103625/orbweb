@@ -103,6 +103,7 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/reload", post(reload))
         .route("/sites/{name}", get(get_site).put(put_site))
         .route("/upstreams/{name}/servers", put(put_servers))
+        .route("/cache/purge", post(purge_cache))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             authenticate,
@@ -210,6 +211,13 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         .into_iter()
         .map(|(listen, sites)| json!({ "listen": listen, "sites": sites }))
         .collect::<Vec<_>>();
+    let cache = crate::cache::handle().map(|store| {
+        json!({
+            "entries": store.entry_count(),
+            "bytes_held": store.bytes_held(),
+            "budget": store.budget(),
+        })
+    });
     Json(json!({
         "version": state.applier.version(),
         "pid": std::process::id(),
@@ -217,6 +225,7 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         "config": state.applier.path().display().to_string(),
         "listeners": sites,
         "upstreams": state.pools.status(),
+        "cache": cache,
     }))
     .into_response()
 }
@@ -482,6 +491,69 @@ async fn put_site(
     } else {
         response
     }
+}
+
+#[derive(Deserialize)]
+struct PurgeBody {
+    url: Option<String>,
+    prefix: Option<String>,
+}
+
+/// `POST /cache/purge` `{"url": "https://one.test/logo.png"}` or
+/// `{"prefix": "https://one.test/img/"}` — drop stored responses without waiting for them to
+/// expire, which is the whole point of deploying a new version of a static asset.
+///
+/// The target is the URL the key was built from (`scheme://host/path?query`, the same string
+/// [`crate::proxy::Orbweb::cache_key_callback`] makes), because the store keys on its hash and a
+/// hash cannot be asked "what did you store under `/img/`?". Nothing is refused here that the
+/// store would not accept: a target that matches nothing purges zero entries and says so.
+async fn purge_cache(Json(body): Json<PurgeBody>) -> Response {
+    let Some(store) = crate::cache::handle() else {
+        return err(
+            StatusCode::CONFLICT,
+            "the response cache is off: `server.cache.max_bytes` is 0, so nothing is stored",
+        );
+    };
+    let (target, prefix) = match (body.url, body.prefix) {
+        (Some(url), None) => (url, false),
+        (None, Some(prefix)) => (prefix, true),
+        (Some(_), Some(_)) => {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "give `url` or `prefix`, not both: one is an exact key, the other a subtree",
+            );
+        }
+        (None, None) => {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "one of `{\"url\":\"https://one.test/logo.png\"}` or \
+                 `{\"prefix\":\"https://one.test/img/\"}`",
+            );
+        }
+    };
+    // A target that cannot be a key would report "purged 0" for a request that was simply wrong.
+    if !(target.starts_with("http://") || target.starts_with("https://")) {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!(
+                "`{target}` has to start with `http://` or `https://`: a cache key is built from \
+                 the scheme, host and path of the request that stored it"
+            ),
+        );
+    }
+    let (count, freed) = store.purge(&target, prefix);
+    log::info!(
+        "admin POST /cache/purge: {count} entr{} purged, {freed} bytes freed",
+        if count == 1 { "y" } else { "ies" }
+    );
+    Json(json!({
+        "ok": true,
+        "purged": count,
+        "bytes_freed": freed,
+        "entries_left": store.entry_count(),
+        "bytes_held": store.bytes_held(),
+    }))
+    .into_response()
 }
 
 /// Find the file that defines `name`, and where in it the entry to replace is.

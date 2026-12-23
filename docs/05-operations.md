@@ -148,7 +148,12 @@ curl -s -H "$H" -H 'Content-Type: text/yaml' \
 curl -s -H "$H" -H 'If-Match: "3"' \
      --data-binary @candidate.yaml $A/config          # 版本不对就 412,不会覆盖别人
 curl -s -X POST -H "$H" $A/reload                     # 等价于 orbweb reload
-curl -s -X POST -H "$H" -d '{"version":2}' $A/config/rollback   # 回到内存里还留着的某一版
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+     -d '{"version":2}' $A/config/rollback            # 回到内存里还留着的某一版
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+     -d '{"url":"https://one.test/img/logo.png"}' $A/cache/purge    # 发布后清掉一个 URL
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+     -d '{"prefix":"https://one.test/img/"}' $A/cache/purge         # 或清掉一整棵子树
 ```
 
 三条要记住的:
@@ -156,6 +161,7 @@ curl -s -X POST -H "$H" -d '{"version":2}' $A/config/rollback   # 回到内存�
 - `PUT /config` 不带 `If-Match` 直接 412。这是防「Web UI 里开着旧页面,一保存把别人刚改的站点抹掉」;确实要强行覆盖就发 `If-Match: *`。
 - 写请求先验后写:校验或结构指纹过不去时**文件保持原样**,运行中的配置也不动,所以 409/422 之后不需要任何补救动作。
 - 版本是进程内计数,重启回到 1,内存里的历史也只剩启动时那一版。`server.admin.audit_log` 记的 JSONL 是磁盘上唯一的变更线索,想留历史就把它交给日志轮转以外的归档。
+- `/cache/purge` 清的是响应缓存,不是配置:不要求 `If-Match`、不产生新版本、不进审计日志,只回 `{"purged":N,"bytes_freed":B,…}`。正文里的 URL 必须和当初存它时那次请求的 `scheme://host/path?query` 完全一致,`?v=1` 清不掉 `?v=2` 的条目;`server.cache.max_bytes: 0` 时没有存储,返回 409。
 
 ## 零停机升级
 
@@ -236,7 +242,7 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | `X-Cache: BYPASS` | 该 location 开了 `cache`,但这个请求不进缓存:带 `Authorization`;或请求本身不可缓存(例如非 GET/HEAD),POST 同理;或请求自己带了 `Cache-Control: no-cache` / `max-age=0`(浏览器刷新就是这种) | 正常行为 —— 带 `Authorization` 的请求一律不查也不写,免得把 A 用户的响应给 B;带 `no-cache` 的请求按 RFC 9111 必须回源确认。要缓存就换掉鉴权方式或把它放到不开 `cache` 的 location。 |
 | `X-Cache` 头根本没有 | 该 location 没开 `cache`,或是 `return`/静态响应 | 只有开了 `cache` 的 location 才发这个头。 |
 | `X-Cache: MISS` 一直不 HIT | 上游说了不可缓存(`no-store`/`private`/`max-age=0`/带 `Vary`),或 `Expires` 已过期/无法解析(RFC 9111 要求按「已过期」处理),或响应超过 `server.cache.max_object_size`,或预算 `server.cache.max_bytes` 已被 LRU 挤满 | 按 [TODO.md](../TODO.md) 的缓存断言逐项排:先看上游 `Cache-Control`/`Expires`,再看大小,再看 reload 日志里 `cache: N of M bytes held`。 |
-| `X-Cache: STALE` | 条目已过期但还在上游给的 `stale-while-revalidate` 窗口里:本次直接回旧 body,同时有一个请求在后台重新拉取 | 不是错误,是故意的降级。窗口由上游的 `Cache-Control` 决定,location 的 `stale_while_revalidate` 只是上游没说话时的兜底;`no-cache`/`must-revalidate` 会关掉这个窗口。存储只在内存,要立刻见到新内容只能等窗口过去或重启进程 —— 还没有按 key 清缓存的接口。 |
+| `X-Cache: STALE` | 条目已过期但还在上游给的 `stale-while-revalidate` 窗口里:本次直接回旧 body,同时有一个请求在后台重新拉取 | 不是错误,是故意的降级。窗口由上游的 `Cache-Control` 决定,location 的 `stale_while_revalidate` 只是上游没说话时的兜底;`no-cache`/`must-revalidate` 会关掉这个窗口。存储只在内存,要立刻见到新内容就 `POST /cache/purge`(见上面 [Admin API](#admin-api))。 |
 | reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项走 `orbweb run --upgrade`。 |
 | 启动卡约 30 秒后 panic | 端口被别的进程占着:pingora 的 `bind_tcp` 对 `EADDRINUSE` 重试 30×1s,然后在服务里 panic,此时别的 listener 已经在收流量 | 先 `orbweb run -c ... --test`,它自己会逐个试绑并报 `listen <id>: bind <addr>: Address already in use`。`check` 不绑端口,查不出这个。 |
 | `check` 通过但起不来 | 端口占用、证书文件权限、`pid_file` 目录不可写 | 用 `--test`;`ProtectSystem=strict` 下确认路径在 `ReadWritePaths` 里。 |

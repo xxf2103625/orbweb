@@ -30,7 +30,7 @@ server:
 | 方法 | 路径 | 请求 | 响应 |
 | --- | --- | --- | --- |
 | GET | `/healthz` | — | `200 ok`,不鉴权 |
-| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、每个 listener 的站点数、每个 upstream 的后端列表与 `marked_down` |
+| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、每个 listener 的站点数、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
 | GET | `/config` | — | `200` 入口文件原文,`ETag: "<version>"` |
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
 | PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}` |
@@ -40,6 +40,7 @@ server:
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
 | GET | `/config/history` | — | `200 {"current":N,"available":[…]}` |
 | POST | `/config/rollback` | `{"version":N}` | 把那一版内容当作一次新的应用 |
+| POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}` 或 `{"prefix":"https://one.test/img/"}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;两个键都给或都不给、或目标不像 URL → `422` |
 
 `GET /status` 的 `marked_down` 是被动摘除的即时状态(连接失败累计到 `passive.fall` 次),不是主动健康检查的历史。
 
@@ -88,6 +89,22 @@ server:
 
 **diff 预览**由调用方做:`GET /sites/{name}` 拿旧的那几行,本地拼出新文件全文,`POST /check` 验一遍 —— 与真正应用时同一套校验,预览不会给出应用时不成立的答案。
 
+## 清缓存:`POST /cache/purge`
+
+缓存键是 `scheme://host/path?query`(`proxy.rs::cache_key_callback` 从请求行与 `Host` 拼出来,不含 method 与请求头),存储里真正当键的是它的哈希。所以 purge 的正文要写**完整 URL**,并且和当初存进去的那次请求一致:scheme 要一样(`http://` 与 `https://` 是两个条目)、host 要一样(虚机按 `Host` 分家)、query 要一模一样(`?v=2` 不会命中 `?v=1` 的条目)。
+
+```console
+$ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d '{"url":"https://one.test/img/logo.png"}' http://127.0.0.1:8088/cache/purge
+{"ok":true,"purged":1,"bytes_freed":118,"entries_left":41,"bytes_held":1048576}
+```
+
+- `url` 精确匹配一个键;`prefix` 删掉所有以它开头的键,用于「这次发布改了 `/img/` 下的东西」——写 `{"prefix":"https://one.test/img/"}` 而不是 `{"prefix":"/img/"}`,末尾斜杠决定 `/img.png` 是否被带上。
+- 匹配不到就是 `purged: 0`,不是错误:条目可能已经过期被逐出,也可能 URL 写错了,响应里的 `bytes_held` 没变即说明什么都没发生。
+- 实现是一次全表扫描(键是哈希,反推不回 URL),用与写入同一把锁。一次发布调几次无所谓,不要拿它当每请求的接口。
+- 只清存储,不动配置:不要求 `If-Match`,不产生新版本,不进审计日志(审计记的是配置变更),但会在错误日志里留一行 `admin POST /cache/purge: N purged`。
+- `server.cache.max_bytes: 0` 时根本没有存储,返回 `409` 而不是 `200 purged:0`,免得脚本以为清干净了。
+
 ## 与热加载的接合点
 
 | 真实符号 | 位置 | 用法 |
@@ -121,15 +138,14 @@ server:
 | 能力 | 状态 | 缺什么 |
 | --- | --- | --- |
 | `PUT /upstreams/{name}/servers` 运行期增删后端 | 未实现 | `pool.rs::spawn` 用 `Backends::new(Static::new(backends))`,`Static` 的后端集合建好就不变。要换成 orbweb 自己的 `Discovery`(`pingora::lb::discovery`),`discover()` 从 `ArcSwap<BTreeSet<Backend>>` 读,写侧改完 `ArcSwap` 再调 `LoadBalancer::update()`:它跑一次 discovery 并在回调里重建 selector,健康检查与被动摘除的状态不受影响。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里就是这个 `update` 回调,没有独立的 `Notification` 类型。新增 upstream 本身仍是结构性变更,要 `--upgrade` |
-| `POST /cache/purge` | 未实现 | `MemoryCache::purge` 与 `cache::handle()` 都已就位,缺 URL → 缓存键的映射与一个 handler |
 | `GET /certs` | 未实现 | 等 M4 的证书仓库 |
 | unix socket 监听、来源白名单、只读角色 | 未实现 | 见 [09-web-ui.md](09-web-ui.md) 的认证一节 |
-| 配置 watcher(文件变更自动生效) | 未实现 | `Applier` 已经是事件源无关的,再加一路 `notify` 即可 |
+| 文件事件驱动的 watcher | 未实现 | `server.watch_config` 是轮询 size+mtime(见 [05-operations.md](05-operations.md));换成 kqueue/inotify 事件只是省掉周期,行为不变 |
 | diff 预览 | 未实现 | `POST /check` 只回错误;Web UI 需要「改了哪几行」时在前端自己算,或在这里加一段 unified diff |
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,64 项断言):
+已验的(`tmp/m3_check.sh`,99 项断言):
 
 - 没有 `server.admin` 就没有端口。
 - 缺 token / 错 token / 少了 `Bearer ` 前缀都 401;`/healthz` 不要 token。
