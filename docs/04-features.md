@@ -1,0 +1,465 @@
+# 功能语义
+
+本文给出已实现功能的确切行为:匹配规则、状态码、响应头、日志字段。配置字段的类型与默认值见 [03-config-reference.md](03-config-reference.md),请求阶段的整体顺序见 [02-architecture.md](02-architecture.md)。凡「未实现」都指当前代码里没有,不是「配了不生效」。
+
+## 虚拟主机匹配
+
+Host 取值顺序:`Host` 请求头 → 请求 URI 的 authority(H2 的 `:authority`)→ 空字符串。空字符串仍然走一遍匹配,通常落到兜底站点。
+
+归一化(`router.rs::normalize_host`)按这个顺序做四件事:`trim` → 去端口(`[::1]:8443` 取方括号内的部分;`host:port` 只在冒号后全是数字时才截断,所以 `host:https` 原样保留)→ 转小写 → 去掉结尾的一个 `.`。`API.Example.com:8443` → `api.example.com`。**端口不参与匹配**,同一 Host 在 80 与 443 两个 listener 上命中同名站点(但每个 listener 有自己的路由表,见下)。
+
+匹配按四类依次尝试,第一个命中即返回:
+
+| 顺序 | `server_names` 写法 | 编译成 | 判定 |
+| --- | --- | --- | --- |
+| 1 | `api.example.com` | 精确名(已归一化) | 哈希表精确查 |
+| 2 | `*.example.com` | 后缀 `.example.com` | `host.ends_with(后缀)` 且 `host.len() > 后缀.len()` |
+| 3 | `~^api\.` | 正则,强制 `case_insensitive` | `is_match(归一化后的 host)` |
+| 4 | `*` | 字面量精确名 | 前三类都没中时,再查一次精确表里的 `*` |
+| 5 | `default_site: true` | 兜底站点 | 前四类与 `*` 都没中时用 |
+
+可验证的推论:
+
+- `example.com` **不**匹配 `*.example.com`(长度必须严格大于后缀),`notexample.com` 也不匹配(缺那个点)。
+- `sub.example.com` 与 `a.b.example.com` 都匹配 `*.example.com`。
+- 多个通配同时命中时后缀更长者胜(建表时按后缀长度降序排),`*.api.example.com` 压过 `*.example.com`。
+- 正则站点按声明顺序取第一个匹配,与站点在 YAML 里的先后一致。
+- 写了 `~^API\.` 这样带大写的正则也能命中:编译时强制忽略大小写,而待匹配的 host 已经是小写。
+- 五类都没中 → **404**(pingora 预生成的错误应答,空 body),不是重定向、也不是默认页。
+- 同一 listener 上两个站点声明同一个名字(精确名、通配、`~正则` 三种键各自比较)→ `check` 报 `server name ... is claimed by both A and B`;同一站点写两遍同一个名字不算冲突。
+- 站点必须 `listen` 至少一个 listener,且只有绑到该 listener 的站点进入该 listener 的表:站点绑 `web` 就不可能从 `web443` 命中。
+
+## location 优先级
+
+匹配对象是 **percent-decode 之后的请求路径**(`proxy.rs::routing_path`),不含 query。解码失败(不是合法 UTF-8)时退回客户端发送的原样拼写。静态文件查找用同一个解码结果,所以 `/%61dmin/secret.txt` 会被 `/admin/` 的 location 接住,不会绕过守卫。
+
+优先级(`router.rs::match_location`),高到低:
+
+| 优先级 | `match` | 判定 | 冲突时 |
+| --- | --- | --- | --- |
+| 1 | `exact` | `loc.path == path` 全等 | 声明靠前的那个生效(扫描中一命中就返回) |
+| 2 | `prefix_stop` | 命中的**最长**前缀,且该 location 是 `prefix_stop` | 同长度时声明靠前者生效(长度比较是严格大于) |
+| 3 | `regex` | 按声明顺序第一个 `is_match(path)` | 声明靠前者生效 |
+| 4 | `prefix` | 最长的普通前缀 | 同长度时声明靠前者生效 |
+
+没有任何 location 命中 → 404。
+
+`prefix_stop` 是 nginx `^~` 的等价物,但写成显式的 `match: prefix_stop` 而不是塞进 `path` 前缀,理由有两个:`path` 保持成真实路径,不必规定「`^~` 和 `=` 是魔法前缀、想匹配以它们开头的路径得转义」;正则也直接写正则,不用先去掉 `~`。代价是配置比 nginx 长一行。取舍记录在 [02-architecture.md](02-architecture.md) 的已知取舍。
+
+可验证的表述:
+
+- `match: prefix_stop` 的 `/assets/` 压过后面的 `match: regex` 的 `\.css$`;把 `prefix_stop` 换成 `prefix`,同一个请求就改由正则接住。
+- 最长前缀优先与声明顺序无关:`/a/`(prefix)写在 `/ab/` 之前,`/ab/x` 仍命中 `/ab/`。
+- `exact` 与最长前缀同时命中时 `exact` 赢,即使它写在最后。
+
+## 负载均衡
+
+`upstreams.<name>.algorithm` 只有三个取值:
+
+| 取值 | 实现 | 权重 |
+| --- | --- | --- |
+| `round_robin`(默认) | pingora `RoundRobin`(内部是加权实现) | 生效 |
+| `random` | pingora `Random`(同样加权) | 生效 |
+| `ip_hash` | pingora `Consistent`(ketama 环) | 按 ketama 的虚拟点分布 |
+
+**没有 `weighted` 这个取值**:权重来自 `servers` 里的 `{addr, weight}`(`weight` 默认 1,合法范围 1..=1000),`round_robin` 与 `random` 都按它分配。`least_conn` 未实现(pingora 0.9 没有,先用加权 `random` 近似)。
+
+选择键(`select_key`):
+
+- `ip_hash`:客户端地址(IPv4-mapped 已还原成 IPv4),第 16 字节掺入尝试次数。
+- 其它算法:进程内自增计数器,所以每个请求的键都不同。
+- 尝试次数参与键是刻意的:ketama 的迭代从 `hash(key)` 重新开始,键不变就会把重试还给刚失败的那个后端。
+
+候选过滤:一次选择只在「主动健康 且 未被被动标记 down」的后端里挑,最多迭代 `池大小 × 4`(至少 8)次,内部去重,所以一趟就能走完整个池。
+
+**全部后端都被排除时**不是直接回 502:改用不过滤的选择(`select_any`)挑一个把请求真发出去,客户端拿到真实的上游错误(连接被拒 → 502,连接超时 → 504),与 nginx 的 "all servers down" 兜底一致。此时 `fallback` 标记置位,**该请求不再重试**(`fail_to_connect` 里 `!ctx.fallback`),否则每个请求都要把同一个连接超时重跑一遍。池里一个后端都没有(理论上只在池构建失败时出现)→ 502。
+
+单后端池没有 failover 对象:`backend_count() > 1` 是 `next_upstream.statuses` 生效的前提之一。
+
+## 主动健康检查
+
+`health_check` 整块缺省 = 没有主动检查(只有被动标记),`check` 会警告 `no active health check, only passive connect-failure marking`。给出该块时 `enabled` 默认 `true`。
+
+| 字段 | 默认 | 语义 |
+| --- | --- | --- |
+| `type` | `tcp` | `tcp`:能连上(可选 TLS 握手成功)即健康;`http`:`GET path` 拿到响应即健康 |
+| `path` | `/` | HTTP 探测的请求目标,必须以 `/` 开头且能作为请求目标解析 |
+| `host` | `sni`,再退到第一个后端的主机名(去端口) | HTTP 探测的 `Host` 头;TLS 时同时作为 SNI |
+| `interval` | `10s` | 探测周期(下限 100ms),映射到 `health_check_frequency` |
+| `fall` | `2` | 连续失败多少次后摘除 |
+| `rise` | `1` | 连续成功多少次后恢复 |
+| `tls` / `sni` | `false` / 无 | 探测是否走 TLS、用哪个 SNI;`tls: true` 的 tcp 探测不给 `sni` 会有告警 |
+| `port` | 无(用后端自身端口) | 探测端口,1..=65535 |
+
+细节:
+
+- HTTP 探测带 `Host: <host>` 与 `User-Agent: orbweb/<版本>`,并复用连接。
+- 探测的证书校验跟随 `upstream.verify_cert`。后端用自签证书且 `verify_cert: false` 时,探测也不校验;否则每次探测都 TLS 失败,后端被永久钉在 unhealthy。
+- 探测的连接超时用 `connect_timeout`,读超时用 `read_timeout`(HTTP 探测缺省 5s)。
+- 即使没有主动检查,每个 upstream 仍注册一个后台服务:它的第一次运行才完成后端集合的填充,不注册池就是空的。
+- 摘除只影响 `select` 的过滤,不影响「全死兜底」的候选集合。摘除与恢复都只由连续计数决定,单次抖动不改变状态。
+
+## 被动健康检查与重试
+
+`passive` 默认开启:`fall: 3`、`fail_timeout: 10s`。
+
+| 事件 | 效果 |
+| --- | --- |
+| 连接上游失败(`fail_to_connect`) | 该后端失败计数 +1 |
+| 响应状态命中 `next_upstream.statuses` | 同样计一次失败(nginx 把它算进 `max_fails`) |
+| 收到任何响应头 | 清空该后端的计数与冷却期 |
+| 计数达到 `fall` | 置 `down_until = now + fail_timeout`,并 `warn` 一条 `backend ... marked down for ... after N connect failures`;计数归零 |
+| 冷却期到点 | 自动重新可选,不需要先成功一次 |
+
+`fall` 至少 1(配 0 是配置错误)。被动与主动互相独立:任一判它 down,`select` 就不选它。
+
+`next_upstream.statuses`:上游返回该状态时**丢弃这个响应换一个后端**,客户端只可能看到最后一次尝试的结果(`response_filter` 在响应头刷给客户端之前运行)。生效条件全部满足才换:`statuses` 含该状态、`ctx.attempts <= upstream.retries`、池里多于一个后端、本次不是「全死兜底」挑中的后端。
+
+`retries`(默认 2,0..=10)是每-upstream 的重试预算;`server.max_retries`(默认 3)是 pingora 层的总上限,两者取更严的一侧。`next_upstream.statuses` 非空而 `retries: 0` 时 `check` 警告「has no effect」。
+
+非幂等方法(`POST`/`PATCH`)默认不重试;`next_upstream.non_idempotent: true` 才重试。唯一例外:**请求体缓冲已被截断**时永不重试,否则第二个后端会收到残缺的 body。请求已经发出后才失败(`error_while_proxy`)时,是否复用下游连接由 `client_reused` 决定;`fail_to_proxy` 之后一律不复用下游连接。
+
+## rewrite 与内部重匹配
+
+```yaml
+rewrite: /internal/path              # 内部重写并重匹配 location
+rewrite: {to: "https://$host/new", status: 301}   # 外部跳转,status 缺省 302
+```
+
+`status` 只能是 301/302/303/307/308;目标是相对路径时会警告「部分客户端要求绝对 URL」。内部重写的目标若含 `://`(指名了主机)是配置错误 —— 内部重写只改路径,主机名会被丢掉。目标必须 `/` 开头或含 `://`。
+
+变量展开(`expand_vars`),在每次执行 rewrite 时按当前请求展开:
+
+| 变量 | 值 |
+| --- | --- |
+| `$host` | 归一化后的主机名(小写、去端口、去尾点),与路由用的那个一致 |
+| `$scheme` | `https`(该连接走了 TLS)或 `http` |
+| `$uri` / `$path` | 解码后的路径,再按 URI 规则重新转义(`$host` 用的小写形式;`/café` → `/caf%C3%A9`) |
+| `$query` | 客户端 query,不含 `?` |
+| `$request_uri` | `path?query` 原样拼接 |
+
+未知变量名(`$foo`)**原样留在目标里**,让拼写错误暴露在响应里而不是悄悄消失;结尾一个孤立的 `$` 当字面量。
+
+query 的三条规则(`set_path`):
+
+| 目标写法 | 结果 |
+| --- | --- |
+| `/new`(无 `?`) | 保留客户端 query |
+| `/new?a=1` | 用目标自带的 query,客户端的被替换 |
+| `/new?` | 丢掉客户端 query,新 URI 不带 `?` |
+
+内部重匹配的循环:
+
+1. 执行当前 location 的 `rewrite`,改 URI,再对整个站点重做 location 匹配。
+2. 落到**不同**的 location → 跳过去,继续执行那个 location 的 `rewrite`(重写可以串链)。
+3. 落到**同一个** location,或没有 location 命中 → 停在这里,用它的动作应答(等价 nginx 的 `break`)。
+4. 每落到一个新 location 计一跳,**第 10 跳即判 500** 并 `warn` `rewrite chain did not settle after 10 hops`(等价 nginx 的 rewrite cycle)。也就是说最多连续换 9 次 location;两条互指的 location 一定撞到这个上限。
+
+跳转分支立即结束循环:响应是 `status` + `Location: <展开后的目标>` + body `redirecting\n`(`text/plain; charset=utf-8`)。目标里的非 ASCII 字节会被 percent-encode(`GET /café` 重定向后是 `Location: .../caf%C3%A9`),否则 `HeaderValue` 会直接拒掉整个头。
+
+访问日志记的是**重写前**的 `path?query`(nginx 记 `$request`,同样在 rewrite 之前取),`location` 字段则是最终生效的那个 location 的 `path`。
+
+## 请求头改写
+
+发给上游前,按这个顺序执行(`upstream_request_filter`):
+
+1. `proxy_headers: true`(默认)时追加转发头:`X-Forwarded-For` 把已有的所有头值(可能有多行)用 `, ` 合并后再追加客户端地址;`X-Forwarded-Proto` 按本连接是否 TLS 取 `https`/`http` 并覆盖;`X-Forwarded-Host` 用请求 `Host` 的**原样**(不归一化)覆盖。`proxy_headers: false` 时三个都不发。
+2. `clear_request_headers`:按名字删除。
+3. `request_headers`:按名字**替换**(`insert`)。
+4. `append_request_headers`:按名字**追加**(可以多值)。
+5. `host_rewrite`:最后写 `Host`,所以它压过客户端发来的任何 `Host`。
+
+头名与头值在建表时(`router.rs::header_pairs`)就解析成 `HeaderName`/`HeaderValue`,非法值是启动错误而不是运行期丢头。
+
+## 静态文件
+
+`root` 把整个请求路径拼到基目录后面;`alias` 先去掉命中的 location 前缀再拼。两者互斥。`alias` 配 `match: regex` 是配置错误(正则没有可替换的前缀,请求会保留整条路径然后 404);`exact` 可以,命中的路径就是 location 路径。
+
+方法:只服务 `GET`/`HEAD`,其它一律 **405**。
+
+路径解析:
+
+1. percent-decode(`+` 是字面加号;`%zz` 这类非法转义原样保留)。解不出合法 UTF-8 → 404。
+2. 含 NUL 字节 → 404。
+3. 逐段拼接,**任何 `.` 或 `..` 段直接 404**(不做规范化),所以 `/a/../b` 与 `%2e%2e%2f` 都拒绝。
+4. 包含性:先 `symlink_metadata` 证明路径存在,再 `canonicalize` 解析全部软链接,解析结果必须等于或位于**已规范化的基目录**之内。指向根外的链接、悬空链接、基目录本身不存在 → 404。
+5. 命中软链接时,大小与 mtime 取**目标文件**(链接自身的 size/mtime 不是要发送的字节)。
+
+已知窗口:包含性检查与 `open` 之间若有人把子目录换成指向根外的软链接,链接会被跟随 —— nginx 同样如此。
+
+目录:
+
+- 请求**不带尾斜杠**的目录 → **301** 到带斜杠形式,且这一步在找 index 之前。`Location` 用客户端发送的原样路径(保留其中的 percent-escape)加一个斜杠,并保留 query。不这么做,页面里的相对链接会解析到上一层。
+- 带斜杠 → 依次试 `index`(默认 `index.html`、`index.htm`),第一个「存在且是普通文件」的胜出;`index` 条目含 `.`/`..` 或指向目录的跳过。
+- 没有 index 且 `autoindex: true` → 目录列表(见下)。
+- 都没有 → 404。
+
+文件:先 `open`,再从**同一个 fd** 取 metadata,所以大小、校验码与实际字节来自同一个文件。`open` 的 `NotFound` → 404,`PermissionDenied` → **403**(能看目录名不能读文件是禁止,不是坏了),其它 IO 错误 → 500。
+
+条件请求,优先级从高到低:
+
+| 客户端发了 | 判定 |
+| --- | --- |
+| `If-None-Match`(非空) | **只看它**:值为 `*`,或逗号列表里有与当前 `ETag` 等价的项(比较前剥掉 `W/` 前缀)→ 304;否则 200/206 |
+| 只有 `If-Modified-Since` | 能解析成 HTTP 日期且 `>= mtime`(秒)→ 304;解析不了当作没发 |
+| 都没有 | 200 |
+
+即:过期的 `ETag` 不会被一个新鲜的 `If-Modified-Since` 说成 304。304 响应只带 `ETag` 与 `Last-Modified`(加该 location 的 `response_headers`),无 body。
+
+校验码:`ETag` 是强标签 `"<大小>-<mtime 秒数>"`;`Last-Modified` 是 IMF-fixdate(秒级),同一秒内改动文件不会产生新校验码。`Content-Type` 按扩展名猜(`mime_guess`),猜不出用 `application/octet-stream`。200 响应带 `Accept-Ranges: bytes`。**静态响应不带 `Cache-Control`**,要加就用 `response_headers`。
+
+`Range`:
+
+- 先看 `If-Range`:存在且**不匹配**当前文件 → 忽略 `Range`,回整包 200。匹配规则是强比较:以 `"` 开头必须与当前 `ETag` 完全相等(弱标签 `W/"…"` 因此永不匹配);否则按 HTTP 日期解析且必须与 mtime **秒级相等**;解析不了算不匹配。发整包永远安全,把新文件的字节接到旧文件后面不安全。
+- 认的写法:`bytes=a-b`(`b` 越界钳到最后一个字节)、`bytes=a-`(到文件末尾)、`bytes=-n`(最后 n 个字节)。
+- **416**:`a >= 文件大小`,或 `bytes=-0`。响应带 `Content-Range: bytes */<大小>` 与 `Content-Length: 0`。
+- 忽略(回 200 整包):单位不是 `bytes`、多个区间(不实现 `multipart/byteranges`)、`b < a`、语法解析不了。
+- **206** 带 `Content-Range: bytes <起>-<止>/<大小>` 与正确的 `Content-Length`。
+
+发送:64 KiB 一块流式拷贝,大文件不整个进内存;空文件只写头;发送途中文件被截断(读到的比预期少)就立刻结束响应,不等不会来的字节。`HEAD` 只写头,状态码与 `GET` 一致(200/206/304/416)。
+
+`autoindex`:200 + `text/html`,`<pre>` 里每行一条,按名字排序,目录在链接文字与目标后都加 `/`,非根目录多一行 `../`;显示名做 HTML 转义,链接目标按字节 percent-encode(非 UTF-8 文件名也链得对);时间 UTC `%Y-%m-%d %H:%M:%S`,大小右对齐 14 位,目录大小列是 `-`。目录读不了 → 403,目录消失 → 404。
+
+## 请求体上限
+
+`max_body_size` 站点级,location 级覆盖站点级,`0` = 不限(location 的 `0` 可以解除站点设的上限)。
+
+只检查 `Content-Length`:声明的长度超过上限 → **413**(pingora 默认错误应答,空 body)。`Transfer-Encoding: chunked` 没有声明长度,orbweb 流式转发而不是先缓冲再量,所以**不受 `max_body_size` 约束**。
+
+## 限速与并发
+
+顺序:**限速 → Basic Auth → `access:` → location 匹配**(nginx 的 preaccess 早于 access)。这样不带凭据的洪水请求不会每个都过一次 bcrypt。
+
+键(`limit_key`):
+
+| `limits.key` | 键 | 说明 |
+| --- | --- | --- |
+| `client_ip`(默认) | 客户端地址字符串 | 拿不到地址(unix 监听等)时退化为**站点名** |
+| `server_name` | 站点名 | — |
+
+客户端地址是 IPv4-mapped 还原后的地址:`[::]:80` 上 IPv4 客户端以 `::ffff:a.b.c.d` 到达,还原后与直接用 IPv4 进来共用同一个桶。
+
+`Limiters` 是**进程内共享**的一份,跨 listener、跨站点。所以 `key: client_ip` 是全局桶:同一 IP 打 A 站点的请求会消耗它打 B 站点的令牌;要按站点分桶用 `key: server_name`。
+
+令牌桶(`limits.rate` + `limits.burst`):
+
+- 首次见到的键直接给满 `burst` 个令牌(默认 `burst = rate`),所以一开始能连过 `burst` 个,之后按 `rate` 个/秒补充,最多攒到 `burst`。
+- 补充是惰性的:只在有请求查这个桶时按经过的时间结算,单次最多累计 24 小时。
+- 桶表分 64 个独立加锁的分片。
+- 后台服务每分钟回收「十分钟没请求且已经回满」的桶;还欠着补充量的桶留着,否则高速大桶会被误删成「每轮都发满」。
+
+超限响应:状态码 `limits.status`(默认 429,合法范围 400..=599),body `rate limit exceeded\n`。`Retry-After` 的取值:`limits.retry_after` 配了就用它;否则按「还差多少令牌 ÷ rate」向上取整秒;最少 1 秒。
+
+并发(`limits.concurrent`):`try_acquire` 拿槽位,槽位随请求结束(drop)归还,客户端提前断开也归还。超限同样用 `limits.status`,body `too many concurrent requests\n`,`Retry-After` = `retry_after` 或 1 秒(并发拒绝没有「再等多久有空位」可估)。`rate` 与 `concurrent` 同时配时先查 rate,被 rate 拒掉的请求不占并发槽。
+
+并发表基于 count-min sketch(为了键数量无界):与别的键哈希冲突只会**提前**拒绝;多线程同时回滚时可能短暂超出上限一两个请求,但用于判定上限的计数本身不会超过 `max`。
+
+`limits` 需要至少给 `rate` 或 `concurrent` 之一,两者配 0 都是配置错误。**只有站点级**:location 级 `limits`、`basic_auth`、`access` 均未实现(未排期)。
+
+## 访问控制与 Basic Auth
+
+`access:` 自上而下,**第一条**网络匹配的规则决定结果。没有任何规则匹配 → **允许**(这就是 nginx 需要显式 `deny all` 的原因);`access:` 为空 → 全允许。`all`/`any` 展开成 `0.0.0.0/0` 与 `::/0` 两条规则(保留声明顺序,后面的更具体规则仍可覆盖单一族)。裸 IP 变成 `/32` 或 `/128`。被拒 → **403**。拿不到客户端地址的连接(unix 套接字)跳过 ACL,与 nginx 对 `unix:` 的处理一致。
+
+`basic_auth` 在被拒时是 **401** + `WWW-Authenticate: Basic realm="..."`(realm 里的 `"` 与 `\` 用反斜杠转义)+ body `authentication required\n`。因为限速在前,401 之前不会先跑 bcrypt。
+
+htpasswd 在**启动与 reload 时**读进内存,所以 `orbweb reload` 也会读到口令变更。解析规则:
+
+| 存储形式 | 处理 |
+| --- | --- |
+| `$2a$` / `$2b$` / `$2y$` | bcrypt 校验;只比前 72 字节(与 Apache 一致) |
+| `{SHA}<base64>` | SHA-1 摘要,定长时间比较 |
+| 其它不以 `$`/`{` 开头 | 明文,定长时间比较 |
+| `$apr1$` / `$6$` / `{MD5}` / `{CRYPT}` | **加载错误**,报出行号(不是「密码不对」) |
+
+`#` 开头的行与空行跳过;第一个 `:` 之后整体当口令(保留空格);用户名为空或行里没有 `:` 是加载错误;重名后者覆盖前者;bcrypt 哈希本身畸形(截断、cost 越界)也是加载错误 —— 否则它会永远验证失败而没有任何提示。
+
+`Authorization` 解析:scheme 大小写不敏感,必须是 `basic`;base64 非法、解出来没有 `:`、用户名不存在、口令不符 → 一律 401。认证成功时用户名进访问日志的 `user` / `user` 字段。
+
+401/403/429 这些「还没选 location 就拒掉」的响应**不带**该 location 的 `response_headers`。
+
+## 响应缓存
+
+开关两层:`server.cache.max_bytes`(`256m`,`0` 关掉整个缓存)+ location 的 `cache: true` 或映射形式(`default_ttl` / `max_ttl` / `stale_while_revalidate`)。只有 `upstream` location 有缓存策略:`return` 或 `root`/`alias` location 上写 `cache` 会被 `check` 警告 `cache has no effect here`,并在建表时丢弃。`cache.default_ttl > cache.max_ttl` 是配置错误。
+
+请求侧准入(`cache_eligible`):方法必须是 `GET`/`HEAD`,且请求**没有** `Authorization`。不满足时连查找都不做。带凭据的请求整体排除是刻意的:匿名请求存下的条目不该交给一个上游本来会不同应答的客户端。
+
+缓存键:`{scheme}://{Host}{path}?{query}`。query 参与身份且不做任何规范化(`?a=1` 与 `?a=1&b=2` 是两条);`Host` 不同是两条;同一后端同时挂 http 与 https 时,scheme 让两者不串。
+
+响应准入(`cache::decide`),按顺序判:
+
+| 条件 | 结果 |
+| --- | --- |
+| 请求带 `Authorization` | 不存 |
+| 状态不在 `200 203 301 302 304 307 308 404 410` | 不存(RFC 9111 可启发缓存的集合,去掉 204/206,加上常用重定向) |
+| 有 `Vary` | 不存(orbweb 不建变体键) |
+| `Cache-Control: no-store` 或 `private` | 不存 |
+| `s-maxage`/`max-age`/`default_ttl` 三者皆无 | 不存(`OriginNotCache`)。**只带 `Expires` 也不存**:新鲜度要先由前两者之一给出 |
+| `no-cache` 或 `must-revalidate` | **存**,但新鲜期为 0,每次复用都回源校验(校验命中就是 304,省的是 body 不是往返) |
+| 有 `s-maxage` | 用 `s-maxage`(共享缓存的生命期,压过 `max-age`) |
+| 只有 `max-age` | 用 `max-age` |
+| `max-age`/`s-maxage` 都没说,但有 `Expires` | `Expires` 只能把 `default_ttl` **抬高**(取较长者),不能压低;`Cache-Control` 说过话时 `Expires` 完全不参与(RFC 9111 的优先级) |
+
+新鲜度取 `s-maxage` → `max-age` → `default_ttl` 的第一个存在者,最终新鲜期 = `min(ttl, max_ttl)`;`no-cache`/`must-revalidate` 时强制为 0。`stale-while-revalidate` 优先取上游的,否则取 location 的,再 `min(max_ttl)`。
+
+大小与淘汰:body 超过 `server.cache.max_object_size`(`4m`)→ 照常流给客户端但不存(每次都 MISS);单条超过 `server.cache.max_bytes` → 拒收;预算满 → 插入**之前**淘汰最久未用的条目(所以刚写进去的那条不会立刻被自己挤掉)。整存整取:最后一个字节到齐才可见,第一个读者承担完整回源。
+
+`X-Cache` 只在开了 `cache` 的 location 的**上游响应**上出现,五种取值:
+
+| 值 | 什么时候 |
+| --- | --- |
+| `HIT` | 命中且新鲜,直接发存量 |
+| `MISS` | 查了没有;或上游在回程把它判成不可缓存;或条目过期后重新取到全量 |
+| `STALE` | 命中的是过期条目,直接把过期体发给客户端(在 stale-while-revalidate 窗口内,或后台正在刷新) |
+| `REVALIDATED` | 命中的是过期条目,回源校验拿到 304 |
+| `BYPASS` | location 开了缓存,但这个请求没资格用:方法不是 GET/HEAD,带了 `Authorization`,或请求自己说 `Cache-Control: no-cache` / `max-age=0`(浏览器刷新就是后者,RFC 9111 要求回源确认) |
+
+可验证的表述:
+
+- 上游回 `Cache-Control: max-age=60`,同一 URL 第一次 `X-Cache: MISS`,第二次 `X-Cache: HIT` 且带 `Age`(秒,存量年龄),后端侧的请求计数不再增加。
+- `no-store` / `private` / `max-age=0`(无 `default_ttl`)/ 带 `Vary` / 状态 500:每次都 `MISS`。
+- 上游回 `no-cache` + `ETag`:第二次 `X-Cache: REVALIDATED`,后端计数 +1 但 `fetches` 不变(证明是 304 而非重新取体)。
+- 带 `Authorization` 或 `POST`:每次都 `BYPASS`,且不会污染缓存(随后匿名请求仍 `MISS`)。
+- 请求带 `Cache-Control: no-cache` 或 `max-age=0`:即使有新鲜条目也 `BYPASS` 回源,条目本身留着,下一个普通请求照样 `HIT`。
+- 没开 `cache` 的 location、`return` location、静态文件响应:根本没有 `X-Cache` 头。
+- `clear_response_headers: [x-cache]` 能去掉它 —— `X-Cache` 在头改写**之前**写入,就是为了让改写能删掉它。
+
+命中响应由 pingora 生成:插入 `Age`,响应版本按存储时的 h1.1 处理,缺 `Content-Length` 时补 `Transfer-Encoding: chunked`。`response_headers` / `clear_response_headers` 对命中响应同样生效(`response_filter` 在命中路径上也会跑)。
+
+未实现:磁盘后端(重启即空)、`Vary` 变体键(带 `Vary` 的响应干脆不存)、`stale-if-error`(上游报错时不发过期体,只有 stale-while-revalidate 窗口会)。主动失效有:`POST /cache/purge` 按完整 URL 或前缀清,见 [07-admin-api.md](07-admin-api.md)。
+
+## 响应头改写与 `clear_*`
+
+上游响应(`response_filter`,1xx 响应头不参与):
+
+1. 开了缓存的 location 写 `X-Cache`。
+2. `clear_response_headers`:按名字删除。
+3. `response_headers`:按名字替换。
+
+所以 `clear_response_headers: [server]` 与 `response_headers: {server: orbweb}` 同时写,结果是 `server: orbweb`;只写 `clear` 就是删掉。
+
+orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜杠 301、rewrite 跳转)走 `apply_location_headers`,因为 `response_filter` 只看得到上游响应。它带 nginx 的状态过滤:只在 `200 201 204 206 301 302 303 304 307 308` 上应用,其它状态一个都不加。
+
+`respond_with` 自己拼的头(`Location`、`WWW-Authenticate`、`Retry-After`)若含非 ASCII 字节会被 percent-encode;值非法到无法构造头时响应照样发出,并 `warn` 一条 `response header ... rejected`。
+
+## 错误码对照
+
+| 触发 | 状态 | 备注 |
+| --- | --- | --- |
+| Host 没命中任何站点 | 404 | 无站点可记,用 `server.access_log` |
+| 没有 location 命中 | 404 | |
+| 只写 `rewrite` 的 location,重写链回到原地 | 404 | 没有任何内容处理器会答它 |
+| rewrite 链第 10 跳未收敛 | 500 | 并 `warn` |
+| location 的 `upstream` 名字没有对应的池 | 500 | 理论上只在池构建失败时出现 |
+| 池里一个后端都没有 | 502 | |
+| `limits.rate` 超限 | `limits.status`(默认 429) | 带 `Retry-After`,body `rate limit exceeded\n` |
+| `limits.concurrent` 超限 | `limits.status`(默认 429) | 带 `Retry-After`,body `too many concurrent requests\n` |
+| Basic Auth 缺凭据或口令错 | 401 | 带 `WWW-Authenticate` |
+| `access:` 拒绝 | 403 | |
+| 静态文件能 stat 不能读;autoindex 目录不可读 | 403 | |
+| 静态 location 收到非 GET/HEAD | 405 | |
+| `Content-Length` 超过 `max_body_size` | 413 | chunked 不拦 |
+| `Range` 无解 | 416 | 带 `Content-Range: bytes */<大小>` |
+| 上游连接超时、TLS 握手超时、上游读/写超时 | 504 | |
+| 其它上游侧失败(连接被拒、TLS 错误、非法上游响应、`next_upstream.statuses` 重试用尽) | 502 | |
+| 上游正常返回的状态(含它自己的 500/503) | 原样透传 | orbweb 不改写上游状态 |
+| 下游写错误、读错误、连接被关闭 | 不发响应 | 日志里状态取已写出的响应头,否则取上下文值 |
+| 下游读超时 | 408 | |
+| 其它下游侧错误 | 400 | |
+| 内部/未分类错误 | 500 | |
+
+映射在 `fail_to_proxy`:先认 `HTTPStatus(code)`(即 `next_upstream.statuses` 丢弃后重试用尽的那条路,原码回给客户端),否则按错误来源(Upstream / Downstream / Internal)分类。所有 5xx 与 4xx 都由 pingora 预生成的错误应答给出(空 body、`Content-Length: 0`),不带 location 的 `response_headers`。
+
+## 访问日志
+
+写在 `logging` 阶段,**每个请求一行**(每种格式各一行),包括还没命中站点就被拒的请求。状态码取「已经写给客户端的响应头」(忽略 1xx),没有才取流水线内部记录的值 —— 上游中途断流时客户端已收到 200,日志就写 200。
+
+站点用 `site.access_log`,没命中站点时用 `server.access_log`;`enabled: false` 时整条日志跳过。
+
+### text 格式
+
+```text
+203.0.113.7:52413 - alice [23/Dec/2026:10:11:12 +0800] "GET /a?b=1 HTTP/1.1" 200 1043 "https://ref/" "curl/8.9" listener=web site=app location=/api upstream=app backend=10.0.0.11:8080 rt=0.014 ut=0.011 recv=17 attempts=1
+```
+
+前段是 nginx `combined` 的形状,后段是 `key=value` 尾巴:
+
+| 字段 | 含义 |
+| --- | --- |
+| `client` | 下游连接的 `ip:port`(IPv4-mapped 已还原,与 ACL/限速看到的地址一致) |
+| `-` | 固定占位 |
+| `user` | Basic Auth 用户名,未认证是 `-` |
+| `[time]` | **请求结束时**取的时间,nginx `$time_local` 格式 |
+| `"METHOD path proto"` | 请求方法、`path?query`(**rewrite 前**)、协议版本 |
+| `status` | 实际发给客户端的状态码 |
+| `sent` | 发给客户端的 body 字节数(不含响应头) |
+| `"referer"` `"user_agent"` | 请求头原值,缺失是 `-` |
+| `listener=` | listener 的 `id` |
+| `site=` | 站点名,未命中站点是 `-` |
+| `location=` | 生效 location 的 `path`(**配置里的模式本身**,不是命中后的路径),未选是 `-` |
+| `upstream=` | upstream 组名,没走上游是 `-` |
+| `backend=` | 最后一次尝试的后端 `ip:port`,没走上游是 `-` |
+| `rt=` | 总耗时,秒、毫秒精度(nginx `$request_time`) |
+| `ut=` | 所有后端尝试累计的耗时,秒(包括没产生响应头的尝试) |
+| `recv=` | 客户端发来的 body 字节数 |
+| `attempts=` | 后端选择次数(含被 `next_upstream` 丢弃的重试),没走上游是 `0` |
+| `err="…"` | 仅出错时出现,错误详情 |
+
+引号字段与 `err` 的转义按 nginx:`"` `\` → `\"` `\\`,`CR`/`LF`/`TAB` → `\r` `\n` `\t`,其它 ASCII 控制字节 → `\xHH`。一行永远只有一个物理行。`key=value` 尾巴里的值同样转义,分隔符保持可见。
+
+### JSON 格式
+
+一个对象,无缩进,固定 20 个键;可选字段缺失时是 `null`(每行形状一致,便于采集端建映射)。
+
+| 键 | 类型 | 含义 |
+| --- | --- | --- |
+| `time` | string | 请求结束时间,RFC 3339 带本地时区偏移 |
+| `listener` | string | listener `id` |
+| `client` | string | 下游 `ip:port` |
+| `site` | string | 站点名或 `-` |
+| `location` | string | 生效 location 的 `path` 或 `-` |
+| `method` | string | 请求方法 |
+| `path` | string | `path?query`,rewrite 前 |
+| `proto` | string | `HTTP/1.1`、`HTTP/2.0` 等 |
+| `status` | number | 发给客户端的状态码 |
+| `upstream` | string | upstream 组名或 `-` |
+| `backend` | string | 后端 `ip:port` 或 `-` |
+| `upstream_ms` | number | 后端累计耗时(毫秒) |
+| `total_ms` | number | 总耗时(毫秒) |
+| `sent` | number | 发出的 body 字节数 |
+| `recv` | number | 收到的 body 字节数 |
+| `attempts` | number | 后端尝试次数 |
+| `user` | string\|null | Basic Auth 用户名 |
+| `referer` | string\|null | 请求头原值,空串当缺失 |
+| `user_agent` | string\|null | 请求头原值,空串当缺失 |
+| `err` | string\|null | 错误详情 |
+
+转义交给 `serde_json`。站点只有一个 `format`,不是列表。
+
+### 落地与 `slow`
+
+| 配置 | 行为 |
+| --- | --- |
+| `access_log.file` 未配 | 每行以 `log::info!(target: "access")` 进错误日志 |
+| `access_log.file` 配了 | 每个路径一个常驻追加句柄,内存缓冲 64 KiB 后交给 OS;`Maintenance` 每秒 flush 一次全部脏文件,退出前最多再排空 15 秒 |
+| `access_log.slow` | 某请求 `total_ms >= slow` 时,**同一行**额外用 `log::warn!(target: "slow")` 再打一次到错误日志 |
+
+`slow` 与 `file` 无关:配了 `file` 时慢请求行既进文件也进错误日志,便于 `RUST_LOG=warn` 只盯慢请求。`kill -9` 最多丢掉那个文件缓冲区里没落盘的 ≤ 64 KiB;没有 `fsync`,内核崩溃会丢掉 OS 还没回写的内容。
+
+写日志失败不影响请求:失败的路径 1 秒内不再重试,同一文件两次告警至少间隔 10 秒(`access log write failed`)。logrotate 移走文件后要重开句柄(对应 nginx 的 `USR1`):`orbweb reload` 与 `SIGHUP` 的处理第一步就是重开全部日志文件,**即使这次变更随后被拒绝**也会重开,否则轮转会把日志永久留在旧 inode 上。
+
+## 未实现
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| `least_conn` | 未排期 | pingora 0.9 无,先用加权 `random` |
+| location 级 `limits` / `basic_auth` / `access` | 未排期 | 当前只有站点级 |
+| gzip / brotli 压缩 | 未排期 | TODO 里倾向首版交给上游应用 |
+| 多区间 `Range` | 未排期 | 不生成 `multipart/byteranges`,多区间回整包 200 |
+| `If-Match` / `If-Unmodified-Since` | 未排期 | 只实现 `If-None-Match` / `If-Modified-Since` / `If-Range` |
+| 缓存磁盘后端、`Vary` 变体键 | 未排期 | 重启即空;带 `Vary` 的响应不存(变体键要做成用户/压缩等维度的键空间才行)。立即失效已可用:`POST /cache/purge` |
+| 同端口多证书(SNI 逐连接选证) | M4 | 当前一个 listener 一张证书 |
+| OCSP stapling | M4 | 取决于 TLS 后端能力 |
+| HTTP/3 | 未开始 | |
+| 指标端点、运行时改日志级别 | M5 | |
+
+里程碑状态见 [11-roadmap.md](11-roadmap.md),验证记录见 [TODO.md](../TODO.md)。
