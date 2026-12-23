@@ -1,0 +1,58 @@
+# 开发
+
+## 构建与检查
+
+```sh
+cargo build                      # debug,端到端脚本用的就是这个二进制
+cargo build --release            # lto=thin, codegen-units=1
+cargo test                       # 单元测试(全在 src/ 内的 mod tests)
+cargo clippy --all-targets -- -D warnings
+rustfmt --edition 2024 --check src/*.rs
+./tmp/m2_check.sh                # 端到端:95 项 curl 断言,约 30 秒
+./tmp/cache_check.sh             # 响应缓存:47 项断言,约 17 秒
+```
+
+`cargo` 每次都会打印 `failed to auto-clean cache data … Permission denied`:全局 registry 里有几个 root 属主的旧目录挡住 cargo 的缓存 GC,与本项目无关。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。
+
+## 测试分层
+
+| 层 | 位置 | 覆盖什么 |
+| --- | --- | --- |
+| 单元 | 各 `src/*.rs` 的 `mod tests` | 纯函数语义:路径解码与包含性、条件请求与 Range、限速桶、日志行格式、htpasswd 解析、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验 |
+| 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
+| 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限与淘汰;缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
+
+约定:
+
+- 能在单元层验的语义(状态码选择、解析、边界值)就写单元;需要真 HTTP/真文件权限(000 文件、并发、超时)才进端到端。
+- 端到端脚本每次重建 `tmp/web` 文档根、重建日志文件,跑完自清理,可以在干净 clone 上直接跑。加断言就加在这个脚本里,并在 `TODO.md` 的验证记录里同步条数。
+- 断言写成 `want "名字" "$(实际)" "期望"` / `has "名字" "$输出" "子串"`,失败会打印实际值;不要用 `set -e` 让脚本静默中断。
+- 平台限制:macOS 上 APFS 拒绝非法 UTF-8 文件名(`EILSEQ`),fd 继承只在 Linux 可用 —— 这两类行为只能单元验或标注「仅 Linux 验」。
+
+## 加一个配置字段
+
+按这个顺序改,漏一项就会出现「配置能写但行为不对」:
+
+1. `config.rs`:在对应 struct 加字段,`#[serde(default)]` 结构里给默认值,同步 `Default` 实现。
+2. `config.rs::validate` / `validate_features`:能静态判定的错误(取值范围、互斥、路径存在、正则可编译)在这里报错,不要让运行期才发现。文案格式沿用现有的 `{位置}: `字段名` 说明`,`位置`由外层拼好。
+3. `router.rs::build_site` / `build_location`:解析成运行期形态(数值、`HeaderName`、`Regex`),放进 `Site`/`Location`。请求路径只读这个形态,不再解析字符串。
+4. `proxy.rs` / `staticfile.rs` / 相应模块:实现行为。
+5. `conf/conf.d/example.yaml`:给一个能跑的示例;`docs/03-config-reference.md` 与 `docs/04-features.md` 补字段与语义;`TODO.md` 第 2/3/4/5 节勾掉对应项。
+6. 测试:单元一条(边界值)+ 端到端一条(真 HTTP 行为)。
+7. `cargo clippy --all-targets -- -D warnings`、`rustfmt --edition 2024 --check src/*.rs`、`cargo test`、`./tmp/m2_check.sh` 全绿再提交。
+
+## 约定
+
+- **错误信息写给运维看**:说清哪个位置、什么值、为什么不行、怎么改。`check` 一次列出所有错误,不要 fail-fast。
+- **不静默丢配置**:值合法但语义会被忽略的组合(如 `retries` 被 `max_retries` 压制、`error_log` 在前景模式无效)必须 `log::warn!`;值不合法就 `check` 报错。
+- **nginx 语义优先**:与 nginx 不一致的地方要在文档里写明理由(例如压缩不做、`$uri` 的处理)。
+- **注释写「为什么」**:每个非显然的判断旁边注明它防的是什么,评审记录里已经踩过的那些坑(见 `TODO.md` 的修复表)直接写进注释。
+- **提交粒度**:一个小任务一个提交,信息用祈使句说清改了什么行为(不是「update」「fix」);一个里程碑完成后做一次 review,评审发现连同复验方式追加到 `TODO.md` 的修复表。
+
+## 评审记录怎么写
+
+`TODO.md` 每个里程碑下有一张「发现 / 修法 / 复验」表。三列都必填:
+
+- 发现:现象 + 触发输入,不写「可能有问题」。
+- 修法:改了什么、为什么这样改。
+- 复验:哪条测试或哪条命令能证明它现在是对的。没有复验方式的发现不要往表里放。

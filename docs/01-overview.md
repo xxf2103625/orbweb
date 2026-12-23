@@ -1,0 +1,45 @@
+# orbweb 是什么
+
+一个用 [pingora](https://crates.io/crates/pingora)(Cloudflare 为流量入口写的 Rust 代理框架)做的 nginx 类反向代理:配置形态接近 nginx(站点 + location + upstream),但没有 nginx 的模块 API 与 C 依赖,单二进制部署,配置可热加载,后续支持证书自动签发与浏览器改配置。
+
+选 pingora 而不是自己搭 tokio 的理由:连接复用、HTTP/1.1 与 H2 的解析、上游连接池、负载均衡与健康检查、优雅升级这些是入口代理里最难写对的部分,pingora 已经在 Cloudflare 生产里跑过。orbweb 只做「nginx 的配置语义 + 动态化」这一层。
+
+## 能力矩阵
+
+| 能力 | 状态 | 说明 |
+| --- | --- | --- |
+| 多站点(Host 匹配) | 已实现 | 精确 / `*.example.com` / `~正则` / 兜底站点,Host 归一化后匹配 |
+| location 匹配 | 已实现 | `exact` > `^~` > `regex`(声明序) > 最长前缀,与 nginx 一致 |
+| 反向代理 + 负载均衡 | 已实现 | `round_robin` / `random` / `ip_hash`,权重生效 |
+| 主动 + 被动健康检查 | 已实现 | `fall`/`rise`/`interval`,连接失败摘除 `fail_timeout` |
+| 失败重试语义 | 已实现 | `next_upstream.statuses` + `non_idempotent`,受 `max_retries` 约束 |
+| TLS 监听 + HTTP/2 | 已实现 | 每个 listener 一张证书;ALPN 协商 h2 |
+| 同端口多证书(SNI 选证) | 未实现 | 与 ACME 一起做,见 [08-tls-acme.md](08-tls-acme.md) |
+| `return` / `rewrite` / 静态文件 | 已实现 | 条件请求、Range、`If-Range`、autoindex、目录补斜杠 |
+| 限速与并发上限 | 已实现 | 令牌桶 `rate`+`burst`、并发槽位,`Retry-After` 可配 |
+| `allow`/`deny`、Basic Auth | 已实现 | htpasswd 明文 + bcrypt |
+| 访问日志 | 已实现 | text / JSON、按站点分文件、慢请求阈值、1s flush |
+| 请求体上限 | 已实现 | `max_body_size`,站点级 + location 级,`0` 解除 |
+| 响应缓存 | 已实现 | location 级 `cache`,`pingora-cache` + 自带内存存储(字节预算 + LRU);遵循上游 `Cache-Control`,`X-Cache` 头 |
+| 配置热加载 | 已实现 | `SIGHUP` / `orbweb reload`,校验后原子换路由表 |
+| 零停机二进制升级 | 已实现(仅 Linux) | pingora 的 fd 继承,非 Linux 启动即说明原因 |
+| Admin API / 不重启改后端 | 未开始 | M3,见 [07-admin-api.md](07-admin-api.md) |
+| ACME 自动签发与续期 | 未开始 | M4 |
+| Web 配置页面 | 未开始 | M5 |
+| `/metrics` | 未开始 | M5 |
+| 响应压缩 | 决定不做 | 见下 |
+| HTTP/3 (QUIC) | 预留 | 首版 HTTP/1.1 + H2 + WebSocket |
+| gRPC(h2 上游) | 未验证 | 上游 H2 透传没有测试覆盖 |
+
+## 明确不做的
+
+- **响应压缩**:nginx 的 `gzip` 要在代理路径上缓冲响应,和「流式转发不整包缓冲」直接冲突;压缩交给上游应用或 CDN。orbweb 只在静态文件服务里可选支持「文件已存在 `.gz` 时直接发」这类零拷贝形态,不做通用压缩。
+- **nginx 模块 API / Lua**:不打算提供脚本扩展点。需要动态决策时走 Admin API 或配置字段,而不是在请求路径上跑解释器。
+- **邮件代理、TCP/UDP 流代理**:pingora 的强项是 HTTP,流代理属于另一类工具。
+
+## 性能取向
+
+- 请求路径上不做整包缓冲:请求体与响应体都是分块转发,静态文件按 64 KiB 分片读。
+- 每请求分配尽量少:路由表在启动/热加载时编译好(`SiteTable` 持有已编译的 location 匹配、头改写表、htpasswd、限速参数),请求路径只查表。
+- 日志不阻塞请求:访问日志写进进程内缓冲,后台服务每秒落盘一次,崩溃最多丢一秒。
+- 与 nginx 的同机基准是验收项之一(见 [11-roadmap.md](11-roadmap.md) 的验证方案),没有实测数据前不做「比 nginx 快多少」的宣称。

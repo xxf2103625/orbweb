@@ -1,0 +1,117 @@
+# 架构
+
+## 进程与服务模型
+
+一个 orbweb 进程 = 一个 pingora `Server`。`bootstrap()` 之后进程内有三类服务:
+
+| 服务 | 数量 | 来源 | 职责 |
+| --- | --- | --- | --- |
+| `http_proxy_service` | 每个 `listen` 一个 | `main.rs` 按 `cfg.listen` 循环建 | 持有该 listener 的路由表,处理请求 |
+| 后端池后台服务 | 每个 `upstream` 至少一个 | `pool.rs::build_pools` | pingora `LoadBalancer` 的后端集合首次 `update()` + 主动健康检查循环 |
+| `Maintenance` | 一个 | `main.rs` | 每秒把缓冲的访问日志落盘、每分钟回收十分钟没动过的限速桶 |
+| `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,重读配置,校验后换路由表 |
+
+`listen` 与 `http_proxy_service` 一一对应,站点靠 `listen: [id]` 绑到某个 listener;**每个 listener 有自己独立的路由表**(`SiteTable::build(&cfg, &listen.id)` 只收该 listener 的站点),所以 listener A 的站点不可能从 listener B 命中。
+
+`server.threads` 映射到 `ServerConf.threads`,是所有服务共用的工作线程数,不是每 listener 一份。
+
+## 请求流水线
+
+`proxy.rs::request_filter` 按 nginx 的阶段顺序做决定,任何一步失败就本地应答并直接写访问日志:
+
+```mermaid
+flowchart TD
+  A[连接进入 listener] --> B{Host 归一化后<br/>命中站点?}
+  B -- 否 --> B1[兜底站点 / 404]
+  B -- 是 --> C{限速:rate 令牌桶<br/>concurrent 槽位}
+  C -- 超限 --> C1[429 / 自定义状态<br/>带 Retry-After]
+  C -- 通过 --> D{basic_auth?}
+  D -- 缺/错 --> D1[401 + WWW-Authenticate]
+  D -- 通过 --> E{access: allow/deny}
+  E -- 拒绝 --> E1[403]
+  E -- 通过 --> F[location 匹配<br/>解码后的路径]
+  F -- 无 --> F1[404]
+  F -- 命中 --> G{rewrite?}
+  G -- 内部重写 --> G1[改 URI 后重匹配<br/>同 location 即停;10 跳未收敛 → 500]
+  G1 --> F
+  G -- 跳转 --> G2[301/302 + Location]
+  G -- 无 --> H{location 动作}
+  H -- root/alias --> H1[静态文件:条件请求 304 / Range 206 / 416 / 403 / 405]
+  H -- return --> H2[本地响应]
+  H -- upstream --> C0{location 开了 cache<br/>且请求可用缓存?}
+  C0 -- 命中且新鲜 --> C1[发存量响应<br/>X-Cache: HIT/STALE/REVALIDATED]
+  C0 -- 否 --> H3[选后端 → 转发 → 响应改写<br/>回程按 Cache-Control 决定是否存储]
+  C1 --> J
+  H3 --> I{失败?}
+  I -- 连接前失败/命中 next_upstream --> H3
+  I -- 否 --> J[写响应 + 记 Ctx]
+  H1 --> J
+  H2 --> J
+  J --> K[logging_filter:访问日志行入缓冲]
+```
+
+顺序里两处刻意的设计:
+
+- **限速在认证之前**(nginx 的 preaccess 早于 access)。否则每个不带凭据的洪水请求都要过一次 bcrypt,`limits.rate` 形同虚设。
+- **匹配与文件查找用同一个解码后的路径**。`staticfile::decode_path` 既给 location 匹配用也给文件系统用,`/%61dmin/secret.txt` 不会绕过 `/admin/` 的守卫。
+
+## 状态与数据结构
+
+```mermaid
+flowchart LR
+  CFG[Config<br/>src/config.rs] -->|SiteTable::build| ST[SiteTable<br/>每 listener 一份]
+  ST --> RT[ReloadableTable<br/>ArcSwap&lt;Arc&lt;SiteTable&gt;&gt;]
+  RT --> P1[proxy 请求路径:load]
+  CFG -->|build_pools| PL[Pools<br/>每 upstream 一个 Balancer]
+  PL --> P1
+  CFG -->|LimitsConfig| LM[Limiters<br/>令牌桶 + 并发槽]
+  LM --> P1
+  CFG -->|AccessLog| LG[LogFiles<br/>按文件缓冲]
+  LG --> P1
+```
+
+- `Config` 只在启动与热加载时解析;`SiteTable` 是它的编译产物:Host 模式表、已编译的 location 匹配(含 regex)、头改写表(`HeaderName`/`HeaderValue` 已解析)、`Acl`、`BasicAuth`(htpasswd 已读进内存)、`LimitsConfig`、`StaticSite`。
+- 请求路径通过 `Arc<SiteTable>` 快照工作,**热加载不会让进行中的请求看到半新半旧的状态**:它们继续用开始时 load 到的那个 `Arc`。
+- `Ctx`(每请求)记录站点/location 索引、后端、尝试次数、上游耗时、`response_written` 的状态码。日志用后者而不是前者,避免「上游中途断流,客户端已收到 200,日志写 502」。
+- 并发槽位是 `Permit`,挂在 `Ctx` 上随请求 drop 归还;客户端提前断开也会归还,因为 drop 发生在 session 结束时。
+
+## 热加载
+
+`reload.rs`:
+
+1. `SIGHUP` 到达 → 重读入口文件与全部 include → `Config::load`(含全部语义校验)。
+2. 与当前配置比 `structural_parts()`:线程数、listener 列表、TLS 材料、upstream 拓扑。有差异就**整次拒绝**,并在日志里点名是哪几项(逐项指纹,不是整体哈希),旧配置继续服务。
+3. 无结构差异 → 为每个 listener 建新 `SiteTable` → `ArcSwap::store`。
+
+`server.access_log` 不在结构指纹里:它被 `SiteTable::build` 合并进每个站点,所以热加载就能生效。`server.*` 其余字段喂给 `ServerConf`,pingora 只在启动读一次,改了必须 `--upgrade`。
+
+## 零停机升级
+
+`orbweb run --upgrade` 的新进程通过 `server.upgrade_sock` 向旧进程要监听 fd,旧进程收到 pingora 的升级信号后停止接受新连接、移交 fd、退出。fd 继承在 pingora 里只在 Linux 实现,所以非 Linux 上 orbweb 在启动前就报错退出,而不是等 bootstrap 里冒出一个 `ECONNREFUSED`。
+
+## 模块划分
+
+| 文件 | 职责 | 不该放什么 |
+| --- | --- | --- |
+| `main.rs` | CLI、`ServerConf` 映射、服务编排、`preflight`、`Maintenance` | 任何请求期逻辑 |
+| `config.rs` | 配置模型、include 合并、静态校验 | 运行期派生结构(那是 `router.rs`) |
+| `router.rs` | `SiteTable`:Host 匹配、location 优先级、头改写表、rewrite 编译 | IO、异步 |
+| `pool.rs` | 后端池、LB 算法、主动/被动健康、后台服务 | 请求语义 |
+| `access.rs` | `allow`/`deny` 网络匹配、htpasswd + Basic Auth | 站点解析 |
+| `limits.rs` | 令牌桶、并发槽位、`Permit` | 状态码选择(在 `proxy.rs`) |
+| `logging.rs` | 访问日志行(text/JSON)、文件表、缓冲与 flush | 请求上下文构造 |
+| `staticfile.rs` | `root`/`alias` 决策、条件请求、Range、autoindex | pingora session、写响应 |
+| `cache.rs` | 响应缓存:`Storage` 实现、字节预算与 LRU 淘汰、`Cache-Control` 准入判定、`X-Cache` 取值 | 请求阶段判断、写响应(都在 `proxy.rs`) |
+| `reload.rs` | 换表、结构指纹、`SIGHUP` | 新配置字段的语义 |
+| `proxy.rs` | `ProxyHttp`:准入 → 路由 → rewrite → 静态/上游 → 日志、错误映射 | 配置解析 |
+
+`staticfile.rs` 刻意不碰 pingora:它只返回 `Decision`/`ResponseHeader`/`RangeOutcome`,写响应留在 `proxy.rs`。这样文件语义(路径、条件请求、Range)能脱离 HTTP 会话单测。
+
+## 已知取舍
+
+- **静态文件包含性检查与 open 之间有窗口**:`decide` 先对规范化后的根目录证明包含性,`serve_file` 再 open 该路径并从 fd 取 `metadata`(大小、校验码、字节因此来自同一个文件)。但检查与 open 之间若有人把子目录换成指向根外的软链接,链接会被跟随 —— nginx 同样如此,没有 `openat2` 级别的保护前不假装更严格。
+- **`--test` 是 orbweb 自己实现的预检**:pingora 的 `Opt.test` 在建 socket 之前就 `exit(0)`,测不出端口占用与证书解析错误。
+- **一个 listener 一张证书**:同端口多域名需要 `TlsAccept` 逐连接选证,与 ACME 一起做。
+- **`least_conn` 缺失**:pingora 0.9 没有,先用加权 `random` 近似,真要精确得自实现 `BackendSelection`。
+- **缓存只在内存,且整存整取**:响应要等到最后一个字节到齐才写入存储,所以第一个读者承担一次完整回源,换来的是读取端无并发写竞争;没有磁盘后端,重启即空。淘汰是「插入前扫一遍找最冷的条目」,条目数 = 预算 / 平均对象大小,预算打满时才成为热点,真要更大规模得换真正的 LRU 结构。
+- **不处理 `Vary`**:orbweb 不建变体键,带 `Vary` 的响应一律不缓存。缓存 `Accept-Encoding` 的两种形态需要变体协商,那是磁盘后端一起做的事。

@@ -1,0 +1,63 @@
+# orbweb 文档
+
+基于 [pingora](https://crates.io/crates/pingora) 的 nginx 类高性能反向代理:多站点动态配置,进阶支持 ACME 证书自动签发与 Web 配置管理。
+
+| 文档 | 内容 |
+| --- | --- |
+| [01-overview.md](01-overview.md) | 定位、能力矩阵、与 nginx/pingora 的关系、不做什么 |
+| [02-architecture.md](02-architecture.md) | 进程与服务模型、请求流水线、模块划分、热加载与零停机升级 |
+| [03-config-reference.md](03-config-reference.md) | 配置全量参考:每个字段的类型、默认值、校验规则 |
+| [04-features.md](04-features.md) | 功能语义:路由、负载均衡、健康检查、rewrite、静态文件、限速、认证、日志字段、错误码 |
+| [05-operations.md](05-operations.md) | 部署与运维:命令、daemon、热加载、升级、systemd/Docker、故障排查、调优 |
+| [06-development.md](06-development.md) | 开发:构建、测试、端到端检查、加一个配置字段/功能要走的路 |
+| [07-admin-api.md](07-admin-api.md) | Admin API:不重启改站点与后端、审计与回滚(M3) |
+| [08-tls-acme.md](08-tls-acme.md) | 证书:SNI 选证、ACME 自动签发与续期(M4) |
+| [09-web-ui.md](09-web-ui.md) | 内嵌管理页面(M5) |
+| [10-metrics.md](10-metrics.md) | 指标与健康端点、运行时日志级别(M5) |
+| [11-roadmap.md](11-roadmap.md) | 里程碑状态与未完成项 |
+
+进度与验证记录在仓库根的 [TODO.md](../TODO.md);这里是「怎么用与为什么这样设计」,TODO.md 是「做到哪一步、验过什么」。
+
+## 三十秒上手
+
+```sh
+cargo build --release
+target/release/orbweb check -c conf/orbweb.yaml     # 校验配置,一次列出所有错误
+RUST_LOG=info target/release/orbweb run -c conf/orbweb.yaml
+```
+
+仓库自带的 `conf/orbweb.yaml` + `conf/conf.d/example.yaml` 是可跑的:HTTP 与 HTTPS 各一个 listener,静态站点、反代站点、维护页兜底,后端指向 `127.0.0.1:9001/9002`(自己起两个 echo 服务即可看到加权分配)。
+
+冒烟测试(自带 echo 后端、静态目录、htpasswd、自签证书,95 项断言,约 30 秒):
+
+```sh
+./tmp/m2_check.sh
+```
+
+## 配置最短路径
+
+```yaml
+server:
+  threads: 4
+
+listen:
+  - id: web
+    addr: "0.0.0.0:80"
+
+upstreams:
+  app:
+    servers: ["10.0.0.11:8080", "10.0.0.12:8080"]
+    health_check: {enabled: true, type: http, path: /healthz, interval: 5s}
+
+sites:
+  app:
+    server_names: [app.example.com]
+    listen: [web]
+    locations:
+      - path: /assets/
+        root: /srv/app/assets
+      - path: /
+        upstream: app
+```
+
+字段全表见 [03-config-reference.md](03-config-reference.md)。
