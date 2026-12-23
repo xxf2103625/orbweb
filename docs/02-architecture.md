@@ -2,14 +2,15 @@
 
 ## 进程与服务模型
 
-一个 orbweb 进程 = 一个 pingora `Server`。`bootstrap()` 之后进程内有三类服务:
+一个 orbweb 进程 = 一个 pingora `Server`。`bootstrap()` 之后进程内有三到四类服务:
 
 | 服务 | 数量 | 来源 | 职责 |
 | --- | --- | --- | --- |
 | `http_proxy_service` | 每个 `listen` 一个 | `main.rs` 按 `cfg.listen` 循环建 | 持有该 listener 的路由表,处理请求 |
 | 后端池后台服务 | 每个 `upstream` 至少一个 | `pool.rs::build_pools` | pingora `LoadBalancer` 的后端集合首次 `update()` + 主动健康检查循环 |
 | `Maintenance` | 一个 | `main.rs` | 每秒把缓冲的访问日志落盘、每分钟回收十分钟没动过的限速桶 |
-| `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,重读配置,校验后换路由表 |
+| `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,把入口文件交给 `Applier` 换路由表 |
+| `AdminService` | 零或一个 | `admin.rs` | 配了 `server.admin` 才有的控制 API:读写配置、状态视图、回滚 |
 
 `listen` 与 `http_proxy_service` 一一对应,站点靠 `listen: [id]` 绑到某个 listener;**每个 listener 有自己独立的路由表**(`SiteTable::build(&cfg, &listen.id)` 只收该 listener 的站点),所以 listener A 的站点不可能从 listener B 命中。
 
@@ -102,7 +103,8 @@ flowchart LR
 | `logging.rs` | 访问日志行(text/JSON)、文件表、缓冲与 flush | 请求上下文构造 |
 | `staticfile.rs` | `root`/`alias` 决策、条件请求、Range、autoindex | pingora session、写响应 |
 | `cache.rs` | 响应缓存:`Storage` 实现、字节预算与 LRU 淘汰、`Cache-Control` 准入判定、`X-Cache` 取值 | 请求阶段判断、写响应(都在 `proxy.rs`) |
-| `reload.rs` | 换表、结构指纹、`SIGHUP` | 新配置字段的语义 |
+| `reload.rs` | `Applier`:校验→换表、结构指纹、版本与历史、`SIGHUP` | 新配置字段的语义 |
+| `admin.rs` | 控制 API 的路由、token、`ETag`/`If-Match`、审计行 | 自己实现一遍校验或换表 |
 | `proxy.rs` | `ProxyHttp`:准入 → 路由 → rewrite → 静态/上游 → 日志、错误映射 | 配置解析 |
 
 `staticfile.rs` 刻意不碰 pingora:它只返回 `Decision`/`ResponseHeader`/`RangeOutcome`,写响应留在 `proxy.rs`。这样文件语义(路径、条件请求、Range)能脱离 HTTP 会话单测。

@@ -8,8 +8,9 @@ cargo build --release            # lto=thin, codegen-units=1
 cargo test                       # 单元测试(全在 src/ 内的 mod tests)
 cargo clippy --all-targets -- -D warnings
 rustfmt --edition 2024 --check src/*.rs
-./tmp/m2_check.sh                # 端到端:95 项 curl 断言,约 30 秒
+./tmp/m2_check.sh                # 端到端:97 项 curl 断言,约 30 秒
 ./tmp/cache_check.sh             # 响应缓存:47 项断言,约 17 秒
+./tmp/m3_check.sh                # Admin API:64 项断言,约 11 秒
 ```
 
 `cargo` 每次都会打印 `failed to auto-clean cache data … Permission denied`:全局 registry 里有几个 root 属主的旧目录挡住 cargo 的缓存 GC,与本项目无关。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。
@@ -21,6 +22,7 @@ rustfmt --edition 2024 --check src/*.rs
 | 单元 | 各 `src/*.rs` 的 `mod tests` | 纯函数语义:路径解码与包含性、条件请求与 Range、限速桶、日志行格式、htpasswd 解析、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验 |
 | 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
 | 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限与淘汰;缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
+| 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API,断言鉴权、`ETag`/`If-Match`、先验后写、API 与 `SIGHUP` 共用一条应用路径、回滚、审计行、状态视图;配置写在 `tmp/m3-live.yaml`(每次从 `tmp/m3.yaml` 复制,API 只改副本) |
 
 约定:
 

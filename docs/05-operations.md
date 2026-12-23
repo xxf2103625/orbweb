@@ -83,7 +83,9 @@ RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 
 
 ## 热加载
 
-`SIGHUP`(或 `orbweb reload`、`systemctl reload orbweb`)触发 `reload.rs::reload_once`:重读入口文件与全部 include → 全量校验 → 比对结构指纹 → 为每个 listener 建新 `SiteTable` → `ArcSwap::store` 换表。存量连接继续用它开始时拿到的那张表,新请求立刻看到新表,所以换表期间不会看到半新半旧的状态。
+`SIGHUP`(或 `orbweb reload`、`systemctl reload orbweb`)触发 `reload.rs::Applier::apply(Source::File)`:重读入口文件与全部 include → 全量校验 → 比对结构指纹 → 为每个 listener 建新 `SiteTable` → `ArcSwap::store` 换表。存量连接继续用它开始时拿到的那张表,新请求立刻看到新表,所以换表期间不会看到半新半旧的状态。
+
+同一个 `apply` 也是 Admin API 的写入口(见下节),所以「改文件再 reload」与「从 API 推一份配置」接受同一套配置、拒绝同一套改动。
 
 | 能热加载 | 不能热加载(需 `orbweb run --upgrade`) |
 | --- | --- |
@@ -102,11 +104,36 @@ RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 
 旧配置原样继续服务,进程不受影响。改完站点想确认换没换成功,看这条 info:
 
 ```text
-[INFO orbweb::reload] listener web: reloaded, 3 site(s) -> 4 site(s)
+[INFO orbweb::reload] listener web: configuration 4 applied, 4 site(s)
 [INFO orbweb::reload] cache: 1048576 of 268435456 bytes held
 ```
 
 最后一行是刻意的:缓存不随热加载重建,所以热加载后仍要告诉你它现在占了多少预算。
+
+## Admin API
+
+`server.admin` 配了才有,默认不开(它能改配置、能写文件)。完整语义与错误码见 [07-admin-api.md](07-admin-api.md),这里是日常几条:
+
+```sh
+A=http://127.0.0.1:8088
+H='Authorization: Bearer s3cret'
+
+curl -s $A/healthz                                  # 不要 token,给监控用
+curl -s -H "$H" $A/status | jq                        # 版本、每个 listener 的站点数、后端 marked_down
+curl -s -D - -H "$H" $A/config -o candidate.yaml      # 响应头的 ETag 就是版本号
+curl -s -H "$H" -H 'Content-Type: text/yaml' \
+     --data-binary @candidate.yaml $A/check | jq      # 只验不写
+curl -s -H "$H" -H 'If-Match: "3"' \
+     --data-binary @candidate.yaml $A/config          # 版本不对就 412,不会覆盖别人
+curl -s -X POST -H "$H" $A/reload                     # 等价于 orbweb reload
+curl -s -X POST -H "$H" -d '{"version":2}' $A/config/rollback   # 回到内存里还留着的某一版
+```
+
+三条要记住的:
+
+- `PUT /config` 不带 `If-Match` 直接 412。这是防「Web UI 里开着旧页面,一保存把别人刚改的站点抹掉」;确实要强行覆盖就发 `If-Match: *`。
+- 写请求先验后写:校验或结构指纹过不去时**文件保持原样**,运行中的配置也不动,所以 409/422 之后不需要任何补救动作。
+- 版本是进程内计数,重启回到 1,内存里的历史也只剩启动时那一版。`server.admin.audit_log` 记的 JSONL 是磁盘上唯一的变更线索,想留历史就把它交给日志轮转以外的归档。
 
 ## 零停机升级
 

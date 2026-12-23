@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# End-to-end check for the Admin API: authentication, optimistic locking, validate-before-write,
+# the shared reload path with SIGHUP, rollback, audit log, status view.
+# Run from the project root: ./tmp/m3_check.sh
+set -u
+cd "$(dirname "$0")/.." || exit 1
+BIN=target/debug/orbweb
+CFG=tmp/m3-live.yaml
+BASE=http://127.0.0.1:18081
+ADMIN=http://127.0.0.1:18088
+AUTH='Authorization: Bearer m3token'
+pass=0
+fails=()
+
+ok()   { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
+bad()  { fails+=("$1"); printf 'FAIL %s\n       got: %s\n' "$1" "$2"; }
+want() { [ "$2" = "$3" ] && ok "$1" || bad "$1" "want $3, got $2"; }
+has()  { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "no '$3' in: $2";; esac; }
+
+req() { # req HOST PATH -> "<status>\n<body>"
+  local code
+  code=$(curl -sS -m 10 -H "Host: $1" -o /tmp/m3_req -w '%{http_code}' "$BASE$2" 2>/dev/null)
+  printf '%s\n%s' "$code" "$(cat /tmp/m3_req)"
+}
+api() { # api METHOD PATH [BODY] [HEADER ...] -> "<status>\n<body>"
+  local m=$1 p=$2 body='' extra=()
+  [ $# -ge 3 ] && body=$3
+  [ $# -ge 4 ] && extra=("${@:4}")
+  local args=(-sS -m 10 -X "$m" -o /tmp/m3_api -w '%{http_code}')
+  [ -n "$body" ] && args+=(--data-binary "$body")
+  # The default token is only added when the call did not bring its own `Authorization`,
+  # otherwise curl sends two of them and the server sees the good one first.
+  local authed=no
+  for h in "${extra[@]+"${extra[@]}"}"; do
+    case "$h" in [Aa]uthorization:*) authed=yes ;; esac
+    args+=(-H "$h")
+  done
+  [ "$authed" = no ] && args+=(-H "$AUTH")
+  local code
+  code=$(curl "${args[@]}" "$ADMIN$p" 2>/dev/null)
+  printf '%s\n%s' "$code" "$(cat /tmp/m3_api)"
+}
+# Both read the "<status>\n<body>" a request or api call printed.
+code_of() { head -1; }
+body_of() { tail -n +2; }
+field() { jq -r "$1" 2>/dev/null; }
+
+cleanup() {
+  [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
+  [ -n "${E1:-}" ] && kill "$E1" 2>/dev/null
+  [ -n "${E2:-}" ] && kill "$E2" 2>/dev/null
+  wait 2>/dev/null
+}
+trap cleanup EXIT
+
+# Start from the committed baseline every run: the API writes the live copy.
+cp tmp/m3.yaml $CFG
+rm -f tmp/m3-audit.log tmp/m3-error.log tmp/m3-run.log
+python3 tmp/echo.py 19101 a1 >/dev/null 2>&1 & E1=$!
+python3 tmp/echo.py 19102 a2 >/dev/null 2>&1 & E2=$!
+sleep 1
+
+# --- configuration validation ------------------------------------------------
+[ "$($BIN check -c $CFG >/dev/null 2>&1; echo $?)" = 0 ] \
+  && ok "check accepts $CFG" || bad "check accepts $CFG" "non-zero exit"
+printf 'server:\n  admin:\n    listen: nope\n' > tmp/m3-bad1.yaml
+$BIN check -c tmp/m3-bad1.yaml 2>&1 | grep -q 'numeric IP:port' \
+  && ok "check rejects a non-numeric admin listen" || bad "check rejects a non-numeric admin listen" "$(cat /tmp/m3_api)"
+printf 'server:\n  admin:\n    listen: 127.0.0.1:18081\nlisten:\n  - id: web\n    addr: 127.0.0.1:18081\nsites: []\n' > tmp/m3-bad2.yaml
+$BIN check -c tmp/m3-bad2.yaml 2>&1 | grep -q 'already bound by listen' \
+  && ok "check rejects an admin port a listener already has" || bad "check rejects an admin port a listener already has" "$($BIN check -c tmp/m3-bad2.yaml 2>&1 | head -3)"
+printf 'server:\n  admin:\n    token:\n    listen: 127.0.0.1:18088\n' > tmp/m3-warn.yaml
+$BIN check -c tmp/m3-warn.yaml 2>&1 | grep -q 'no .token.' \
+  && ok "check warns when the admin api has no token" || bad "check warns when the admin api has no token" "$($BIN check -c tmp/m3-warn.yaml 2>&1 | head -3)"
+printf 'server:\n  admin:\n    listens: 127.0.0.1:18088\n' > tmp/m3-bad3.yaml
+[ "$($BIN check -c tmp/m3-bad3.yaml >/dev/null 2>&1; echo $?)" != 0 ] \
+  && ok "check rejects an unknown admin key" || bad "check rejects an unknown admin key" "exit 0"
+
+# --- off unless configured ---------------------------------------------------
+python3 - <<'PY'
+import re
+s = open('tmp/m3.yaml').read()
+open('tmp/m3-off.yaml', 'w').write(re.sub(r'  admin:\n(?:    .*\n)+', '', s))
+PY
+$BIN run -c tmp/m3-off.yaml > tmp/m3-off.log 2>&1 & OFF=$!
+sleep 3
+curl -sS -m 3 -o /dev/null http://127.0.0.1:18088/status 2>/dev/null \
+  && bad "no admin port without server.admin" "18088 answered" || ok "no admin port without server.admin"
+kill "$OFF" 2>/dev/null; wait "$OFF" 2>/dev/null
+
+# --- start with the admin api ------------------------------------------------
+$BIN run -c $CFG > tmp/m3-run.log 2>&1 & ORB=$!
+for _ in $(seq 30); do
+  curl -sS -m 2 -o /dev/null "$BASE/" 2>/dev/null && curl -sS -m 2 -o /dev/null "$ADMIN/healthz" 2>/dev/null && break
+  sleep 0.5
+done
+has "proxy serves the baseline site" "$(req one.test /)" '"backend": "a1"'
+
+# --- authentication ----------------------------------------------------------
+want "GET /healthz needs no token" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/healthz" 2>/dev/null)" "200"
+want "GET /status without a token is 401" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/status" 2>/dev/null)" "401"
+want "a wrong token is 401" "$(api GET /status '' 'Authorization: Bearer nope' | code_of)" "401"
+want "the bare token without the scheme is 401" "$(api GET /status '' 'Authorization: m3token' | code_of)" "401"
+want "GET /status with the token is 200" "$(api GET /status '' | code_of)" "200"
+has "status names the configuration file" "$(api GET /status '' | body_of)" "m3-live.yaml"
+has "status lists the upstream" "$(api GET /status '' | body_of)" '"name":"app-a"'
+want "status starts with nothing marked down" "$(api GET /status '' | field '[.upstreams[].backends[]|select(.marked_down)|.addr]|length')" "0"
+want "status reports the live version" "$(api GET /status '' | field .version)" "1"
+
+# --- read the configuration --------------------------------------------------
+etag=$(curl -sS -m 5 -D - -o /tmp/m3_cfg -H "$AUTH" "$ADMIN/config" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')
+want "GET /config is tagged with the version" "$etag" '"1"'
+has "GET /config returns the entry file" "$(cat /tmp/m3_cfg)" 'admin:'
+want "GET /config returns the whole file" "$(wc -l < /tmp/m3_cfg | tr -d ' ')" "$(wc -l < $CFG | tr -d ' ')"
+
+# --- POST /check validates without applying ----------------------------------
+want "POST /check rejects a broken body" "$(api POST /check 'server: [1,2]' | code_of)" "422"
+has "POST /check says what is wrong" "$(api POST /check 'server: [1,2]' | body_of)" 'server'
+two=$(printf '%s\n  - name: two\n    server_names: [two.test]\n    listen: [web]\n    locations:\n      - path: /\n        upstream: app-b\n' "$(cat $CFG)")
+want "POST /check accepts a new site" "$(api POST /check "$two" | code_of)" "200"
+want "the checked site is not live yet" "$(req two.test / | code_of)" "404"
+want "POST /check did not touch the file" "$(grep -c 'two.test' $CFG)" "0"
+has "a bad site is refused by name" "$(api POST /check "$(printf '%s\n  - name: bad\n    server_names: [bad.test]\n    listen: [web]\n    locations:\n      - path: /\n        upstream: nosuch\n' "$(cat $CFG)")" | body_of)" "nosuch"
+
+# --- PUT /config with optimistic locking -------------------------------------
+want "PUT /config without If-Match is 412" "$(api PUT /config "$two" | code_of)" "412"
+want "PUT /config with a stale version is 412" "$(api PUT /config "$two" 'If-Match: "99"' | code_of)" "412"
+r=$(api PUT /config "$two" 'If-Match: "1"' 'X-Orbweb-Actor: alice')
+want "PUT /config with the current version is 200" "$(printf '%s' "$r" | code_of)" "200"
+want "the response carries the new version" "$(printf '%s' "$r" | field .version)" "2"
+has "the new site serves" "$(req two.test /)" '"backend": "a2"'
+has "the old site still serves" "$(req one.test /)" '"backend": "a1"'
+has "the file on disk was rewritten" "$(cat $CFG)" 'two.test'
+want "GET /config is re-tagged" "$(curl -sS -m 5 -D - -o /dev/null -H "$AUTH" "$ADMIN/config" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')" '"2"'
+want "a stale If-Match is now refused" "$(api PUT /config "$two" 'If-Match: "1"' | code_of)" "412"
+has "the audit log names the actor" "$(cat tmp/m3-audit.log)" '"actor":"alice"'
+want "the audit log has one line per change" "$(wc -l < tmp/m3-audit.log | tr -d ' ')" "1"
+
+# --- a structural change is refused, and the file is left alone --------------
+before=$(cat $CFG)
+three=$(printf '%s' "$two" | sed 's/^  threads: 2$/  threads: 3/')
+r=$(api PUT /config "$three" 'If-Match: "2"')
+want "PUT /config with a structural change is 409" "$(printf '%s' "$r" | code_of)" "409"
+has "the refusal names the part" "$(printf '%s' "$r" | body_of)" 'server'
+want "the file was not rewritten by a refused change" "$(cat $CFG)" "$before"
+want "the version did not move" "$(api GET /status '' | field .version)" "2"
+
+# --- the API and SIGHUP share one reload path --------------------------------
+python3 - <<'PY'
+s = open('tmp/m3-live.yaml').read()
+s += '  - name: three\n    server_names: [three.test]\n    listen: [web]\n    locations:\n      - path: /\n        upstream: app-b\n'
+open('tmp/m3-live.yaml', 'w').write(s)
+PY
+want "POST /reload applies an out-of-band edit" "$(api POST /reload '' 'X-Orbweb-Actor: bob' | code_of)" "200"
+has "the reloaded site serves" "$(req three.test /)" '"backend": "a2"'
+want "reload bumped the version" "$(api GET /status '' | field .version)" "3"
+has "the reload is audited as the file path" "$(tail -1 tmp/m3-audit.log)" '"from_file":true'
+has "the reload audit names the actor" "$(tail -1 tmp/m3-audit.log)" '"actor":"bob"'
+python3 - <<'PY'
+import re
+s = open('tmp/m3-live.yaml').read()
+open('tmp/m3-live.yaml', 'w').write(re.sub(r'\n  - name: three\n(?:.*\n)*?(?=  - name: |\Z)', '\n', s))
+PY
+[ "$($BIN reload -c $CFG >/dev/null 2>&1; echo $?)" = 0 ] \
+  && ok "orbweb reload still exits 0" || bad "orbweb reload still exits 0" "non-zero exit"
+sleep 1
+want "SIGHUP applied the removal" "$(req three.test / | code_of)" "404"
+has "SIGHUP is audited too" "$(cat tmp/m3-audit.log)" '"actor":"sighup"'
+
+# --- rollback ----------------------------------------------------------------
+want "history lists what was accepted" "$(api GET /config/history '' | field '.available|join(",")')" "1,2,3,4"
+want "history names the current version" "$(api GET /config/history '' | field .current)" "4"
+want "rolling back to 1 is accepted" "$(api POST /config/rollback '{"version": 1}' 'Content-Type: application/json' | code_of)" "200"
+want "the rolled-back site is gone" "$(req two.test / | code_of)" "404"
+has "the baseline site survives a rollback" "$(req one.test /)" '"backend": "a1"'
+want "rollback bumps the version instead of rewinding" "$(api GET /status '' | field .version)" "5"
+has "the file now holds the old text" "$(cat $CFG)" 'threads: 2'
+want "an unknown version is 404" "$(api POST /config/rollback '{"version": 99}' 'Content-Type: application/json' | code_of)" "404"
+want "a malformed body is 400" "$(api POST /config/rollback 'nonsense' 'Content-Type: application/json' | code_of)" "400"
+
+# --- the status view sees a dead backend -------------------------------------
+req dead.test / >/dev/null
+want "a dead upstream answers 502" "$(req dead.test / | code_of)" "502"
+want "the dead backend is marked down" "$(api GET /status '' | field '[.upstreams[]|select(.name=="dead").backends[].marked_down]|@csv')" "true"
+want "the live backends are not marked" "$(api GET /status '' | field '[.upstreams[]|select(.name=="app-a").backends[].marked_down]|@csv')" "false"
+
+# --- the api cannot leave a broken configuration behind ----------------------
+want "PUT /config rejects an unusable site" "$(api PUT /config "$(printf '%s\n  - name: broken\n    server_names: [broken.test]\n    listen: [web]\n    locations:\n      - path: /\n        upstream: nosuch\n' "$(cat $CFG)")" 'If-Match: "5"' | code_of)" "422"
+has "the proxy kept serving through the refusal" "$(req one.test /)" '"backend": "a1"'
+want "the refused text is not on disk" "$(grep -c 'broken.test' $CFG)" "0"
+
+kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
+grep -q 'admin api on http://127.0.0.1:18088' tmp/m3-run.log \
+  && ok "start-up logs the admin address" || bad "start-up logs the admin address" "$(grep -c admin tmp/m3-run.log)"
+
+echo
+if [ "${#fails[@]}" -eq 0 ]; then
+  printf '%d checks passed, 0 failed\n' "$pass"
+else
+  printf '%d passed, %d failed:\n' "$pass" "${#fails[@]}"
+  for f in "${fails[@]}"; do printf '  - %s\n' "$f"; done
+  exit 1
+fi

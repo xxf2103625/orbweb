@@ -46,6 +46,8 @@ pub struct ServerConfig {
     pub access_log: AccessLog,
     /// Budget for the in-memory response cache; locations opt in with `cache:`.
     pub cache: CacheConfig,
+    /// The control API. Absent (the default) opens no listener at all.
+    pub admin: Option<AdminConfig>,
 }
 
 impl Default for ServerConfig {
@@ -63,6 +65,32 @@ impl Default for ServerConfig {
             upstream_keepalive_pool_size: 128,
             access_log: AccessLog::default(),
             cache: CacheConfig::default(),
+            admin: None,
+        }
+    }
+}
+
+/// `server.admin`: the HTTP control API the Web UI talks to. It changes the running
+/// configuration, so it is off unless configured, and it defaults to loopback.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AdminConfig {
+    /// Numeric `IP:port` to bind, same form as a `listen` address.
+    pub listen: String,
+    /// When set, every request must carry `Authorization: Bearer <token>`. Without it the API is
+    /// unauthenticated, which is only safe behind another proxy or on a socket nobody else can
+    /// reach; `check` warns about it.
+    pub token: Option<String>,
+    /// Append-only JSON-lines record of every accepted change.
+    pub audit_log: Option<PathBuf>,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        AdminConfig {
+            listen: "127.0.0.1:8088".into(),
+            token: None,
+            audit_log: None,
         }
     }
 }
@@ -1305,6 +1333,31 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
     }
     if let Err(e) = parse_byte_size(&cfg.server.cache.max_object_size) {
         errors.push(format!("server.cache: `max_object_size` {e}"));
+    }
+    if let Some(admin) = &cfg.server.admin {
+        if admin.listen.parse::<SocketAddr>().is_err() {
+            errors.push(format!(
+                "server.admin: `listen` must be a numeric IP:port, got `{}`",
+                admin.listen
+            ));
+        } else if let Some(l) = cfg.listen.iter().find(|l| l.addr == admin.listen) {
+            // Two services on one port: pingora retries the bind for 30 s and then panics,
+            // long after start-up looked fine.
+            errors.push(format!(
+                "server.admin: `{}` is already bound by listen `{}`",
+                admin.listen, l.id
+            ));
+        }
+        if admin.token.as_deref().is_some_and(str::is_empty) {
+            errors
+                .push("server.admin: `token` is empty; drop the key to run unauthenticated".into());
+        }
+        if admin.token.is_none() {
+            warnings.push(
+                "server.admin: no `token`, anyone who can reach the port can change the configuration"
+                    .into(),
+            );
+        }
     }
     for (name, u) in &cfg.upstreams {
         let Some(nu) = &u.next_upstream else { continue };

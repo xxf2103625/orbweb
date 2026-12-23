@@ -6,4 +6,13 @@
 tmp/*.log
 tmp/*.out
 tmp/tls/
-/tmp/
+# Scratch space for the end-to-end runs. The harness itself is tracked — the docs tell you to
+# run it — everything else in there (logs, generated fixtures, the live config copies) is not.
+/tmp/*
+!tmp/m2_check.sh
+!tmp/m2.yaml
+!tmp/cache_check.sh
+!tmp/cache.yaml
+!tmp/m3_check.sh
+!tmp/m3.yaml
+!tmp/echo.py

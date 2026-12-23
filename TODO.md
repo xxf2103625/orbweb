@@ -103,8 +103,8 @@
 
 ## 2.1 M2 验证记录(已执行)
 
-- 单元:`cargo test` 59 项全绿(limits 10、logging 13、access 16、staticfile 13、router 1、cache 6);`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
-- 端到端:`tmp/m2_check.sh` 95 项 curl 断言全通过(脚本自带 echo 后端、静态目录、htpasswd、自签证书、独立配置,跑完自清理),分段覆盖:
+- 单元:`cargo test` 60 项全绿(limits 10、logging 13、access 16、staticfile 13、router 1、cache 6、admin 1);`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
+- 端到端:`tmp/m2_check.sh` 97 项 curl 断言全通过(脚本自带 echo 后端、静态目录、htpasswd、自签证书、独立配置,跑完自清理),分段覆盖:
   - `check`:接受本配置与重复的 `listen` 项;拒绝 `threads: 0`、未知键、没有任何 action 的 location、坏 bcrypt 哈希、含控制字符的 realm、正则 location 配 `alias`、省略 `status` 的绝对 URL 重写
   - 路由与改写:`return` 本地响应、兜底站点 404、`request_headers`/`response_headers`、XFF
   - LB 与健康:1:2 加权分配、主动健康检查 2 次失败后摘除死后端、全死 → 502
@@ -152,21 +152,27 @@
 | `autoindex` 里非 UTF-8 文件名的链接指向 U+FFFD,点开 404 | href 用 OS 原始字节编码,只有显示名用 lossy | 单元 `autoindex_links_a_name_by_its_bytes`(macOS 连这种文件名都建不出来,只能单元验) |
 | `$host` 保留端口与大小写,`https://$host/` 把人送到 `:18080` | 展开前过 `normalize_host` | `$host drops the port and the case` |
 | 空文件算出 `length = 1`,白做一次 open + read | 长度以 `meta.len` 收敛 | 随静态分段验证 |
+| 日志重开排在换表之后:logrotate 的 `postrotate` 只发一次 reload,那次若因结构改动被拒绝(或配置已写坏),改名后的访问日志永远不重开,新行继续写进旧文件 | 重开移到 `apply` 的第一行,先于配置解析与结构比对 | `a refused reload still reopens the moved log file`、`the moved file kept the lines written before it` |
 
 ## 3. 动态配置(不 reload 生效)
 
-- [ ] 配置分层:文件为唯一真源,内存快照 `ArcSwap<Config>` 读侧无锁
-- [ ] 后端池运行时增删:`Backends` + `Notification` 更新,不重建监听
-- [ ] 路由表原子替换:站点增/删/改、证书换绑,新请求立即生效
+- [x] 配置分层:文件为唯一真源,内存快照按 listener 一份 `ArcSwap<SiteTable>`,读侧无锁
+- [ ] 后端池运行时增删:`Backends::update` + 自己的 `Discovery` 实现,不重建监听(pingora 0.9.1 没有 `Notification` 类型,`pool.rs` 现在用的 `Static` 集合建好即不变)
+- [x] 路由表原子替换:站点增/删/改,新请求立即生效(证书换绑等 M4)
 - [ ] 配置 watcher:文件变更检测 + 手动 `reload` 双通道
-- [ ] Admin API(默认 `127.0.0.1:8080`,可绑 unix socket):
-  - `GET/PUT /api/config` 全量读写 + diff
-  - `GET/POST/DELETE /api/sites/{name}` 站点级增删改
-  - `PUT /api/upstreams/{name}/servers` 后端摘除/恢复
-  - `POST /api/check` 校验、`POST /api/reload` 应用
-  - `GET /api/status`、`GET /api/certs`
-- [ ] 变更审计:每次应用记录版本、操作者、diff;`POST /api/rollback/{version}`
-- [ ] 并发写保护:版本号/ETag 乐观锁,避免 Web UI 与文件编辑互相覆盖
+- [x] 应用路径统一:`SIGHUP` 与 Admin API 都走 `reload.rs::Applier::apply`,两条通道接受同一套配置、拒绝同一套改动、留同一种日志
+- [x] Admin API(`server.admin.listen`,默认 `127.0.0.1:8088`,`Authorization: Bearer`):
+  - [x] `GET /config` 原文 + `ETag`;`PUT /config` 全量写(先验后写,`If-Match` 必填)
+  - [x] `POST /check` 只验不写、`POST /reload` 应用磁盘上的入口文件
+  - [x] `GET /status`:版本、pid、uptime、每个 listener 的站点数、每个 upstream 的后端与 `marked_down`
+  - [ ] `GET/PUT /sites/{name}` 站点级读改写、diff 预览
+  - [ ] `PUT /upstreams/{name}/servers` 后端摘除/恢复
+  - [ ] `POST /cache/purge`、`GET /certs`(M4 后)
+  - [ ] unix socket 监听、来源白名单、只读角色
+- [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
+- [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
+
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);64 项端到端断言在 `tmp/m3_check.sh`。
 
 ## 4. 进阶:HTTPS 证书自动申请与续期(ACME)
 
@@ -228,11 +234,11 @@
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
-| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | 未开始 |
+| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **进行中**:站点级改动、乐观锁、审计、回滚已过 `tmp/m3_check.sh`(64 项);后端运行期增删与 purge 未做 |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | 未开始 |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | 未开始 |
 
-## 代码结构(M2 落地后)
+## 代码结构(M3 进行中)
 
 :::tree
 orbweb/
@@ -252,15 +258,17 @@ orbweb/
     ├── logging.rs        # 访问日志行(text/JSON)、日志文件表、1s flush
     ├── staticfile.rs     # root/alias 决策、条件请求、Range、autoindex
     ├── cache.rs          # 响应缓存:pingora Storage 实现、字节预算 + LRU、Cache-Control 准入
-    ├── reload.rs         # SIGHUP/reload 服务:重读配置、校验后换表
+    ├── reload.rs         # Applier:校验→换表、结构指纹、版本与历史;SIGHUP 服务
+    ├── admin.rs          # Admin API:token、ETag/If-Match、审计、状态视图(axum)
     └── proxy.rs          # ProxyHttp:准入(ACL/Auth/限速)→ 路由 → rewrite → 静态/上游 → 日志
 :::
 
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh                                 # 95 项断言,约 30s
+./tmp/m2_check.sh                                 # 97 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 47 项断言,约 17s
+./tmp/m3_check.sh                                 # Admin API 64 项断言,约 11s
 ```
 
 常用命令:
