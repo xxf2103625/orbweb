@@ -9,7 +9,7 @@ cargo test                       # 单元测试(全在 src/ 内的 mod tests)
 cargo clippy --all-targets -- -D warnings
 rustfmt --edition 2024 --check src/*.rs
 ./tmp/m2_check.sh                # 端到端:97 项 curl 断言,约 30 秒
-./tmp/cache_check.sh             # 响应缓存:47 项断言,约 17 秒
+./tmp/cache_check.sh             # 响应缓存:65 项断言,约 24 秒
 ./tmp/m3_check.sh                # Admin API:64 项断言,约 11 秒
 ```
 

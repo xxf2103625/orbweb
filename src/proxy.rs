@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderValue, StatusCode, header};
+use pingora::cache::cache_control::CacheControl;
 use pingora::cache::key::CacheKey;
-use pingora::cache::{NoCacheReason, RespCacheable, filters};
+use pingora::cache::{CacheOptionOverrides, NoCacheReason, RespCacheable, filters};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::lb::Backend;
 use pingora::prelude::{Error, ErrorSource, HTTPStatus, HttpPeer, Result};
@@ -518,7 +519,18 @@ impl ProxyHttp for Orbweb {
         if !cache_eligible(session.req_header()) {
             return Ok(());
         }
-        session.cache.enable(store, None, None, None, None);
+        // The lock is not optional in practice: without it pingora never enters the
+        // serve-stale / background-refresh branch, so an expired entry would send every concurrent
+        // request to the origin instead of one refetching while the others wait. A waiter gives up
+        // after a second and fetches for itself, which is nginx's `proxy_cache_lock_timeout`
+        // semantics and a bound on how long one stalled upstream can hold up every request for a
+        // key. (`CacheOptionOverrides` is `#[non_exhaustive]`, so it is filled in from its default
+        // instead of being built in one expression.)
+        let mut options = CacheOptionOverrides::default();
+        options.wait_timeout = Some(Duration::from_secs(1));
+        session
+            .cache
+            .enable(store, None, None, Some(crate::cache::lock()), Some(options));
         Ok(())
     }
 
@@ -540,6 +552,28 @@ impl ProxyHttp for Orbweb {
             None => format!("{scheme}://{host}{path}"),
         };
         Ok(CacheKey::new(key, String::new()))
+    }
+
+    /// Whether an expired body already in the store may answer while it is refreshed.
+    ///
+    /// pingora's default answers this `false` for the revalidation case (it only ever serves stale
+    /// after an upstream error), which would make the `stale-while-revalidate` window computed in
+    /// [`crate::cache::decide`] unreachable: every request arriving just after expiry would go to
+    /// the origin instead of one refreshing while the rest are served from the store. The window
+    /// *is* the permission — the origin asked for it in its `Cache-Control` or the location did —
+    /// and pingora has already bounded it before calling this hook. For the stale-*if-error* case,
+    /// where the origin is failing rather than slow, keep pingora's reading: only a genuine
+    /// upstream failure justifies handing out a body the origin has retired.
+    fn should_serve_stale(
+        &self,
+        _session: &mut Session,
+        _ctx: &mut Self::CTX,
+        error: Option<&Error>,
+    ) -> bool {
+        match error {
+            None => true,
+            Some(e) => e.esource() == &ErrorSource::Upstream,
+        }
     }
 
     /// What the origin allows, inside what the location allows.
@@ -802,11 +836,23 @@ fn client_addr(session: &Session) -> String {
     }
 }
 
-/// Whether this request may use the response cache at all: a safe method and no credentials.
-/// `request_cache_filter` acts on this, `response_filter` reports on it, so the `X-Cache` header
-/// cannot disagree with what was actually done.
+/// Whether this request may use the response cache at all: a safe method, no credentials, and no
+/// instruction from the client not to reuse. `request_cache_filter` acts on this and
+/// `response_filter` reports on it, so the `X-Cache` header cannot disagree with what was done.
 fn cache_eligible(req: &RequestHeader) -> bool {
-    filters::request_cacheable(req) && !req.headers.contains_key(header::AUTHORIZATION)
+    if !filters::request_cacheable(req) || req.headers.contains_key(header::AUTHORIZATION) {
+        return false;
+    }
+    // pingora's own request filter only looks at the method, so without this a browser refresh —
+    // which sends `Cache-Control: no-cache` — would still be handed the stored body. RFC 9111
+    // §5.2.1.4 says such a request has to be revalidated with the origin; bypassing the cache is
+    // the honest reading of that, and it keeps `X-Cache: BYPASS` true rather than a lie.
+    if let Some(control) = CacheControl::from_headers_named("cache-control", &req.headers)
+        && (control.no_cache() || matches!(control.max_age(), Ok(Some(0))))
+    {
+        return false;
+    }
+    true
 }
 
 fn is_tls(session: &Session) -> bool {

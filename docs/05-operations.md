@@ -211,9 +211,10 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | 请求中途断流但状态是 200 | 头已经写出去了,日志取的是 `response_written()` 的状态,不是错误码 | 这是有意的:客户端确实收到了 200。要看断流去 error log。 |
 | 429(带 `Retry-After`) | 命中 `limits.rate` 令牌桶;`limits.concurrent` 超限回同一个 `limits.status`(默认 429) | 确认限速的 `key`(`ClientIp` 还是 `ServerName`)与前面的代理层是否让所有请求共用一个源 IP(XFF)。需要不同状态码就设 `limits.status`。 |
 | 413 | 请求体声明长度超过 `max_body_size`(站点级,location 级可覆盖,`0` 解除) | 只对有 `Content-Length` 的请求生效:chunked 请求是流式转发的,不量体截断。上传接口给对应 location 设 `max_body_size: 0` 或更大值。 |
-| `X-Cache: BYPASS` | 该 location 开了 `cache`,但这个请求不进缓存:带 `Authorization`,或请求本身不可缓存(例如非 GET/HEAD)。POST 同理 | 正常行为 —— 带 `Authorization` 的请求一律不查也不写,免得把 A 用户的响应给 B。要缓存就换掉鉴权方式或把它放到不开 `cache` 的 location。 |
+| `X-Cache: BYPASS` | 该 location 开了 `cache`,但这个请求不进缓存:带 `Authorization`;或请求本身不可缓存(例如非 GET/HEAD),POST 同理;或请求自己带了 `Cache-Control: no-cache` / `max-age=0`(浏览器刷新就是这种) | 正常行为 —— 带 `Authorization` 的请求一律不查也不写,免得把 A 用户的响应给 B;带 `no-cache` 的请求按 RFC 9111 必须回源确认。要缓存就换掉鉴权方式或把它放到不开 `cache` 的 location。 |
 | `X-Cache` 头根本没有 | 该 location 没开 `cache`,或是 `return`/静态响应 | 只有开了 `cache` 的 location 才发这个头。 |
-| `X-Cache: MISS` 一直不 HIT | 上游说了不可缓存(`no-store`/`private`/`max-age=0`/带 `Vary`),或响应超过 `server.cache.max_object_size`,或预算 `server.cache.max_bytes` 已被 LRU 挤满 | 按 [TODO.md](../TODO.md) 的缓存断言逐项排:先看上游 `Cache-Control`,再看大小,再看 reload 日志里 `cache: N of M bytes held`。 |
+| `X-Cache: MISS` 一直不 HIT | 上游说了不可缓存(`no-store`/`private`/`max-age=0`/带 `Vary`),或 `Expires` 已过期/无法解析(RFC 9111 要求按「已过期」处理),或响应超过 `server.cache.max_object_size`,或预算 `server.cache.max_bytes` 已被 LRU 挤满 | 按 [TODO.md](../TODO.md) 的缓存断言逐项排:先看上游 `Cache-Control`/`Expires`,再看大小,再看 reload 日志里 `cache: N of M bytes held`。 |
+| `X-Cache: STALE` | 条目已过期但还在上游给的 `stale-while-revalidate` 窗口里:本次直接回旧 body,同时有一个请求在后台重新拉取 | 不是错误,是故意的降级。窗口由上游的 `Cache-Control` 决定,location 的 `stale_while_revalidate` 只是上游没说话时的兜底;`no-cache`/`must-revalidate` 会关掉这个窗口。存储只在内存,要立刻见到新内容只能等窗口过去或重启进程 —— 还没有按 key 清缓存的接口。 |
 | reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项走 `orbweb run --upgrade`。 |
 | 启动卡约 30 秒后 panic | 端口被别的进程占着:pingora 的 `bind_tcp` 对 `EADDRINUSE` 重试 30×1s,然后在服务里 panic,此时别的 listener 已经在收流量 | 先 `orbweb run -c ... --test`,它自己会逐个试绑并报 `listen <id>: bind <addr>: Address already in use`。`check` 不绑端口,查不出这个。 |
 | `check` 通过但起不来 | 端口占用、证书文件权限、`pid_file` 目录不可写 | 用 `--test`;`ProtectSystem=strict` 下确认路径在 `ReadWritePaths` 里。 |
