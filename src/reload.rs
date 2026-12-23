@@ -82,6 +82,10 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
                 s.grace_period,
                 s.max_retries,
                 s.upstream_keepalive_pool_size,
+                // The watcher's interval is read when its service is built, so editing it is a
+                // restart, not a reload: refuse it by name instead of reporting a success that
+                // leaves the old interval polling on.
+                s.watch_config,
                 // The response cache is allocated once with the services, so its budget belongs
                 // with the other settings that need `--upgrade`, not with the sites.
                 &s.cache,
@@ -146,6 +150,18 @@ fn config_paths(cfg: &Config, entry: &Path) -> Vec<PathBuf> {
 struct WatchState {
     paths: Vec<PathBuf>,
     key: Vec<(PathBuf, u64, i64)>,
+}
+
+/// A write to a configuration file that is not the entry file.
+pub enum EditError {
+    /// The file could not be read or written; nothing moved.
+    Io(String),
+    /// The file already holds exactly this text: there is nothing to apply, and a version number
+    /// for a change that changed nothing would only make the audit log harder to read.
+    NoChange(String),
+    /// The new text was refused, so the old text was written back — unless `restored` says it
+    /// could not be, which leaves the file changed and the running configuration untouched.
+    Refused { reject: Reject, restored: bool },
 }
 
 /// Which entries a reload cannot apply: changed in place, added, or removed.
@@ -284,6 +300,13 @@ impl Applier {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
     }
 
+    /// Every file the running configuration was built from: the entry file first, then the
+    /// fragments an `include:` pulled in. The Admin API uses this to find which file defines the
+    /// site or upstream it is being asked to edit.
+    pub fn files(&self) -> Vec<PathBuf> {
+        self.watch_state().paths
+    }
+
     /// Has anything the running configuration came from changed on disk since it was applied?
     pub fn config_changed(&self) -> bool {
         let state = self.watch_state();
@@ -354,9 +377,16 @@ impl Applier {
     /// the real one for `conf.d/` to resolve; the temporary name is rewritten out of the errors
     /// so they keep naming the file the operator edits.
     fn parse_text(&self, text: &str) -> Result<Config, Vec<String>> {
-        let probe = self
-            .path
-            .with_extension(format!("probe.{}", std::process::id()));
+        // One name per call: a reload from the watcher, a `SIGHUP` and a `POST /check` can all be
+        // in flight, and two of them sharing a probe means one parses the other's text — or
+        // deletes the file between the other's write and its read, which reports a good
+        // configuration as broken.
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let probe = self.path.with_extension(format!(
+            "probe.{}.{}",
+            std::process::id(),
+            PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let written = std::fs::write(&probe, text).map_err(|e| {
             vec![format!(
                 "cannot write {}: {e}",
@@ -369,6 +399,15 @@ impl Applier {
         };
         let _ = std::fs::remove_file(&probe);
         let probe_name = probe.file_name().map(|n| n.to_string_lossy().into_owned());
+        let parsed = parsed.map(|mut cfg| {
+            // The parse read the probe, but this configuration came from the entry file. The
+            // watcher polls `files`, so a probe path left in it would make the process's own
+            // validation look like an out-of-band edit — and the Admin API would go looking for a
+            // site in a file it deleted a moment ago.
+            cfg.path = self.path.clone();
+            cfg.files.retain(|file| file != &probe);
+            cfg
+        });
         parsed.map_err(|errors| match probe_name {
             Some(name) => errors
                 .into_iter()
@@ -383,11 +422,58 @@ impl Applier {
         })
     }
 
+    /// Put new text into one of the configuration's own files and apply the result.
+    ///
+    /// A fragment cannot be validated the way the entry file is: a probe copy of it would be
+    /// picked up by the same `include:` glob as the real file, and the configuration would then
+    /// contain that site twice. So the file moves first and comes back if `apply` refuses it.
+    /// The window in between is the one any out-of-band edit already has — the watcher may apply
+    /// the new text a moment early, which is the same content either way.
+    pub fn apply_file_edit(
+        &self,
+        path: &Path,
+        text: &str,
+        actor: &str,
+    ) -> Result<Applied, EditError> {
+        let previous = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => return Err(EditError::Io(format!("{}: {e}", path.display()))),
+        };
+        if previous == text {
+            return Err(EditError::NoChange(format!(
+                "{} already holds this {}",
+                path.display(),
+                if path == self.path {
+                    "configuration"
+                } else {
+                    "fragment"
+                }
+            )));
+        }
+        if let Err(e) = write_atomic(path, text) {
+            return Err(EditError::Io(e));
+        }
+        match self.apply(Source::File, actor) {
+            Ok(applied) => Ok(applied),
+            Err(reject) => {
+                // Back to what was there: the running configuration never moved, so the file
+                // must not have either.
+                let restored = write_atomic(path, &previous).is_ok();
+                Err(EditError::Refused { reject, restored })
+            }
+        }
+    }
+
     /// A rejection the file on disk caused: take what is there as seen, so the watcher does not
     /// report the same broken file on every poll. The running configuration is untouched either
     /// way, and the next edit to the file is noticed again like any other.
-    fn rejected(&self, reject: Reject) -> Reject {
-        self.forgive_change();
+    fn rejected(&self, reject: Reject, source: &Source<'_>) -> Reject {
+        // Only a change that came off disk has been seen. A refused `Source::Text` never read the
+        // file, and re-baselining there would mark an edit that is still pending as seen and drop
+        // it without a word: the file and the running configuration would part ways for good.
+        if matches!(source, Source::File) {
+            self.forgive_change();
+        }
         reject
     }
 
@@ -404,7 +490,7 @@ impl Applier {
         };
         let cfg = match self.parse_text(&text) {
             Ok(cfg) => cfg,
-            Err(errors) => return Err(self.rejected(Reject::Invalid(errors))),
+            Err(errors) => return Err(self.rejected(Reject::Invalid(errors), &source)),
         };
         let next_key = structural_parts(&cfg);
         let previous_key = self
@@ -413,26 +499,26 @@ impl Applier {
             .map(|guard| guard.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
         if next_key != previous_key {
-            return Err(self.rejected(Reject::Structural(changed_parts(&previous_key, &next_key))));
+            return Err(self.rejected(
+                Reject::Structural(changed_parts(&previous_key, &next_key)),
+                &source,
+            ));
         }
         let built = match SiteTable::build_all(&cfg) {
             Ok(built) => built,
-            Err(errors) => return Err(self.rejected(Reject::Invalid(errors))),
+            Err(errors) => return Err(self.rejected(Reject::Invalid(errors), &source)),
         };
         if built.len() != self.tables.len() {
             // `structural_parts` covers `listen:`, so this only fires on a fingerprint bug.
-            return Err(self.rejected(Reject::Invalid(vec![format!(
-                "configuration has {} listener(s), the process serves {}",
-                built.len(),
-                self.tables.len()
-            )])));
+            return Err(self.rejected(
+                Reject::Invalid(vec![format!(
+                    "configuration has {} listener(s), the process serves {}",
+                    built.len(),
+                    self.tables.len()
+                )]),
+                &source,
+            ));
         }
-
-        // Backends and per-upstream options move in place, and `Pools::apply` refuses before it
-        // touches anything, so a configuration it dislikes still leaves this one intact.
-        self.pools
-            .apply(&cfg)
-            .map_err(|errors| self.rejected(Reject::Invalid(errors)))?;
 
         // The file goes first: what is on disk must not lag behind what is serving, or the next
         // start-up would silently roll the change back.
@@ -446,6 +532,16 @@ impl Applier {
                 return Err(Reject::Invalid(vec![e]));
             }
         }
+
+        // Backends and per-upstream options move in place, and `Pools::apply` refuses before it
+        // touches anything, so a configuration it dislikes still leaves this one intact. It runs
+        // after the write: a pool that refuses would otherwise leave the live pools serving the
+        // new `servers:` while the file still names the old ones, which no accepted configuration
+        // ever described. A file that leads the running configuration is the state an out-of-band
+        // edit already puts it in, and the next reload or watcher poll settles it.
+        self.pools
+            .apply(&cfg)
+            .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
 
         let mut sites_before = 0;
         let mut sites_after = 0;
@@ -524,8 +620,16 @@ impl Applier {
 
 /// Write `text` to `path` through a temporary file in the same directory, so a reader either
 /// sees the old file or the new one.
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    // A name per call: two writes in flight (an Admin API write while the watcher reloads) would
+    // otherwise share one temporary file, and the loser's `rename` would move the winner's text
+    // into place under the other's name.
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let tmp = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -747,6 +851,82 @@ sites:
         assert!(
             applier.config_changed(),
             "an edit from outside is a pending change"
+        );
+    }
+
+    /// A refused write must not mark a file the process never read as seen. The operator's edit is
+    /// still sitting on disk; swallowing it would leave the file and the running configuration
+    /// parted ways with nothing in the log to say so.
+    #[test]
+    fn a_refused_write_leaves_a_pending_edit_pending() {
+        let dir = Dir::new("pending");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        let applier = applier(&path);
+
+        std::fs::write(&path, body("edited elsewhere")).expect("write");
+        assert!(applier.config_changed(), "the edit is pending");
+
+        assert!(
+            applier
+                .apply(Source::Text("server: {threads: not a number}\n"), "ui")
+                .is_err(),
+            "a body the configuration refuses"
+        );
+        assert!(
+            applier.config_changed(),
+            "must not be taken as having seen a file the write never read"
+        );
+        assert!(
+            applier.apply(Source::File, "watch").is_ok(),
+            "and the edit is still there to be applied"
+        );
+    }
+
+    /// Validation parses a copy of the entry file that sits next to it. The configuration still
+    /// came from the entry file, and that is the list the watcher polls and the Admin API edits —
+    /// a probe path in it would be a change nobody made, or a file the API goes looking in after
+    /// the validator deleted it.
+    #[test]
+    fn the_probe_a_validation_wrote_is_not_one_of_the_configuration_files() {
+        let dir = Dir::new("probe");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        let applier = applier(&path);
+
+        applier.check_text(&body("checked, not applied"));
+        applier
+            .apply(Source::Text(&body("applied")), "admin")
+            .expect("applies");
+
+        let files = applier.files();
+        assert!(
+            files.contains(&path),
+            "the entry file is watched: {files:?}"
+        );
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.to_string_lossy().contains(".probe.")),
+            "the probe the process deleted is not: {files:?}"
+        );
+        let left = std::fs::read_dir(&dir.0)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            left.iter().all(|name| !name.contains(".probe.")),
+            "and no probe is left behind: {left:?}"
+        );
+        assert!(
+            !applier.config_changed(),
+            "so validating a configuration is not a pending change"
         );
     }
 
