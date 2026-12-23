@@ -10,7 +10,7 @@ cargo clippy --all-targets -- -D warnings
 rustfmt --edition 2024 --check src/*.rs
 ./tmp/m2_check.sh                # 端到端:97 项 curl 断言,约 30 秒
 ./tmp/cache_check.sh             # 响应缓存:65 项断言,约 24 秒
-./tmp/m3_check.sh                # Admin API:64 项断言,约 11 秒
+./tmp/m3_check.sh                # Admin API 与运行时改后端:73 项断言,约 13 秒
 ```
 
 `cargo` 每次都会打印 `failed to auto-clean cache data … Permission denied`:全局 registry 里有几个 root 属主的旧目录挡住 cargo 的缓存 GC,与本项目无关。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。

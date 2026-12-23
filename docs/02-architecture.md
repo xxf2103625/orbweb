@@ -7,9 +7,9 @@
 | 服务 | 数量 | 来源 | 职责 |
 | --- | --- | --- | --- |
 | `http_proxy_service` | 每个 `listen` 一个 | `main.rs` 按 `cfg.listen` 循环建 | 持有该 listener 的路由表,处理请求 |
-| 后端池后台服务 | 每个 `upstream` 至少一个 | `pool.rs::build_pools` | pingora `LoadBalancer` 的后端集合首次 `update()` + 主动健康检查循环 |
+| 后端池后台服务 | 每个 `upstream` 至少一个 | `pool.rs::build_pools` | pingora `LoadBalancer` 的后端集合首次 `update()`、之后按 `update_frequency` 重跑 discovery(热加载换后端就是靠它)+ 主动健康检查循环 |
 | `Maintenance` | 一个 | `main.rs` | 每秒把缓冲的访问日志落盘、每分钟回收十分钟没动过的限速桶 |
-| `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,把入口文件交给 `Applier` 换路由表 |
+| `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,把入口文件交给 `Applier`:换路由表 + 原地更新后端池 |
 | `AdminService` | 零或一个 | `admin.rs` | 配了 `server.admin` 才有的控制 API:读写配置、状态视图、回滚 |
 
 `listen` 与 `http_proxy_service` 一一对应,站点靠 `listen: [id]` 绑到某个 listener;**每个 listener 有自己独立的路由表**(`SiteTable::build(&cfg, &listen.id)` 只收该 listener 的站点),所以 listener A 的站点不可能从 listener B 命中。
@@ -97,7 +97,7 @@ flowchart LR
 | `main.rs` | CLI、`ServerConf` 映射、服务编排、`preflight`、`Maintenance` | 任何请求期逻辑 |
 | `config.rs` | 配置模型、include 合并、静态校验 | 运行期派生结构(那是 `router.rs`) |
 | `router.rs` | `SiteTable`:Host 匹配、location 优先级、头改写表、rewrite 编译 | IO、异步 |
-| `pool.rs` | 后端池、LB 算法、主动/被动健康、后台服务 | 请求语义 |
+| `pool.rs` | 后端池、LB 算法、主动/被动健康、后台服务、运行时换后端(`BackendSet` + `Pools::apply`) | 请求语义 |
 | `access.rs` | `allow`/`deny` 网络匹配、htpasswd + Basic Auth | 站点解析 |
 | `limits.rs` | 令牌桶、并发槽位、`Permit` | 状态码选择(在 `proxy.rs`) |
 | `logging.rs` | 访问日志行(text/JSON)、文件表、缓冲与 flush | 请求上下文构造 |

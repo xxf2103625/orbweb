@@ -1,17 +1,19 @@
 //! Backend pools: load balancing, active health checks, passive failure marking.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
 use pingora::lb::Backend;
-use pingora::lb::discovery::Static;
+use pingora::lb::discovery::ServiceDiscovery;
 use pingora::lb::health_check::{HealthCheck, HttpHealthCheck, TcpHealthCheck};
 use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
 use pingora::lb::{Backends, LoadBalancer};
-use pingora::prelude::background_service;
+use pingora::prelude::{Result, background_service};
 use pingora::protocols::tls::ALPN;
 use pingora::server::Server;
 use pingora::upstreams::peer::HttpPeer;
@@ -23,9 +25,68 @@ use pingora::http::RequestHeader;
 
 static PICK_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// One `upstreams:` entry, ready to serve requests.
-pub struct UpstreamGroup {
-    pub name: String,
+/// The backend set of one pool, replaceable while the process runs.
+///
+/// pingora's own `Static` discovery is frozen once built — its `set`/`add`/`remove` are
+/// crate-private in 0.9.1 — and building a *new* pool would mean building a new service, which
+/// only a new process can do. So orbweb brings its own: the load balancer re-reads this every
+/// refresh cycle and [`Pools::apply`] swaps the set on a reload. Membership changes then reach
+/// traffic without touching the listener, the pooled connections, or the health state of the
+/// backends that stayed in.
+#[derive(Debug, Default)]
+pub struct BackendSet {
+    backends: ArcSwap<BTreeSet<Backend>>,
+}
+
+/// The handle the load balancer holds: a second reference to the same [`BackendSet`].
+#[derive(Debug)]
+struct BackendDiscovery {
+    set: Arc<BackendSet>,
+}
+
+impl BackendSet {
+    /// The pair one pool needs: the set orbweb mutates, and the box pingora reads.
+    fn pair(backends: BTreeSet<Backend>) -> (Arc<BackendSet>, Box<BackendDiscovery>) {
+        let set = Arc::new(BackendSet {
+            backends: ArcSwap::from_pointee(backends),
+        });
+        let discovery = Box::new(BackendDiscovery { set: set.clone() });
+        (set, discovery)
+    }
+
+    /// Replace the membership. The load balancer picks it up on its next refresh cycle, or
+    /// immediately when a reload calls [`Pools::refresh`].
+    fn set(&self, backends: BTreeSet<Backend>) {
+        self.backends.store(Arc::new(backends));
+    }
+
+    /// The membership as the pool holds it right now, before any selector rebuild.
+    fn membership(&self) -> Arc<BTreeSet<Backend>> {
+        self.backends.load_full()
+    }
+}
+
+#[async_trait]
+impl ServiceDiscovery for BackendDiscovery {
+    async fn discover(&self) -> Result<(BTreeSet<Backend>, HashMap<u64, bool>)> {
+        // No readiness of our own: the active health check, if the upstream declares one, is
+        // registered on the load balancer and reports readiness as usual.
+        Ok((
+            self.set.backends.load_full().as_ref().clone(),
+            HashMap::new(),
+        ))
+    }
+}
+
+/// What a reload may change under an existing `upstreams:` entry.
+///
+/// Every field is read per request (or per backend selection), so swapping the snapshot is
+/// enough for the next request to act on it; requests already in flight keep the one they started
+/// with. What is deliberately *not* here is what a reload cannot apply: the balancer algorithm
+/// (a different `BackendSelection` type, so a different service) and the active health check
+/// (owned by that service).
+#[derive(Debug)]
+pub struct UpstreamOptions {
     pub algorithm: LbAlgorithm,
     pub tls: bool,
     pub sni: String,
@@ -37,8 +98,41 @@ pub struct UpstreamGroup {
     pub retries: usize,
     /// Which upstream responses make a request go to another backend.
     pub next_upstream: NextUpstreamConfig,
+    pub passive: PassiveConfig,
+}
+
+impl UpstreamOptions {
+    fn new(u: &UpstreamConfig) -> Self {
+        // Fallback SNI: the backend host without its port. `strip_port` handles the bracketed
+        // `[::1]:8443` form that a naive `split(':')` turns into `"["`.
+        let sni = u
+            .sni
+            .clone()
+            .unwrap_or_else(|| strip_port(u.servers.first().map(|s| s.addr()).unwrap_or("")));
+        UpstreamOptions {
+            algorithm: u.algorithm,
+            tls: u.tls,
+            sni,
+            verify_cert: u.verify_cert,
+            h2: u.h2,
+            connect_timeout: u.connect_timeout,
+            read_timeout: u.read_timeout,
+            write_timeout: u.write_timeout,
+            retries: u.retries,
+            next_upstream: u.next_upstream.clone().unwrap_or_default(),
+            passive: u.passive.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// One `upstreams:` entry, ready to serve requests.
+pub struct UpstreamGroup {
+    pub name: String,
+    /// Membership, swappable by a reload.
+    backends: Arc<BackendSet>,
     balancer: Balancer,
-    passive: Option<Passive>,
+    passive: Passive,
+    opts: ArcSwap<UpstreamOptions>,
 }
 
 /// pingora 0.9 selection backends: `RoundRobin` and `Random` are both weight aware
@@ -73,12 +167,24 @@ impl Balancer {
         }
     }
 
-    /// The backend set as it is right now, for the Admin API's status view.
+    /// The backend set as the running selectors see it, for the Admin API's status view.
     fn backends(&self) -> Arc<BTreeSet<Backend>> {
         match self {
             Balancer::RoundRobin(lb) => lb.backends().get_backend(),
             Balancer::Random(lb) => lb.backends().get_backend(),
             Balancer::IpHash(lb) => lb.backends().get_backend(),
+        }
+    }
+
+    /// Re-read discovery and rebuild the selector now.
+    async fn update(&self, name: &str) {
+        let result = match self {
+            Balancer::RoundRobin(lb) => lb.update().await,
+            Balancer::Random(lb) => lb.update().await,
+            Balancer::IpHash(lb) => lb.update().await,
+        };
+        if let Err(e) = result {
+            log::warn!("upstream `{name}`: backend refresh failed: {e}");
         }
     }
 }
@@ -92,8 +198,9 @@ impl UpstreamGroup {
         // Enough iterations to walk the whole pool a couple of times even when several
         // backends are excluded.
         let max_iterations = self.balancer.pool_size().saturating_mul(4).max(8);
+        let opts = self.opts.load_full();
         self.balancer.pick(key, max_iterations, |b, health| {
-            health && self.passive_available(b)
+            health && self.passive.available(b, &opts.passive)
         })
     }
 
@@ -110,22 +217,17 @@ impl UpstreamGroup {
     }
 
     pub fn passive_available(&self, backend: &Backend) -> bool {
-        match &self.passive {
-            Some(p) => p.available(backend),
-            None => true,
-        }
+        let opts = self.opts.load_full();
+        self.passive.available(backend, &opts.passive)
     }
 
     pub fn note_failure(&self, backend: &Backend) {
-        if let Some(p) = &self.passive {
-            p.note_failure(backend);
-        }
+        let opts = self.opts.load_full();
+        self.passive.note_failure(backend, &opts.passive);
     }
 
     pub fn note_success(&self, backend: &Backend) {
-        if let Some(p) = &self.passive {
-            p.note_success(backend);
-        }
+        self.passive.note_success(backend);
     }
 
     /// Selection key: the client address for `ip_hash`, a rotating counter otherwise
@@ -134,7 +236,8 @@ impl UpstreamGroup {
     /// that just failed.
     pub fn select_key(&self, client_ip: Option<IpAddr>, attempt: usize) -> [u8; 16] {
         let mut key = [0u8; 16];
-        match (self.algorithm, client_ip) {
+        let algorithm = self.opts.load().algorithm;
+        match (algorithm, client_ip) {
             (LbAlgorithm::IpHash, Some(IpAddr::V4(ip))) => {
                 key[..4].copy_from_slice(&ip.octets());
                 key[15] = attempt as u8;
@@ -153,14 +256,21 @@ impl UpstreamGroup {
 
     /// Build the upstream peer for a selected backend.
     pub fn peer(&self, backend: &Backend) -> HttpPeer {
-        let mut peer = HttpPeer::new(backend, self.tls, self.sni.clone());
-        peer.options.connection_timeout = self.connect_timeout;
-        peer.options.read_timeout = self.read_timeout;
-        peer.options.write_timeout = self.write_timeout;
-        peer.options.verify_cert = self.verify_cert;
-        peer.options.verify_hostname = self.verify_cert;
-        peer.options.alpn = if self.h2 { ALPN::H2H1 } else { ALPN::H1 };
+        let opts = self.opts.load_full();
+        let mut peer = HttpPeer::new(backend, opts.tls, opts.sni.clone());
+        peer.options.connection_timeout = opts.connect_timeout;
+        peer.options.read_timeout = opts.read_timeout;
+        peer.options.write_timeout = opts.write_timeout;
+        peer.options.verify_cert = opts.verify_cert;
+        peer.options.verify_hostname = opts.verify_cert;
+        peer.options.alpn = if opts.h2 { ALPN::H2H1 } else { ALPN::H1 };
         peer
+    }
+
+    /// The per-request options in force right now. A reload swaps them; a request that already
+    /// read them keeps the snapshot it started with.
+    pub fn options(&self) -> Arc<UpstreamOptions> {
+        self.opts.load_full()
     }
 }
 
@@ -191,13 +301,84 @@ impl Pools {
         self.groups.get(name)
     }
 
+    /// Move the live pools onto a new configuration: membership and per-request options, in
+    /// place. Nothing is rebuilt, so listeners, pooled connections and the health state of the
+    /// backends that stayed all survive.
+    ///
+    /// The caller has already established that the pool set, each balancer algorithm and each
+    /// active health check are unchanged — that is what makes this sound, because those are the
+    /// parts owned by services built at start-up.
+    ///
+    /// Every upstream is turned into backends before any pool is touched, so a configuration that
+    /// cannot be applied cannot leave some pools on the old servers and some on the new.
+    pub fn apply(&self, cfg: &Config) -> Result<(), Vec<String>> {
+        let mut updates = Vec::with_capacity(cfg.upstreams.len());
+        for (name, u) in &cfg.upstreams {
+            let Some(group) = self.groups.get(name) else {
+                return Err(vec![format!(
+                    "upstream `{name}` is new; apply with `orbweb run --upgrade`"
+                )]);
+            };
+            let mut backends: BTreeSet<Backend> = BTreeSet::new();
+            let mut errors = Vec::new();
+            for s in &u.servers {
+                match Backend::new_with_weight(s.addr(), s.weight()) {
+                    Ok(b) => {
+                        backends.insert(b);
+                    }
+                    Err(e) => errors.push(format!("upstream `{name}`: {}: {e}", s.addr())),
+                }
+            }
+            if backends.is_empty() {
+                errors.push(format!("upstream `{name}`: no usable backend"));
+            }
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            updates.push((group, backends, UpstreamOptions::new(u)));
+        }
+        for name in self.groups.keys() {
+            if !cfg.upstreams.contains_key(name) {
+                return Err(vec![format!(
+                    "upstream `{name}` was removed; apply with `orbweb run --upgrade`"
+                )]);
+            }
+        }
+
+        for (group, backends, opts) in updates {
+            if *group.backends.membership() != backends {
+                let addrs: Vec<String> = backends.iter().map(|b| b.addr.to_string()).collect();
+                log::info!(
+                    "upstream `{}`: backends now {}",
+                    group.name,
+                    addrs.join(", ")
+                );
+            }
+            group.backends.set(backends);
+            group.opts.store(Arc::new(opts));
+        }
+        Ok(())
+    }
+
+    /// Ask every load balancer to re-read its backends now rather than on its next refresh cycle.
+    ///
+    /// A reload calls this so a changed `servers:` line moves traffic as soon as the new
+    /// configuration is applied. It is a nudge, not a promise: `LoadBalancer::update` rebuilds the
+    /// selector from whatever discovery returns, so a call that overlaps the scheduled one simply
+    /// builds the same selector twice.
+    pub async fn refresh(&self) {
+        for group in self.groups.values() {
+            group.balancer.update(&group.name).await;
+        }
+    }
+
     /// Snapshot of every pool: which backends are in it and which are marked down.
     pub fn status(&self) -> Vec<UpstreamStatus> {
         self.groups
             .values()
             .map(|group| UpstreamStatus {
                 name: group.name.clone(),
-                algorithm: match group.algorithm {
+                algorithm: match group.options().algorithm {
                     // `weighted` is not a separate algorithm: weights are honoured by the
                     // round-robin and random balancers, so this names the balancer.
                     LbAlgorithm::RoundRobin => "round_robin",
@@ -253,35 +434,23 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
             .unwrap_or(Duration::from_secs(10));
 
         let configured = backends.len();
+        let (backends, discovery) = BackendSet::pair(backends);
         let balancer = match u.algorithm {
             LbAlgorithm::RoundRobin => {
-                Balancer::RoundRobin(spawn(backends, hc, interval, name, server))
+                Balancer::RoundRobin(spawn(discovery, hc, interval, name, server))
             }
-            LbAlgorithm::Random => Balancer::Random(spawn(backends, hc, interval, name, server)),
-            LbAlgorithm::IpHash => Balancer::IpHash(spawn(backends, hc, interval, name, server)),
+            LbAlgorithm::Random => Balancer::Random(spawn(discovery, hc, interval, name, server)),
+            LbAlgorithm::IpHash => Balancer::IpHash(spawn(discovery, hc, interval, name, server)),
         };
-
-        // Fallback SNI: the backend host without its port. `strip_port` handles the bracketed
-        // `[::1]:8443` form that a naive `split(':')` turns into `"["`.
-        let sni = u
-            .sni
-            .clone()
-            .unwrap_or_else(|| strip_port(u.servers.first().map(|s| s.addr()).unwrap_or("")));
 
         let group = Arc::new(UpstreamGroup {
             name: name.clone(),
-            algorithm: u.algorithm,
-            tls: u.tls,
-            sni,
-            verify_cert: u.verify_cert,
-            h2: u.h2,
-            connect_timeout: u.connect_timeout,
-            read_timeout: u.read_timeout,
-            write_timeout: u.write_timeout,
-            retries: u.retries,
-            next_upstream: u.next_upstream.clone().unwrap_or_default(),
+            backends,
             balancer,
-            passive: Passive::new(u.passive.as_ref()),
+            // Counters only: the thresholds are read from the options snapshot on every call, so
+            // `passive:` can be changed by a reload too.
+            passive: Passive::default(),
+            opts: ArcSwap::from_pointee(UpstreamOptions::new(u)),
         });
         log::info!(
             "upstream `{name}`: {} backend(s), algorithm {:?}, health check {}",
@@ -302,10 +471,33 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
     }
 }
 
-/// Build a typed `LoadBalancer`, hook up active health checks and register the background
-/// service that runs them.
+/// Build a typed `LoadBalancer` over `discovery`, with the active health check and the refresh
+/// cycle wired up. Split out of [`spawn`] so a test can drive one without a `Server`.
+fn make_balancer<S>(
+    discovery: Box<BackendDiscovery>,
+    hc: Option<Box<dyn HealthCheck + Send + Sync>>,
+    interval: Duration,
+) -> LoadBalancer<S>
+where
+    S: BackendSelection + 'static,
+    S::Iter: BackendIter,
+{
+    let mut lb = LoadBalancer::<S>::from_backends(Backends::new(discovery));
+    if let Some(hc) = hc {
+        lb.set_health_check(hc);
+        lb.health_check_frequency = Some(interval);
+    }
+    // Discovery re-runs on the same cycle as the probes. That is how a reload that only touched
+    // `servers:` reaches traffic without a restart; `Pools::refresh` nudges it so the operator
+    // does not have to wait for the cycle to come round.
+    lb.update_frequency = Some(interval);
+    lb
+}
+
+/// Build a `LoadBalancer` and register the background service that runs its discovery and
+/// health checks.
 fn spawn<S>(
-    backends: BTreeSet<Backend>,
+    discovery: Box<BackendDiscovery>,
     hc: Option<Box<dyn HealthCheck + Send + Sync>>,
     interval: Duration,
     name: &str,
@@ -315,11 +507,7 @@ where
     S: BackendSelection + Send + Sync + 'static,
     S::Iter: BackendIter,
 {
-    let mut lb = LoadBalancer::<S>::from_backends(Backends::new(Static::new(backends)));
-    if let Some(hc) = hc {
-        lb.set_health_check(hc);
-        lb.health_check_frequency = Some(interval);
-    }
+    let lb = make_balancer(discovery, hc, interval);
     // The background service is what populates the pool: its first run performs service
     // discovery, and with a health check installed it then keeps re-checking. Skipping it
     // would leave the pool empty, so it is registered even without a health check.
@@ -397,10 +585,12 @@ fn strip_port(addr: &str) -> String {
 
 /// Passive failure marking: a backend that fails `fall` connects in a row is skipped for
 /// `fail_timeout`, independent of the active checks.
-#[derive(Debug)]
+///
+/// Only the counters live here. The thresholds are passed in from the pool's current options on
+/// every call, so editing `passive:` takes effect on reload, and so a reload does not forget which
+/// backend was just failing.
+#[derive(Debug, Default)]
 struct Passive {
-    fall: usize,
-    fail_timeout: Duration,
     state: Mutex<BTreeMap<Backend, PassiveState>>,
 }
 
@@ -411,20 +601,10 @@ struct PassiveState {
 }
 
 impl Passive {
-    fn new(cfg: Option<&PassiveConfig>) -> Option<Passive> {
-        let default = PassiveConfig::default();
-        let cfg = cfg.unwrap_or(&default);
+    fn available(&self, backend: &Backend, cfg: &PassiveConfig) -> bool {
         if !cfg.enabled {
-            return None;
+            return true;
         }
-        Some(Passive {
-            fall: cfg.fall.max(1),
-            fail_timeout: cfg.fail_timeout,
-            state: Mutex::new(BTreeMap::new()),
-        })
-    }
-
-    fn available(&self, backend: &Backend) -> bool {
         let Ok(state) = self.state.lock() else {
             return true; // poisoned lock: fall back to trusting the active checks
         };
@@ -434,7 +614,11 @@ impl Passive {
         }
     }
 
-    fn note_failure(&self, backend: &Backend) {
+    fn note_failure(&self, backend: &Backend, cfg: &PassiveConfig) {
+        if !cfg.enabled {
+            return;
+        }
+        let fall = cfg.fall.max(1);
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -443,14 +627,14 @@ impl Passive {
             down_until: None,
         });
         entry.fails += 1;
-        if entry.fails >= self.fall {
+        if entry.fails >= fall {
             entry.fails = 0;
-            entry.down_until = Some(Instant::now() + self.fail_timeout);
+            entry.down_until = Some(Instant::now() + cfg.fail_timeout);
             log::warn!(
                 "backend {} marked down for {:?} after {} connect failures",
                 backend.addr,
-                self.fail_timeout,
-                self.fall
+                cfg.fail_timeout,
+                fall
             );
         }
     }
@@ -465,5 +649,225 @@ impl Passive {
         {
             state.remove(backend);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingora::lb::selection::RoundRobin;
+    use pingora::upstreams::peer::Peer as _;
+    use std::path::PathBuf;
+
+    /// An `upstreams:` entry written the way an operator writes it, so the tests exercise the
+    /// same fields the configuration file does.
+    fn upstream(text: &str) -> UpstreamConfig {
+        serde_yaml_ng::from_str(text).expect("upstream config parses")
+    }
+
+    fn config(entries: &[(&str, &UpstreamConfig)]) -> Config {
+        Config {
+            path: PathBuf::new(),
+            server: crate::config::ServerConfig::default(),
+            listen: Vec::new(),
+            upstreams: entries
+                .iter()
+                .map(|(name, u)| (name.to_string(), (*u).clone()))
+                .collect(),
+            sites: Vec::new(),
+        }
+    }
+
+    /// Pools built the way `build_pools` builds them, minus the `Server` that registering the
+    /// background service needs: what a reload changes is the data the pools read, not the
+    /// services, and these tests are about the data.
+    fn pools(entries: &[(&str, &UpstreamConfig)]) -> Arc<Pools> {
+        let cfg = config(entries);
+        let mut groups = BTreeMap::new();
+        for (name, u) in &cfg.upstreams {
+            let backends = u
+                .servers
+                .iter()
+                .map(|s| Backend::new_with_weight(s.addr(), s.weight()).expect("backend address"))
+                .collect();
+            let (backends, discovery) = BackendSet::pair(backends);
+            let lb = Arc::new(make_balancer::<RoundRobin>(
+                discovery,
+                None,
+                Duration::from_secs(10),
+            ));
+            groups.insert(
+                name.clone(),
+                Arc::new(UpstreamGroup {
+                    name: name.clone(),
+                    backends,
+                    balancer: Balancer::RoundRobin(lb),
+                    passive: Passive::default(),
+                    opts: ArcSwap::from_pointee(UpstreamOptions::new(u)),
+                }),
+            );
+        }
+        let pools = Arc::new(Pools { groups });
+        // The first discovery, which in production the background service performs when the
+        // service starts: until then the selectors are empty.
+        refresh(&pools);
+        pools
+    }
+
+    /// The membership as the running selector sees it, which is what a request is balanced over.
+    fn serving(group: &UpstreamGroup) -> Vec<String> {
+        let mut addrs: Vec<String> = group
+            .balancer
+            .backends()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect();
+        addrs.sort();
+        addrs
+    }
+
+    /// Run one discovery + selector rebuild, which is what the pool's background service does on
+    /// its first run and what `Pools::refresh` does after a reload.
+    fn refresh(pools: &Pools) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(pools.refresh());
+    }
+
+    /// A reload that only changes `servers:` moves the pool in place: same `UpstreamGroup`, same
+    /// balancer, new backends. The selector catches up on a refresh rather than at the moment the
+    /// file is written, which is exactly why `Applier` nudges `Pools::refresh`.
+    #[test]
+    fn a_reload_moves_the_pool_to_the_new_backends() {
+        let pools = pools(&[("app", &upstream("servers: [\"127.0.0.1:9001\"]"))]);
+        let group = pools.get("app").expect("the pool is there").clone();
+        assert_eq!(serving(&group), ["127.0.0.1:9001"]);
+
+        pools
+            .apply(&config(&[(
+                "app",
+                &upstream("servers: [\"127.0.0.1:9003\", \"127.0.0.1:9002\"]"),
+            )]))
+            .expect("a membership change applies");
+        assert_eq!(
+            serving(&group),
+            ["127.0.0.1:9001"],
+            "the selector catches up on a refresh, not before"
+        );
+
+        refresh(&pools);
+        assert_eq!(
+            serving(&group),
+            ["127.0.0.1:9002", "127.0.0.1:9003"],
+            "the same pool now balances over the new backends"
+        );
+        let picked = group
+            .select(&group.select_key(None, 0))
+            .expect("a backend to send the request to");
+        assert!(
+            !picked.addr.to_string().ends_with(":9001"),
+            "selection must not return the backend the configuration dropped, got {}",
+            picked.addr
+        );
+    }
+
+    /// Timeouts and TLS to the backend are read from the options snapshot per request, so a reload
+    /// changes them for the next request without rebuilding the pool.
+    #[test]
+    fn a_reload_changes_what_a_request_sends_to_the_backend() {
+        let pools = pools(&[("app", &upstream("servers: [\"127.0.0.1:9001\"]"))]);
+        let group = pools.get("app").expect("the pool is there").clone();
+        let backend = Backend::new("127.0.0.1:9001").expect("backend");
+        let before = group.peer(&backend);
+        assert!(!before.tls());
+        assert_eq!(
+            before.options.read_timeout,
+            Some(Duration::from_secs(30)),
+            "the configured default, not whatever a reload will set"
+        );
+
+        pools
+            .apply(&config(&[(
+                "app",
+                &upstream(
+                    "servers: [\"127.0.0.1:9001\"]\ntls: true\nsni: app.example\nread_timeout: 7s\nretries: 5",
+                ),
+            )]))
+            .expect("options apply");
+        let after = group.peer(&backend);
+        assert!(after.tls(), "the next request goes to HTTPS");
+        assert_eq!(after.sni, "app.example");
+        assert_eq!(
+            after.options.read_timeout,
+            Some(Duration::from_secs(7)),
+            "and with the reloaded timeout instead of the 30s it had"
+        );
+        assert_eq!(group.options().retries, 5);
+    }
+
+    /// Passive marking reads its thresholds from the current options, so editing `passive:` takes
+    /// effect on reload; the counters survive, because a reload is not a reason to forget which
+    /// backend was just failing.
+    #[test]
+    fn passive_marking_follows_the_reloaded_thresholds() {
+        let pools = pools(&[("app", &upstream("servers: [\"127.0.0.1:9001\"]"))]);
+        let group = pools.get("app").expect("the pool is there").clone();
+        let backend = Backend::new("127.0.0.1:9001").expect("backend");
+
+        // The default is `fall: 3`, so two failures are not yet a mark.
+        group.note_failure(&backend);
+        group.note_failure(&backend);
+        assert!(group.passive_available(&backend));
+
+        pools
+            .apply(&config(&[(
+                "app",
+                &upstream("servers: [\"127.0.0.1:9001\"]\npassive: {fall: 2, fail_timeout: 30s}"),
+            )]))
+            .expect("passive options apply");
+        group.note_failure(&backend);
+        assert!(
+            !group.passive_available(&backend),
+            "the reloaded `fall: 2` marks the backend down, counting the two failures it already had"
+        );
+
+        pools
+            .apply(&config(&[(
+                "app",
+                &upstream("servers: [\"127.0.0.1:9001\"]\npassive: {enabled: false}"),
+            )]))
+            .expect("disabling passive marking applies");
+        assert!(
+            group.passive_available(&backend),
+            "turning it off releases the mark at once"
+        );
+    }
+
+    /// A change the pools cannot apply has to leave every pool on the configuration that is
+    /// serving, not half-moved.
+    #[test]
+    fn a_refused_change_leaves_the_pools_exactly_as_they_were() {
+        let pools = pools(&[
+            ("app", &upstream("servers: [\"127.0.0.1:9001\"]")),
+            ("api", &upstream("servers: [\"127.0.0.1:9101\"]")),
+        ]);
+        let err = pools
+            .apply(&config(&[
+                ("app", &upstream("servers: [\"127.0.0.1:9002\"]")),
+                ("api", &upstream("servers: [\"127.0.0.1:9101\"]")),
+                ("new-one", &upstream("servers: [\"127.0.0.1:9201\"]")),
+            ]))
+            .expect_err("a new pool is not a reload");
+        assert!(
+            err[0].contains("new-one"),
+            "it has to name the pool: {err:?}"
+        );
+        assert_eq!(
+            serving(pools.get("app").expect("app")),
+            ["127.0.0.1:9001"],
+            "nothing moved"
+        );
     }
 }

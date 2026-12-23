@@ -310,13 +310,16 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         reloadable.push(table);
     }
 
-    // SIGHUP (or `orbweb reload`) swaps these tables; anything structural still needs
-    // `orbweb run --upgrade`, which the reload service says when it refuses. The Admin API
-    // applies changes through the same `Applier`, so both paths accept exactly the same set of
-    // configurations and neither can leave the file and the running tables disagreeing.
+    // SIGHUP (or `orbweb reload`) swaps these tables and moves the backend pools in place;
+    // anything that a running service owns — threads, listeners, TLS material, the set of pools,
+    // a pool's algorithm or health check — still needs `orbweb run --upgrade`, which the reload
+    // service says when it refuses. The Admin API applies changes through the same `Applier`, so
+    // both paths accept exactly the same set of configurations and neither can leave the file and
+    // the running state disagreeing.
     let applier = Applier::new(
         cfg.path.clone(),
         reloadable,
+        pools.clone(),
         &cfg,
         cfg.server
             .admin
@@ -331,7 +334,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     if let Some(admin) = &cfg.server.admin {
         server.add_service(background_service(
             "admin",
-            AdminService::new(admin, applier, pools.clone()),
+            AdminService::new(admin, applier, pools),
         ));
     }
     server.add_service(background_service(

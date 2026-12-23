@@ -189,6 +189,37 @@ want "PUT /config rejects an unusable site" "$(api PUT /config "$(printf '%s\n  
 has "the proxy kept serving through the refusal" "$(req one.test /)" '"backend": "a1"'
 want "the refused text is not on disk" "$(grep -c 'broken.test' $CFG)" "0"
 
+# --- a reload moves a pool to different backends -----------------------------
+# The pool set, a pool's algorithm and its active health check belong to services built at
+# start-up; membership and the per-request options do not. Changing `servers:` has to move
+# traffic without a restart, and without the listener noticing.
+has "the pool starts on the first backend" "$(req one.test /)" '"backend": "a1"'
+moved=$(sed 's|    servers: \["127.0.0.1:19101"\]|    servers: ["127.0.0.1:19102"]|' "$CFG")
+r=$(api PUT /config "$moved" 'If-Match: "5"')
+want "changing servers: is not a structural change" "$(printf '%s' "$r" | code_of)" "200"
+# The refresh runs on the runtime rather than inside the reload call, so give it a moment.
+sleep 0.3
+has "the same pool now serves the new backend" "$(req one.test /)" '"backend": "a2"'
+want "the status view follows the pool" \
+  "$(api GET /status '' | field '[.upstreams[]|select(.name=="app-a").backends[].addr]|join(",")')" \
+  "127.0.0.1:19102"
+has "the old backend is gone from the pool" "$(req one.test /)" '"backend": "a2"'
+# The parts a live pool cannot take are still refused, by name.
+algo=$(python3 -c "
+s = open('tmp/m3-live.yaml').read()
+print(s.replace('  app-a:', '  app-a:\n    algorithm: random', 1), end='')
+")
+r=$(api PUT /config "$algo" 'If-Match: "6"')
+want "changing the algorithm is still structural" "$(printf '%s' "$r" | code_of)" "409"
+has "and it names the pool" "$(printf '%s' "$r" | body_of)" 'upstream `app-a`'
+probe=$(python3 -c "
+s = open('tmp/m3-live.yaml').read()
+print(s.replace('  app-a:', '  app-a:\n    health_check:\n      path: /', 1), end='')
+")
+want "adding a health check is structural too" \
+  "$(api PUT /config "$probe" 'If-Match: "6"' | code_of)" "409"
+has "the refused pool is untouched" "$(req one.test /)" '"backend": "a2"'
+
 kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
 grep -q 'admin api on http://127.0.0.1:18088' tmp/m3-run.log \
   && ok "start-up logs the admin address" || bad "start-up logs the admin address" "$(grep -c admin tmp/m3-run.log)"
