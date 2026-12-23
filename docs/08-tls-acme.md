@@ -1,18 +1,18 @@
-# 证书:SNI 选证与 ACME(M4,未实现)
+# 证书:SNI 选证与 ACME(M4,进行中)
 
-本文范围:同端口多证书的逐连接选证、ACME 自动签发与续期、证书热替换。[TODO.md](../TODO.md) 第 4 节全部条目未勾选,本文是设计;`src/` 里没有任何 ACME 代码。
+本文范围:同端口多证书的逐连接选证、ACME 自动签发与续期、证书热替换。逐连接选证与 `GET /certs` 已实现(`src/tls.rs`),ACME 签发与续期尚未落地(`src/acme.rs` 还不存在),所以下面 ACME 各节仍是设计。
 
 ## 现状
 
-一个 listener 一张证书。`main.rs` 对每个带 `tls` 的 listener 建一次 `TlsSettings::intermediate(&cert, &key)`,`tls.h2` 为真时 `settings.enable_h2()`,然后 `service.add_tls_with_settings(&listen.addr, None, settings)`。证书在启动时读进 acceptor,之后不再看文件。`preflight()`(`main.rs:384`)在 `check` 时解析证书,所以坏 key 现在就能测出来,但「哪个域名该用哪张证」这件事完全没有概念:`listen.tls.cert/key` 是 listener 的属性,和站点的 `server_names` 无关。
+每个带 `tls` 的 listener 由 `tls_listener()`(`main.rs`)建一次 `TlsSettings::with_callbacks(SniSelector)`,再把 `tls.cert/key` 那张证书装到同一个 acceptor 上当默认证书(`TlsSettings` deref 到 `SslAcceptor`,所以两个构造函数的能力可以合用)。握手时 `SniSelector::certificate_callback` 按 SNI 查 `CertStore`(精确名 → 通配名 → 查不到就用默认并计数),`GET /certs` 就是这张表的内容。`preflight()` 在 `check` 时按同样的路径加载证书,所以坏 key、证书与 key 不配对、证书已过期三种情况现在都能测出来。
 
 | 能力 | 状态 | 落点 |
 | --- | --- | --- |
-| SNI 逐连接选证 | 未实现(M4) | 新增 `src/tls.rs`,`main.rs` 建 listener 处 |
+| SNI 逐连接选证 | 已实现 | `src/tls.rs` 的 `CertStore` + `SniSelector`,`main.rs::tls_listener` |
 | ACME 客户端与账户 | 未实现(M4) | 新增 `src/acme.rs`,后台服务 |
 | challenge handler | 未实现(M4) | `proxy.rs::request_filter` 最前面 |
 | 续期循环与退避 | 未实现(M4) | `src/acme.rs` |
-| `GET /certs` | 未实现(M3/M4) | [07-admin-api.md](07-admin-api.md) |
+| `GET /certs` | 已实现 | `admin.rs::list_certs`,输出 `sni_unmatched` 与每张证的 `not_after`/`seconds_left` |
 | OCSP stapling | 未定 | 取决于 openssl 侧能力 |
 
 ## SNI 逐连接选证

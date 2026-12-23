@@ -30,6 +30,7 @@ use crate::config::{AdminConfig, ServerEntry};
 use crate::edit;
 use crate::pool::Pools;
 use crate::reload::{Applier, EditError, Reject, Source};
+use crate::tls::CertStore;
 
 /// Who changed the configuration, from `X-Orbweb-Actor`; the audit log is near useless without it.
 const ACTOR_HEADER: &str = "x-orbweb-actor";
@@ -37,6 +38,7 @@ const ACTOR_HEADER: &str = "x-orbweb-actor";
 struct AdminState {
     applier: Arc<Applier>,
     pools: Arc<Pools>,
+    certs: Arc<CertStore>,
     token: Option<String>,
     started: Instant,
 }
@@ -48,12 +50,18 @@ pub struct AdminService {
 }
 
 impl AdminService {
-    pub fn new(cfg: &AdminConfig, applier: Arc<Applier>, pools: Arc<Pools>) -> Self {
+    pub fn new(
+        cfg: &AdminConfig,
+        applier: Arc<Applier>,
+        pools: Arc<Pools>,
+        certs: Arc<CertStore>,
+    ) -> Self {
         AdminService {
             listen: cfg.listen.clone(),
             state: Arc::new(AdminState {
                 applier,
                 pools,
+                certs,
                 token: cfg.token.clone(),
                 started: Instant::now(),
             }),
@@ -104,6 +112,7 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/sites/{name}", get(get_site).put(put_site))
         .route("/upstreams/{name}/servers", put(put_servers))
         .route("/cache/purge", post(purge_cache))
+        .route("/certs", get(list_certs))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             authenticate,
@@ -491,6 +500,35 @@ async fn put_site(
     } else {
         response
     }
+}
+
+/// `GET /certs`: which certificate answers which SNI, and how long it has left.
+///
+/// The store is the only place that knows: a listener is configured with one pair, but a
+/// connection is served from this table, so "why did that client get the wrong certificate" can
+/// only be answered from here. `sni_unmatched` counts handshakes that asked for a name with no
+/// entry and got the listener's own certificate — a site added without a certificate shows up
+/// there before anyone files a ticket about it.
+async fn list_certs(State(state): State<Arc<AdminState>>) -> Response {
+    let store = state.certs.snapshot();
+    let certs: Vec<_> = store
+        .iter()
+        .map(|(name, pair)| {
+            json!({
+                "name": name,
+                "names": pair.names,
+                "issuer": pair.issuer(),
+                "serial": pair.serial(),
+                "not_after": pair.not_after_unix(),
+                "seconds_left": pair.seconds_left(),
+            })
+        })
+        .collect();
+    Json(json!({
+        "sni_unmatched": state.certs.unmatched_count(),
+        "certificates": certs,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]

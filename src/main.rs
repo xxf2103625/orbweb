@@ -14,6 +14,7 @@ mod proxy;
 mod reload;
 mod router;
 mod staticfile;
+mod tls;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
+use openssl::ssl::SslFiletype;
 use pingora::listeners::tls::TlsSettings;
 use pingora::prelude::{Opt, Server, background_service};
 use pingora::proxy::http_proxy_service;
@@ -31,12 +33,13 @@ use pingora::server::configuration::ServerConf;
 use pingora::services::background::BackgroundService;
 
 use crate::admin::AdminService;
-use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, parse_byte_size};
+use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, TlsConfig, parse_byte_size};
 use crate::limits::Limiters;
 use crate::pool::build_pools;
 use crate::proxy::Orbweb;
 use crate::reload::{Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload};
 use crate::router::SiteTable;
+use crate::tls::{CertPair, CertStore, SniSelector};
 
 const DEFAULT_CONFIG: &str = "conf/orbweb.yaml";
 
@@ -266,6 +269,9 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         // process alive on a configuration that was already reported.
         _ => cache::handle(),
     };
+    // One store for every TLS listener: certificates are selected per connection from here, and an
+    // ACME renewal that lands in it is serving new bytes on the next handshake without a reload.
+    let certs = Arc::new(CertStore::empty());
     let mut reloadable: Vec<Arc<ReloadableTable>> = Vec::with_capacity(cfg.listen.len());
 
     for listen in &cfg.listen {
@@ -284,21 +290,10 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         let mut service = http_proxy_service(&server.configuration, app);
         match &listen.tls {
             None => service.add_tcp(&listen.addr),
-            Some(tls) => {
-                let cert = tls.cert.to_string_lossy();
-                let key = tls.key.to_string_lossy();
-                match TlsSettings::intermediate(&cert, &key) {
-                    Ok(mut settings) => {
-                        if tls.h2 {
-                            settings.enable_h2();
-                        }
-                        service.add_tls_with_settings(&listen.addr, None, settings);
-                    }
-                    Err(e) => {
-                        return fail(vec![format!("listen {}: tls settings: {e}", listen.id)]);
-                    }
-                }
-            }
+            Some(tls) => match tls_listener(&listen.id, tls, Arc::clone(&certs)) {
+                Ok(settings) => service.add_tls_with_settings(&listen.addr, None, settings),
+                Err(e) => return fail(vec![e]),
+            },
         }
         log::info!(
             "listen {}: {} site(s) on {} ({})",
@@ -309,6 +304,18 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         );
         server.add_service(service);
         reloadable.push(table);
+    }
+
+    // What a handshake can be given, said once at start-up: a site whose name is missing from
+    // this count will answer with the listener's own certificate, and `GET /certs` shows it.
+    if !certs.is_empty() {
+        let store = certs.snapshot();
+        let names: Vec<&str> = store.keys().map(String::as_str).collect();
+        log::info!(
+            "SNI: {} certificate(s) for {}",
+            certs.len(),
+            names.join(", ")
+        );
     }
 
     // SIGHUP (or `orbweb reload`) swaps these tables and moves the backend pools in place;
@@ -344,7 +351,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     if let Some(admin) = &cfg.server.admin {
         server.add_service(background_service(
             "admin",
-            AdminService::new(admin, applier, pools),
+            AdminService::new(admin, applier, pools, Arc::clone(&certs)),
         ));
     }
     server.add_service(background_service(
@@ -418,10 +425,10 @@ fn preflight(cfg: &Config, bind: bool) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     for l in &cfg.listen {
         if let Some(tls) = &l.tls {
-            let cert = tls.cert.to_string_lossy();
-            let key = tls.key.to_string_lossy();
-            if let Err(e) = TlsSettings::intermediate(&cert, &key) {
-                errors.push(format!("listen {}: tls settings: {e}", l.id));
+            // The same load the listener does, so `check` reports an unparseable bundle, a key
+            // from another certificate, and a certificate that has already expired.
+            if let Err(e) = CertPair::from_files(&tls.cert, &tls.key) {
+                errors.push(format!("listen {}: tls: {e}", l.id));
             }
         }
         if bind {
@@ -440,6 +447,43 @@ fn preflight(cfg: &Config, bind: bool) -> Result<(), Vec<String>> {
     } else {
         Err(errors)
     }
+}
+
+/// A TLS listener that chooses its certificate per connection.
+///
+/// `TlsSettings::with_callbacks` builds an acceptor that carries no certificate at all — pingora
+/// 0.9.1 gives no setter to merge the two constructors — so the listener's own pair is loaded onto
+/// the builder afterwards. It answers clients that send no SNI and any name the store has nothing
+/// for, which is the behaviour orbweb had before this existed.
+///
+/// The pair is also filed in the store under the names printed on it, so a manually configured
+/// certificate wins for its own names even after ACME starts issuing into the same store.
+fn tls_listener(id: &str, tls: &TlsConfig, store: Arc<CertStore>) -> Result<TlsSettings, String> {
+    let pair =
+        CertPair::from_files(&tls.cert, &tls.key).map_err(|e| format!("listen {id}: tls: {e}"))?;
+    let mut settings = TlsSettings::with_callbacks(Box::new(SniSelector::new(
+        id.to_string(),
+        Arc::clone(&store),
+    )))
+    .map_err(|e| format!("listen {id}: tls settings: {e}"))?;
+    settings
+        .set_certificate_chain_file(&tls.cert)
+        .map_err(|e| format!("listen {id}: tls certificate: {e}"))?;
+    settings
+        .set_private_key_file(&tls.key, SslFiletype::PEM)
+        .map_err(|e| format!("listen {id}: tls key: {e}"))?;
+    if tls.h2 {
+        settings.enable_h2();
+    }
+    let pair = Arc::new(pair);
+    for name in &pair.names {
+        if store.lookup(name).is_some() {
+            log::debug!("listen {id}: {name} already has a certificate, keeping the first one");
+            continue;
+        }
+        store.insert(name, Arc::clone(&pair));
+    }
+    Ok(settings)
 }
 
 fn fail(errors: Vec<String>) -> ExitCode {

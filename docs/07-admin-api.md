@@ -40,6 +40,7 @@ server:
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
 | GET | `/config/history` | — | `200 {"current":N,"available":[…]}` |
 | POST | `/config/rollback` | `{"version":N}` | 把那一版内容当作一次新的应用 |
+| GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left"}]}` | 每个 SNI 名当前用哪张证、还剩多久 |
 | POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}` 或 `{"prefix":"https://one.test/img/"}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;两个键都给或都不给、或目标不像 URL → `422` |
 
 `GET /status` 的 `marked_down` 是被动摘除的即时状态(连接失败累计到 `passive.fall` 次),不是主动健康检查的历史。
@@ -138,14 +139,13 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | 能力 | 状态 | 缺什么 |
 | --- | --- | --- |
 | `PUT /upstreams/{name}/servers` 运行期增删后端 | 未实现 | `pool.rs::spawn` 用 `Backends::new(Static::new(backends))`,`Static` 的后端集合建好就不变。要换成 orbweb 自己的 `Discovery`(`pingora::lb::discovery`),`discover()` 从 `ArcSwap<BTreeSet<Backend>>` 读,写侧改完 `ArcSwap` 再调 `LoadBalancer::update()`:它跑一次 discovery 并在回调里重建 selector,健康检查与被动摘除的状态不受影响。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里就是这个 `update` 回调,没有独立的 `Notification` 类型。新增 upstream 本身仍是结构性变更,要 `--upgrade` |
-| `GET /certs` | 未实现 | 等 M4 的证书仓库 |
 | unix socket 监听、来源白名单、只读角色 | 未实现 | 见 [09-web-ui.md](09-web-ui.md) 的认证一节 |
 | 文件事件驱动的 watcher | 未实现 | `server.watch_config` 是轮询 size+mtime(见 [05-operations.md](05-operations.md));换成 kqueue/inotify 事件只是省掉周期,行为不变 |
 | diff 预览 | 未实现 | `POST /check` 只回错误;Web UI 需要「改了哪几行」时在前端自己算,或在这里加一段 unified diff |
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,99 项断言):
+已验的(`tmp/m3_check.sh`,102 项断言):
 
 - 没有 `server.admin` 就没有端口。
 - 缺 token / 错 token / 少了 `Bearer ` 前缀都 401;`/healthz` 不要 token。

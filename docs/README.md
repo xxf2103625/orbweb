@@ -34,7 +34,7 @@ RUST_LOG=info target/release/orbweb run -c conf/orbweb.yaml
 ./tmp/m2_check.sh
 ```
 
-另外两套端到端:响应缓存 `./tmp/cache_check.sh`(77 项)、Admin API `./tmp/m3_check.sh`(99 项)。
+另外两套端到端:响应缓存 `./tmp/cache_check.sh`(77 项)、Admin API `./tmp/m3_check.sh`(102 项)。
 
 ## 配置最短路径
 
