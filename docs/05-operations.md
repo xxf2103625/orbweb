@@ -1,0 +1,220 @@
+# 部署与运维
+
+本文覆盖:命令行与退出码、前台/daemon、日志与轮转、热加载、零停机升级、systemd 与 Docker、排障、调优。字段全表见 [03-config-reference.md](03-config-reference.md),请求语义见 [04-features.md](04-features.md),进度与验证记录见 [TODO.md](../TODO.md)。
+
+## 命令与退出码
+
+三个子命令,开关只有这些(`src/main.rs::Command`):
+
+| 命令 | 开关 | 行为 |
+| --- | --- | --- |
+| `orbweb check -c <file>` | `-c/--config`(默认 `conf/orbweb.yaml`) | 解析配置 + include 合并 + 全部语义校验,再解析每个 listener 的证书,打印 listener/upstream/站点摘要。**不绑端口**(运行中的实例已经占着)。 |
+| `orbweb run -c <file>` | `-c/--config`、`--daemon`、`--upgrade`、`--test` | 起服务。`--daemon` 与配置里的 `server.daemon` 取或。 |
+| `orbweb reload -c <file>` | `-c/--config` | 先按该文件校验一遍,再从 `server.pid_file` 读出 pid 发 `SIGHUP`。真正的重载由运行中的进程做。 |
+
+`-h/--help`、`-V/--version` 由 clap 提供。没有 `--workers`、`--reload`、`--stop` 这类参数。
+
+退出码只有两种:`ExitCode::SUCCESS`(0)与 `ExitCode::FAILURE`(1)。要点:
+
+- **`check` 一次列出所有错误再退出 1**。错误行统一是 `orbweb: <位置>: <字段> <原因>`;校验是收集式的,不是 fail-fast(见 [06-development.md](06-development.md) 的约定)。
+- `check` 会解析证书但不绑端口;`run --test` 才绑端口。
+- **`--test` 是 orbweb 自己实现的预检**(`main.rs::preflight`):解析每个 listener 的 cert/key,`--test` 时再逐个 `TcpListener::bind` 试一遍,然后退出。原因是 pingora 的 `Opt.test` 在 `bootstrap()` 里建 socket 之前就 `exit(0)`,端口占用与证书解析错误都测不出来,详见 [02-architecture.md](02-architecture.md) 的「已知取舍」。
+- `--test` 与 `--upgrade` 同时给时**跳过绑端口**(接管 fd 的新进程本来就不该自己 bind),只做证书解析。
+- `reload` 的退出码只表示「信号发出去了」:配置读不出 pid_file、pid 文件缺失/内容不是数字、进程不存在 → 退出 1;信号已送达但运行中的进程**拒绝**应用新配置 → 仍然退出 0,原因写在 error log 里(见「热加载」)。
+
+上线前的推荐顺序:
+
+```sh
+orbweb check  -c /etc/orbweb/orbweb.yaml            # 语法与语义
+orbweb run    -c /etc/orbweb/orbweb.yaml --test     # 再加证书解析 + 端口可绑
+```
+
+## 前台与 daemon
+
+`server.daemon: true` 或 `--daemon` 才走 pingora 的 `daemonize()`。三项设置只在 daemon 模式生效,前景模式下启动时会 `log::warn!` 提醒:
+
+| 设置 | 告警原文 | 由来 |
+| --- | --- | --- |
+| `server.error_log` | `server.error_log only takes effect with daemon: true; logs go to stderr in the foreground` | pingora 只在 `daemon.rs` 的 daemonize 路径里读 `conf.error_log`;前景运行的日志在 stderr。 |
+| `server.user` / `server.group` | `server.user/server.group only take effect with daemon: true; run under systemd with User=/Group=, or start orbweb as that account` | pingora 只在 `daemonize()` 内换账号。systemd 下进程保持前景(见「systemd」),所以降权应该交给 unit 的 `User=`/`Group=`,或者干脆以该账号启动 orbweb。 |
+
+推荐 systemd 托管(前景 + `User=`),`server.daemon` 保持 `false`:supervisor 只能是 systemd,进程再 fork 一次会让它管不到真正的进程。
+
+## 日志
+
+两条独立的通道。
+
+**error log**(运行日志,`log::info!/warn!/error!`)由 `RUST_LOG` 控制,`env_logger` 初始化时的默认过滤级别是 `info`。访问日志行用 target `access`(info 级)、慢请求行用 target `slow`(warn 级)发出,所以:
+
+```sh
+RUST_LOG=warn  orbweb run -c ...   # 只剩运行日志,访问日志(信息级)一起被关掉
+RUST_LOG=warn,access=info orbweb run -c ...   # 只放开访问日志
+RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 debug 细节
+```
+
+**access log** 有两种落点,由 `server.access_log.file`(站点可用 `access_log.file` 覆盖)决定:
+
+- 没配 `file` → 走 log target `access`,即进 stderr(或 daemon 模式下的 `error_log`),受 `RUST_LOG` 管。
+- 配了 `file` → 直接追加到该文件,**不经过 `RUST_LOG`**。每个站点可以写自己的文件;站点只写 `file` 时 `format`/`slow` 等字段继承 `server.access_log`。
+- `slow` 阈值命中时,同一行还会以 target `slow` 再记一次 warn,所以慢请求总能从 error log 里看到,即使访问日志写进了文件。
+
+写入是缓冲的:每行先进进程内 `BufWriter`,`Maintenance` 服务每秒 flush 一次(`tail -f` 因此最多滞后一秒,崩溃最多丢一秒)。停机时会在最长 15 秒的窗口里继续冲刷,直到没有缓冲内容为止,所以优雅停机期间的最后几个请求不会掉。写日志失败**不会让请求失败**:该路径在一秒内不再重试,同一文件的告警至少间隔 10 秒,磁盘满不会淹掉 error log。
+
+### 轮转
+
+`orbweb reload` 一进来就重开所有已打开的日志文件(等价 nginx 的 `kill -USR1`),所以 `postrotate` 只需要触发一次 reload:
+
+```text
+/var/log/orbweb/*.log {
+    daily
+    rotate 14
+    compress
+    missingok
+    sharedscripts
+    postrotate
+        /usr/local/bin/orbweb reload -c /etc/orbweb/orbweb.yaml >/dev/null 2>&1 || true
+    endscript
+}
+```
+
+被改名(不是被删)的旧文件继续持有原来的 fd,已经握着它的请求写完即止;下一次写入才打开新文件,追加模式保证已写内容不丢。
+
+重开日志排在配置校验之前,所以轮转不会被配置状态拖累:即使那次 reload 因为结构改动被拒绝(见下节)或者配置文件已经写坏,日志文件照样重开,新行立刻落到新文件。reload 顺带把磁盘上的配置换进来这件事仍然成立 —— 轮转之后如果配置确实变了且是站点级改动,它会一并生效。
+
+## 热加载
+
+`SIGHUP`(或 `orbweb reload`、`systemctl reload orbweb`)触发 `reload.rs::reload_once`:重读入口文件与全部 include → 全量校验 → 比对结构指纹 → 为每个 listener 建新 `SiteTable` → `ArcSwap::store` 换表。存量连接继续用它开始时拿到的那张表,新请求立刻看到新表,所以换表期间不会看到半新半旧的状态。
+
+| 能热加载 | 不能热加载(需 `orbweb run --upgrade`) |
+| --- | --- |
+| `sites` 全部内容与增删(站点、location、限速、认证、`allow/deny`、`rewrite`、`return`、静态目录、`cache`、`max_body_size`、响应头改写) | `server.*` 其余字段:喂给 `ServerConf`,pingora 只在启动读一次;`server.cache` 的预算随服务一次性分配 |
+| `server.access_log`(含 `file`/`format`/`slow`):被 `SiteTable::build` 合并进每个站点,所以刻意**不在**结构指纹里 | `listen` 的增删、`addr`、`tls` 的 cert/key/h2 |
+| 站点级 `access_log` 覆盖 | `upstreams` 的任何改动(整份 `{u:?}` 指纹):后端列表、算法、超时、`retries`、健康检查、被动健康 |
+
+被拒绝时报文点名是哪几项(逐项指纹,不是整体哈希),`added`/`removed` 也会标出来:
+
+```text
+[ERROR orbweb::reload] reload failed, keeping the running configuration:
+  upstream `app` changed, listen `web-tls` (added) changed;
+  apply with `orbweb run --upgrade` (only sites can be hot-reloaded)
+```
+
+旧配置原样继续服务,进程不受影响。改完站点想确认换没换成功,看这条 info:
+
+```text
+[INFO orbweb::reload] listener web: reloaded, 3 site(s) -> 4 site(s)
+[INFO orbweb::reload] cache: 1048576 of 268435456 bytes held
+```
+
+最后一行是刻意的:缓存不随热加载重建,所以热加载后仍要告诉你它现在占了多少预算。
+
+## 零停机升级
+
+`orbweb run --upgrade` 起新进程,它通过 `server.upgrade_sock` 向旧进程要监听 fd;旧进程收到 pingora 的升级信号后停止接受新连接、移交 fd、退出。
+
+```sh
+orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
+```
+
+- **fd 继承只在 Linux**(pingora 的实现限制)。非 Linux 上 orbweb 在启动前就退出 1 并说明原因,而不是等 `bootstrap()` 里冒出一个没有上下文的 `ECONNREFUSED`:
+
+  ```text
+  orbweb: --upgrade hands listening sockets to the new process, which pingora supports on Linux only
+  ```
+
+- 两个进程可以短暂同时持有监听口;`server.upgrade_sock`(默认 `/tmp/orbweb.sock`)必须对两者可见。
+- 打流验证(升级期间 0 连接错误)只能在 Linux 上做,见 [TODO.md](../TODO.md) 的 M2 记录。
+- 停旧进程用 `SIGQUIT`:停止接受新连接 → 等在存量请求(上限 `server.grace_period`)→ 退出。
+
+## systemd
+
+仓库的 unit 在 `deploy/orbweb.service`,关键几行:
+
+```text
+Type=simple
+User=orbweb
+Group=orbweb
+ExecStartPre=/usr/local/bin/orbweb check -c /etc/orbweb/orbweb.yaml
+ExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+KillSignal=SIGQUIT
+TimeoutStopSec=45s
+```
+
+- `Type=simple` + 配置里 `daemon: false`:systemd 保持 supervisor 身份。
+- `ExecReload=/bin/kill -HUP $MAINPID`:`systemctl reload orbweb` 直接给主进程发 `SIGHUP`,**不读 pid 文件**,因此不受 pid 文件路径影响。unit 的注释也说明:等价的 `orbweb reload -c ...` 会先校验文件再发信号,所以 `ExecStartPre` 不需要为 reload 兜底。
+- `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
+- `KillSignal=SIGQUIT` 触发优雅停机;`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
+- 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
+- `ProtectSystem=strict` 下只有 `ReadWritePaths=/var/lib/orbweb /var/log/orbweb /run` 可写:证书/ACME 状态、访问日志、pid 与 upgrade socket。
+- **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
+- 二进制升级(unit 注释里的两种做法):`systemctl stop orbweb` 后手工 `orbweb run ... --upgrade` 接管,或者在停旧进程之前先用新二进制带 `--upgrade` 启动。
+
+## Docker
+
+`deploy/Dockerfile` 是两阶段构建(rust:1-slim 编译,debian:trixie-slim 运行,非 root 用户 uid 65500):
+
+```sh
+docker build -f deploy/Dockerfile -t orbweb .
+docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
+```
+
+- `ENTRYPOINT ["orbweb"]` + `CMD ["run", "-c", "/etc/orbweb/orbweb.yaml"]`:镜像参数直接接子命令,例如 `docker run --rm orbweb check -c /etc/orbweb/orbweb.yaml`。
+- 镜像里的 `/etc/orbweb` 只是仓库的 `conf/` 当默认值,真实配置挂到 `/etc/orbweb`,状态(证书、日志)挂到 `/var/lib/orbweb`。
+- `HEALTHCHECK` 只判断「8080 上有人接受连接」,配置正确性由启动时的 `check` 保证;如果你的 listener 不叫 8080,得改这条 HEALTHCHECK。
+- 容器里 `--upgrade` 走的是 Linux 路径,但 `upgrade_sock` 默认在 `/tmp`,不在挂载卷里的话新旧两个容器看不见同一个 socket 路径。常规做法是起新容器换掉旧容器,接受端口交接瞬间的少量重连;要真零停机,得把 socket 放到共享卷并让两个进程同时存活。
+
+## pid 文件与 `orbweb reload` 怎么找进程
+
+- 路径来自 `server.pid_file`,默认 `/tmp/orbweb.pid`(`config.rs::DEFAULT_PID_FILE`)。
+- **daemon 模式由 pingora 在 daemonize 时写;前景模式由 orbweb 自己写**(`main.rs::write_pid_file`,会顺手建父目录)。原因:`orbweb reload` 两种模式都得找到进程,而 systemd 下进程一直在前景。写不进去只 `warn`(`cannot write …: …; \`orbweb reload\` will not find this process`),不影响启动。
+- `orbweb reload` 的动作:读该文件 → `parse::<i32>()` → `kill(pid, SIGHUP)`。失败报文分别是 `<path>: <io 错误>`、`<path> does not hold a pid`、`cannot signal pid <n>: <io 错误>`。
+- 它**不检查**这个 pid 是不是 orbweb;pid 被复用时会把 `SIGHUP` 发给别人。前景 + systemd 的环境用 `systemctl reload` 更稳。
+- `server.upgrade_sock` 默认 `/tmp/orbweb.sock`,只被 `--upgrade` 用到。
+
+## 排障
+
+| 现象 | 原因 | 怎么办 |
+| --- | --- | --- |
+| 502 | 上游连接失败/被拒,或全部后端都被摘除;后端池为空也是 502 | 看访问日志的 `backend=` 与 `err=`;error log 里找 `backend <addr> marked down for 10s after 3 connect failures`(被动健康,默认 `fall: 3`、`fail_timeout: 10s`)。确认后端存活、`health_check.path` 真能返回 2xx/3xx。 |
+| 504 | 上游 connect/TLS 握手/读/写超时(默认 `connect_timeout: 3s`、`read_timeout: 30s`、`write_timeout: 30s`) | 日志里 `err=` 会写明 `Upstream ReadTimedout` 之类,`ut=` 给出上游耗时。慢接口调大该 upstream 的 `read_timeout`,不要动全局。 |
+| 408 | 下游(客户端)读超时 | 客户端发得慢;与后端无关。 |
+| 请求中途断流但状态是 200 | 头已经写出去了,日志取的是 `response_written()` 的状态,不是错误码 | 这是有意的:客户端确实收到了 200。要看断流去 error log。 |
+| 429(带 `Retry-After`) | 命中 `limits.rate` 令牌桶;`limits.concurrent` 超限回同一个 `limits.status`(默认 429) | 确认限速的 `key`(`ClientIp` 还是 `ServerName`)与前面的代理层是否让所有请求共用一个源 IP(XFF)。需要不同状态码就设 `limits.status`。 |
+| 413 | 请求体声明长度超过 `max_body_size`(站点级,location 级可覆盖,`0` 解除) | 只对有 `Content-Length` 的请求生效:chunked 请求是流式转发的,不量体截断。上传接口给对应 location 设 `max_body_size: 0` 或更大值。 |
+| `X-Cache: BYPASS` | 该 location 开了 `cache`,但这个请求不进缓存:带 `Authorization`,或请求本身不可缓存(例如非 GET/HEAD)。POST 同理 | 正常行为 —— 带 `Authorization` 的请求一律不查也不写,免得把 A 用户的响应给 B。要缓存就换掉鉴权方式或把它放到不开 `cache` 的 location。 |
+| `X-Cache` 头根本没有 | 该 location 没开 `cache`,或是 `return`/静态响应 | 只有开了 `cache` 的 location 才发这个头。 |
+| `X-Cache: MISS` 一直不 HIT | 上游说了不可缓存(`no-store`/`private`/`max-age=0`/带 `Vary`),或响应超过 `server.cache.max_object_size`,或预算 `server.cache.max_bytes` 已被 LRU 挤满 | 按 [TODO.md](../TODO.md) 的缓存断言逐项排:先看上游 `Cache-Control`,再看大小,再看 reload 日志里 `cache: N of M bytes held`。 |
+| reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项走 `orbweb run --upgrade`。 |
+| 启动卡约 30 秒后 panic | 端口被别的进程占着:pingora 的 `bind_tcp` 对 `EADDRINUSE` 重试 30×1s,然后在服务里 panic,此时别的 listener 已经在收流量 | 先 `orbweb run -c ... --test`,它自己会逐个试绑并报 `listen <id>: bind <addr>: Address already in use`。`check` 不绑端口,查不出这个。 |
+| `check` 通过但起不来 | 端口占用、证书文件权限、`pid_file` 目录不可写 | 用 `--test`;`ProtectSystem=strict` 下确认路径在 `ReadWritePaths` 里。 |
+| `cargo` 打印 `failed to auto-clean cache data … Permission denied` | 全局 registry 里有 root 属主的旧目录挡住 cargo 的缓存 GC | 与 orbweb 运行无关,只是构建期告警。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。 |
+| 启动就一条 `server.error_log only takes effect …` | 前景模式跑,配了 `error_log` | 预期告警。systemd 下让 journald/stderr 收日志,或改 `daemon: true`。 |
+| 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |
+| 改完配置 `orbweb reload` 退出 0 但没生效 | 退出 0 只代表信号送达 | 看 error log 是否 `reload failed`;或看有没有 `listener <id>: reloaded, N site(s) -> M site(s)`。 |
+
+## 调优
+
+默认值都来自 `src/config.rs` 的 `Default` 实现(不是文档编的),`conf/orbweb.yaml` 里写的就是同一批数值。
+
+| 字段 | 默认 | 影响什么 | 生效方式 |
+| --- | --- | --- | --- |
+| `server.threads` | `4`(`DEFAULT_THREADS`) | pingora 的工作线程数,**所有 listener 共享**,不是每 listener 一份。写 `0` 不报错,运行期按 `max(1)` 当 1 用。CPU 密集(大量 TLS)时按核数加。 | `--upgrade` |
+| `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | `--upgrade` |
+| `server.max_retries` | `3` | **总尝试次数(含第一次)**,pingora 的循环是 `while retries < max_retries`;`0` 被 `check` 拒(会导致空回复)。upstream 的 `retries` 超过它时会被全局上限压住并告警。 | `--upgrade` |
+| `server.grace_period` | `15s` | 优雅停机排空存量请求的上限,也是 `TimeoutStopSec` 必须大于的数。WebSocket 等长连接多的场景要放大,同时放大 systemd 的 `TimeoutStopSec`。 | `--upgrade` |
+| `server.cache.max_bytes` | `256m` | 响应缓存的总字节预算,满了按 LRU 淘汰。`0` 全局关掉响应缓存。条目数 ≈ 预算 / 平均对象大小,预算打满时淘汰扫描才成为热点。 | `--upgrade` |
+| `server.cache.max_object_size` | `4m` | 超过它的响应照常流式转发,只是不存储。调大它前先确认对象分布,否则只是把预算喂给少数大对象。 | `--upgrade` |
+| `limits.rate` / `limits.burst` | `rate` 无(不限);`burst` 默认取 `rate` | 每 key 的令牌桶。`burst` 决定能容忍多大的突发,`rate` 是稳态上限。 | 热加载 |
+| `limits.concurrent` | 无(不限) | 每 key 同时在途的请求数,槽位随请求 drop 归还(客户端提前断开也归还)。 | 热加载 |
+| `limits.status` / `limits.retry_after` | `429` / 未设时按 refill 估计,最小 1s | 超限的状态码与 `Retry-After`。并发超限用配置值。 | 热加载 |
+| `max_body_size` | 未设 = 不限 | 请求体上限,站点级 + location 级,`0` 解除站点上限;只看声明的 `Content-Length`。 | 热加载 |
+
+判断该调哪个的粗略依据:
+
+- 上游连接建立慢、504 集中在突发时刻 → 先 `upstream_keepalive_pool_size`,再看 `connect_timeout`。
+- 内存随运行时间涨 → 看 reload 日志里的 `cache: N of M bytes held`;涨到 `max_bytes` 就该停,继续涨说明漏在别处。
+- 429 误伤 → 是 `key` 选错(共享出口 IP)而不是 `rate` 太小,先修 XFF。
+- fd 不够 → `LimitNOFILE` 与 `upstream_keepalive_pool_size` 成对调整。
