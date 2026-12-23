@@ -42,6 +42,11 @@ pub struct ServerConfig {
     pub grace_period: Option<Duration>,
     pub max_retries: usize,
     pub upstream_keepalive_pool_size: usize,
+    /// Poll this often for a change to the configuration files, and reload when one appears.
+    /// Off (the default) unless set: `orbweb reload` and `SIGHUP` always work, and a service
+    /// manager that owns the files should say when it changed them rather than be watched.
+    #[serde(with = "humantime_serde")]
+    pub watch_config: Option<Duration>,
     /// Default access log for every site; a site can override it.
     pub access_log: AccessLog,
     /// Budget for the in-memory response cache; locations opt in with `cache:`.
@@ -63,6 +68,7 @@ impl Default for ServerConfig {
             grace_period: Some(Duration::from_secs(15)),
             max_retries: 3,
             upstream_keepalive_pool_size: 128,
+            watch_config: None,
             access_log: AccessLog::default(),
             cache: CacheConfig::default(),
             admin: None,
@@ -728,6 +734,10 @@ pub struct Config {
     pub listen: Vec<ListenConfig>,
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     pub sites: Vec<SiteConfig>,
+    /// Every file that contributed, entry file first, then includes in the order they were
+    /// merged. The configuration watcher polls exactly these, so a fragment nobody included
+    /// cannot look like a pending change.
+    pub files: Vec<PathBuf>,
 }
 
 /// Validation output.
@@ -751,6 +761,7 @@ impl Config {
             listen: Vec::new(),
             upstreams: BTreeMap::new(),
             sites: Vec::new(),
+            files: Vec::new(),
         };
 
         // FIFO so that files are merged in include order: `conf.d/10-a.yaml` before
@@ -763,6 +774,9 @@ impl Config {
             if !seen.insert(file.clone()) {
                 continue;
             }
+            // Recorded even when the read or parse below fails: a file that is there and broken
+            // is still part of what the configuration came from.
+            out.files.push(file.clone());
             let text = match fs::read_to_string(&file) {
                 Ok(t) => t,
                 Err(e) => {
@@ -894,6 +908,13 @@ impl Config {
             err(
                 "server.max_retries counts attempts including the first, so it must be >= 1".into(),
             );
+        }
+        if let Some(interval) = self.server.watch_config
+            && interval < Duration::from_millis(250)
+        {
+            // `0s` would leave the watcher with nothing to wait on: a worker spinning on `stat`
+            // calls for files that change a few times a day.
+            err("server.watch_config must be >= 250ms".into());
         }
         let mut listen_ids: HashSet<&str> = HashSet::new();
         let mut listen_addrs: HashSet<String> = HashSet::new();

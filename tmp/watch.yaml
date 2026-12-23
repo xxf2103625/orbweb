@@ -1,0 +1,16 @@
+# Configuration-watcher end-to-end: sites live in an included fragment so the test can edit a
+# file the entry file does not name on its own.
+server:
+  threads: 1
+  daemon: false
+  pid_file: /tmp/orbweb_watch.pid
+  upgrade_sock: /tmp/orbweb_watch.sock
+  error_log: /Users/xxf/work/orbweb/tmp/watch-error.log
+  # The whole point: notice an edit without a signal, and without a second writer racing it.
+  watch_config: 1s
+
+include: [watch.d]
+
+listen:
+  - id: web
+    addr: 127.0.0.1:18090

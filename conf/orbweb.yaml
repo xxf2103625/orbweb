@@ -14,6 +14,10 @@ server:
   # rejected by `check`. An upstream's `retries` cannot exceed this.
   max_retries: 3
   upstream_keepalive_pool_size: 128
+  # Opt-in: poll the files the running configuration came from and apply an edit nobody announced.
+  # Off by default so a configuration manager that owns these files is not raced by a second
+  # writer; `orbweb reload` stays the explicit channel either way.
+  # watch_config: 5s
   # user: nobody
   # group: nobody
 

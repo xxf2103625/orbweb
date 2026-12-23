@@ -83,7 +83,7 @@ server:
 | `Pools::status()` | `pool.rs` | `/status` 的后端视图 |
 | `logging::files().reopen()` | `logging.rs` | 在 `apply` 的第一行,与 logrotate 同一条路径 |
 
-`ReloadService` 现在只剩「等 `SIGHUP`,调 `applier.apply(Source::File, "sighup")`」。把校验与换表抽成 `Applier` 而不是让 API 直接调 `ReloadableTable::replace`(它仍是私有的),是为了「文件是唯一真源」这条不变量只有一条实现路径:API 改配置与 `SIGHUP` 改配置接受同一套配置、拒绝同一套改动、留同一种日志,不存在「内存新、文件旧」的中间状态。
+`ReloadService` 现在只剩「等 `SIGHUP`,调 `applier.apply(Source::File, "sighup")`」。把校验与换表抽成 `Applier` 而不是让 API 直接调 `ReloadableTable::replace`(它仍是私有的),是为了「文件是唯一真源」这条不变量只有一条实现路径:API 改配置与 `SIGHUP` 改配置接受同一套配置、拒绝同一套改动、留同一种日志,不存在「内存新、文件旧」的中间状态。开了 `server.watch_config` 也不会因此多跑一次:每次成功应用都会按新配置重取文件指纹,API 自己写的那次文件变化不算带外编辑。
 
 ## 审计与回滚
 

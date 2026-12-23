@@ -89,6 +89,24 @@ RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 
 
 同一个 `apply` 也是 Admin API 的写入口(见下节),所以「改文件再 reload」与「从 API 推一份配置」接受同一套配置、拒绝同一套改动。
 
+### 让文件自己触发(可选)
+
+`server.watch_config: 5s` 会多起一个 watcher,按周期检查「当前配置来自哪些文件」有没有变,变了就交给同一个 `apply`,不用发信号:
+
+```yaml
+server:
+  watch_config: 5s   # 默认不设 = 关
+```
+
+- 看的是入口文件 **和它 include 到的每个 fragment**(改 `conf.d/` 里的文件同样生效),不看没被任何配置引用的文件。
+- 判定用 size + mtime,不读内容:轮询一直在跑,文件很少动,而真要重载时文件本来就要重读。文件消失也算变化(缺文件的指纹是真实文件取不到的值)。
+- 应用失败(文件写坏、结构改动)只报一次 `watched configuration change refused`,同一份文件不会每秒重报;它再变一次就重新判。失败期间旧配置继续服务。
+- 与 Admin API 同时开不冲突:API 写完文件会刷新指纹,watcher 不会紧接着再应用一次。
+- 默认关的原因:配置由 Ansible/consul-template 这类工具持有时,两个写入者会互相覆盖。要么用 watcher,要么让工具自己 `orbweb reload`。
+- 生效方式本身是 `--upgrade`(它喂 `ServerConf`,启动读一次)。
+
+验证:`tmp/watch_check.sh` 起真进程,改 fragment 断言无信号生效、写坏断言旧配置继续服务且错误不重复刷、修好断言下一次照样应用。
+
 | 能热加载 | 不能热加载(需 `orbweb run --upgrade`) |
 | --- | --- |
 | `sites` 全部内容与增删(站点、location、限速、认证、`allow/deny`、`rewrite`、`return`、静态目录、`cache`、`max_body_size`、响应头改写) | `server.*` 其余字段:喂给 `ServerConf`,pingora 只在启动读一次;`server.cache` 的预算随服务一次性分配 |
@@ -236,6 +254,7 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | `server.threads` | `4`(`DEFAULT_THREADS`) | pingora 的工作线程数,**所有 listener 共享**,不是每 listener 一份。写 `0` 不报错,运行期按 `max(1)` 当 1 用。CPU 密集(大量 TLS)时按核数加。 | `--upgrade` |
 | `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | `--upgrade` |
 | `server.max_retries` | `3` | **总尝试次数(含第一次)**,pingora 的循环是 `while retries < max_retries`;`0` 被 `check` 拒(会导致空回复)。upstream 的 `retries` 超过它时会被全局上限压住并告警。 | `--upgrade` |
+| `server.watch_config` | 未设 = 关 | 配置文件轮询周期。开了就不用记得发 `SIGHUP`,代价是每秒/每几秒 `stat` 一遍配置文件的开销(可忽略)与「两个写入者」的风险。 | `--upgrade` |
 | `server.grace_period` | `15s` | 优雅停机排空存量请求的上限,也是 `TimeoutStopSec` 必须大于的数。WebSocket 等长连接多的场景要放大,同时放大 systemd 的 `TimeoutStopSec`。 | `--upgrade` |
 | `server.cache.max_bytes` | `256m` | 响应缓存的总字节预算,满了按 LRU 淘汰。`0` 全局关掉响应缓存。条目数 ≈ 预算 / 平均对象大小,预算打满时淘汰扫描才成为热点。 | `--upgrade` |
 | `server.cache.max_object_size` | `4m` | 超过它的响应照常流式转发,只是不存储。调大它前先确认对象分布,否则只是把预算喂给少数大对象。 | `--upgrade` |

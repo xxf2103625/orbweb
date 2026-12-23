@@ -179,7 +179,7 @@
 - [x] 配置分层:文件为唯一真源,内存快照按 listener 一份 `ArcSwap<SiteTable>`,读侧无锁
 - [x] 后端池运行时更新:自己的 `ServiceDiscovery` 实现 `pool.rs::BackendSet`(`ArcSwap<BTreeSet<Backend>>`,pingora 0.9.1 的 `Static::set/add/remove` 是 crate 私有),`Pools::apply` 换集合与逐请求选项(`UpstreamOptions` 快照),`Pools::refresh` 立刻重跑 discovery;监听、保活连接、留下后端的健康状态都不动。池的集合、`algorithm`、`health_check` 仍属启动期(服务持有),reload 点名拒绝
 - [x] 路由表原子替换:站点增/删/改,新请求立即生效(证书换绑等 M4)
-- [ ] 配置 watcher:文件变更检测 + 手动 `reload` 双通道
+- [x] 配置 watcher:`server.watch_config`(默认关)起 `reload.rs::ConfigWatcher`,按周期对「当前配置来自哪些文件」取 size+mtime 指纹(入口文件 + 全部 include 到的 fragment),变了就交给同一个 `Applier::apply(Source::File)`。成功应用后立刻刷新指纹,所以 Admin API 自己写的那次不会被当成带外编辑再应用一遍;被拒绝的改动也只报一次,直到文件再动。手动 `reload`/`SIGHUP` 通道不变
 - [x] 应用路径统一:`SIGHUP` 与 Admin API 都走 `reload.rs::Applier::apply`,两条通道接受同一套配置、拒绝同一套改动、留同一种日志
 - [x] Admin API(`server.admin.listen`,默认 `127.0.0.1:8088`,`Authorization: Bearer`):
   - [x] `GET /config` 原文 + `ETag`;`PUT /config` 全量写(先验后写,`If-Match` 必填)
