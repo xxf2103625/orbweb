@@ -52,6 +52,11 @@ s = open(p).read()
 open(p, 'w').write(re.sub(r'\n  - name: late\n(?:.*\n)*?\n(?=  - name: )', '\n', s))
 PY
 
+# The htpasswd `auth.test` points at is part of the fixture, not something to remember to keep:
+# written before the first `check`, which validates that the file exists and parses. `alice` is
+# the plain entry, `bob` the bcrypt one (cost 04, so hashing costs the suite nothing).
+printf 'alice:secret\nbob:$2b$04$6y2SKI/OzxfM2q054vzPTOGiQAhX8OB.4O6PkZvB.1DPKZouBcGEi\n' > tmp/htpasswd
+
 # --- config validation -------------------------------------------------------
 [ "$($BIN check -c $CFG >/dev/null 2>&1; echo $?)" = 0 ] && ok "check accepts $CFG" || bad "check accepts $CFG" "non-zero exit"
 printf 'server:\n  threads: 0\nlisten: []\nsites: []\n' > tmp/bad.yaml
