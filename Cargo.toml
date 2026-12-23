@@ -29,7 +29,7 @@ log = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "signal", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "signal", "time"] }
 
 [profile.release]
 lto = "thin"

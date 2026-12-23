@@ -103,7 +103,7 @@
 
 ## 2.1 M2 验证记录(已执行)
 
-- 单元:`cargo test` 60 项全绿(limits 10、logging 13、access 16、staticfile 13、router 1、cache 6、admin 1);`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
+- 单元:`cargo test` 62 项全绿(limits 10、logging 13、access 16、staticfile 13、router 1、cache 8、admin 1);`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 - 端到端:`tmp/m2_check.sh` 97 项 curl 断言全通过(脚本自带 echo 后端、静态目录、htpasswd、自签证书、独立配置,跑完自清理),分段覆盖:
   - `check`:接受本配置与重复的 `listen` 项;拒绝 `threads: 0`、未知键、没有任何 action 的 location、坏 bcrypt 哈希、含控制字符的 realm、正则 location 配 `alias`、省略 `status` 的绝对 URL 重写
   - 路由与改写:`return` 本地响应、兜底站点 404、`request_headers`/`response_headers`、XFF
@@ -119,7 +119,7 @@
   - `max_body_size: 1k`:2KB 请求体 → 413,10B → 200;同站点内 `max_body_size: 0` 的 location 收 2KB
   - TLS listener:自签证书握手成功,ALPN 协商到 HTTP/2
   - 热加载:`orbweb reload` 追加的站点立即生效,期间老站点照常响应
-- 响应缓存(补做,`tmp/cache_check.sh` 47 项断言全通过,配置 `tmp/cache.yaml`、预算 48k / 单对象 24k):
+- 响应缓存(补做,`tmp/cache_check.sh` 52 项断言全通过,配置 `tmp/cache.yaml`、预算 48k / 单对象 24k):
   - `check`:接受 `server.cache` 与 location `cache`;拒绝 `default_ttl > max_ttl`、坏字节数;`return` location 上的 `cache` 给告警
   - 准入:`max-age` 命中(第二次 `X-Cache: HIT` 且后端计数不变)、`no-store`/`private`/`max-age=0`/`Vary`/500 每次都 MISS、`Age` 头出现
   - 回源校验:`no-cache` + `ETag` 第二次为 `REVALIDATED`,后端 `fetches` 不变(证明是 304 而非重新取体)
@@ -127,6 +127,7 @@
   - 键:query 不同是不同条目(各自先 MISS 后 HIT)、`Host` 不同是不同条目(同名路径的孪生站点仍 MISS)
   - 上限与淘汰:40k 对象超过 `max_object_size` 两次都 MISS;三个 20k 对象撑爆 48k 预算后最冷的 slot 被逐出(再请求 MISS),最新的仍在(HIT)
   - `server.cache.max_bytes` 改动被 reload 按名拒绝(`server … changed; apply with`),与其余 `server:` 项一致
+  - 配置防呆:拼错的 `cache` 键被拒(`max_tll`、`max_byte`)、`max_object_size > max_bytes` 直接报错、`stale_while_revalidate > max_ttl` 给告警
 - 集成期发现并修复:
 
 | 发现 | 修法 | 复验 |
@@ -153,6 +154,17 @@
 | `$host` 保留端口与大小写,`https://$host/` 把人送到 `:18080` | 展开前过 `normalize_host` | `$host drops the port and the case` |
 | 空文件算出 `length = 1`,白做一次 open + read | 长度以 `meta.len` 收敛 | 随静态分段验证 |
 | 日志重开排在换表之后:logrotate 的 `postrotate` 只发一次 reload,那次若因结构改动被拒绝(或配置已写坏),改名后的访问日志永远不重开,新行继续写进旧文件 | 重开移到 `apply` 的第一行,先于配置解析与结构比对 | `a refused reload still reopens the moved log file`、`the moved file kept the lines written before it` |
+
+- 第 2 轮缓存审查(`58caf4e`,reviewer 逐条对照 pingora 0.9.1 源码)发现并修复:
+
+| 发现 | 修法 | 复验 |
+| --- | --- | --- |
+| 准入期的响应体缓冲完全不受 `max_object_size` 约束:一个 200 MB 的可缓存响应先整份复制进 `Vec`(成倍扩容可到 2×),`finish` 才判超限丢弃,而客户端早已从上游流式拿到字节 | `write_body` 逐块比较上限,越线就丢掉缓冲并置 `too_big`,后续块直接返回 | 单元 `an_oversized_body_stops_being_buffered` |
+| 淘汰每选一个受害者就全表 `min_by_key` 扫一遍,且整段在全局互斥锁内:预算打满后插入一个大对象是「受害者数 × 条目数」次比较,期间所有命中排在锁后 | 条目表加 `BTreeMap<clock, key>` LRU 索引,读命中与写入同步移动,淘汰 `pop_first`,O(log n) | 单元 `one_admission_evicts_in_lru_order`、`store_round_trip_and_eviction` |
+| `held` 只算 `Vec` 的 `len`,而入库的 `Bytes::from(Vec)` 保留 capacity,成倍扩容让真实占用最多翻倍,预算与 `cache: N of M bytes held` 日志一起偏低 | `finish` 里 `shrink_to_fit()` 后再交给 `Bytes` | 随 `store_round_trip_and_eviction` 的预算断言 |
+| `CacheConfig` 与 `cache:` 的映射形式没有 `deny_unknown_fields`:`cache: {max_tll: 1h}` 解析成「全默认」,操作员写的 TTL 与实际行为无关 | `CacheConfig` 加 `deny_unknown_fields`;`cache:` 的映射形式提成命名 struct `CacheRules` 并加该属性 | `check rejects a misspelt cache key`、`check rejects a misspelt server.cache key` |
+| `max_object_size > max_bytes` 不报错:该区间的响应先整份缓冲再被拒收,永远存不进 | `check` 直接报错并说明 | `check rejects an object cap above the budget` |
+| `stale_while_revalidate > max_ttl` 被 `.min(max_ttl)` 静默夹紧 | `check` 告警说明实际窗口 | `a clamped stale window still checks out`、`check says the stale window is clamped` |
 
 ## 3. 动态配置(不 reload 生效)
 

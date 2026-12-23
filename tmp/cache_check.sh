@@ -62,6 +62,55 @@ sites: []
 YAML
 has "check rejects a bad cache size" "$($BIN check -c tmp/cache_bad2.yaml 2>&1)" 'server.cache'
 
+# A misspelt key inside `cache:` must not silently mean "all defaults": `max_tll: 1h` used to
+# deserialize as `max_ttl: 86400s`, which is a day of caching the operator never asked for.
+cat > tmp/cache_bad4.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+        cache: {max_tll: 1h}
+YAML
+[ "$($BIN check -c tmp/cache_bad4.yaml >/dev/null 2>&1; echo $?)" != 0 ] \
+  && ok "check rejects a misspelt cache key" || bad "check rejects a misspelt cache key" "exit 0"
+cat > tmp/cache_bad5.yaml <<'YAML'
+server: {cache: {max_byte: 64m}}
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+sites: []
+YAML
+[ "$($BIN check -c tmp/cache_bad5.yaml >/dev/null 2>&1; echo $?)" != 0 ] \
+  && ok "check rejects a misspelt server.cache key" || bad "check rejects a misspelt server.cache key" "exit 0"
+
+# An object cap above the whole budget can never be admitted, so `check` says so up front.
+cat > tmp/cache_bad6.yaml <<'YAML'
+server: {cache: {max_bytes: 1m, max_object_size: 4m}}
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+sites: []
+YAML
+has "check rejects an object cap above the budget" "$($BIN check -c tmp/cache_bad6.yaml 2>&1)" 'exceeds `max_bytes`'
+
+# A stale-while-revalidate window longer than max_ttl is clamped, not refused: a warning.
+cat > tmp/cache_warn.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+        cache: {max_ttl: 1h, stale_while_revalidate: 1d}
+YAML
+[ "$($BIN check -c tmp/cache_warn.yaml >/dev/null 2>&1; echo $?)" = 0 ] \
+  && ok "a clamped stale window still checks out" || bad "a clamped stale window still checks out" "non-zero exit"
+has "check says the stale window is clamped" "$($BIN check -c tmp/cache_warn.yaml 2>&1)" 'stale_while_revalidate'
+
 # `cache` on a `return` location is accepted but pointless: it warns.
 out=$($BIN check -c $CFG 2>&1); want "check still accepts the config" "$?" "0"
 has "check warns that cache does nothing for a return location" "$out" 'has no effect here'
