@@ -1,0 +1,726 @@
+//! In-memory response cache: pingora's [`Storage`] over a bounded byte budget.
+//!
+//! pingora ships [`pingora_cache::MemCache`] but documents it as a testing backend: it is an
+//! unbounded `HashMap` that never evicts. A proxy that caches without a ceiling eventually trades
+//! a slow upstream for a dead process, so orbweb keeps its own store: entries are counted, and the
+//! least recently used ones are dropped until the total is back under `server.cache.max_bytes`.
+//!
+//! Whole bodies are held in memory (no partial-fill streaming): a response is admitted to the
+//! cache only after its last byte has arrived, which is also when it becomes visible to readers.
+//! That costs one round trip of latency for the first reader and buys simple, race-free reads.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use http::StatusCode;
+use pingora::cache::cache_control::CacheControl;
+use pingora::cache::filters::calculate_expires_header_time;
+use pingora::cache::key::{CacheHashKey, CacheKey};
+use pingora::cache::storage::{
+    HandleHit, HandleMiss, HitHandler, MissFinishType, MissHandler, PurgeOutcome, PurgeTarget,
+    PurgeType,
+};
+use pingora::cache::trace::SpanHandle;
+use pingora::cache::{CacheMeta, CachePhase, NoCacheReason, RespCacheable, Storage};
+use pingora::http::ResponseHeader;
+use pingora::prelude::Result;
+
+/// Body slice handed to the downstream per read when serving from cache.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// Status codes orbweb will store. RFC 9111's heuristically cacheable set, minus the ones whose
+/// body a proxy must not reuse (204, 206) and plus the redirects operators actually want to cache.
+const CACHEABLE_STATUS: &[StatusCode] = &[
+    StatusCode::OK,
+    StatusCode::NON_AUTHORITATIVE_INFORMATION,
+    StatusCode::MOVED_PERMANENTLY,
+    StatusCode::FOUND,
+    StatusCode::NOT_MODIFIED,
+    StatusCode::TEMPORARY_REDIRECT,
+    StatusCode::PERMANENT_REDIRECT,
+    StatusCode::NOT_FOUND,
+    StatusCode::GONE,
+];
+
+/// What one `cache:` location allows. Built by `router::build_location`, read per request.
+#[derive(Debug, Clone)]
+pub struct CachePolicy {
+    /// Freshness to assume when the origin sends no `Cache-Control`/`Expires`. `None` means
+    /// "the origin must say": a response without freshness information is not stored.
+    pub default_ttl: Option<Duration>,
+    /// Ceiling on stored freshness, so one `max-age=31536000` cannot pin an entry for a year.
+    pub max_ttl: Duration,
+    /// Freshness to serve stale while revalidating, when the origin does not say.
+    pub stale_while_revalidate: Duration,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        CachePolicy {
+            default_ttl: None,
+            max_ttl: Duration::from_secs(86_400),
+            stale_while_revalidate: Duration::ZERO,
+        }
+    }
+}
+
+/// Decide whether this response goes into the cache, and for how long.
+///
+/// The origin's `Cache-Control` wins inside the limits the location sets: `no-store`/`private`
+/// are refused, `s-maxage` beats `max-age`, `no-cache`/`must-revalidate` store the entry but make
+/// it expire immediately (so every reuse revalidates), and `Vary` is refused because orbweb does
+/// not build variance keys. A request carrying `Authorization` is never stored: the entry would be
+/// served to clients that never sent those credentials.
+pub fn decide(
+    policy: &CachePolicy,
+    resp: &ResponseHeader,
+    authorization_present: bool,
+) -> RespCacheable {
+    let uncacheable =
+        |reason: &'static str| RespCacheable::Uncacheable(NoCacheReason::Custom(reason));
+
+    if authorization_present {
+        return uncacheable("authorization");
+    }
+    if !CACHEABLE_STATUS.contains(&resp.status) {
+        return uncacheable("status");
+    }
+    if resp.headers.contains_key(http::header::VARY) {
+        return uncacheable("vary");
+    }
+
+    let control = CacheControl::from_headers_named("cache-control", &resp.headers);
+    if let Some(control) = &control {
+        if control.no_store() {
+            return uncacheable("no-store");
+        }
+        if control.private() {
+            return uncacheable("private");
+        }
+    }
+
+    // s-maxage is the shared-cache's own lifetime and outranks max-age for a proxy.
+    let origin_ttl = control
+        .as_ref()
+        .and_then(|c| c.s_maxage().ok().flatten())
+        .or_else(|| control.as_ref().and_then(|c| c.max_age().ok().flatten()))
+        .map(|secs| Duration::from_secs(secs as u64));
+    let origin_said = origin_ttl.is_some();
+    let must_revalidate = control
+        .as_ref()
+        .is_some_and(|c| c.no_cache() || c.must_revalidate());
+    let ttl = match origin_ttl.or(policy.default_ttl) {
+        Some(ttl) => ttl,
+        // `no-cache`/`must-revalidate` is the origin speaking *to* a cache: the response is
+        // storable, it just has to be revalidated before it is reused. Storing it is what makes
+        // that revalidation a 304 instead of a full fetch.
+        None if must_revalidate && control.is_some() => Duration::ZERO,
+        None => return RespCacheable::Uncacheable(NoCacheReason::OriginNotCache),
+    };
+    // `Expires` can only extend what `Cache-Control` did not say; RFC 9111 gives Cache-Control
+    // precedence, so it is consulted only when there is no max-age/s-maxage.
+    let ttl = match (origin_said, calculate_expires_header_time(resp)) {
+        (false, Some(expires)) => expires
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO)
+            .max(ttl),
+        _ => ttl,
+    };
+    let fresh_for = if must_revalidate {
+        Duration::ZERO
+    } else {
+        ttl.min(policy.max_ttl)
+    };
+    let stale_while_revalidate = control
+        .as_ref()
+        .and_then(|c| c.stale_while_revalidate().ok().flatten())
+        .map(|secs| Duration::from_secs(secs as u64))
+        .unwrap_or(policy.stale_while_revalidate)
+        .min(policy.max_ttl);
+
+    let now = SystemTime::now();
+    RespCacheable::Cacheable(CacheMeta::new(
+        now + fresh_for,
+        now,
+        stale_while_revalidate.as_secs() as u32,
+        0,
+        resp.clone(),
+    ))
+}
+
+/// Map key: the hashed primary key plus the user tag, both derivable from a [`CacheKey`] and from
+/// a [`pingora::cache::CacheEntryKey`], which is what `purge` is handed.
+type MapKey = ([u8; 16], Box<str>);
+
+fn map_key(key: &impl CacheHashKey) -> MapKey {
+    (key.primary_bin(), key.user_tag().into())
+}
+
+/// One stored response.
+struct Entry {
+    /// [`CacheMeta::serialize`]'s two halves, decoded again on every hit. `CacheMeta` is not
+    /// `Clone`, so a store that hands the value to each reader has to keep the bytes and rebuild
+    /// it — which is also what pingora's own disk backends keep.
+    meta: (Vec<u8>, Vec<u8>),
+    body: Bytes,
+    /// Both halves of the meta plus the body: what this entry actually costs the process.
+    bytes: usize,
+    /// Logical clock of the last access, for LRU eviction.
+    used: AtomicU64,
+}
+
+/// Bounded in-memory cache storage.
+pub struct MemoryCache {
+    entries: Mutex<HashMap<MapKey, Arc<Entry>>>,
+    held: AtomicUsize,
+    budget: usize,
+    /// Bodies larger than this are streamed to the client and not stored. It is process-wide
+    /// because the size is only known once the body has been collected, by which time the
+    /// decision is the store's, not the location's.
+    max_object: usize,
+    clock: AtomicU64,
+}
+
+impl MemoryCache {
+    pub fn new(budget: usize, max_object: usize) -> Self {
+        MemoryCache {
+            entries: Mutex::new(HashMap::new()),
+            held: AtomicUsize::new(0),
+            budget: budget.max(1),
+            max_object: max_object.max(1),
+            clock: AtomicU64::new(0),
+        }
+    }
+
+    /// Bytes currently held by stored responses.
+    pub fn bytes_held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// The byte budget this store was created with.
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Store one response, dropping least-recently-used entries to make room. Returns the bytes
+    /// the entry takes, or `0` when it was refused because it cannot fit the budget at all.
+    fn put(&self, key: MapKey, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> usize {
+        let bytes = meta.0.len() + meta.1.len() + body.len();
+        if bytes > self.budget {
+            // It could not live alongside anything else, and would be the first thing evicted.
+            return 0;
+        }
+        let entry = Arc::new(Entry {
+            meta,
+            body,
+            bytes,
+            used: AtomicU64::new(self.tick()),
+        });
+        let Ok(mut entries) = self.entries.lock() else {
+            return 0;
+        };
+        if let Some(previous) = entries.remove(&key) {
+            self.held.fetch_sub(previous.bytes, Ordering::Relaxed);
+        }
+        // Evicting *before* the insert, rather than after, keeps the entry just written from being
+        // the one dropped: a burst of misses cannot evict each other before any of them is
+        // readable. The scan is linear in the number of stored entries and runs per admission once
+        // the cache is full; with the default 256 MiB budget and kilobyte-scale objects that is a
+        // short loop, and a real LRU heap is the next step if it ever shows in a profile.
+        while self.held.load(Ordering::Relaxed) + bytes > self.budget {
+            let coldest = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.used.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            let Some(coldest) = coldest else { break };
+            if let Some(entry) = entries.remove(&coldest) {
+                self.held.fetch_sub(entry.bytes, Ordering::Relaxed);
+            }
+        }
+        entries.insert(key, entry);
+        self.held.fetch_add(bytes, Ordering::Relaxed);
+        bytes
+    }
+
+    fn get(&self, key: &MapKey) -> Option<Arc<Entry>> {
+        let entry = self.entries.lock().ok()?.get(key).cloned()?;
+        entry.used.store(self.tick(), Ordering::Relaxed);
+        Some(entry)
+    }
+
+    fn remove(&self, key: &MapKey) -> bool {
+        let mut guard = match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        match guard.remove(key) {
+            Some(entry) => {
+                self.held.fetch_sub(entry.bytes, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Swap an entry's meta, keeping its body: how a revalidation records new freshness.
+    fn replace_meta(&self, key: &MapKey, meta: &CacheMeta) -> bool {
+        let meta = match meta.serialize() {
+            Ok(meta) => meta,
+            Err(e) => {
+                log::error!("cannot store cache meta: {e}");
+                return false;
+            }
+        };
+        let mut guard = match self.entries.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        match guard.get_mut(key) {
+            Some(slot) => {
+                // Readers may still hold the old entry, so this replaces it rather than mutating
+                // in place; the body is shared, so the copy is a refcount bump.
+                let previous = Arc::clone(slot);
+                let bytes = meta.0.len() + meta.1.len() + previous.body.len();
+                // Every writer of `held` holds the entries lock, so this read-modify-write cannot
+                // race despite being three steps.
+                let held = self.held.load(Ordering::Relaxed);
+                self.held.store(
+                    held.saturating_sub(previous.bytes) + bytes,
+                    Ordering::Relaxed,
+                );
+                *slot = Arc::new(Entry {
+                    meta,
+                    body: previous.body.clone(),
+                    bytes,
+                    used: AtomicU64::new(previous.used.load(Ordering::Relaxed)),
+                });
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The process-wide cache. pingora's [`Storage`] takes `&'static self`, and there is exactly one
+/// budget to share, so the store is a static rather than something threaded through every service.
+static GLOBAL: OnceLock<MemoryCache> = OnceLock::new();
+
+/// Create (or fetch) the process-wide cache. `max_bytes == 0` means caching is off, which is what
+/// `server.cache` unset or `0` asks for; the response cache then stays disabled everywhere.
+pub fn global(max_bytes: usize, max_object_bytes: usize) -> Option<&'static MemoryCache> {
+    if max_bytes == 0 {
+        return None;
+    }
+    Some(GLOBAL.get_or_init(|| MemoryCache::new(max_bytes, max_object_bytes)))
+}
+
+/// The live store, if one was created.
+pub fn handle() -> Option<&'static MemoryCache> {
+    GLOBAL.get()
+}
+
+/// `X-Cache` for a proxied response: what the cache did for this request, in the vocabulary
+/// operators already know from nginx's `X-Cache-Status`.
+pub fn verdict(phase: &CachePhase) -> &'static str {
+    match phase {
+        CachePhase::Hit => "HIT",
+        // The client got a body that had expired; a revalidation is running or was skipped.
+        CachePhase::Stale | CachePhase::StaleUpdating => "STALE",
+        // The entry was stale and the origin confirmed it with a 304.
+        CachePhase::Revalidated => "REVALIDATED",
+        // Everything else says the same thing in pingora's own words: the cache looked and served
+        // nothing, so the origin's answer went out. That includes a response the origin made
+        // uncacheable on the way back (`Disabled`), which nginx reports as MISS too.
+        _ => "MISS",
+    }
+}
+
+#[async_trait]
+impl Storage for MemoryCache {
+    async fn lookup(
+        &'static self,
+        key: &CacheKey,
+        _trace: &SpanHandle,
+    ) -> Result<Option<(CacheMeta, HitHandler)>> {
+        let entry = match self.get(&map_key(key)) {
+            Some(entry) => entry,
+            None => return Ok(None),
+        };
+        let meta = match CacheMeta::deserialize(&entry.meta.0, &entry.meta.1) {
+            Ok(meta) => meta,
+            // We wrote these bytes ourselves, so this can only be an orbweb bug. A miss is the
+            // survivable answer: the origin answers and the next response overwrites the entry.
+            Err(e) => {
+                log::error!("cannot read stored cache meta: {e}");
+                return Ok(None);
+            }
+        };
+        let weight = entry.bytes;
+        let hit = Hit {
+            body: entry.body.clone(),
+            start: 0,
+            end: entry.body.len(),
+            weight,
+        };
+        Ok(Some((meta, Box::new(hit))))
+    }
+
+    async fn get_miss_handler(
+        &'static self,
+        key: &CacheKey,
+        meta: &CacheMeta,
+        _trace: &SpanHandle,
+    ) -> Result<MissHandler> {
+        // Serialised now, while the caller still holds the meta: `finish` only gets `self`.
+        let meta = meta.serialize()?;
+        Ok(Box::new(Miss {
+            key: map_key(key),
+            meta,
+            body: Vec::new(),
+            store: self,
+        }))
+    }
+
+    async fn purge(
+        &'static self,
+        target: PurgeTarget<'_>,
+        _purge_type: PurgeType,
+        _trace: &SpanHandle,
+    ) -> Result<PurgeOutcome> {
+        let key = match target {
+            PurgeTarget::Active(key) => map_key(key),
+            PurgeTarget::Exact(entry) => map_key(entry.key()),
+        };
+        if self.remove(&key) {
+            Ok(PurgeOutcome::Purged(None))
+        } else {
+            Ok(PurgeOutcome::NotFound)
+        }
+    }
+
+    async fn update_meta(
+        &'static self,
+        key: &CacheKey,
+        meta: &CacheMeta,
+        _trace: &SpanHandle,
+    ) -> Result<bool> {
+        Ok(self.replace_meta(&map_key(key), meta))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+/// Reads one stored body, with the range seeking pingora needs to answer `Range` from cache.
+struct Hit {
+    body: Bytes,
+    start: usize,
+    end: usize,
+    weight: usize,
+}
+
+#[async_trait]
+impl HandleHit for Hit {
+    async fn read_body(&mut self) -> Result<Option<Bytes>> {
+        if self.start >= self.end {
+            return Ok(None);
+        }
+        let stop = (self.start + READ_CHUNK).min(self.end);
+        let chunk = self.body.slice(self.start..stop);
+        self.start = stop;
+        Ok(Some(chunk))
+    }
+
+    async fn finish(
+        self: Box<Self>,
+        _storage: &'static (dyn Storage + Sync),
+        _key: &CacheKey,
+        _trace: &SpanHandle,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn can_seek(&self) -> bool {
+        true
+    }
+
+    fn seek(&mut self, start: usize, end: Option<usize>) -> Result<()> {
+        self.start = start.min(self.body.len());
+        self.end = end
+            .map(|end| end.min(self.body.len()))
+            .unwrap_or(self.body.len());
+        if self.end < self.start {
+            self.end = self.start;
+        }
+        Ok(())
+    }
+
+    fn get_eviction_weight(&self) -> usize {
+        self.weight
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut (dyn Any + Send + Sync) {
+        self
+    }
+}
+
+/// Collects one response body; nothing is visible to readers until `finish` runs.
+struct Miss {
+    key: MapKey,
+    meta: (Vec<u8>, Vec<u8>),
+    body: Vec<u8>,
+    store: &'static MemoryCache,
+}
+
+#[async_trait]
+impl HandleMiss for Miss {
+    async fn write_body(&mut self, data: Bytes, _eof: bool) -> Result<()> {
+        self.body.extend_from_slice(&data);
+        Ok(())
+    }
+
+    async fn finish(self: Box<Self>) -> Result<MissFinishType> {
+        if self.body.len() > self.store.max_object {
+            // Too big to hold for later readers; the client already has every byte. `Created(0)`
+            // is how this trait says "nothing was admitted": there is no `Discarded` variant, and
+            // a zero size keeps the cache layer's own accounting honest.
+            return Ok(MissFinishType::Created(0));
+        }
+        // `0` is the store's own refusal (over the byte budget): nothing was admitted, which is
+        // also what `Created(0)` tells the cache layer.
+        let stored = self.store.put(self.key, self.meta, Bytes::from(self.body));
+        Ok(MissFinishType::Created(stored))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingora::cache::key::CacheKey;
+
+    fn response(status: u16, headers: &[(&str, &str)]) -> ResponseHeader {
+        let mut header = ResponseHeader::build(status, Some(headers.len())).expect("valid status");
+        for (name, value) in headers {
+            header
+                .append_header(name.to_string(), value.to_string())
+                .expect("valid header");
+        }
+        header
+    }
+
+    fn decide_with(policy: &CachePolicy, resp: &ResponseHeader) -> RespCacheable {
+        decide(policy, resp, false)
+    }
+
+    fn fresh_seconds(cached: &RespCacheable) -> u64 {
+        match cached {
+            RespCacheable::Cacheable(meta) => meta
+                .fresh_until()
+                .duration_since(SystemTime::now())
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            RespCacheable::Uncacheable(_) => panic!("expected a cacheable response"),
+        }
+    }
+
+    #[test]
+    fn origin_freshness_is_respected_within_the_ceiling() {
+        let policy = CachePolicy {
+            max_ttl: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let max_age = decide_with(&policy, &response(200, &[("cache-control", "max-age=30")]));
+        assert!(max_age.is_cacheable());
+
+        let clamped = fresh_seconds(&decide_with(
+            &policy,
+            &response(200, &[("cache-control", "max-age=86400")]),
+        ));
+        assert!(
+            clamped <= 60,
+            "max-age must be clamped to max_ttl, got {clamped}"
+        );
+
+        // s-maxage is the shared cache's own lifetime and wins over max-age.
+        let shared = fresh_seconds(&decide_with(
+            &policy,
+            &response(200, &[("cache-control", "max-age=5, s-maxage=42")]),
+        ));
+        assert!(
+            (35..=42).contains(&shared),
+            "s-maxage should win, got {shared}"
+        );
+    }
+
+    #[test]
+    fn origin_refusals_are_honoured() {
+        let policy = CachePolicy {
+            default_ttl: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        for directive in ["no-store", "private", "no-store, max-age=60"] {
+            let verdict = decide_with(&policy, &response(200, &[("cache-control", directive)]));
+            assert!(!verdict.is_cacheable(), "`{directive}` must not be stored");
+        }
+        // A `Vary` cannot be honoured without variance keys, so the entry could be served to a
+        // client that would have got a different body.
+        assert!(
+            !decide_with(&policy, &response(200, &[("vary", "Accept-Encoding")])).is_cacheable()
+        );
+        // Nothing says the response is fresh, and the location set no default.
+        let strict = CachePolicy::default();
+        assert!(!decide_with(&strict, &response(200, &[])).is_cacheable());
+        assert!(decide_with(&policy, &response(200, &[])).is_cacheable());
+    }
+
+    /// `no-cache` keeps the entry but makes every reuse revalidate; the body still saves a
+    /// transfer when the origin answers 304.
+    #[test]
+    fn must_revalidate_is_stored_but_not_fresh() {
+        let policy = CachePolicy::default();
+        for directive in ["no-cache", "max-age=600, must-revalidate"] {
+            let verdict = decide_with(&policy, &response(200, &[("cache-control", directive)]));
+            assert!(
+                verdict.is_cacheable(),
+                "`{directive}` should still be stored"
+            );
+            assert_eq!(
+                fresh_seconds(&verdict),
+                0,
+                "`{directive}` must expire at once"
+            );
+        }
+    }
+
+    #[test]
+    fn statuses_and_credentials_are_excluded() {
+        let policy = CachePolicy {
+            default_ttl: Some(Duration::from_secs(10)),
+            ..Default::default()
+        };
+        assert!(!decide_with(&policy, &response(500, &[])).is_cacheable());
+        assert!(!decide_with(&policy, &response(206, &[])).is_cacheable());
+        assert!(!decide(&policy, &response(200, &[]), true).is_cacheable());
+    }
+
+    /// The store itself: put, read back, range-seek, swap meta, and let the byte budget evict the
+    /// least recently used entry. `Storage`'s own methods need a `SpanHandle`, which the no-trace
+    /// build does not let out of its crate, so these are the same code paths through the inherent
+    /// API; the pingora-facing path is covered by the end-to-end test.
+    #[test]
+    fn store_round_trip_and_eviction() {
+        let store = MemoryCache::new(2_048, 1_024);
+        let key = map_key(&CacheKey::new(b"https://a.test/one".to_vec(), ""));
+        let meta = CacheMeta::new(
+            SystemTime::now() + Duration::from_secs(60),
+            SystemTime::now(),
+            0,
+            0,
+            response(200, &[("cache-control", "max-age=60")]),
+        );
+
+        let stored = store.put(
+            key.clone(),
+            meta.serialize().expect("serialisable meta"),
+            Bytes::from_static(b"hello world"),
+        );
+        assert!(stored > 11, "the meta must be counted too, got {stored}");
+        assert!(store.bytes_held() >= stored);
+
+        let entry = store.get(&key).expect("the entry reads back");
+        assert_eq!(entry.body, Bytes::from_static(b"hello world"));
+        let meta = CacheMeta::deserialize(&entry.meta.0, &entry.meta.1).expect("meta reads back");
+        assert_eq!(meta.response_header().status, StatusCode::OK);
+        assert!(
+            store
+                .get(&map_key(&CacheKey::new(
+                    b"https://a.test/missing".to_vec(),
+                    ""
+                )))
+                .is_none()
+        );
+
+        // A range read is what `HandleHit::seek` does to this same body.
+        let mut hit = Hit {
+            body: entry.body.clone(),
+            start: 0,
+            end: entry.body.len(),
+            weight: entry.bytes,
+        };
+        hit.seek(6, None).expect("seek");
+        assert_eq!(hit.end, 11);
+        assert_eq!(
+            hit.body.slice(hit.start..hit.end),
+            Bytes::from_static(b"world")
+        );
+        hit.seek(4, Some(3)).expect("clamped seek");
+        assert_eq!(hit.start, hit.end);
+
+        assert!(store.replace_meta(&key, &meta,));
+        assert!(!store.replace_meta(
+            &map_key(&CacheKey::new(b"https://a.test/other".to_vec(), "")),
+            &meta
+        ));
+
+        // Over the budget: the entry not touched most recently goes, the read one stays.
+        let cold = map_key(&CacheKey::new(b"https://a.test/cold".to_vec(), ""));
+        let meta_bytes = || meta.serialize().expect("serialisable meta");
+        store.put(cold.clone(), meta_bytes(), Bytes::from(vec![b'x'; 400]));
+        assert!(store.get(&cold).is_some());
+        store.get(&key); // touch, so `cold` is now the least recently used
+        store.put(
+            map_key(&CacheKey::new(b"https://a.test/hot".to_vec(), "")),
+            meta_bytes(),
+            Bytes::from(vec![b'y'; 1_800]),
+        );
+        assert!(
+            store.bytes_held() <= 2_048,
+            "the budget must be honoured, got {}",
+            store.bytes_held()
+        );
+        assert!(store.get(&key).is_some(), "the touched entry must survive");
+        assert!(store.get(&cold).is_none(), "the cold entry must be evicted");
+
+        assert!(store.remove(&key));
+        assert!(!store.remove(&key));
+        assert!(
+            store.bytes_held() > 0,
+            "the entries still held must be counted"
+        );
+    }
+
+    /// An object that cannot fit the whole budget is refused rather than stored and immediately
+    /// evicted, which would leave the cache holding nothing but that one entry.
+    #[test]
+    fn an_oversized_object_is_refused_and_the_store_survives() {
+        let store = MemoryCache::new(64, 4_096);
+        let meta = CacheMeta::new(
+            SystemTime::now() + Duration::from_secs(60),
+            SystemTime::now(),
+            0,
+            0,
+            response(200, &[("cache-control", "max-age=60")]),
+        );
+        let refused = store.put(
+            map_key(&CacheKey::new(b"https://a.test/big".to_vec(), "")),
+            meta.serialize().expect("serialisable meta"),
+            Bytes::from(vec![b'z'; 5_000]),
+        );
+        assert_eq!(refused, 0, "an entry over the budget is not admitted");
+        assert_eq!(store.bytes_held(), 0, "a refused entry must not be counted");
+    }
+}

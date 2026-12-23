@@ -7,7 +7,7 @@ license = "Apache-2.0"
 rust-version = "1.85"
 
 [dependencies]
-pingora = { version = "0.9", default-features = false, features = ["lb", "openssl", "time"] }
+pingora = { version = "0.9", default-features = false, features = ["lb", "openssl", "time", "cache"] }
 
 async-trait = "0.1"
 bytes = "1"

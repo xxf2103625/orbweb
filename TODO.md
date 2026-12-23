@@ -84,7 +84,7 @@
 - `least_conn` 不可用(pingora 0.9 未提供),用加权 `random` 近似;真要精确再做 `BackendSelection`
 - 配置热加载已可用(`SIGHUP` / `orbweb reload`),但改 listener 地址、加 listener、加 upstream 仍需 `run --upgrade` 重启进程
 - 零停机升级依赖 pingora 的 fd 继承,**仅 Linux**;开发机上 `--upgrade` 会直接报错退出
-- HTTP/3、压缩、响应缓存未开始(第 2 节);限速、Basic Auth、访问控制、静态文件服务已完成
+- HTTP/3、压缩未开始(第 2 节);限速、Basic Auth、访问控制、静态文件服务、响应缓存已完成
 
 ## 2. nginx 基础功能补齐
 
@@ -94,7 +94,7 @@
 - [x] 静态文件服务:`root`/`alias`、`index`、`autoindex`、`ETag`/`Last-Modified`/`If-None-Match`/`If-Modified-Since`/`If-Range`、`Range`(206/416)、目录先补斜杠 301;location 匹配与文件查找都走解码后的路径;能看不能读的文件回 403
 - [x] 限速:令牌桶 `rate`+`burst`、并发数 `concurrent`,超限状态码与 `Retry-After` 可配;闲置键由后台服务回收
 - [x] 访问控制:IP/CIDR `allow`/`deny`(自上而下首次命中)、Basic Auth(htpasswd,明文 + bcrypt)
-- [ ] 响应缓存:`pingora-cache` 内存 + 磁盘,尊重 `Cache-Control`,`purge` 接口,`stale-while-revalidate`
+- [x] 响应缓存(内存部分):location 级 `cache`,`pingora-cache` + 自带内存存储(`server.cache.max_bytes` 预算,满了按 LRU 淘汰);准入完全跟随上游 `Cache-Control`(`s-maxage` 优先、`no-store`/`private`/`Vary`/带 `Authorization` 的请求不存,`no-cache`/`must-revalidate` 存下来但每次回源校验),`max_ttl` 封顶,`default_ttl` 兜底,`stale-while-revalidate` 可配;`X-Cache: HIT/MISS/STALE/REVALIDATED/BYPASS` 便于排查。未做:磁盘后端、`purge` 接口(需要 Admin API)、`Vary` 变体键
 - [ ] 压缩:gzip/brotli(见「待决策」:首版交给上游应用)
 - [x] `proxy_next_upstream` 语义:`statuses` 列表 + `non_idempotent` 开关,配合 `retries`/`max_retries`
 - [x] 热加载:配置校验通过后原子替换路由表(`ArcSwap`),存量连接不断;`SIGHUP` 或 `orbweb reload` 触发
@@ -103,7 +103,7 @@
 
 ## 2.1 M2 验证记录(已执行)
 
-- 单元:`cargo test` 53 项全绿(limits 10、logging 13、access 16、staticfile 13、router 1);`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
+- 单元:`cargo test` 59 项全绿(limits 10、logging 13、access 16、staticfile 13、router 1、cache 6);`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 - 端到端:`tmp/m2_check.sh` 95 项 curl 断言全通过(脚本自带 echo 后端、静态目录、htpasswd、自签证书、独立配置,跑完自清理),分段覆盖:
   - `check`:接受本配置与重复的 `listen` 项;拒绝 `threads: 0`、未知键、没有任何 action 的 location、坏 bcrypt 哈希、含控制字符的 realm、正则 location 配 `alias`、省略 `status` 的绝对 URL 重写
   - 路由与改写:`return` 本地响应、兜底站点 404、`request_headers`/`response_headers`、XFF
@@ -119,6 +119,14 @@
   - `max_body_size: 1k`:2KB 请求体 → 413,10B → 200;同站点内 `max_body_size: 0` 的 location 收 2KB
   - TLS listener:自签证书握手成功,ALPN 协商到 HTTP/2
   - 热加载:`orbweb reload` 追加的站点立即生效,期间老站点照常响应
+- 响应缓存(补做,`tmp/cache_check.sh` 47 项断言全通过,配置 `tmp/cache.yaml`、预算 48k / 单对象 24k):
+  - `check`:接受 `server.cache` 与 location `cache`;拒绝 `default_ttl > max_ttl`、坏字节数;`return` location 上的 `cache` 给告警
+  - 准入:`max-age` 命中(第二次 `X-Cache: HIT` 且后端计数不变)、`no-store`/`private`/`max-age=0`/`Vary`/500 每次都 MISS、`Age` 头出现
+  - 回源校验:`no-cache` + `ETag` 第二次为 `REVALIDATED`,后端 `fetches` 不变(证明是 304 而非重新取体)
+  - location 决定:上游不说话时 `cache: true` 不存、`default_ttl` 存;`Authorization` 请求 `BYPASS` 且每次都回源、也不会污染缓存;POST `BYPASS`;没开 `cache` 的 location 与 `return` location 不发 `X-Cache`
+  - 键:query 不同是不同条目(各自先 MISS 后 HIT)、`Host` 不同是不同条目(同名路径的孪生站点仍 MISS)
+  - 上限与淘汰:40k 对象超过 `max_object_size` 两次都 MISS;三个 20k 对象撑爆 48k 预算后最冷的 slot 被逐出(再请求 MISS),最新的仍在(HIT)
+  - `server.cache.max_bytes` 改动被 reload 按名拒绝(`server … changed; apply with`),与其余 `server:` 项一致
 - 集成期发现并修复:
 
 | 发现 | 修法 | 复验 |
@@ -212,14 +220,14 @@
 | Admin API 框架 | axum / poem / 手写 | `axum`(与 tokio 生态一致) |
 | 前端形态 | 独立 SPA 部署 / 静态资源内嵌二进制 | 内嵌(`include_dir`),单文件部署 |
 | 配置格式 | YAML / TOML | YAML(延续既有 `conf.yaml` 习惯,注释友好) |
-| 缓存后端 | 仅内存 / 内存+磁盘 | 首版内存,磁盘列为后续 |
+| 缓存后端 | 仅内存 / 内存+磁盘 | 首版内存(带字节预算 + LRU),磁盘列为后续 |
 
 ## 里程碑
 
 | 里程碑 | 内容 | 退出标准 | 状态 |
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
-| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(缓存、压缩按计划未做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
+| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
 | M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | 未开始 |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | 未开始 |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | 未开始 |
@@ -228,7 +236,7 @@
 
 :::tree
 orbweb/
-├── Cargo.toml            # pingora 0.9 [lb, openssl, time]
+├── Cargo.toml            # pingora 0.9 [lb, openssl, time, cache]
 ├── TODO.md
 ├── conf/
 │   ├── orbweb.yaml       # 入口配置:server + listen + 本地站点
@@ -243,6 +251,7 @@ orbweb/
     ├── limits.rs         # 令牌桶限速 + 并发槽位(Permit 随请求上下线)
     ├── logging.rs        # 访问日志行(text/JSON)、日志文件表、1s flush
     ├── staticfile.rs     # root/alias 决策、条件请求、Range、autoindex
+    ├── cache.rs          # 响应缓存:pingora Storage 实现、字节预算 + LRU、Cache-Control 准入
     ├── reload.rs         # SIGHUP/reload 服务:重读配置、校验后换表
     └── proxy.rs          # ProxyHttp:准入(ACL/Auth/限速)→ 路由 → rewrite → 静态/上游 → 日志
 :::
@@ -250,7 +259,8 @@ orbweb/
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh                                 # 60 项断言,约 25s
+./tmp/m2_check.sh                                 # 95 项断言,约 30s
+./tmp/cache_check.sh                              # 响应缓存 47 项断言,约 17s
 ```
 
 常用命令:

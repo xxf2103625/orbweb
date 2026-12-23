@@ -44,6 +44,8 @@ pub struct ServerConfig {
     pub upstream_keepalive_pool_size: usize,
     /// Default access log for every site; a site can override it.
     pub access_log: AccessLog,
+    /// Budget for the in-memory response cache; locations opt in with `cache:`.
+    pub cache: CacheConfig,
 }
 
 impl Default for ServerConfig {
@@ -60,6 +62,28 @@ impl Default for ServerConfig {
             max_retries: 3,
             upstream_keepalive_pool_size: 128,
             access_log: AccessLog::default(),
+            cache: CacheConfig::default(),
+        }
+    }
+}
+
+/// `server.cache`: how much memory the response store may hold. Cached bodies live in the process,
+/// competing with the proxy's own buffers, so the ceiling is the whole point: when it is reached
+/// the least recently used entries are dropped rather than the process growing without bound.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// Total bytes of stored responses (`256m` by default). `0` turns response caching off.
+    pub max_bytes: String,
+    /// Bodies above this size are streamed to the client but not stored (`4m` by default).
+    pub max_object_size: String,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        CacheConfig {
+            max_bytes: "256m".into(),
+            max_object_size: "4m".into(),
         }
     }
 }
@@ -493,6 +517,9 @@ pub struct LocationConfig {
     pub rewrite: Option<RewriteRule>,
     /// Per-location request body cap, overrides the site value; `0` means no cap.
     pub max_body_size: Option<String>,
+    /// Store upstream responses for this location. Absent, or `cache: false`, serves every request
+    /// from the origin.
+    pub cache: Option<LocationCache>,
 }
 
 impl Default for LocationConfig {
@@ -515,6 +542,66 @@ impl Default for LocationConfig {
             index: vec!["index.html".into(), "index.htm".into()],
             rewrite: None,
             max_body_size: None,
+            cache: None,
+        }
+    }
+}
+
+/// `cache: true` accepts what the origin says is fresh; the mapping form sets the bounds around it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum LocationCache {
+    Enabled(bool),
+    Rules {
+        /// Freshness to assume when the origin sends no `Cache-Control`/`Expires`. Without it a
+        /// response with no freshness information is served from the origin every time.
+        #[serde(with = "humantime_serde", default)]
+        default_ttl: Option<Duration>,
+        /// Ceiling on stored freshness, however generous the origin is.
+        #[serde(with = "humantime_serde", default = "default_cache_max_ttl")]
+        max_ttl: Duration,
+        /// Serve a stale entry while refetching it, when the origin does not say its own SWD.
+        #[serde(with = "humantime_serde", default)]
+        stale_while_revalidate: Option<Duration>,
+    },
+}
+
+fn default_cache_max_ttl() -> Duration {
+    Duration::from_secs(86_400)
+}
+
+impl LocationCache {
+    /// `Some(policy)` when this location caches.
+    pub fn policy(&self) -> Option<crate::cache::CachePolicy> {
+        match self {
+            LocationCache::Enabled(false) => None,
+            LocationCache::Enabled(true) => Some(crate::cache::CachePolicy::default()),
+            LocationCache::Rules {
+                default_ttl,
+                max_ttl,
+                stale_while_revalidate,
+            } => Some(crate::cache::CachePolicy {
+                default_ttl: *default_ttl,
+                max_ttl: *max_ttl,
+                stale_while_revalidate: stale_while_revalidate.unwrap_or(Duration::ZERO),
+            }),
+        }
+    }
+
+    /// `default_ttl` above `max_ttl` would be clamped by the cache anyway; saying so is clearer
+    /// than silently applying a shorter lifetime than the operator wrote.
+    pub fn check(&self) -> Option<String> {
+        match self {
+            LocationCache::Rules {
+                default_ttl: Some(ttl),
+                max_ttl,
+                ..
+            } if ttl > max_ttl => Some(format!(
+                "`cache.default_ttl` {:?} exceeds `cache.max_ttl` {:?}, entries will live at most \
+                 the shorter of the two",
+                ttl, max_ttl
+            )),
+            _ => None,
         }
     }
 }
@@ -1157,6 +1244,18 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             if loc.autoindex && !files {
                 errors.push(format!("{at}: `autoindex` needs `root` or `alias`"));
             }
+            if let Some(problem) = loc.cache.as_ref().and_then(|c| c.check()) {
+                errors.push(format!("{at}: {problem}"));
+            }
+            if loc.cache.as_ref().is_some_and(|c| c.policy().is_some())
+                && !matches!((&loc.upstream, &loc.r#return), (Some(_), None))
+            {
+                // Only proxied responses have an origin freshness to honour: `return` bodies and
+                // files on disk are already local, and never pass through the cache.
+                warnings.push(format!(
+                    "{at}: `cache` has no effect here, only `upstream` responses are stored"
+                ));
+            }
             if loc.alias.is_some() && loc.matching == MatchKind::Regex {
                 // `alias` replaces the matched prefix with the base directory; a regex location
                 // has no prefix to replace, so the request would keep its whole path and 404.
@@ -1200,6 +1299,12 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 }
             }
         }
+    }
+    if let Err(e) = parse_byte_size(&cfg.server.cache.max_bytes) {
+        errors.push(format!("server.cache: `max_bytes` {e}"));
+    }
+    if let Err(e) = parse_byte_size(&cfg.server.cache.max_object_size) {
+        errors.push(format!("server.cache: `max_object_size` {e}"));
     }
     for (name, u) in &cfg.upstreams {
         let Some(nu) = &u.next_upstream else { continue };

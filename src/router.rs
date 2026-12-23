@@ -9,6 +9,7 @@ use http::{HeaderName, HeaderValue};
 use regex::{Regex, RegexBuilder};
 
 use crate::access::{Acl, BasicAuth};
+use crate::cache::CachePolicy;
 use crate::config::{
     AccessLog, Config, LimitsConfig, LocationConfig, MatchKind, ReturnRule, RewriteRule,
     SiteConfig, parse_byte_size,
@@ -43,6 +44,8 @@ pub struct Location {
     pub rewrite: Option<Rewrite>,
     /// Parsed `max_body_size`; `None` falls back to the site value, `Some(0)` means no cap.
     pub max_body_size: Option<u64>,
+    /// Response cache limits; `None` for locations that store nothing (`return`, static files).
+    pub cache: Option<CachePolicy>,
     /// Parsed once so a bad header name or value is a configuration error, not a runtime one.
     /// `wire` keeps the spelling from the file so responses look the way they were written.
     pub request_headers: Vec<HeaderEdit>,
@@ -270,6 +273,13 @@ fn build_location(lc: &LocationConfig) -> Result<Location, String> {
             .map(parse_byte_size)
             .transpose()
             .map_err(|e| format!("location `{}`: `max_body_size` {e}", lc.path))?,
+        // Only proxied responses reach the cache, so a policy on any other kind of location is
+        // dropped here after `validate_features` has already warned about it.
+        cache: lc
+            .cache
+            .as_ref()
+            .and_then(|c| c.policy())
+            .filter(|_| lc.upstream.is_some()),
     })
 }
 

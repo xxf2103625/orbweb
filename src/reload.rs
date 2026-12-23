@@ -76,6 +76,9 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
                 s.grace_period,
                 s.max_retries,
                 s.upstream_keepalive_pool_size,
+                // The response cache is allocated once with the services, so its budget belongs
+                // with the other settings that need `--upgrade`, not with the sites.
+                &s.cache,
             )
         ),
     )];
@@ -165,6 +168,16 @@ impl ReloadService {
         // Log files are reopened as well, which is what logrotate's `postrotate` step needs:
         // the moved-away file keeps the old fd, the next write opens the new one.
         crate::logging::files().reopen();
+        // The store is not rebuilt by a reload (its budget is a `--upgrade` setting), so say what
+        // it still holds: an operator who just changed sites should see whether that changed
+        // anything the cache is holding.
+        if let Some(cache) = crate::cache::handle() {
+            log::info!(
+                "cache: {} of {} bytes held",
+                cache.bytes_held(),
+                cache.budget()
+            );
+        }
         Ok(true)
     }
 }

@@ -3,6 +3,7 @@
 //! `orbweb check` validates a configuration, `orbweb run` serves it.
 
 mod access;
+mod cache;
 mod config;
 mod limits;
 mod logging;
@@ -27,7 +28,7 @@ use pingora::server::ShutdownWatch;
 use pingora::server::configuration::ServerConf;
 use pingora::services::background::BackgroundService;
 
-use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK};
+use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, parse_byte_size};
 use crate::limits::Limiters;
 use crate::pool::build_pools;
 use crate::proxy::Orbweb;
@@ -251,6 +252,17 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     };
 
     let limits = Arc::new(Limiters::new());
+    // One store for the whole process, sized by `server.cache`. Like the other `server:` settings
+    // it is read once: `structural_parts` refuses a reload that changes the budget.
+    let cache = match (
+        parse_byte_size(&cfg.server.cache.max_bytes),
+        parse_byte_size(&cfg.server.cache.max_object_size),
+    ) {
+        (Ok(max_bytes), Ok(max_object)) => cache::global(max_bytes as usize, max_object as usize),
+        // `validate` rejects bad sizes before any service is built, so this arm only keeps the
+        // process alive on a configuration that was already reported.
+        _ => cache::handle(),
+    };
     let mut reloadable: Vec<Arc<ReloadableTable>> = Vec::with_capacity(cfg.listen.len());
 
     for listen in &cfg.listen {
@@ -264,6 +276,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             pools.clone(),
             limits.clone(),
             cfg.server.access_log.clone(),
+            cache,
         );
         let mut service = http_proxy_service(&server.configuration, app);
         match &listen.tls {
