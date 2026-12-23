@@ -11,7 +11,8 @@ Routes:
   /dead        answer 500 and hang up (passive failure target)
   /hit?cc=CC   counter that only advances on a real fetch, so a body that repeats proves a hit;
                `cc` is the Cache-Control to answer with, `etag` makes it answer 304 to a matching
-               If-None-Match (revalidation target)
+               If-None-Match (revalidation target), `expires=N` answers an `Expires` header N
+               seconds from now and no Cache-Control (origin-says-freshness-only target)
 """
 
 import json
@@ -66,6 +67,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("ETag", etag)
             if args.get("vary"):
                 self.send_header("Vary", args["vary"])
+            if args.get("expires", "").lstrip("-").isdigit():
+                stamp = time.strftime(
+                    "%a, %d %b %Y %H:%M:%S GMT", time.gmtime(time.time() + int(args["expires"]))
+                )
+                self.send_header("Expires", stamp)
+            if args.get("reqcc"):
+                # Echo what the client asked for, so a test can see the proxy forward it.
+                self.send_header("X-Request-CC", self.headers.get("Cache-Control", "-"))
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

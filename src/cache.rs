@@ -10,7 +10,7 @@
 //! That costs one round trip of latency for the first reader and buys simple, race-free reads.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -174,9 +174,21 @@ struct Entry {
     used: AtomicU64,
 }
 
+/// The entry map plus the LRU index eviction reads.
+///
+/// Every mutation of `map` goes through one of `MemoryCache`'s methods, which is what keeps the
+/// two in step: eviction pops the front of `lru`, so an entry whose last access never made it
+/// into the index would be evicted while a fresher one stays.
+struct Table {
+    map: HashMap<MapKey, Arc<Entry>>,
+    /// Last-access clock -> key. The clock comes from a counter that only increases, so each key
+    /// holds one slot and the ordering is the LRU ordering.
+    lru: BTreeMap<u64, MapKey>,
+}
+
 /// Bounded in-memory cache storage.
 pub struct MemoryCache {
-    entries: Mutex<HashMap<MapKey, Arc<Entry>>>,
+    entries: Mutex<Table>,
     held: AtomicUsize,
     budget: usize,
     /// Bodies larger than this are streamed to the client and not stored. It is process-wide
@@ -189,7 +201,10 @@ pub struct MemoryCache {
 impl MemoryCache {
     pub fn new(budget: usize, max_object: usize) -> Self {
         MemoryCache {
-            entries: Mutex::new(HashMap::new()),
+            entries: Mutex::new(Table {
+                map: HashMap::new(),
+                lru: BTreeMap::new(),
+            }),
             held: AtomicUsize::new(0),
             budget: budget.max(1),
             max_object: max_object.max(1),
@@ -219,41 +234,48 @@ impl MemoryCache {
             // It could not live alongside anything else, and would be the first thing evicted.
             return 0;
         }
+        let used = self.tick();
         let entry = Arc::new(Entry {
             meta,
             body,
             bytes,
-            used: AtomicU64::new(self.tick()),
+            used: AtomicU64::new(used),
         });
-        let Ok(mut entries) = self.entries.lock() else {
+        let Ok(mut table) = self.entries.lock() else {
             return 0;
         };
-        if let Some(previous) = entries.remove(&key) {
+        if let Some(previous) = table.map.remove(&key) {
+            table.lru.remove(&previous.used.load(Ordering::Relaxed));
             self.held.fetch_sub(previous.bytes, Ordering::Relaxed);
         }
         // Evicting *before* the insert, rather than after, keeps the entry just written from being
         // the one dropped: a burst of misses cannot evict each other before any of them is
-        // readable. The scan is linear in the number of stored entries and runs per admission once
-        // the cache is full; with the default 256 MiB budget and kilobyte-scale objects that is a
-        // short loop, and a real LRU heap is the next step if it ever shows in a profile.
+        // readable. The index makes that O(log n) per victim; rescanning the map for the coldest
+        // entry was O(n) per victim, which at a full 256 MiB budget of kilobyte objects meant
+        // millions of comparisons under this lock — and every reader queues behind it — for one
+        // admission of a large object.
         while self.held.load(Ordering::Relaxed) + bytes > self.budget {
-            let coldest = entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.used.load(Ordering::Relaxed))
-                .map(|(key, _)| key.clone());
-            let Some(coldest) = coldest else { break };
-            if let Some(entry) = entries.remove(&coldest) {
+            let Some((_clock, coldest)) = table.lru.pop_first() else {
+                break;
+            };
+            if let Some(entry) = table.map.remove(&coldest) {
                 self.held.fetch_sub(entry.bytes, Ordering::Relaxed);
             }
         }
-        entries.insert(key, entry);
+        table.map.insert(key.clone(), entry);
+        table.lru.insert(used, key);
         self.held.fetch_add(bytes, Ordering::Relaxed);
         bytes
     }
 
     fn get(&self, key: &MapKey) -> Option<Arc<Entry>> {
-        let entry = self.entries.lock().ok()?.get(key).cloned()?;
-        entry.used.store(self.tick(), Ordering::Relaxed);
+        let mut table = self.entries.lock().ok()?;
+        let entry = table.map.get(key).cloned()?;
+        // A hit is what keeps an object out of eviction, so it has to move in the index too.
+        let used = self.tick();
+        let previous = entry.used.swap(used, Ordering::Relaxed);
+        table.lru.remove(&previous);
+        table.lru.insert(used, key.clone());
         Some(entry)
     }
 
@@ -262,8 +284,9 @@ impl MemoryCache {
             Ok(guard) => guard,
             Err(_) => return false,
         };
-        match guard.remove(key) {
+        match guard.map.remove(key) {
             Some(entry) => {
+                guard.lru.remove(&entry.used.load(Ordering::Relaxed));
                 self.held.fetch_sub(entry.bytes, Ordering::Relaxed);
                 true
             }
@@ -284,7 +307,7 @@ impl MemoryCache {
             Ok(guard) => guard,
             Err(_) => return false,
         };
-        match guard.get_mut(key) {
+        match guard.map.get_mut(key) {
             Some(slot) => {
                 // Readers may still hold the old entry, so this replaces it rather than mutating
                 // in place; the body is shared, so the copy is a refcount bump.
@@ -297,6 +320,8 @@ impl MemoryCache {
                     held.saturating_sub(previous.bytes) + bytes,
                     Ordering::Relaxed,
                 );
+                // The clock is carried over on purpose, so the LRU index keeps pointing at the
+                // same slot: a revalidation refreshes freshness, it is not a read.
                 *slot = Arc::new(Entry {
                     meta,
                     body: previous.body.clone(),
@@ -386,6 +411,7 @@ impl Storage for MemoryCache {
             key: map_key(key),
             meta,
             body: Vec::new(),
+            too_big: false,
             store: self,
         }))
     }
@@ -483,26 +509,46 @@ struct Miss {
     key: MapKey,
     meta: (Vec<u8>, Vec<u8>),
     body: Vec<u8>,
+    /// Set once the body has passed `max_object`: the rest is dropped instead of copied.
+    too_big: bool,
     store: &'static MemoryCache,
 }
 
 #[async_trait]
 impl HandleMiss for Miss {
     async fn write_body(&mut self, data: Bytes, _eof: bool) -> Result<()> {
+        // The size cap is checked here as well as in `finish`, because the body arrives chunk by
+        // chunk: a 200 MB response would otherwise be copied into this `Vec` in full — and the
+        // growth alone can double that — before anything notices it cannot be stored. The client
+        // is being streamed to from upstream at the same time, so past the cap this buffer is
+        // pure overhead; drop it and stop collecting.
+        if self.too_big {
+            return Ok(());
+        }
+        if self.body.len() + data.len() > self.store.max_object {
+            self.body = Vec::new();
+            self.too_big = true;
+            return Ok(());
+        }
         self.body.extend_from_slice(&data);
         Ok(())
     }
 
     async fn finish(self: Box<Self>) -> Result<MissFinishType> {
-        if self.body.len() > self.store.max_object {
+        if self.too_big {
             // Too big to hold for later readers; the client already has every byte. `Created(0)`
             // is how this trait says "nothing was admitted": there is no `Discarded` variant, and
             // a zero size keeps the cache layer's own accounting honest.
             return Ok(MissFinishType::Created(0));
         }
+        // `From<Vec<u8>>` keeps the `Vec`'s capacity, and doubling growth can leave up to twice
+        // the body's length allocated. `held` is the number the byte budget is enforced against,
+        // so it has to describe what the process actually keeps.
+        let mut body = self.body;
+        body.shrink_to_fit();
         // `0` is the store's own refusal (over the byte budget): nothing was admitted, which is
         // also what `Created(0)` tells the cache layer.
-        let stored = self.store.put(self.key, self.meta, Bytes::from(self.body));
+        let stored = self.store.put(self.key, self.meta, Bytes::from(body));
         Ok(MissFinishType::Created(stored))
     }
 }
@@ -722,5 +768,75 @@ mod tests {
         );
         assert_eq!(refused, 0, "an entry over the budget is not admitted");
         assert_eq!(store.bytes_held(), 0, "a refused entry must not be counted");
+    }
+
+    /// One admission can need several victims, and they have to go in LRU order: the index is the
+    /// only thing that says which entry is coldest, so an entry whose last read never reached the
+    /// index would be evicted while a stale one stays.
+    #[test]
+    fn one_admission_evicts_in_lru_order() {
+        // Empty meta, so an entry's `bytes` is exactly its body and the arithmetic below is exact.
+        let meta = || (Vec::new(), Vec::new());
+        let key = |name: &str| map_key(&CacheKey::new(name.as_bytes().to_vec(), ""));
+        let store = MemoryCache::new(500, 400);
+        for name in ["a", "b", "c", "d"] {
+            assert!(store.put(key(name), meta(), Bytes::from(vec![b'x'; 100])) > 0);
+        }
+        assert_eq!(store.bytes_held(), 400);
+        store.get(&key("a")); // `b` is now the least recently used
+        store.put(key("big"), meta(), Bytes::from(vec![b'z'; 300]));
+        assert!(store.bytes_held() <= 500, "the budget must be honoured");
+        assert!(
+            store.get(&key("b")).is_none(),
+            "the coldest entry goes first"
+        );
+        assert!(store.get(&key("c")).is_none(), "and the next one after it");
+        assert!(
+            store.get(&key("a")).is_some(),
+            "a read entry outlives an unread one"
+        );
+        assert!(store.get(&key("d")).is_some(), "the newest stays");
+        assert!(
+            store.get(&key("big")).is_some(),
+            "the new entry is readable"
+        );
+    }
+
+    /// The miss path stops buffering as soon as a body passes `max_object_size`. The client is
+    /// being streamed to from upstream either way, so a body collected past the cap is memory
+    /// spent only to be thrown away at `finish` — the one way the object cap could still cost the
+    /// process its whole RSS headroom.
+    #[tokio::test]
+    async fn an_oversized_body_stops_being_buffered() {
+        let store: &'static MemoryCache = Box::leak(Box::new(MemoryCache::new(4_096, 64)));
+        let mut miss = Box::new(Miss {
+            key: map_key(&CacheKey::new(b"https://a.test/big".to_vec(), "")),
+            meta: (Vec::new(), Vec::new()),
+            body: Vec::new(),
+            too_big: false,
+            store,
+        });
+        miss.write_body(Bytes::from(vec![b'a'; 40]), false)
+            .await
+            .expect("under the cap");
+        assert_eq!(miss.body.len(), 40, "under the cap the body is collected");
+        miss.write_body(Bytes::from(vec![b'a'; 40]), false)
+            .await
+            .expect("crossing the cap");
+        assert!(
+            miss.too_big,
+            "the chunk that crosses the cap is where it is noticed"
+        );
+        assert!(miss.body.is_empty(), "the buffer is dropped, not kept");
+        miss.write_body(Bytes::from(vec![b'a'; 4_000]), true)
+            .await
+            .expect("the rest of the body");
+        assert!(miss.body.is_empty(), "nothing is collected after the cap");
+        let admitted = miss.finish().await.expect("finish");
+        assert!(
+            matches!(admitted, MissFinishType::Created(0)),
+            "an oversized body must report that nothing was admitted"
+        );
+        assert_eq!(store.bytes_held(), 0, "and it must not be counted");
     }
 }

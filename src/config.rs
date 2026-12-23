@@ -99,7 +99,7 @@ impl Default for AdminConfig {
 /// competing with the proxy's own buffers, so the ceiling is the whole point: when it is reached
 /// the least recently used entries are dropped rather than the process growing without bound.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CacheConfig {
     /// Total bytes of stored responses (`256m` by default). `0` turns response caching off.
     pub max_bytes: String,
@@ -580,18 +580,25 @@ impl Default for LocationConfig {
 #[serde(untagged)]
 pub enum LocationCache {
     Enabled(bool),
-    Rules {
-        /// Freshness to assume when the origin sends no `Cache-Control`/`Expires`. Without it a
-        /// response with no freshness information is served from the origin every time.
-        #[serde(with = "humantime_serde", default)]
-        default_ttl: Option<Duration>,
-        /// Ceiling on stored freshness, however generous the origin is.
-        #[serde(with = "humantime_serde", default = "default_cache_max_ttl")]
-        max_ttl: Duration,
-        /// Serve a stale entry while refetching it, when the origin does not say its own SWD.
-        #[serde(with = "humantime_serde", default)]
-        stale_while_revalidate: Option<Duration>,
-    },
+    Rules(CacheRules),
+}
+
+/// The mapping form of `cache:`, a named struct so a misspelt key is an error. Inside an
+/// `untagged` enum an unknown field would otherwise just be ignored, and `cache: {max_tll: 1h}`
+/// would silently mean "cache for a day" — the default — instead of the hour that was written.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheRules {
+    /// Freshness to assume when the origin sends no `Cache-Control`/`Expires`. Without it a
+    /// response with no freshness information is served from the origin every time.
+    #[serde(with = "humantime_serde", default)]
+    pub default_ttl: Option<Duration>,
+    /// Ceiling on stored freshness, however generous the origin is.
+    #[serde(with = "humantime_serde", default = "default_cache_max_ttl")]
+    pub max_ttl: Duration,
+    /// Serve a stale entry while refetching it, when the origin does not say its own SWD.
+    #[serde(with = "humantime_serde", default)]
+    pub stale_while_revalidate: Option<Duration>,
 }
 
 fn default_cache_max_ttl() -> Duration {
@@ -604,32 +611,44 @@ impl LocationCache {
         match self {
             LocationCache::Enabled(false) => None,
             LocationCache::Enabled(true) => Some(crate::cache::CachePolicy::default()),
-            LocationCache::Rules {
-                default_ttl,
-                max_ttl,
-                stale_while_revalidate,
-            } => Some(crate::cache::CachePolicy {
-                default_ttl: *default_ttl,
-                max_ttl: *max_ttl,
-                stale_while_revalidate: stale_while_revalidate.unwrap_or(Duration::ZERO),
+            LocationCache::Rules(rules) => Some(crate::cache::CachePolicy {
+                default_ttl: rules.default_ttl,
+                max_ttl: rules.max_ttl,
+                stale_while_revalidate: rules.stale_while_revalidate.unwrap_or(Duration::ZERO),
             }),
         }
     }
 
-    /// `default_ttl` above `max_ttl` would be clamped by the cache anyway; saying so is clearer
+    /// `default_ttl` above `max_ttl` would be clamped by the cache anyway; refusing it is clearer
     /// than silently applying a shorter lifetime than the operator wrote.
-    pub fn check(&self) -> Option<String> {
+    pub fn check(&self) -> Vec<String> {
         match self {
-            LocationCache::Rules {
-                default_ttl: Some(ttl),
-                max_ttl,
-                ..
-            } if ttl > max_ttl => Some(format!(
-                "`cache.default_ttl` {:?} exceeds `cache.max_ttl` {:?}, entries will live at most \
+            LocationCache::Rules(rules) if rules.default_ttl > Some(rules.max_ttl) => {
+                vec![format!(
+                    "`cache.default_ttl` {:?} exceeds `cache.max_ttl` {:?}, entries will live at most \
                  the shorter of the two",
-                ttl, max_ttl
-            )),
-            _ => None,
+                    rules.default_ttl.unwrap_or(Duration::ZERO),
+                    rules.max_ttl
+                )]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Settings the cache will quietly clamp: worth a warning, not a refusal, because the shorter
+    /// lifetime is still a sane one.
+    pub fn clamps(&self) -> Vec<String> {
+        match self {
+            LocationCache::Rules(rules) if rules.stale_while_revalidate > Some(rules.max_ttl) => {
+                vec![format!(
+                    "`cache.stale_while_revalidate` {:?} exceeds `cache.max_ttl` {:?}: a stored \
+                     entry is never older than `max_ttl`, so the window is effectively the shorter \
+                     of the two",
+                    rules.stale_while_revalidate.unwrap_or(Duration::ZERO),
+                    rules.max_ttl
+                )]
+            }
+            _ => Vec::new(),
         }
     }
 }
@@ -1272,8 +1291,13 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             if loc.autoindex && !files {
                 errors.push(format!("{at}: `autoindex` needs `root` or `alias`"));
             }
-            if let Some(problem) = loc.cache.as_ref().and_then(|c| c.check()) {
-                errors.push(format!("{at}: {problem}"));
+            if let Some(cache) = &loc.cache {
+                for problem in cache.check() {
+                    errors.push(format!("{at}: {problem}"));
+                }
+                for warning in cache.clamps() {
+                    warnings.push(format!("{at}: {warning}"));
+                }
             }
             if loc.cache.as_ref().is_some_and(|c| c.policy().is_some())
                 && !matches!((&loc.upstream, &loc.r#return), (Some(_), None))
@@ -1333,6 +1357,19 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
     }
     if let Err(e) = parse_byte_size(&cfg.server.cache.max_object_size) {
         errors.push(format!("server.cache: `max_object_size` {e}"));
+    }
+    if let (Ok(budget), Ok(object)) = (
+        parse_byte_size(&cfg.server.cache.max_bytes),
+        parse_byte_size(&cfg.server.cache.max_object_size),
+    ) && object > budget
+    {
+        // Such an object cannot be admitted even into an empty store: the whole body is collected
+        // first, then refused. The cap is the place to say so, not the miss path.
+        errors.push(format!(
+            "server.cache: `max_object_size` {} exceeds `max_bytes` {}, so no response of that \
+             size can ever be stored",
+            cfg.server.cache.max_object_size, cfg.server.cache.max_bytes
+        ));
     }
     if let Some(admin) = &cfg.server.admin {
         if admin.listen.parse::<SocketAddr>().is_err() {
