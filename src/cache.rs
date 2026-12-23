@@ -165,8 +165,37 @@ pub fn decide(
         now,
         stale_while_revalidate.as_secs() as u32,
         0,
-        resp.clone(),
+        strip_listed_headers(resp, control.as_ref()),
     ))
+}
+
+/// Take the headers `private="Set-Cookie"` / `no-cache="Set-Cookie"` name off the copy that goes
+/// into the store, and off every client that is served from it afterwards.
+///
+/// Those two directives do not refuse the response, they name the fields that are only for this
+/// one client — a `Set-Cookie` from a login flow, say. `private()` and `no_cache()` above only
+/// answer for the valueless form, so without this the first client's cookie is replayed to every
+/// other client for the whole TTL. pingora's own filter does the same stripping
+/// (`CacheControl::strip_private_headers`), which is crate-private.
+fn strip_listed_headers(resp: &ResponseHeader, control: Option<&CacheControl>) -> ResponseHeader {
+    let mut stored = resp.clone();
+    let Some(control) = control else {
+        return stored;
+    };
+    for names in [
+        control.private_field_names(),
+        control.no_cache_field_names(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for name in names {
+            if let Ok(name) = http::HeaderName::from_bytes(name) {
+                stored.remove_header(&name);
+            }
+        }
+    }
+    stored
 }
 
 /// Map key: the hashed primary key plus the user tag, both derivable from a [`CacheKey`] and from
@@ -667,6 +696,54 @@ mod tests {
         assert!(
             (35..=42).contains(&shared),
             "s-maxage should win, got {shared}"
+        );
+    }
+
+    /// `private="Set-Cookie"` and `no-cache="Set-Cookie"` do not refuse the response, they name
+    /// the fields that belong to one client only. Storing them would hand the first client's
+    /// session cookie to everyone else for the whole TTL.
+    #[test]
+    fn a_field_listed_by_private_or_no_cache_is_not_stored() {
+        let policy = CachePolicy::default();
+        let listed = meta_of(decide_with(
+            &policy,
+            &response(
+                200,
+                &[
+                    (
+                        "cache-control",
+                        "public, s-maxage=60, no-cache=\"Set-Cookie\"",
+                    ),
+                    ("set-cookie", "session=first-client"),
+                    ("x-keep", "shared"),
+                ],
+            ),
+        ));
+        assert!(
+            !listed.response_header().headers.contains_key("set-cookie"),
+            "the listed header must not reach the store: {:?}",
+            listed.response_header().headers
+        );
+        assert!(
+            listed.response_header().headers.contains_key("x-keep"),
+            "and only that header goes"
+        );
+
+        let private = meta_of(decide_with(
+            &policy,
+            &response(
+                200,
+                &[
+                    ("cache-control", "max-age=60, private=\"Set-Cookie\""),
+                    ("set-cookie", "session=first-client"),
+                ],
+            ),
+        ));
+        assert!(!private.response_header().headers.contains_key("set-cookie"));
+
+        // The valueless forms still refuse the whole response, as before.
+        assert!(
+            !decide_with(&policy, &response(200, &[("cache-control", "private")])).is_cacheable()
         );
     }
 
