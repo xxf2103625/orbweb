@@ -88,6 +88,27 @@ pub struct SiteTable {
 }
 
 impl SiteTable {
+    /// Build one table per listener, in `cfg.listen` order.
+    ///
+    /// The order is load-bearing: [`crate::reload::Applier`] zips the result against the tables
+    /// it already owns. A listener cannot be added, removed or renamed by a reload —
+    /// `structural_parts` fingerprints every `listen` entry, so the ids still line up.
+    pub fn build_all(cfg: &Config) -> Result<Vec<SiteTable>, Vec<String>> {
+        let mut built = Vec::with_capacity(cfg.listen.len());
+        let mut errors = Vec::new();
+        for listen in &cfg.listen {
+            match SiteTable::build(cfg, &listen.id) {
+                Ok(table) => built.push(table),
+                Err(mut errors_for_it) => errors.append(&mut errors_for_it),
+            }
+        }
+        if errors.is_empty() {
+            Ok(built)
+        } else {
+            Err(errors)
+        }
+    }
+
     /// Collect the sites bound to `listen_id`. Config errors are assumed already reported
     /// by [`Config::validate`]; only regex compilation can still fail here.
     pub fn build(cfg: &Config, listen_id: &str) -> Result<SiteTable, Vec<String>> {

@@ -1,0 +1,362 @@
+#!/usr/bin/env bash
+# End-to-end check for orbweb: routing, LB, health, ACL, basic auth, limits,
+# static files, access log. Run from the project root: ./tmp/m2_check.py
+set -u
+cd "$(dirname "$0")/.." || exit 1
+BIN=target/debug/orbweb
+CFG=tmp/m2.yaml
+BASE=http://127.0.0.1:18080
+pass=0
+fails=()
+
+ok()   { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
+bad()  { fails+=("$1"); printf 'FAIL %s\n       got: %s\n' "$1" "$2"; }
+want() { [ "$2" = "$3" ] && ok "$1" || bad "$1" "want $3, got $2"; }
+has()  { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "no '$3' in: $2";; esac; }
+
+req() { # req HOST PATH -> "<status>\n<body>"
+  local code
+  code=$(curl -sS -m 10 -H "Host: $1" -o /tmp/orb_body -w '%{http_code}' "$BASE$2" 2>/dev/null)
+  printf '%s\n%s' "$code" "$(cat /tmp/orb_body)"
+}
+status() { # status HOST PATH [HEADER]
+  if [ -n "${3:-}" ]; then
+    curl -sS -m 10 -o /tmp/orb_body -w '%{http_code}' -H "Host: $1" -H "$3" "$BASE$2" 2>/dev/null
+  else
+    curl -sS -m 10 -o /tmp/orb_body -w '%{http_code}' -H "Host: $1" "$BASE$2" 2>/dev/null
+  fi
+}
+hdrs() { # hdrs HOST PATH [HEADER] -> response headers, folded to lower case
+  if [ -n "${3:-}" ]; then
+    curl -sS -m 10 -D - -o /dev/null -H "Host: $1" -H "$3" "$BASE$2" 2>/dev/null
+  else
+    curl -sS -m 10 -D - -o /dev/null -H "Host: $1" "$BASE$2" 2>/dev/null
+  fi | tr -d '\r' | tr '[:upper:]' '[:lower:]'
+}
+
+cleanup() {
+  [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
+  [ -n "${E1:-}" ] && kill "$E1" 2>/dev/null
+  [ -n "${E2:-}" ] && kill "$E2" 2>/dev/null
+  [ -n "${E3:-}" ] && kill "$E3" 2>/dev/null
+  [ -n "${E4:-}" ] && kill "$E4" 2>/dev/null
+  wait 2>/dev/null
+}
+trap cleanup EXIT
+
+# the reload section below appends a site; start from the file without it
+python3 - <<'PY'
+import re
+p = 'tmp/m2.yaml'
+s = open(p).read()
+open(p, 'w').write(re.sub(r'\n  - name: late\n(?:.*\n)*?\n(?=  - name: )', '\n', s))
+PY
+
+# --- config validation -------------------------------------------------------
+[ "$($BIN check -c $CFG >/dev/null 2>&1; echo $?)" = 0 ] && ok "check accepts $CFG" || bad "check accepts $CFG" "non-zero exit"
+printf 'server:\n  threads: 0\nlisten: []\nsites: []\n' > tmp/bad.yaml
+[ "$($BIN check -c tmp/bad.yaml >/dev/null 2>&1; echo $?)" != 0 ] && ok "check rejects threads: 0" || bad "check rejects threads: 0" "exit 0"
+printf 'server:\n  threadsX: 4\n' > tmp/bad2.yaml
+[ "$($BIN check -c tmp/bad2.yaml >/dev/null 2>&1; echo $?)" != 0 ] && ok "check rejects unknown key" || bad "check rejects unknown key" "exit 0"
+cat > tmp/bad3.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18099"}]
+sites:
+  - name: idle
+    server_names: [idle.test]
+    listen: [web]
+    locations:
+      - path: /
+YAML
+[ "$($BIN check -c tmp/bad3.yaml >/dev/null 2>&1; echo $?)" != 0 ] && ok "check rejects a location with no action" || bad "check rejects a location with no action" "exit 0"
+# a health check path the probe request cannot be built from must fail here, not at start-up
+cat > tmp/bad4.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18099"}]
+upstreams:
+  api:
+    servers: ["127.0.0.1:19001"]
+    health_check: {enabled: true, type: http, path: "/status live", interval: 5s}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations: [{path: /, upstream: api}]
+YAML
+[ "$($BIN check -c tmp/bad4.yaml >/dev/null 2>&1; echo $?)" != 0 ] && ok "check rejects an unusable health check path" || bad "check rejects an unusable health check path" "exit 0"
+# a clipped bcrypt hash must be a start-up error, not a user who can never log in
+printf 'x:$2b$04$clipped\n' > tmp/htpasswd-bad
+sed 's#^      file: .*#      file: /Users/xxf/work/orbweb/tmp/htpasswd-bad#' $CFG > tmp/bad5.yaml
+[ "$($BIN check -c tmp/bad5.yaml >/dev/null 2>&1; echo $?)" != 0 ] && ok "check rejects a malformed bcrypt hash" || bad "check rejects a malformed bcrypt hash" "exit 0"
+# a realm with a control character cannot go into WWW-Authenticate
+printf 'alice:secret\n' > tmp/htpasswd-ok
+sed "s/^      realm: \"orbweb test\"/      realm: \"a\\\\rb\\\\nc\"/" $CFG > tmp/bad6.yaml
+[ "$($BIN check -c tmp/bad6.yaml >/dev/null 2>&1; echo $?)" != 0 ] && ok "check rejects a realm with control characters" || bad "check rejects a realm with control characters" "exit 0"
+# `alias` on a regex location has no prefix to replace and silently degrades to `root`; an
+# absolute `rewrite` without a status silently throws the host away.
+cat > tmp/bad7.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18099"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: "\\.css$", match: regex, alias: htdocs}
+YAML
+[ "$($BIN check -c tmp/bad7.yaml >/dev/null 2>&1; echo $?)" != 0 ] && ok "check rejects alias on a regex location" || bad "check rejects alias on a regex location" "exit 0"
+cat > tmp/bad8.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18099"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /x, rewrite: "https://cdn.example.com/x"}
+YAML
+[ "$($BIN check -c tmp/bad8.yaml >/dev/null 2>&1; echo $?)" != 0 ] && ok "check rejects an absolute rewrite without a status" || bad "check rejects an absolute rewrite without a status" "exit 0"
+# a copy-pasted `listen` entry is a typo, not a second default site
+sed 's/^    listen: \[web\]$/    listen: [web, web]/' $CFG > tmp/dup.yaml
+[ "$($BIN check -c tmp/dup.yaml >/dev/null 2>&1; echo $?)" = 0 ] && ok "check accepts a repeated listen id" || bad "check accepts a repeated listen id" "non-zero exit"
+rm -f tmp/bad.yaml tmp/bad2.yaml tmp/bad3.yaml tmp/bad4.yaml tmp/bad5.yaml tmp/bad6.yaml \
+      tmp/bad7.yaml tmp/bad8.yaml tmp/dup.yaml tmp/htpasswd-bad tmp/htpasswd-ok
+
+# --- servers ----------------------------------------------------------------
+mkdir -p tmp/tls
+[ -f tmp/tls/tls.test.crt ] || openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout tmp/tls/tls.test.key -out tmp/tls/tls.test.crt -days 30 \
+  -subj '/CN=tls.test' -addext 'subjectAltName=DNS:tls.test' >/dev/null 2>&1
+want "run --test preflights and exits" "$($BIN run -c $CFG --test >/dev/null 2>&1; echo $?)" "0"
+# The doc root is rebuilt every run, so the check runs the same way on a clean tree: a directory
+# behind a guard, a non-ASCII directory name, and a file the worker may stat but not read.
+chmod -R u+rwX tmp/web 2>/dev/null
+rm -rf tmp/web
+mkdir -p tmp/web/admin tmp/web/sub tmp/web/listing "tmp/web/café"
+head -c 100 /dev/zero | tr '\0' 'x' > tmp/web/data.txt
+printf '<h1>root index</h1>' > tmp/web/index.html
+printf 'top secret\n' > tmp/web/admin/secret.txt
+printf '<h1>sub index</h1><a href="rel.txt">rel</a>' > tmp/web/sub/index.html
+printf 'relative target\n' > tmp/web/sub/rel.txt
+printf 'listing only\n' > tmp/web/listing/nofile.txt
+printf 'x\n' > tmp/web/unreadable.txt
+chmod 000 tmp/web/unreadable.txt
+rm -f tmp/access.log tmp/error.log tmp/site-access.log
+python3 tmp/echo.py 19001 a1 & E1=$!
+python3 tmp/echo.py 19002 a2 & E2=$!
+python3 tmp/echo.py 19003 slow & E3=$!
+python3 tmp/echo.py 19004 hang & E4=$!
+$BIN run -c $CFG > tmp/run.log 2>&1 & ORB=$!
+for _ in $(seq 40); do
+  curl -sS -m 1 -H 'Host: app.test' "$BASE/healthz" >/dev/null 2>&1 && break
+  sleep 0.25
+done
+
+# --- routing ----------------------------------------------------------------
+out=$(req app.test /healthz); want "return 200 body" "$(printf '%s' "$out" | tail -n +2)" "orbweb ok"
+has "return location applies its header map" "$(hdrs app.test /healthz)" 'x-returned: yes'
+out=$(req nobody.test /); want "default site 404" "$(printf '%s' "$out" | head -1)" "404"
+
+# --- proxying, headers, weighting -------------------------------------------
+out=$(req app.test /); code=$(printf '%s' "$out" | head -1); body=$(printf '%s' "$out" | tail -n +2)
+want "proxy 200" "$code" "200"
+has "XFF carries the client" "$body" '"xff": "127.0.0.1"'
+has "request_headers applied" "$body" '"xa": "one"'
+has "response_headers applied" "$(hdrs app.test /)" 'x-site: app'
+has "validator on static 200" "$(hdrs static.test /data.txt)" 'accept-ranges: bytes'
+a1=0; a2=0
+for _ in $(seq 6); do
+  case "$(req app.test /)" in *'"backend": "a1"'*) a1=$((a1+1));; *'"backend": "a2"'*) a2=$((a2+1));; esac
+done
+[ "$a1" -ge 1 ] && [ "$a2" -ge 3 ] && ok "weighted 1:2 spread (a1=$a1 a2=$a2)" || bad "weighted 1:2 spread" "a1=$a1 a2=$a2"
+want "Host kept by default" "$(req app.test / | grep -o '"host": "app.test"')" '"host": "app.test"'
+
+# --- access control ---------------------------------------------------------
+want "deny 127.0.0.0/8 -> 403" "$(status deny.test /)" "403"
+
+# --- basic auth -------------------------------------------------------------
+want "no credentials -> 401" "$(status auth.test /)" "401"
+has "challenge names the realm" "$(hdrs auth.test /)" 'www-authenticate: basic realm="orbweb test"'
+want "wrong password -> 401" "$(status auth.test / 'Authorization: Basic YWxpY2U6YmFk')" "401"
+want "plain entry -> 200" "$(status auth.test / 'Authorization: Basic YWxpY2U6c2VjcmV0')" "200"
+want "bcrypt entry -> 200" "$(status auth.test / 'Authorization: Basic Ym9iOmh1bnRlcjI=')" "200"
+# the limiter is in front of the password check, so an unauthenticated flood is capped
+codes=""
+for _ in $(seq 6); do codes="$codes$(status both.test /)"; done
+has "rate limit refuses before auth" "$codes" "429"
+has "unauthenticated but within rate -> 401" "$codes" "401"
+sleep 2
+
+# --- rate limit -------------------------------------------------------------
+codes=""
+for _ in $(seq 8); do codes="$codes$(status rate.test /)"; done
+has "burst then 429" "$codes" "429"
+has "some requests pass" "$codes" "200"
+has "Retry-After on 429" "$(hdrs rate.test /)" 'retry-after:'
+sleep 2
+want "bucket refills" "$(status rate.test /)" "200"
+
+# --- concurrency limit ------------------------------------------------------
+pids=""
+for i in 1 2 3; do
+  (curl -sS -m 10 -D - -o /dev/null -H 'Host: conn.test' "$BASE/?ms=1200" \
+    | tr -d '\r' | tr '[:upper:]' '[:lower:]' > "/tmp/orb_conc.$i") &
+  pids="$pids $!"
+done
+wait $pids
+cat /tmp/orb_conc.1 /tmp/orb_conc.2 /tmp/orb_conc.3 > /tmp/orb_conc
+conc=$(grep -io '^http/[0-9.]* [0-9]*' /tmp/orb_conc | awk '{print $2}' | sort | tr '\n' ' ')
+has "third concurrent request refused" "$conc" "503"
+has "concurrent survivors pass" "$conc" "200"
+has "concurrency refusal honours retry_after" "$(cat /tmp/orb_conc)" 'retry-after: 7'
+sleep 2
+
+# --- static files -----------------------------------------------------------
+body=$(req static.test /data.txt | tail -n +2)
+want "static body" "${#body}" "100"
+h=$(hdrs static.test /data.txt | tr -d '\r')
+has "content type" "$h" 'content-type: text/plain'
+etag=$(printf '%s' "$h" | tr -d '\r' | grep -i '^etag:' | sed 's/^[Ee][Tt]ag: //')
+[ -n "$etag" ] && ok "etag present" || bad "etag present" "missing"
+want "if-none-match -> 304" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-None-Match: $etag" "$BASE/data.txt")" "304"
+want "range -> 206" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'Range: bytes=0-9' "$BASE/data.txt")" "206"
+has "content-range" "$(curl -sS -m 5 -D - -o /dev/null -H 'Host: static.test' -H 'Range: bytes=0-9' "$BASE/data.txt" | tr -d '\r')" 'Content-Range: bytes 0-9/100'
+want "unsatisfiable range -> 416" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'Range: bytes=200-300' "$BASE/data.txt")" "416"
+want "index file served" "$(req static.test / | tail -n +2)" "<h1>root index</h1>"
+want "directory redirects" "$(hdrs static.test /sub | grep '^location:')" 'location: /sub/'
+want "redirect keeps the query" "$(hdrs static.test '/sub?a=1' | grep '^location:')" 'location: /sub/?a=1'
+want "redirected directory serves index" "$(req static.test /sub/ | tail -n +2)" '<h1>sub index</h1><a href="rel.txt">rel</a>'
+has "autoindex lists entries" "$(req static.test /listing/ | tail -n +2)" 'nofile.txt'
+want "missing file -> 404" "$(status static.test /nope.txt)" "404"
+want "traversal -> 404" "$(status static.test /%2e%2e%2f%2e%2e%2f%2e%2e%2fetc/passwd)" "404"
+want "POST to static -> 405" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Host: static.test' "$BASE/data.txt")" "405"
+has "static location applies its header map" "$(hdrs static.test /data.txt)" 'x-static: yes'
+want "unreadable file -> 403" "$(status static.test /unreadable.txt)" "403"
+want "If-Range that matches keeps the 206" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H "If-Range: $etag" -H 'Range: bytes=5-' "$BASE/data.txt")" "206 95"
+want "If-Range from an older file -> full 200" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H 'If-Range: "1-1"' -H 'Range: bytes=5-9' "$BASE/data.txt")" "200 100"
+want "non-ascii directory keeps its Location" "$(hdrs static.test /café | grep '^location:')" 'location: /caf%c3%a9/'
+
+# --- decoded-path guard ------------------------------------------------------
+want "guard location matches the encoded path" "$(status guard.test /%61dmin/secret.txt)" "403"
+want "the same file outside the guard serves" "$(status guard.test /data.txt)" "200"
+
+# --- access log -------------------------------------------------------------
+sleep 1.2
+lines=$(wc -l < tmp/access.log 2>/dev/null | tr -d ' ')
+[ "${lines:-0}" -ge 20 ] && ok "access.log has $lines lines" || bad "access.log has $lines lines" "want >= 20"
+has "json line names the site" "$(head -1 tmp/access.log)" '"site"'
+has "json line has the status" "$(head -1 tmp/access.log)" '"status"'
+grep -q '"status":403' tmp/access.log && ok "403 logged" || bad "403 logged" "$(grep -c 403 tmp/access.log)"
+grep -q '"site":"static"' tmp/access.log && ok "static requests logged" || bad "static requests logged" "no static lines"
+grep -q '"site":"both"' tmp/access.log && ok "rate-before-auth site logs" || bad "rate-before-auth site logs" "no both lines"
+grep -q 'server.error_log only takes effect with daemon' tmp/run.log \
+  && ok "error_log in the foreground is reported" || bad "error_log in the foreground is reported" "no warning"
+grep -q 'server.user/server.group only take effect with daemon' tmp/run.log \
+  && ok "user in the foreground is reported" || bad "user in the foreground is reported" "no warning"
+awk -F'"total_ms":' '/"site":"conn"/ {split($2, a, ","); if (a[1] + 0 >= 1000) hit = 1} END {exit !hit}' \
+  tmp/access.log \
+  && ok "slow request logged with its real duration" || bad "slow request logged with its real duration" "no conn line over 1000ms"
+status static.test '/data.txt?v=2' >/dev/null
+sleep 1.2
+grep -q '"path":"/data.txt?v=2"' tmp/access.log \
+  && ok "log keeps the query string" || bad "log keeps the query string" "$(grep -o '"path":"[^"]*data.txt[^"]*"' tmp/access.log | tail -1)"
+status rw.test /old >/dev/null
+sleep 1.2
+grep -q '"path":"/old"' tmp/access.log \
+  && ok "log keeps the pre-rewrite path" || bad "log keeps the pre-rewrite path" "$(grep -o '"path":"/[ok][^"]*"' tmp/access.log | tail -1)"
+status silog.test / >/dev/null
+sleep 1.2
+grep -q '"site":"silog"' tmp/site-access.log \
+  && ok "a site log inherits the global json format" || bad "a site log inherits the global json format" "$(tail -1 tmp/site-access.log 2>/dev/null)"
+
+# --- rewrite, body size, TLS -------------------------------------------------
+want "internal rewrite serves the target" "$(req rw.test /old | tail -n +2)" "kept"
+want "internal rewrite keeps the query" "$(req rw.test '/oldq?a=1' | grep -o '"path": "[^"]*"')" '"path": "/echoed?a=1"'
+want "rewrite target ending in ? drops the query" "$(req rw.test '/olddrop?a=1' | grep -o '"path": "[^"]*"')" '"path": "/echoed"'
+want "rewrite cycle ends in 500" "$(status rw.test /loop-a)" "500"
+want '$host drops the port and the case' "$(hdrs 'RW.Test' /tohttps | grep '^location:')" 'location: https://rw.test/'
+want "other paths unaffected" "$(req rw.test / | tail -n +2)" "plain"
+want "rewrite redirect status" "$(status rw.test /moved)" "301"
+want "rewrite redirect target" "$(hdrs rw.test /moved | grep '^location:')" 'location: https://example.com/moved'
+want "redirect rewrite defaults to 302" "$(status rw.test /drifted)" "302"
+want "oversized body -> 413" "$(head -c 2000 /dev/zero | curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body.test' -X POST --data-binary @- "$BASE/")" "413"
+want "small body passes" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body.test' -X POST -d hi "$BASE/")" "200"
+want "max_body_size: 0 lifts the cap" "$(head -c 2000 /dev/zero | curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body0.test' -X POST --data-binary @- "$BASE/free")" "200"
+want "the site cap still applies beside it" "$(head -c 2000 /dev/zero | curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body0.test' -X POST --data-binary @- "$BASE/")" "413"
+want "https listener serves the site" "$(curl -ksS -m 5 --resolve tls.test:18443:127.0.0.1 https://tls.test:18443/)" "tls ok"
+ver=$(curl -ksS -m 5 -o /dev/null -w '%{http_version}' --resolve tls.test:18443:127.0.0.1 https://tls.test:18443/)
+case "$ver" in 1.1 | 2) ok "tls negotiates http/$ver";; *) bad "tls negotiates http" "got '$ver'";; esac
+
+# fd handover is a Linux-only pingora feature; elsewhere orbweb must say so up front
+if [ "$(uname -s)" != Linux ]; then
+  has "--upgrade names its platform limit" "$($BIN run -c $CFG --upgrade 2>&1)" "Linux only"
+fi
+
+# --- hot reload --------------------------------------------------------------
+python3 - <<'PY'
+p = 'tmp/m2.yaml'
+s = open(p).read()
+site = """  - name: late
+    server_names: [late.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "late\\n"
+
+"""
+open(p, 'w').write(s.replace('  - name: fallback', site + '  - name: fallback'))
+PY
+$BIN reload -c $CFG > tmp/reload.out 2>&1
+sleep 1
+want "reloaded site serves" "$(req late.test / | tail -n +2)" "late"
+want "old sites keep serving" "$(req rw.test / | tail -n +2)" "plain"
+
+
+# --- health check removes a dead backend ------------------------------------
+kill $E1; wait $E1 2>/dev/null
+sleep 3
+all_a2=1
+for _ in $(seq 4); do
+  case "$(req app.test /)" in *'"backend": "a1"'*) all_a2=0;; esac
+done
+[ "$all_a2" = 1 ] && ok "dead backend taken out of rotation" || bad "dead backend taken out of rotation" "a1 still used"
+kill $E2; wait $E2 2>/dev/null
+sleep 4
+want "all backends down -> 502" "$(status app.test /)" "502"
+
+# --- upstream that never answers ---------------------------------------------
+want "hanging upstream -> 504" "$(status hang.test /hang)" "504"
+sleep 1.2
+awk '/"site":"hang"/ {split($0, a, "\"upstream_ms\":"); split(a[2], b, ","); if (b[1] + 0 >= 900) hit = 1} END {exit !hit}' \
+  tmp/access.log \
+  && ok "timed-out attempt still reports its time" || bad "timed-out attempt still reports its time" "no hang line with upstream_ms >= 900"
+
+# --- reload refuses a structural change and says which part ------------------
+# The access log is moved away first: logrotate's `postrotate` only sends a reload, and the log
+# files must be reopened even when that reload turns out to be refused.
+before=$(wc -l < tmp/access.log 2>/dev/null | tr -d ' ')
+mv tmp/access.log tmp/access.log.moved
+sed -i '' 's/^  threads: 2$/  threads: 3/' $CFG
+$BIN reload -c $CFG >/dev/null 2>&1
+sleep 1
+grep -Eq 'server.*changed; apply with' tmp/run.log \
+  && ok "structural change is refused by name" || bad "structural change is refused by name" "$(grep -c changed tmp/run.log)"
+want "site still serves after a refused reload" "$(req rw.test / | tail -n +2)" "plain"
+sleep 1.3
+after=$(wc -l < tmp/access.log 2>/dev/null | tr -d ' ')
+[ "${after:-0}" -ge 1 ] \
+  && ok "a refused reload still reopens the moved log file" || bad "a refused reload still reopens the moved log file" "new file has ${after:-0} lines"
+want "the moved file kept the lines written before it" "$(wc -l < tmp/access.log.moved | tr -d ' ')" "$before"
+sed -i '' 's/^  threads: 3$/  threads: 2/' $CFG
+
+# --- shutdown drain ----------------------------------------------------------
+# The last requests before the signal are still in the 64 KiB buffer; the maintenance
+# service has to hand them over instead of letting the process exit with them inside.
+status app.test '/healthz?marker=drain' >/dev/null
+sleep 0.2
+kill "$ORB"
+wait "$ORB" 2>/dev/null
+grep -q '"path":"/healthz?marker=drain"' tmp/access.log \
+  && ok "buffered lines are flushed on shutdown" || bad "buffered lines are flushed on shutdown" "marker line missing"
+
+printf '\n%d checks passed, %d failed\n' "$pass" "${#fails[@]}"
+[ "${#fails[@]}" = 0 ] || printf ' - %s\n' "${fails[@]}"
+[ "${#fails[@]}" = 0 ]

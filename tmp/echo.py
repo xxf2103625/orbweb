@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Echo backend for the orbweb end-to-end check.
+
+    echo.py PORT NAME
+
+Routes:
+  /            JSON describing the request as the backend saw it
+  /healthz     "ok" (health-check target)
+  /slow?ms=N   sleep N ms, then answer (concurrency-limit target)
+  /size?n=N    N bytes of 'x'
+  /dead        answer 500 and hang up (passive failure target)
+  /hit?cc=CC   counter that only advances on a real fetch, so a body that repeats proves a hit;
+               `cc` is the Cache-Control to answer with, `etag` makes it answer 304 to a matching
+               If-None-Match (revalidation target)
+"""
+
+import json
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+port, name = int(sys.argv[1]), sys.argv[2]
+# Advances once per origin fetch of /hit, which is what makes a cache hit observable.
+FETCHES = 0
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self):
+        path = self.path
+        query = path.split("?", 1)[1] if "?" in path else ""
+        args = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+        ms = int(args.get("ms", 0)) if args.get("ms", "").isdigit() else 0
+        if ms:
+            time.sleep(ms / 1000.0)
+        if path.startswith("/slow"):
+            body = f"{name} slow\n".encode()
+        elif path.startswith("/size"):
+            n = int(path.split("n=")[1].split("&")[0]) if "n=" in path else 1000
+            body = b"x" * n
+        elif path.startswith("/hit"):
+            global FETCHES
+            cc = args.get("cc")
+            etag = f'"{name}-{FETCHES}"'
+            if args.get("etag") and self.headers.get("If-None-Match") == etag:
+                # The body has not changed: a conditional request costs a header exchange only.
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                if cc:
+                    self.send_header("Cache-Control", cc)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            FETCHES += 1
+            etag = f'"{name}-{FETCHES}"'
+            body = json.dumps({"backend": name, "fetches": FETCHES}).encode() + b"\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            if cc:
+                self.send_header("Cache-Control", cc)
+            if args.get("etag"):
+                self.send_header("ETag", etag)
+            if args.get("vary"):
+                self.send_header("Vary", args["vary"])
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        elif path == "/healthz":
+            body = b"ok\n"
+        elif path.startswith("/hang"):
+            # Accepts and then says nothing: the client only ever sees the proxy's
+            # read timeout. The 30 s sleep outlives the request either way.
+            time.sleep(30)
+            return
+        elif path == "/dead":
+            body = b"boom\n"
+            self.send_response(500)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
+            return
+        else:
+            body = json.dumps(
+                {
+                    "backend": name,
+                    "path": path,
+                    "host": self.headers.get("Host"),
+                    "xff": self.headers.get("X-Forwarded-For"),
+                    "xa": self.headers.get("X-Alpha"),
+                    "upgrade": self.headers.get("Upgrade"),
+                }
+            ).encode() + b"\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = answer
+    do_HEAD = answer
+    do_POST = answer
+
+
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

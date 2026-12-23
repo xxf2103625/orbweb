@@ -1,0 +1,48 @@
+# Admin API end-to-end configuration. tmp/m3_check.sh copies this to tmp/m3-live.yaml and lets
+# the API rewrite the copy, so the baseline under git is never mutated.
+
+server:
+  threads: 2
+  daemon: false
+  pid_file: /tmp/orbweb_m3.pid
+  upgrade_sock: /tmp/orbweb_m3.sock
+  error_log: /Users/xxf/work/orbweb/tmp/m3-error.log
+  grace_period: 2s
+  admin:
+    listen: 127.0.0.1:18088
+    token: m3token
+    audit_log: /Users/xxf/work/orbweb/tmp/m3-audit.log
+
+listen:
+  - id: web
+    addr: 127.0.0.1:18081
+
+upstreams:
+  app-a:
+    servers: ["127.0.0.1:19101"]
+  app-b:
+    servers: ["127.0.0.1:19102"]
+  # Nothing listens here: one connect failure marks it down, which is what `GET /status`
+  # is expected to report.
+  dead:
+    servers: ["127.0.0.1:19199"]
+    retries: 0
+    passive:
+      enabled: true
+      fall: 1
+      fail_timeout: 30s
+
+sites:
+  - name: one
+    server_names: [one.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: app-a
+
+  - name: gone
+    server_names: [dead.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: dead

@@ -72,6 +72,15 @@ impl Balancer {
             Balancer::IpHash(lb) => lb.backends().get_backend().len(),
         }
     }
+
+    /// The backend set as it is right now, for the Admin API's status view.
+    fn backends(&self) -> Arc<BTreeSet<Backend>> {
+        match self {
+            Balancer::RoundRobin(lb) => lb.backends().get_backend(),
+            Balancer::Random(lb) => lb.backends().get_backend(),
+            Balancer::IpHash(lb) => lb.backends().get_backend(),
+        }
+    }
 }
 
 impl UpstreamGroup {
@@ -160,9 +169,53 @@ pub struct Pools {
     groups: BTreeMap<String, Arc<UpstreamGroup>>,
 }
 
+/// One backend, as `GET /status` reports it.
+#[derive(serde::Serialize)]
+pub struct BackendStatus {
+    pub addr: String,
+    pub weight: usize,
+    /// Passively marked down (connect failures) at the moment of the snapshot.
+    pub marked_down: bool,
+}
+
+/// One `upstreams:` entry as the Admin API reports it.
+#[derive(serde::Serialize)]
+pub struct UpstreamStatus {
+    pub name: String,
+    pub algorithm: &'static str,
+    pub backends: Vec<BackendStatus>,
+}
+
 impl Pools {
     pub fn get(&self, name: &str) -> Option<&Arc<UpstreamGroup>> {
         self.groups.get(name)
+    }
+
+    /// Snapshot of every pool: which backends are in it and which are marked down.
+    pub fn status(&self) -> Vec<UpstreamStatus> {
+        self.groups
+            .values()
+            .map(|group| UpstreamStatus {
+                name: group.name.clone(),
+                algorithm: match group.algorithm {
+                    // `weighted` is not a separate algorithm: weights are honoured by the
+                    // round-robin and random balancers, so this names the balancer.
+                    LbAlgorithm::RoundRobin => "round_robin",
+                    LbAlgorithm::Random => "random",
+                    LbAlgorithm::IpHash => "ip_hash",
+                },
+                backends: group
+                    .balancer
+                    .backends()
+                    .iter()
+                    .map(|backend| BackendStatus {
+                        addr: backend.addr.to_string(),
+                        weight: backend.weight,
+                        marked_down: !group.passive_available(backend),
+                    })
+                    .collect(),
+            })
+            .collect()
     }
 }
 

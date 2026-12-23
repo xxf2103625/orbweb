@@ -17,6 +17,16 @@ server:
   # user: nobody
   # group: nobody
 
+  # The control API: read the running configuration, change it, roll a change back. Off unless
+  # configured, because it writes this file. Every endpoint except /healthz needs
+  # `Authorization: Bearer <token>`; without a `token` the API is unauthenticated and `check`
+  # says so. Only sites can be changed this way — a structural change answers 409 and leaves the
+  # file untouched. See docs/07-admin-api.md.
+  # admin:
+  #   listen: 127.0.0.1:8088
+  #   token: "change-me"
+  #   audit_log: /tmp/orbweb_audit.jsonl
+
   # Response cache budget. Locations opt in with `cache:`; this says how much memory the stored
   # responses may take in total. When the budget is full the least recently used responses are
   # dropped, so the process does not grow with the traffic it has ever served.

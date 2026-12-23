@@ -3,6 +3,7 @@
 //! `orbweb check` validates a configuration, `orbweb run` serves it.
 
 mod access;
+mod admin;
 mod cache;
 mod config;
 mod limits;
@@ -28,11 +29,12 @@ use pingora::server::ShutdownWatch;
 use pingora::server::configuration::ServerConf;
 use pingora::services::background::BackgroundService;
 
+use crate::admin::AdminService;
 use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, parse_byte_size};
 use crate::limits::Limiters;
 use crate::pool::build_pools;
 use crate::proxy::Orbweb;
-use crate::reload::{ReloadService, ReloadableTable, signal_reload};
+use crate::reload::{Applier, ReloadService, ReloadableTable, signal_reload};
 use crate::router::SiteTable;
 
 const DEFAULT_CONFIG: &str = "conf/orbweb.yaml";
@@ -309,11 +311,29 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     }
 
     // SIGHUP (or `orbweb reload`) swaps these tables; anything structural still needs
-    // `orbweb run --upgrade`, which the reload service says when it refuses.
+    // `orbweb run --upgrade`, which the reload service says when it refuses. The Admin API
+    // applies changes through the same `Applier`, so both paths accept exactly the same set of
+    // configurations and neither can leave the file and the running tables disagreeing.
+    let applier = Applier::new(
+        cfg.path.clone(),
+        reloadable,
+        &cfg,
+        cfg.server
+            .admin
+            .as_ref()
+            .and_then(|admin| admin.audit_log.clone()),
+    );
     server.add_service(background_service(
         "reload",
-        ReloadService::new(cfg.path.clone(), reloadable, &cfg),
+        ReloadService::new(applier.clone()),
     ));
+    // Opt-in, because the API writes the configuration file: no `server.admin` section, no port.
+    if let Some(admin) = &cfg.server.admin {
+        server.add_service(background_service(
+            "admin",
+            AdminService::new(admin, applier, pools.clone()),
+        ));
+    }
     server.add_service(background_service(
         "maintenance",
         Maintenance {

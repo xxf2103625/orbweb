@@ -10,6 +10,7 @@ rust-version = "1.85"
 pingora = { version = "0.9", default-features = false, features = ["lb", "openssl", "time", "cache"] }
 
 async-trait = "0.1"
+axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 arc-swap = "1"
@@ -28,7 +29,7 @@ log = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "signal", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "signal", "time"] }
 
 [profile.release]
 lto = "thin"

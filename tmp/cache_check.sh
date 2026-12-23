@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# End-to-end check for the response cache: admission from Cache-Control, keying, bypass,
+# revalidation, the object-size cap and LRU eviction. Run from the project root.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+BIN=target/debug/orbweb
+CFG=tmp/cache.yaml
+BASE=http://127.0.0.1:18180
+pass=0
+fails=()
+
+ok()   { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
+bad()  { fails+=("$1"); printf 'FAIL %s\n       got: %s\n' "$1" "$2"; }
+want() { [ "$2" = "$3" ] && ok "$1" || bad "$1" "want $3, got $2"; }
+has()  { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "no '$3' in: $2";; esac; }
+
+hdrs() { # hdrs PATH [HEADER]... -> response headers, folded to lower case
+  local args=(-sS -m 10 -D - -o /tmp/orb_cache_body -H 'Host: cache.test')
+  local h
+  for h in "${@:2}"; do args+=(-H "$h"); done
+  curl "${args[@]}" "$BASE$1" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]'
+}
+cache_state() { hdrs "$@" | sed -n 's/^x-cache: //p' | tr '[:lower:]' '[:upper:]'; }
+# The last response's body is in this file; the counter inside it says whether the origin ran.
+fetches() { grep -o '"fetches": [0-9]*' /tmp/orb_cache_body | cut -d' ' -f2; }
+get() { # get PATH [HEADER]... -> leave the body in /tmp/orb_cache_body
+  local args=(-sS -m 10 -o /tmp/orb_cache_body -H 'Host: cache.test')
+  local h
+  for h in "${@:2}"; do args+=(-H "$h"); done
+  curl "${args[@]}" "$BASE$1" 2>/dev/null
+}
+
+cleanup() {
+  [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
+  [ -n "${E1:-}" ] && kill "$E1" 2>/dev/null
+  wait 2>/dev/null
+}
+trap cleanup EXIT
+
+# --- configuration ----------------------------------------------------------
+[ "$($BIN check -c $CFG >/dev/null 2>&1; echo $?)" = 0 ] && ok "check accepts $CFG" || bad "check accepts $CFG" "non-zero exit"
+
+cat > tmp/cache_bad1.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+        cache: {default_ttl: 2h, max_ttl: 1h}
+YAML
+out=$($BIN check -c tmp/cache_bad1.yaml 2>&1)
+[ "$?" != 0 ] && has "check rejects default_ttl above max_ttl" "$out" 'exceeds `cache.max_ttl`' || bad "check rejects default_ttl above max_ttl" "exit 0: $out"
+
+cat > tmp/cache_bad2.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+server: {cache: {max_bytes: 8x}}
+sites: []
+YAML
+has "check rejects a bad cache size" "$($BIN check -c tmp/cache_bad2.yaml 2>&1)" 'server.cache'
+
+# `cache` on a `return` location is accepted but pointless: it warns.
+out=$($BIN check -c $CFG 2>&1); want "check still accepts the config" "$?" "0"
+has "check warns that cache does nothing for a return location" "$out" 'has no effect here'
+
+# --- live proxy -------------------------------------------------------------
+python3 tmp/echo.py 19101 echo & E1=$!
+$BIN run -c $CFG > tmp/cache_run.log 2>&1 & ORB=$!
+for _ in $(seq 40); do
+  curl -sS -m 1 -H 'Host: cache.test' "$BASE/local" >/dev/null 2>&1 && break
+  sleep 0.25
+done
+
+# --- admission follows the origin ------------------------------------------
+want "first request is a miss" "$(cache_state '/hit?cc=max-age=60')" "MISS"
+n1=$(fetches)
+want "second request is a hit" "$(cache_state '/hit?cc=max-age=60')" "HIT"
+want "the hit came from the store, not the origin" "$(fetches)" "$n1"
+has "a stored response says how old it is" "$(hdrs '/hit?cc=max-age=60')" 'age:'
+
+want "no-store is never stored" "$(cache_state '/hit?cc=no-store')" "MISS"
+m1=$(fetches)
+want "no-store asks the origin again" "$(cache_state '/hit?cc=no-store')" "MISS"
+[ "$(fetches)" != "$m1" ] && ok "no-store reached the origin twice" || bad "no-store reached the origin twice" "fetches stayed $(fetches)"
+
+for directive in private no-cache,max-age=0 max-age=0; do
+  want "origin refusal '$directive' is not served from the store" "$(cache_state "/hit?cc=$directive")" "MISS"
+  want "origin refusal '$directive' misses twice" "$(cache_state "/hit?cc=$directive")" "MISS"
+done
+
+want "Vary is refused without variance keys" "$(cache_state '/hit?cc=max-age=60&vary=Accept-Encoding')" "MISS"
+want "Vary is refused every time" "$(cache_state '/hit?cc=max-age=60&vary=Accept-Encoding')" "MISS"
+
+want "a 500 is not stored" "$(cache_state /dead)" "MISS"
+want "a 500 misses again" "$(cache_state /dead)" "MISS"
+
+# --- the origin's own revalidation -----------------------------------------
+want "no-cache is a miss the first time" "$(cache_state '/hit?cc=no-cache&etag=1')" "MISS"
+r1=$(fetches)
+want "no-cache revalidates instead of refetching" "$(cache_state '/hit?cc=no-cache&etag=1')" "REVALIDATED"
+want "the revalidation was a 304, not a new body" "$(fetches)" "$r1"
+
+# --- what the location decides ---------------------------------------------
+want "no Cache-Control is not stored by default" "$(cache_state /hit)" "MISS"
+want "no Cache-Control misses again" "$(cache_state /hit)" "MISS"
+want "default_ttl stores what the origin leaves silent" "$(cache_state '/size?n=200')" "MISS"
+want "default_ttl then serves from the store" "$(cache_state '/size?n=200')" "HIT"
+
+# --- bypasses ---------------------------------------------------------------
+want "Authorization is not served from the store" "$(cache_state '/hit?cc=max-age=60' 'Authorization: Basic eA==')" "BYPASS"
+a1=$(fetches)
+want "Authorization bypasses every time" "$(cache_state '/hit?cc=max-age=60' 'Authorization: Basic eA==')" "BYPASS"
+[ "$(fetches)" != "$a1" ] && ok "Authorization reached the origin" || bad "Authorization reached the origin" "fetches stayed $(fetches)"
+want "a credential never fills the store" "$(cache_state '/hit?cc=max-age=60')" "HIT"
+
+post=$(curl -sS -m 10 -D - -o /dev/null -X POST -H 'Host: cache.test' "$BASE/hit?cc=max-age=60" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+has "a POST is not cached" "$post" 'x-cache: bypass'
+want "a location without cache sends no X-Cache" "$(cache_state /nocache)" ""
+want "a return location sends no X-Cache" "$(cache_state /local)" ""
+
+# --- keys -------------------------------------------------------------------
+want "a different query is a different entry" "$(cache_state '/hit?cc=max-age=60&a=1')" "MISS"
+want "the first query still hits" "$(cache_state '/hit?cc=max-age=60')" "HIT"
+want "the second query then hits" "$(cache_state '/hit?cc=max-age=60&a=1')" "HIT"
+want "a different Host is a different entry" "$(curl -sS -m 10 -D - -o /dev/null -H 'Host: twin.test' "$BASE/hit?cc=max-age=60" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^x-cache: //p' | tr '[:lower:]' '[:upper:]')" "MISS"
+
+# --- size cap and eviction --------------------------------------------------
+want "a body over max_object_size is not stored" "$(cache_state '/size?n=40000')" "MISS"
+get '/size?n=40000' >/dev/null
+want "and misses again" "$(cache_state '/size?n=40000')" "MISS"
+
+want "first 20k object is stored" "$(cache_state '/size?n=20000&slot=1')" "MISS"
+get '/size?n=20000&slot=1' >/dev/null
+want "first 20k object hits" "$(cache_state '/size?n=20000&slot=1')" "HIT"
+get '/size?n=20000&slot=2' >/dev/null
+get '/size?n=20000&slot=3' >/dev/null
+want "the budget evicted the coldest entry" "$(cache_state '/size?n=20000&slot=1')" "MISS"
+want "the newest entry survived eviction" "$(cache_state '/size?n=20000&slot=3')" "HIT"
+
+# --- the budget is a start-up setting ---------------------------------------
+# Changing it must be refused by name, not silently applied to a live store.
+sed -i '' 's/^    max_bytes: 48k$/    max_bytes: 64k/' $CFG
+$BIN reload -c $CFG >/dev/null 2>&1
+sleep 1
+grep -Eq 'server.*changed; apply with' tmp/cache_run.log \
+  && ok "a changed cache budget is refused by name" || bad "a changed cache budget is refused by name" "$(grep -c changed tmp/cache_run.log)"
+sed -i '' 's/^    max_bytes: 64k$/    max_bytes: 48k/' $CFG
+
+printf '\n%d passed, %d failed\n' "$pass" "${#fails[@]}"
+[ "${#fails[@]}" -eq 0 ] || printf ' - %s\n' "${fails[@]}"
+[ "${#fails[@]}" -eq 0 ]
