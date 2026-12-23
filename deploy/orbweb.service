@@ -1,0 +1,52 @@
+# orbweb under systemd.
+#
+#   sudo cp deploy/orbweb.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl start orbweb
+#   sudo systemctl reload orbweb          # SIGHUP, re-reads sites
+#
+# Keep `server.daemon: false` in the configuration: systemd must stay the supervisor.
+# `orbweb reload -c ...` is the equivalent of the kill below and additionally validates the
+# file before signalling, so `ExecStartPre` does not have to guard against a bad reload.
+#
+# Binary upgrade without dropping connections (the new process inherits the listening
+# sockets over `server.upgrade_sock`):
+#
+#   systemctl stop orbweb            # old process quits gracefully within grace_period
+#   orbweb run -c /etc/orbweb/orbweb.yaml --upgrade   # takes the sockets over by hand
+#
+# or, with the unit managing it, start the new binary with `--upgrade` before stopping the
+# old one; both processes may hold the listeners at the same time.
+
+[Unit]
+Description=orbweb reverse proxy
+Documentation=https://crates.io/crates/orbweb
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orbweb
+Group=orbweb
+ExecStartPre=/usr/local/bin/orbweb check -c /etc/orbweb/orbweb.yaml
+ExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+# pingora shuts down gracefully on SIGQUIT: stop accepting, drain, then exit.
+KillSignal=SIGQUIT
+TimeoutStopSec=45s
+# Must be longer than `server.grace_period`, or systemd sends SIGKILL mid-drain.
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+RestrictSUIDSGID=true
+# Certificates, access logs and the ACME store are the only writable state.
+ReadWritePaths=/var/lib/orbweb /var/log/orbweb /run
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

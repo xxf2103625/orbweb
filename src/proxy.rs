@@ -1,0 +1,1185 @@
+//! The pingora `ProxyHttp` implementation: the request pipeline.
+//!
+//! Order inside one request, which is nginx's phase order: site by `Host`, then the limits
+//! (preaccess: `limits.rate`/`limits.concurrent`), then basic auth and the `access:` rules
+//! (access phase), then location match, `rewrite`, and the location's action
+//! (`root`/`alias` file, `return`, or the upstream).
+
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use http::StatusCode;
+use pingora::http::{RequestHeader, ResponseHeader};
+use pingora::lb::Backend;
+use pingora::prelude::{Error, ErrorSource, HTTPStatus, HttpPeer, Result};
+use pingora::protocols::l4::socket::SocketAddr;
+use pingora::proxy::{FailToProxy, ProxyHttp, Session};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+
+use crate::config::{AccessLog, ReturnRule};
+use crate::limits::{Limiters, Permit, limit_key};
+use crate::logging::{self, AccessFields};
+use crate::pool::{Pools, UpstreamGroup};
+use crate::reload::ReloadableTable;
+use crate::router::{Location, Site, match_location, normalize_host};
+use crate::staticfile::{self, Decision, FileMeta, RangeOutcome, RequestInfo, StaticSite};
+
+/// How many internal rewrites one request may chain before orbweb serves what it has.
+const MAX_REWRITES: usize = 10;
+/// Read size when streaming a file from disk.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// One proxy service per listener; the routing table only holds the sites bound to it.
+pub struct Orbweb {
+    listen_id: String,
+    table: Arc<ReloadableTable>,
+    pools: Arc<Pools>,
+    limits: Arc<Limiters>,
+    /// Access log for requests that never reached a site (unknown `Host`, no location).
+    default_log: AccessLog,
+}
+
+impl Orbweb {
+    pub fn new(
+        listen_id: String,
+        table: Arc<ReloadableTable>,
+        pools: Arc<Pools>,
+        limits: Arc<Limiters>,
+        default_log: AccessLog,
+    ) -> Self {
+        Orbweb {
+            listen_id,
+            table,
+            pools,
+            limits,
+            default_log,
+        }
+    }
+
+    fn location<'a>(&self, ctx: &'a Ctx) -> Option<&'a crate::router::Location> {
+        let site = ctx.site.as_ref()?;
+        site.locations.get(ctx.location?)
+    }
+}
+
+/// Per-request state, filled in as the request walks the proxy pipeline.
+pub struct Ctx {
+    site: Option<Arc<Site>>,
+    location: Option<usize>,
+    group: Option<Arc<UpstreamGroup>>,
+    backend: Option<Backend>,
+    attempts: usize,
+    /// The selected backend was only handed over because everything was excluded.
+    fallback: bool,
+    start: Instant,
+    upstream_start: Option<Instant>,
+    upstream_us: Option<u128>,
+    status: u16,
+    /// Authenticated user, for the access log.
+    user: Option<String>,
+    /// Concurrency slot for the site; dropped when the request finishes.
+    permit: Option<Permit>,
+    /// `path?query` as the client sent it, kept only once a `rewrite` has replaced the
+    /// request URI: the access log has to report what was asked for, not the internal target
+    /// it turned into (nginx logs `$request`, taken before any rewrite).
+    orig_target: Option<Box<str>>,
+}
+
+impl Default for Ctx {
+    fn default() -> Self {
+        Ctx {
+            site: None,
+            location: None,
+            group: None,
+            backend: None,
+            attempts: 0,
+            fallback: false,
+            start: Instant::now(),
+            upstream_start: None,
+            upstream_us: None,
+            status: 0,
+            user: None,
+            permit: None,
+            orig_target: None,
+        }
+    }
+}
+
+#[async_trait]
+impl ProxyHttp for Orbweb {
+    type CTX = Ctx;
+
+    fn new_ctx(&self) -> Self::CTX {
+        Ctx::default()
+    }
+
+    /// Everything that can answer without an upstream: admission checks, rewrites, static
+    /// files and `return` rules.
+    async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
+        ctx.start = Instant::now();
+
+        // Snapshot the routing table. `arc_swap::Guard` is not `Send`, so it must not be held
+        // across an await: take the site out of it and drop the guard right away.
+        let site = {
+            let table = self.table.load();
+            table.find(&host_of(session))
+        };
+        let Some(site) = site else {
+            ctx.status = 404;
+            session.respond_error(404).await?;
+            return Ok(true);
+        };
+        ctx.site = Some(site.clone());
+
+        // nginx's phases in order: `limit_req`/`limit_conn` run in preaccess, ahead of the
+        // access phase where `auth_basic` and `allow`/`deny` live. Keeping that order is what
+        // makes the rate limit a limit on credential checking too: a spray of bad passwords
+        // is capped before each request gets a bcrypt verification.
+        if let Some(limits) = &site.limits {
+            let key = limit_key(limits.key, client_ip(session), &site.name);
+            let status = limits.status.unwrap_or(429);
+            // `retry_after` is honoured by both refusals; only the rate path has a refill
+            // estimate to offer, the concurrency path falls back to the configured wait.
+            let configured = limits
+                .retry_after
+                .unwrap_or(Duration::from_secs(1))
+                .as_secs()
+                .max(1);
+            if let Some(rate) = limits.rate {
+                if !self
+                    .limits
+                    .rate
+                    .check(&key, rate, limits.burst.unwrap_or(rate))
+                {
+                    let after = limits
+                        .retry_after
+                        .or_else(|| self.limits.rate.retry_after(&key))
+                        .unwrap_or(Duration::from_secs(1))
+                        .as_secs()
+                        .max(1);
+                    ctx.status = status;
+                    respond_with(
+                        session,
+                        status,
+                        &[("retry-after", after.to_string())],
+                        "rate limit exceeded\n",
+                        None,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+            }
+            if let Some(max) = limits.concurrent {
+                match self.limits.concurrent.try_acquire(&key, max) {
+                    Some(permit) => ctx.permit = Some(permit),
+                    None => {
+                        ctx.status = status;
+                        respond_with(
+                            session,
+                            status,
+                            &[("retry-after", configured.to_string())],
+                            "too many concurrent requests\n",
+                            None,
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+
+        if let Some(auth) = &site.basic_auth {
+            let header = session
+                .req_header()
+                .headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            match auth.authenticate(header) {
+                Some(user) => ctx.user = Some(user.to_string()),
+                None => {
+                    ctx.status = 401;
+                    respond_with(
+                        session,
+                        401,
+                        &[("www-authenticate", auth.challenge())],
+                        "authentication required\n",
+                        None,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+            }
+        }
+
+        // Last, as in nginx's access phase. A client orbweb cannot see an address for (a unix
+        // socket) matches no rule, which is how nginx treats `allow`/`deny` against `unix:`.
+        if client_ip(session).is_some_and(|ip| !site.acl.allows(ip)) {
+            ctx.status = 403;
+            session.respond_error(403).await?;
+            return Ok(true);
+        }
+
+        let mut index = match match_location(&site, &routing_path(session)) {
+            Some(index) => index,
+            None => {
+                ctx.status = 404;
+                session.respond_error(404).await?;
+                return Ok(true);
+            }
+        };
+
+        // An internal `rewrite` re-enters location matching with the new path (nginx's
+        // `last`); landing back in the same location stops the chain (nginx's `break`).
+        let mut redirect: Option<(u16, String)> = None;
+        let mut hops = 0usize;
+        loop {
+            ctx.location = Some(index);
+            let rewrite = match &site.locations[index].rewrite {
+                Some(rewrite) => rewrite,
+                None => break,
+            };
+            let target = expand_vars(&rewrite.target, session);
+            match rewrite.status {
+                Some(status) => {
+                    redirect = Some((status, target));
+                    break;
+                }
+                None => {
+                    if ctx.orig_target.is_none() {
+                        ctx.orig_target = Some(request_target(session).into_boxed_str());
+                    }
+                    set_path(session, &target);
+                    match match_location(&site, &routing_path(session)) {
+                        Some(next) if next != index => {
+                            index = next;
+                            hops += 1;
+                            // nginx answers 500 for a rewrite cycle. Serving the request with
+                            // the previous location and the new path would be a silent
+                            // misroute, and the pairing is exactly what the loop just proved
+                            // it cannot resolve.
+                            if hops >= MAX_REWRITES {
+                                ctx.status = 500;
+                                log::warn!(
+                                    "site `{}`: rewrite chain did not settle after {MAX_REWRITES} hops",
+                                    site.name
+                                );
+                                session.respond_error(500).await?;
+                                return Ok(true);
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        if let Some((status, location)) = redirect {
+            ctx.status = status;
+            respond_with(
+                session,
+                status,
+                &[("location", location)],
+                "redirecting\n",
+                Some(&site.locations[index]),
+            )
+            .await?;
+            return Ok(true);
+        }
+
+        let location = &site.locations[index];
+        ctx.location = Some(index);
+
+        // Only a declared length can be rejected here: a chunked body has none, and orbweb
+        // streams it to the upstream instead of buffering it to measure it. `0` is a configured
+        // "no cap", which is how a location lifts the cap its site set.
+        if let Some(cap) = location.max_body_size.or(site.max_body_size) {
+            let declared = content_length(session);
+            if cap > 0 && declared.is_some_and(|len| len > cap) {
+                ctx.status = 413;
+                session.respond_error(413).await?;
+                return Ok(true);
+            }
+        }
+
+        if let Some(files) = &location.static_site {
+            ctx.status = serve_static(session, files, location).await?;
+            return Ok(true);
+        }
+
+        if let Some(rule) = &location.ret {
+            ctx.status = rule.status();
+            respond_local(session, rule, location).await?;
+            return Ok(true);
+        }
+
+        let Some(name) = &location.upstream else {
+            // Validation promises one action per location, so this is a `rewrite`-only
+            // location whose chain came back to where it started: nothing was ever going to
+            // answer it. nginx answers 404 for a location without a content handler.
+            ctx.status = 404;
+            session.respond_error(404).await?;
+            return Ok(true);
+        };
+        match self.pools.get(name) {
+            Some(group) => ctx.group = Some(group.clone()),
+            None => {
+                // Only reachable if a pool failed to build, which is a start-up error anyway.
+                log::error!(
+                    "listener {}: upstream `{name}` is not available",
+                    self.listen_id
+                );
+                ctx.status = 500;
+                session.respond_error(500).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn upstream_peer(
+        &self,
+        session: &mut Session,
+        ctx: &mut Self::CTX,
+    ) -> Result<Box<HttpPeer>> {
+        let group = ctx
+            .group
+            .clone()
+            .ok_or_else(|| Error::new_str("no upstream selected"))?;
+
+        // The attempt counter perturbs the key: `Consistent::iter` restarts at `hash(key)`,
+        // so an unchanged key would hand the retry the backend that just failed.
+        let key = group.select_key(client_ip(session), ctx.attempts);
+        let (backend, fallback) = match group.select(&key) {
+            Some(backend) => (backend, false),
+            // Every backend is excluded (active checks down, or passive cooldown): still hand
+            // the request to one of them so the client sees the real upstream error, as nginx
+            // does with its "all servers down" fallback.
+            None => (
+                group
+                    .select_any(&key)
+                    .ok_or_else(|| Error::new_up(pingora::prelude::ConnectError))?,
+                true,
+            ),
+        };
+
+        ctx.attempts += 1;
+        ctx.fallback = fallback;
+        ctx.upstream_start = Some(Instant::now());
+        ctx.backend = Some(backend.clone());
+        Ok(Box::new(group.peer(&backend)))
+    }
+
+    async fn upstream_request_filter(
+        &self,
+        session: &mut Session,
+        upstream_request: &mut RequestHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        let Some(location) = self.location(ctx) else {
+            return Ok(());
+        };
+
+        if location.proxy_headers {
+            if let Some(ip) = client_ip(session) {
+                // XFF may arrive as several header lines; `insert_header` would collapse them
+                // to the first, so join every existing value before appending the client.
+                let chain = upstream_request
+                    .headers
+                    .get_all("X-Forwarded-For")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if chain.is_empty() {
+                    upstream_request
+                        .append_header("X-Forwarded-For", ip.to_string())
+                        .ok();
+                } else {
+                    upstream_request
+                        .insert_header("X-Forwarded-For", format!("{chain}, {ip}"))
+                        .ok();
+                }
+            }
+            let proto = if is_tls(session) { "https" } else { "http" };
+            upstream_request
+                .insert_header("X-Forwarded-Proto", proto)
+                .ok();
+            if let Some(host) = host_header(session) {
+                upstream_request
+                    .insert_header("X-Forwarded-Host", host)
+                    .ok();
+            }
+        }
+
+        for name in &location.clear_request_headers {
+            upstream_request.remove_header(name.as_str());
+        }
+        for edit in &location.request_headers {
+            upstream_request
+                .insert_header(edit.wire.clone(), &edit.value)
+                .ok();
+        }
+        for edit in &location.append_request_headers {
+            upstream_request
+                .append_header(edit.wire.clone(), &edit.value)
+                .ok();
+        }
+        if let Some(host) = &location.host_rewrite {
+            upstream_request.insert_header("Host", host.as_str()).ok();
+        }
+        Ok(())
+    }
+
+    async fn response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        // 1xx headers arrive as their own response header: they say nothing about backend
+        // health, they are not the response, and rewrites must not land on them.
+        if upstream_response.status.is_informational() {
+            return Ok(());
+        }
+        if let Some(group) = ctx.group.as_ref() {
+            // `next_upstream.statuses`: discard this response and try another backend.
+            // Nothing has reached the client yet — `response_filter` runs before the header is
+            // flushed — so only the last attempt is ever visible.
+            let status = upstream_response.status.as_u16();
+            if !ctx.fallback
+                && ctx.attempts <= group.retries
+                && group.backend_count() > 1
+                && group.next_upstream.statuses.contains(&status)
+            {
+                if let Some(backend) = &ctx.backend {
+                    // nginx counts this against `max_fails`: a backend that keeps answering
+                    // 502 belongs out of rotation, not marked healthy.
+                    group.note_failure(backend);
+                }
+                let mut e = Error::new_up(HTTPStatus(status));
+                e.set_retry(true);
+                return Err(e);
+            }
+            if let Some(backend) = &ctx.backend {
+                // A response arrived: the backend is alive regardless of earlier connect failures.
+                group.note_success(backend);
+            }
+        }
+        account_upstream_time(ctx);
+
+        if let Some(location) = self.location(ctx) {
+            for name in &location.clear_response_headers {
+                upstream_response.remove_header(name.as_str());
+            }
+            for edit in &location.response_headers {
+                upstream_response
+                    .insert_header(edit.wire.clone(), &edit.value)
+                    .ok();
+            }
+        }
+        Ok(())
+    }
+
+    /// Count connect failures and cap retries at the upstream's `retries`.
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Self::CTX,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        account_upstream_time(ctx);
+        if let (Some(group), Some(backend)) = (&ctx.group, &ctx.backend) {
+            group.note_failure(backend);
+        }
+        let budget = ctx.group.as_ref().map(|g| g.retries).unwrap_or(0);
+        // The fallback pick is a backend that was just rejected: retrying it repeats the same
+        // connect timeout instead of answering the client, so only the first attempt runs.
+        e.set_retry(ctx.attempts <= budget && !ctx.fallback);
+        e
+    }
+
+    async fn fail_to_proxy(
+        &self,
+        session: &mut Session,
+        e: &Error,
+        ctx: &mut Self::CTX,
+    ) -> FailToProxy {
+        let code = match e.etype() {
+            pingora::prelude::HTTPStatus(code) => *code,
+            _ => match e.esource() {
+                ErrorSource::Upstream => match e.etype() {
+                    pingora::prelude::ConnectTimedout
+                    | pingora::prelude::TLSHandshakeTimedout
+                    | pingora::prelude::ReadTimedout
+                    | pingora::prelude::WriteTimedout => 504,
+                    _ => 502,
+                },
+                ErrorSource::Downstream => match e.etype() {
+                    pingora::prelude::WriteError
+                    | pingora::prelude::ReadError
+                    | pingora::prelude::ConnectionClosed => 0,
+                    pingora::prelude::ReadTimedout => 408,
+                    _ => 400,
+                },
+                ErrorSource::Internal | ErrorSource::Unset => 500,
+            },
+        };
+        if code > 0 {
+            session
+                .respond_error(code)
+                .await
+                .unwrap_or_else(|e| log::debug!("downstream gone before error response: {e}"));
+        }
+        account_upstream_time(ctx);
+        ctx.status = code;
+        FailToProxy {
+            error_code: code,
+            // The request may have been partially forwarded; do not reuse the connection.
+            can_reuse_downstream: false,
+        }
+    }
+
+    /// Retry a `POST`/`PATCH` as well when `non_idempotent: true` says the upstream is
+    /// idempotent-safe. A truncated retry buffer is the one case that never retries: the body
+    /// would reach the next backend in pieces.
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut Session,
+        e: Box<Error>,
+        ctx: &mut Self::CTX,
+        client_reused: bool,
+    ) -> Box<Error> {
+        account_upstream_time(ctx);
+        let mut e = e.more_context(format!("Peer: {}", peer));
+        let idempotent = session.req_header().method.is_idempotent();
+        let allowed = ctx
+            .group
+            .as_ref()
+            .is_some_and(|g| g.next_upstream.non_idempotent);
+        if session.retry_buffer_truncated() || (!idempotent && !allowed) {
+            e.set_retry(false);
+        } else {
+            e.retry.decide_reuse(client_reused);
+        }
+        e
+    }
+
+    async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
+        // What the client actually got wins: if the upstream died mid-body the error code is
+        // 502 while a 200 header block was already written.
+        let status = session
+            .as_downstream()
+            .response_written()
+            .filter(|h| !h.status.is_informational())
+            .map(|h| h.status.as_u16())
+            .unwrap_or(ctx.status);
+        // Requests rejected before a site matched still get logged, with the server default.
+        let settings = ctx
+            .site
+            .as_ref()
+            .map(|s| &s.access_log)
+            .unwrap_or(&self.default_log);
+        if !settings.enabled {
+            return;
+        }
+        let client = client_addr(session);
+        let req = session.req_header();
+        let total_ms = ctx.start.elapsed().as_millis();
+        // What the client asked for, not what the last `rewrite` turned it into.
+        let target: std::borrow::Cow<str> = match &ctx.orig_target {
+            Some(original) => original.as_ref().into(),
+            None => request_target(session).into(),
+        };
+        let header = |name: http::HeaderName| {
+            req.headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+        };
+        let backend = ctx
+            .backend
+            .as_ref()
+            .map(|b| b.addr.to_string())
+            .unwrap_or_else(|| "-".into());
+        let err = error.map(|e| e.to_string());
+        let fields = AccessFields {
+            listener: &self.listen_id,
+            client: &client,
+            site: ctx.site.as_ref().map(|s| s.name.as_ref()).unwrap_or("-"),
+            location: ctx
+                .location
+                .and_then(|i| ctx.site.as_ref().map(|s| s.locations[i].path.as_str()))
+                .unwrap_or("-"),
+            method: req.method.as_str(),
+            path: &target,
+            proto: version_of(req.version),
+            status,
+            upstream: ctx.group.as_ref().map(|g| g.name.as_str()).unwrap_or("-"),
+            backend: &backend,
+            upstream_ms: ctx.upstream_us.unwrap_or(0) / 1000,
+            total_ms,
+            sent: session.as_downstream().body_bytes_sent() as u64,
+            recv: session.as_downstream().body_bytes_read() as u64,
+            attempts: ctx.attempts,
+            user: ctx.user.as_deref(),
+            referer: opt_str(header(http::header::REFERER)),
+            user_agent: opt_str(header(http::header::USER_AGENT)),
+            err: err.as_deref(),
+        };
+        let lines = logging::line(&[settings.format], &fields);
+        let slow = settings
+            .slow
+            .is_some_and(|slow| Duration::from_millis(total_ms as u64) >= slow);
+        match &settings.file {
+            Some(path) => {
+                for line in &lines {
+                    if let Err(e) = logging::files().write(path, line) {
+                        // A log that cannot be written must not fail the request; the warning
+                        // is spaced out so a full disk does not drown the error log.
+                        logging::files().warn_failure(path, &e);
+                        break;
+                    }
+                }
+            }
+            None => {
+                for line in &lines {
+                    log::info!(target: "access", "{line}");
+                }
+            }
+        }
+        if slow {
+            for line in &lines {
+                log::warn!(target: "slow", "{line}");
+            }
+        }
+    }
+}
+
+/// `Some` when the header is present and non-empty, so the log does not carry empty fields.
+fn opt_str(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
+}
+
+fn version_of(version: http::version::Version) -> &'static str {
+    use http::version::Version;
+    match version {
+        Version::HTTP_09 => "HTTP/0.9",
+        Version::HTTP_10 => "HTTP/1.0",
+        Version::HTTP_11 => "HTTP/1.1",
+        Version::HTTP_2 => "HTTP/2.0",
+        Version::HTTP_3 => "HTTP/3.0",
+        _ => "unknown",
+    }
+}
+
+/// Host of the request: `Host` header, else the `:authority`/URI host.
+fn host_of(session: &Session) -> String {
+    host_header(session).unwrap_or_default()
+}
+
+fn host_header(session: &Session) -> Option<String> {
+    let req = session.req_header();
+    if let Some(host) = req.headers.get("host").and_then(|v| v.to_str().ok()) {
+        return Some(host.to_string());
+    }
+    req.uri.host().map(|h| h.to_string())
+}
+
+/// The client's address as one comparable address. A dual-stack listener — what `[::]:80`
+/// gives you on Linux by default — hands IPv4 clients to the v6 socket as `::ffff:a.b.c.d`,
+/// and nginx unwraps exactly that in `ngx_cidr_match` before comparing anything. Left alone,
+/// an IPv4 client would slip past every IPv4 `access:` rule, get its own rate-limit bucket,
+/// hash to a different backend, and reach the upstream under a spelling its own IP checks do
+/// not recognise.
+fn client_ip(session: &Session) -> Option<IpAddr> {
+    let Some(SocketAddr::Inet(addr)) = session.client_addr() else {
+        return None;
+    };
+    match addr.ip() {
+        IpAddr::V6(v6) => Some(v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)),
+        other => Some(other),
+    }
+}
+
+fn client_addr(session: &Session) -> String {
+    let Some(addr) = session.client_addr() else {
+        return "-".into();
+    };
+    // The same unwrapping as `client_ip`, so the log names the address the rules matched on.
+    match (addr, client_ip(session)) {
+        // `SocketAddr::new` rather than `set_ip`: the family changes, and `set_ip` panics on
+        // exactly that.
+        (SocketAddr::Inet(addr), Some(ip)) => {
+            std::net::SocketAddr::new(ip, addr.port()).to_string()
+        }
+        (addr, _) => addr.to_string(),
+    }
+}
+
+fn is_tls(session: &Session) -> bool {
+    session
+        .as_downstream()
+        .digest()
+        .and_then(|d| d.ssl_digest.as_ref())
+        .is_some()
+}
+
+/// Serve a `return` rule without touching an upstream.
+async fn respond_local(
+    session: &mut Session,
+    rule: &ReturnRule,
+    location: &Location,
+) -> Result<()> {
+    let body = rule.body().unwrap_or("").as_bytes();
+    let mut header = ResponseHeader::build(rule.status(), Some(3))?;
+    header
+        .append_header(
+            "Content-Type",
+            rule.content_type().unwrap_or("text/plain; charset=utf-8"),
+        )
+        .ok();
+    header
+        .append_header("Content-Length", body.len().to_string())
+        .ok();
+    header.append_header("Connection", "close").ok();
+    apply_location_headers(&mut header, location);
+    let end = body.is_empty();
+    session.write_response_header(Box::new(header), end).await?;
+    if !end {
+        session
+            .write_response_body(Some(Bytes::copy_from_slice(body)), true)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Local response with extra headers: the 401 challenge, the 429 `Retry-After`, the
+/// redirect `Location`. `location` is the matched location, whose `response_headers` apply to
+/// the response the way they would to an upstream one; `None` for a refusal made before any
+/// location was chosen.
+async fn respond_with(
+    session: &mut Session,
+    status: u16,
+    headers: &[(&str, String)],
+    body: &str,
+    location: Option<&Location>,
+) -> Result<()> {
+    let mut header = ResponseHeader::build(status, Some(3))?;
+    for (name, value) in headers {
+        let value = encode_header_value(value);
+        if let Err(e) = header.append_header(name.to_string(), value) {
+            // The response still goes out; a header the client never sees is the kind of
+            // thing an operator needs a line about.
+            log::warn!("response header `{name}` rejected: {e}");
+        }
+    }
+    header
+        .append_header("Content-Type", "text/plain; charset=utf-8")
+        .ok();
+    header
+        .append_header("Content-Length", body.len().to_string())
+        .ok();
+    if let Some(location) = location {
+        apply_location_headers(&mut header, location);
+    }
+    let end = body.is_empty();
+    session.write_response_header(Box::new(header), end).await?;
+    if !end {
+        session
+            .write_response_body(Some(Bytes::copy_from_slice(body.as_bytes())), true)
+            .await?;
+    }
+    Ok(())
+}
+
+/// A location's `response_headers` and `clear_response_headers`, applied to a response orbweb
+/// generated itself. `response_filter` only ever sees an upstream response, so without this the
+/// same setting would silently do nothing on a `root`/`alias` or `return` location. The status
+/// filter is nginx's: `add_header` applies to these codes and to nothing else.
+fn apply_location_headers(header: &mut ResponseHeader, location: &Location) {
+    if !matches!(
+        header.status.as_u16(),
+        200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308
+    ) {
+        return;
+    }
+    for name in &location.clear_response_headers {
+        header.remove_header(name.as_str());
+    }
+    for edit in &location.response_headers {
+        header.insert_header(edit.wire.clone(), &edit.value).ok();
+    }
+}
+
+/// Percent-encode what a header value cannot carry. A `Location` built from a request target may
+/// hold a raw non-ASCII byte (`GET /café`), which `HeaderValue` refuses outright; encoded, it is
+/// the URL the client can actually follow.
+fn encode_header_value(value: &str) -> String {
+    if value
+        .bytes()
+        .all(|b| (0x20..=0x7e).contains(&b) || b == b'\t')
+    {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if (0x20..0x7f).contains(&byte) || byte == b'\t' {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The path location matching runs on: percent-decoded, the way nginx parses a URI before its
+/// find-config phase. `staticfile::decide` decodes the same way, so a guard location and the
+/// file behind it cannot disagree about which path was asked for: `/%61dmin/secret` matches the
+/// `/admin/` rule, not the catch-all. A target that does not decode to UTF-8 keeps the spelling
+/// the client sent; the file lookup refuses those, and a proxy location has nothing to be fooled
+/// by.
+fn routing_path(session: &Session) -> String {
+    let raw = session.req_header().uri.path();
+    match staticfile::decode_path(raw) {
+        Some(decoded) => decoded.into_owned(),
+        None => raw.to_string(),
+    }
+}
+
+/// Escape what a URI path cannot carry. `$uri` is decoded, so a target of `/v2$uri` for
+/// `/café` has to leave as `/v2caf%C3%A9`: `http::Uri` rejects the raw byte, and so would the
+/// upstream. An escape the client already sent (`%41`) is left as it is.
+fn encode_uri_path(path: &str) -> String {
+    const SAFE: &[u8] =
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/%[]";
+    if path.bytes().all(|b| SAFE.contains(&b)) {
+        return path.to_string();
+    }
+    let mut out = String::with_capacity(path.len() + 8);
+    for byte in path.bytes() {
+        if SAFE.contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn content_length(session: &Session) -> Option<u64> {
+    session
+        .req_header()
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// Replace the request path with a `rewrite` target. The client's query string comes along
+/// unless the target carries a `?` of its own; a target ending in `?` drops it, which is nginx's
+/// spelling for "rewrite the path, throw the arguments away". A target that still names a host
+/// is a redirect, rejected by `check`, so only a path reaches here.
+fn set_path(session: &mut Session, target: &str) {
+    let (target, own_query) = match target.split_once('?') {
+        // A bare `?` at the end asks for the arguments to be dropped, so it does not survive
+        // into the new target as an empty query.
+        Some((path, "")) => (path.to_string(), true),
+        Some((path, query)) => (format!("{path}?{query}"), true),
+        None => (target.to_string(), false),
+    };
+    let path = match target.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(index) => &rest[index..],
+            None => "/",
+        },
+        None => target.as_str(),
+    };
+    let with_query = match (own_query, session.req_header().uri.query()) {
+        (true, _) | (false, None | Some("")) => path.to_string(),
+        (false, Some(query)) => format!("{path}?{query}"),
+    };
+    match with_query.parse::<http::Uri>() {
+        Ok(uri) => session.req_header_mut().set_uri(uri),
+        Err(e) => log::warn!("rewrite target `{target}` is not a usable path: {e}"),
+    }
+}
+
+/// The request target as it stands: `path` and `query` are stored apart in `http::Uri` and
+/// the access log and `$request_uri` both want them joined the way the client sent them.
+fn request_target(session: &Session) -> String {
+    let uri = &session.req_header().uri;
+    match uri.query() {
+        Some(query) => format!("{}?{}", uri.path(), query),
+        None => uri.path().to_string(),
+    }
+}
+
+/// Add the time the attempt that just ended spent with the backend. Every attempt counts,
+/// including the ones that never produced a response header: a log line that says `ut=0`
+/// while two backends timed out sends the operator to the wrong layer.
+fn account_upstream_time(ctx: &mut Ctx) {
+    if let Some(start) = ctx.upstream_start.take() {
+        let elapsed = start.elapsed().as_micros();
+        match &mut ctx.upstream_us {
+            Some(total) => *total += elapsed,
+            None => ctx.upstream_us = Some(elapsed),
+        }
+    }
+}
+
+/// Expand the variables a `rewrite` target may use: `$host`, `$scheme`, `$uri` (`$path`),
+/// `$query`, `$request_uri`. An unknown `$name` is copied through so a typo shows up in the
+/// response instead of vanishing.
+fn expand_vars(template: &str, session: &Session) -> String {
+    if !template.contains('$') {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let name_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        let name = &after[..name_len];
+        match name {
+            // nginx's `$host` is the normalised one: lowercased, port gone, exactly what routing
+            // used. `https://$host/` on a listener at `:18080` must not send the client to a
+            // port the TLS listener is not on.
+            "host" => out.push_str(&normalize_host(&host_of(session))),
+            "scheme" => out.push_str(if is_tls(session) { "https" } else { "http" }),
+            // `$uri` is the decoded path nginx matches locations on, put back into the escaped
+            // form a URI accepts, exactly as nginx re-escapes it when building the target.
+            "uri" | "path" => out.push_str(&encode_uri_path(&routing_path(session))),
+            "query" => out.push_str(session.req_header().uri.query().unwrap_or_default()),
+            "request_uri" => out.push_str(&request_target(session)),
+            // Nothing after `$`: a literal dollar sign.
+            "" => out.push('$'),
+            other => {
+                out.push('$');
+                out.push_str(other);
+            }
+        }
+        rest = &after[name_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Serve a `root`/`alias` location; returns the status written downstream, for the log.
+async fn serve_static(
+    session: &mut Session,
+    files: &StaticSite,
+    location: &Location,
+) -> Result<u16> {
+    let decision = {
+        let req = session.req_header();
+        let info = RequestInfo {
+            path: req.uri.path(),
+            method: req.method.as_str(),
+            headers: &req.headers,
+        };
+        files.decide(&location.path, &info)
+    };
+    match decision {
+        Decision::Redirect {
+            location: mut target,
+        } => {
+            // `decide` gives the path only; the client's query belongs in the new URL.
+            if let Some(query) = session.req_header().uri.query() {
+                target.push('?');
+                target.push_str(query);
+            }
+            respond_with(
+                session,
+                301,
+                &[("location", target)],
+                "redirecting\n",
+                Some(location),
+            )
+            .await?;
+            Ok(301)
+        }
+        Decision::MethodNotAllowed => {
+            session.respond_error(405).await?;
+            Ok(405)
+        }
+        Decision::NotFound => {
+            session.respond_error(404).await?;
+            Ok(404)
+        }
+        Decision::Autoindex { dir } => {
+            let path = session.req_header().uri.path().to_string();
+            let body = match staticfile::render_autoindex(&dir, &path) {
+                Ok(body) => body,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    session.respond_error(404).await?;
+                    return Ok(404);
+                }
+                // A directory the worker may stat but not read is forbidden, not broken.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    session.respond_error(403).await?;
+                    return Ok(403);
+                }
+                Err(e) => {
+                    return Err(Error::new_str("autoindex render failed")
+                        .more_context(format!("{}: {e}", dir.display())));
+                }
+            };
+            let mut header = ResponseHeader::build(200, Some(2))?;
+            header
+                .append_header("Content-Type", "text/html; charset=utf-8")
+                .ok();
+            header
+                .append_header("Content-Length", body.len().to_string())
+                .ok();
+            apply_location_headers(&mut header, location);
+            let end = body.is_empty() || session.req_header().method == http::method::Method::HEAD;
+            session.write_response_header(Box::new(header), end).await?;
+            if !end {
+                session
+                    .write_response_body(Some(Bytes::from(body)), true)
+                    .await?;
+            }
+            Ok(200)
+        }
+        Decision::Serve { path } => serve_file(session, &path, location).await,
+    }
+}
+
+/// Stream one file, honouring `If-None-Match`/`If-Modified-Since` (304) and a single `Range`
+/// (206). The body is copied in 64 KiB pieces, so a large download does not have to fit in
+/// memory.
+async fn serve_file(session: &mut Session, path: &Path, location: &Location) -> Result<u16> {
+    // Open before anything goes downstream: a file the worker can stat but not read is a 403,
+    // which a half-written 200 cannot say afterwards. The metadata then comes from the same
+    // descriptor, so the size and validators describe the bytes actually being streamed.
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            session.respond_error(404).await?;
+            return Ok(404);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            session.respond_error(403).await?;
+            return Ok(403);
+        }
+        Err(e) => {
+            return Err(Error::new_str("static file open failed")
+                .more_context(format!("{}: {e}", path.display())));
+        }
+    };
+    let meta = match file.metadata().await {
+        Ok(meta) => FileMeta {
+            len: meta.len(),
+            mtime: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            is_dir: meta.is_dir(),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            session.respond_error(404).await?;
+            return Ok(404);
+        }
+        Err(e) => {
+            return Err(Error::new_str("static file stat failed")
+                .more_context(format!("{}: {e}", path.display())));
+        }
+    };
+    let (mut header, outcome) = {
+        let req = session.req_header();
+        let info = RequestInfo {
+            path: req.uri.path(),
+            method: req.method.as_str(),
+            headers: &req.headers,
+        };
+        let header = staticfile::response_header(path, &meta, &info);
+        // A 304 carries no body, so the range does not matter.
+        let outcome = if header.status == StatusCode::NOT_MODIFIED {
+            RangeOutcome::Full
+        } else {
+            staticfile::range_for(&meta, &info)
+        };
+        (header, outcome)
+    };
+    if header.status == StatusCode::NOT_MODIFIED {
+        apply_location_headers(&mut header, location);
+        session
+            .write_response_header(Box::new(header), true)
+            .await?;
+        return Ok(304);
+    }
+
+    // `response_header` describes the whole file; turning it into a partial response is ours.
+    let (start, end) = match outcome {
+        RangeOutcome::Unsatisfiable => {
+            let mut header = ResponseHeader::build(StatusCode::RANGE_NOT_SATISFIABLE, Some(2))?;
+            header
+                .insert_header("Content-Range", format!("bytes */{}", meta.len))
+                .ok();
+            header.insert_header("Content-Length", "0").ok();
+            session
+                .write_response_header(Box::new(header), true)
+                .await?;
+            return Ok(416);
+        }
+        RangeOutcome::Full => (0, meta.len.saturating_sub(1)),
+        RangeOutcome::Partial(range) => {
+            header.set_status(StatusCode::PARTIAL_CONTENT).ok();
+            header
+                .insert_header("Content-Length", (range.end - range.start + 1).to_string())
+                .ok();
+            header
+                .insert_header(
+                    "Content-Range",
+                    format!("bytes {}-{}/{}", range.start, range.end, meta.len),
+                )
+                .ok();
+            (range.start, range.end)
+        }
+    };
+    // An empty file has no byte to send: `end` came out of `len - 1`, so the span has to be
+    // clamped to the file rather than trusted to end below `start`.
+    let length = meta.len.min(end.saturating_sub(start).saturating_add(1));
+    let status = header.status.as_u16();
+    let head = session.req_header().method == http::method::Method::HEAD;
+    apply_location_headers(&mut header, location);
+    session
+        .write_response_header(Box::new(header), head || length == 0)
+        .await?;
+    if head || length == 0 {
+        return Ok(status);
+    }
+
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).await.map_err(|e| {
+            Error::new_str("static file seek failed")
+                .more_context(format!("{}: {e}", path.display()))
+        })?;
+    }
+    let mut left = length;
+    loop {
+        let want = left.min(READ_CHUNK as u64) as usize;
+        let mut buf = vec![0u8; want];
+        let read = file.read(&mut buf).await.map_err(|e| {
+            Error::new_str("static file read failed")
+                .more_context(format!("{}: {e}", path.display()))
+        })?;
+        buf.truncate(read);
+        left = left.saturating_sub(read as u64);
+        // `read < want` means the file was truncated while it was being sent: end the
+        // response now rather than waiting for bytes that will not come.
+        let done = left == 0 || read < want;
+        session
+            .write_response_body(Some(Bytes::from(buf)), done)
+            .await?;
+        if done {
+            break;
+        }
+    }
+    Ok(status)
+}

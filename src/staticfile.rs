@@ -1,0 +1,1321 @@
+//! Static file serving for a `root`/`alias` location.
+//!
+//! The decisions live here, the IO lives in `proxy`: [`StaticSite::decide`] maps a request onto
+//! the filesystem, [`response_header`] builds the `200`/`304` response header, [`range_for`]
+//! says which bytes of the file the caller should write, and [`render_autoindex`] turns a
+//! directory into the bytes of an nginx style listing. Nothing here touches a pingora session,
+//! writes a response, or awaits.
+//!
+//! Containment is proven by [`StaticSite::decide`] against the canonicalised base, and the caller
+//! then opens that one path and reads its metadata from the resulting descriptor, so size,
+//! validators and bytes all describe the same file. What no step can promise is that the tree is
+//! unmoved between the check and the open: a served sub-directory swapped for a symlink to
+//! outside the root in that window is followed, as it is under nginx.
+
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, NaiveDateTime, Utc};
+use http::{HeaderMap, StatusCode};
+use pingora::http::ResponseHeader;
+
+/// File serving settings of one location.
+#[derive(Debug)]
+pub struct StaticSite {
+    /// Base directory the whole request path is appended to.
+    pub root: Option<PathBuf>,
+    /// Base directory the request path is appended to after the location prefix is removed.
+    /// Ignored when `root` is set.
+    pub alias: Option<PathBuf>,
+    /// List a directory when it has no index file.
+    pub autoindex: bool,
+    /// Files to try, in order, for a directory request.
+    pub index: Vec<String>,
+}
+
+/// The part of a request the file decisions depend on.
+pub struct RequestInfo<'a> {
+    /// Percent-encoded request path, without the query (`uri.path()`). Decoded here.
+    pub path: &'a str,
+    /// Request method, e.g. `GET`.
+    pub method: &'a str,
+    /// Request headers, used for `If-None-Match`, `If-Modified-Since` and `Range`.
+    pub headers: &'a HeaderMap,
+}
+
+/// What the filesystem says about a file, taken once so the header and the body agree.
+#[derive(Debug, Clone, Copy)]
+pub struct FileMeta {
+    /// Size in bytes.
+    pub len: u64,
+    /// Modification time, second resolution when it goes on the wire.
+    pub mtime: SystemTime,
+    /// Whether the path is a directory.
+    pub is_dir: bool,
+}
+
+/// Inclusive byte range for a `206` response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Range {
+    /// First byte to send.
+    pub start: u64,
+    /// Last byte to send, always `< FileMeta::len`.
+    pub end: u64,
+}
+
+/// What to do with the request's `Range` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeOutcome {
+    /// No `Range` header, or one we do not act on: send the whole file as `200`.
+    Full,
+    /// Inclusive byte range to send as `206` with `Content-Range: bytes start-end/len`.
+    Partial(Range),
+    /// A syntactically valid `Range` that no byte of the file can satisfy: answer `416` with
+    /// `Content-Range: bytes */len`.
+    Unsatisfiable,
+}
+
+/// What to do with a request for a `root`/`alias` location.
+#[derive(Debug)]
+pub enum Decision {
+    /// Send this file. [`response_header`] gives the header, [`range_for`] the bytes.
+    Serve {
+        /// Path to open, already proven to be a regular file inside the base directory.
+        path: PathBuf,
+    },
+    /// `301` to this absolute path: a directory was requested without its trailing slash, which
+    /// is what makes the relative links in a listing work. The caller appends the query string.
+    Redirect {
+        /// Absolute path, always ending in `/`.
+        location: String,
+    },
+    /// Render [`render_autoindex`] for this directory.
+    Autoindex {
+        /// Directory to list.
+        dir: PathBuf,
+    },
+    /// Nothing to serve: missing file, a path that tried to escape the base, or a directory with
+    /// neither an index file nor `autoindex`.
+    NotFound,
+    /// The method is neither `GET` nor `HEAD`.
+    MethodNotAllowed,
+}
+
+impl StaticSite {
+    /// Map `req` onto the filesystem.
+    ///
+    /// The request path is percent-decoded (`+` stays a literal plus) and any `.` or `..`
+    /// component is rejected instead of normalised away, so `%2e%2e%2f` cannot walk out of the
+    /// base. What the joined path names must still be inside the canonicalised base directory
+    /// once every symlink is followed: a link that leaves the root, or one that dangles, is a
+    /// `NotFound`. A path that does not decode to valid UTF-8 is a `NotFound` too.
+    ///
+    /// A directory asked for without its trailing slash is always redirected to the slash form
+    /// first; with the slash, `index` candidates are tried, then `autoindex`, then `NotFound`.
+    /// Only `GET` and `HEAD` are served.
+    pub fn decide(&self, location_path: &str, req: &RequestInfo) -> Decision {
+        if req.method != "GET" && req.method != "HEAD" {
+            return Decision::MethodNotAllowed;
+        }
+        let Some(decoded) = decode_path(req.path) else {
+            return Decision::NotFound;
+        };
+        if decoded.bytes().any(|b| b == 0) {
+            return Decision::NotFound;
+        }
+        let base = match (&self.root, &self.alias) {
+            (Some(base), _) => base,
+            (None, Some(base)) => base,
+            (None, None) => return Decision::NotFound,
+        };
+        // The configured base may itself be relative or symlinked; the containment check needs
+        // the resolved form, while the path we hand back keeps the configured spelling.
+        let Ok(base_canon) = std::fs::canonicalize(base) else {
+            return Decision::NotFound;
+        };
+
+        // `alias` drops the matched location prefix, `root` keeps the whole path. A request the
+        // router did not match by prefix keeps its whole path, which is nginx's behaviour too.
+        let tail = if self.alias.is_some() {
+            decoded
+                .strip_prefix(location_path)
+                .unwrap_or(decoded.as_ref())
+        } else {
+            decoded.as_ref()
+        };
+        let mut path = PathBuf::from(base);
+        for comp in tail.split('/') {
+            if comp.is_empty() {
+                continue;
+            }
+            if comp == "." || comp == ".." {
+                return Decision::NotFound;
+            }
+            path.push(comp);
+        }
+
+        let Some(meta) = inside(&base_canon, &path) else {
+            return Decision::NotFound;
+        };
+        if !meta.is_dir {
+            return Decision::Serve { path };
+        }
+        if !decoded.ends_with('/') {
+            // nginx redirects before it looks for an index: a directory served at the
+            // slashless path resolves every relative link inside it one level too high.
+            return Decision::Redirect {
+                location: with_trailing_slash(req.path),
+            };
+        }
+        if let Some(index) = self.index_file(&base_canon, &path) {
+            return Decision::Serve { path: index };
+        }
+        if self.autoindex {
+            return Decision::Autoindex { dir: path };
+        }
+        Decision::NotFound
+    }
+
+    /// First `index` entry below `dir` that exists as a regular file. An entry naming a
+    /// directory, or spelled with a `..`, is skipped.
+    fn index_file(&self, base_canon: &Path, dir: &Path) -> Option<PathBuf> {
+        for name in &self.index {
+            let mut candidate = dir.to_path_buf();
+            let mut usable = true;
+            for comp in name.split('/') {
+                if comp.is_empty() {
+                    continue;
+                }
+                if comp == "." || comp == ".." {
+                    usable = false;
+                    break;
+                }
+                candidate.push(comp);
+            }
+            if !usable {
+                continue;
+            }
+            if let Some(meta) = inside(base_canon, &candidate)
+                && !meta.is_dir
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+/// `FileMeta` for `candidate`, but only when it exists and stays inside the already
+/// canonicalised `base_canon`.
+///
+/// `symlink_metadata` proves the path exists without following the last link, then
+/// `canonicalize` resolves every link in it: a link out of the root lands outside
+/// `base_canon`, a dangling one fails to resolve, and both are refused.
+fn inside(base_canon: &Path, candidate: &Path) -> Option<FileMeta> {
+    let link = std::fs::symlink_metadata(candidate).ok()?;
+    let resolved = std::fs::canonicalize(candidate).ok()?;
+    if resolved != base_canon && !resolved.starts_with(base_canon) {
+        return None;
+    }
+    // A symlink's own size and time describe the link, not the bytes about to be sent.
+    let meta = if link.file_type().is_symlink() {
+        std::fs::metadata(&resolved).ok()?
+    } else {
+        link
+    };
+    Some(FileMeta {
+        len: meta.len(),
+        mtime: meta.modified().unwrap_or(UNIX_EPOCH),
+        is_dir: meta.is_dir(),
+    })
+}
+
+/// Decode `%XX` escapes, leaving everything else alone: `+` is a literal plus in a path, and an
+/// escape that is not hex (`%zz`) or not valid UTF-8 stays as the client sent it, or is refused.
+///
+/// Location matching and the filesystem lookup both run on this, so `/%61dmin/` cannot slip past
+/// a `/admin/` guard the way it would if one side looked at raw bytes.
+pub fn decode_path(input: &str) -> Option<Cow<'_, str>> {
+    if !input.contains('%') {
+        return Some(Cow::Borrowed(input));
+    }
+    let raw = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2]))
+        {
+            out.push(hi * 16 + lo);
+            i += 3;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok().map(Cow::Owned)
+}
+
+/// Value of a hexadecimal digit, `None` for anything else.
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The request path as the client sent it, with exactly one trailing slash and a leading one,
+/// so percent-escapes in the names it walked over survive the redirect.
+fn with_trailing_slash(raw_path: &str) -> String {
+    let trimmed = raw_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    let mut location = String::with_capacity(trimmed.len() + 2);
+    if !trimmed.starts_with('/') {
+        location.push('/');
+    }
+    location.push_str(trimmed);
+    location.push('/');
+    location
+}
+
+/// Strong `ETag` for a file: `"<size>-<mtime-seconds>"`.
+pub fn etag(meta: &FileMeta) -> String {
+    format!("\"{}-{}\"", meta.len, epoch_seconds(meta.mtime))
+}
+
+/// `Last-Modified` value: the modification time in IMF-fixdate form, which has second
+/// resolution, so a file touched within the same second keeps its old validators.
+fn last_modified(meta: &FileMeta) -> String {
+    http_date(DateTime::<Utc>::from(meta.mtime))
+}
+
+fn http_date(at: DateTime<Utc>) -> String {
+    at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+}
+
+fn epoch_seconds(at: SystemTime) -> i64 {
+    DateTime::<Utc>::from(at).timestamp()
+}
+
+/// Response header for the whole file: `200` with `ETag`, `Last-Modified`, `Content-Type` and
+/// `Content-Length`, or `304` carrying just the two validators when the client already holds
+/// this exact version.
+///
+/// `Range` is deliberately not applied here: the caller asks [`range_for`] and turns this header
+/// into a `206` or a `416` itself. A `HEAD` request needs no special case either, the caller
+/// writes the header and drops the body.
+pub fn response_header(path: &Path, meta: &FileMeta, req: &RequestInfo) -> ResponseHeader {
+    let etag = etag(meta);
+    if not_modified(&etag, meta, req) {
+        let mut header = new_header(StatusCode::NOT_MODIFIED, 2);
+        header.append_header("ETag", etag).ok();
+        header
+            .append_header("Last-Modified", last_modified(meta))
+            .ok();
+        return header;
+    }
+    let content_type = mime_guess::from_path(path).first_raw();
+    let mut header = new_header(StatusCode::OK, 5);
+    header.append_header("ETag", etag).ok();
+    header
+        .append_header("Last-Modified", last_modified(meta))
+        .ok();
+    header
+        .append_header(
+            "Content-Type",
+            content_type.unwrap_or("application/octet-stream"),
+        )
+        .ok();
+    header
+        .append_header("Content-Length", meta.len.to_string())
+        .ok();
+    header.append_header("Accept-Ranges", "bytes").ok();
+    header
+}
+
+/// `ResponseHeader::build` only fails on a status code we did not invent here.
+fn new_header(status: StatusCode, size_hint: usize) -> ResponseHeader {
+    ResponseHeader::build(status, Some(size_hint))
+        .expect("the status codes of static responses are always valid")
+}
+
+/// Conditional-`GET` answer, with `If-None-Match` in charge whenever the client sent it: a
+/// stale `ETag` must not be talked into a `304` by a fresh `If-Modified-Since`.
+fn not_modified(etag: &str, meta: &FileMeta, req: &RequestInfo) -> bool {
+    if let Some(given) = condition(req, "if-none-match") {
+        return etag_matches(given, etag);
+    }
+    match condition(req, "if-modified-since").and_then(parse_http_date) {
+        Some(since) => since >= epoch_seconds(meta.mtime),
+        None => false,
+    }
+}
+
+/// Header value for a precondition, dropped when it is absent, opaque, or empty.
+fn condition<'a>(req: &'a RequestInfo, name: &str) -> Option<&'a str> {
+    let value = req.headers.get(name)?.to_str().ok()?;
+    (!value.trim().is_empty()).then_some(value)
+}
+
+/// `true` when an `If-Range` validator still describes this file. The strong comparison function
+/// is the only one allowed here, so a weak tag (`W/"…"`) never matches, and a date has to agree
+/// to the second with `Last-Modified`. Anything unparseable counts as a mismatch: sending the
+/// whole file is always safe, appending the wrong bytes to a cached prefix is not.
+fn if_range_matches(validator: &str, meta: &FileMeta) -> bool {
+    let validator = validator.trim();
+    if validator.starts_with('"') {
+        validator == etag(meta)
+    } else {
+        parse_http_date(validator).is_some_and(|at| at == epoch_seconds(meta.mtime))
+    }
+}
+
+/// `true` when the client's `If-None-Match` covers `etag`: a `*`, or the tag itself in the
+/// comma-separated list. A weak tag compares equal to its strong form, which is what a
+/// conditional `GET` asks for. Tags are split on `,`, safe because the `"<size>-<mtime>"`
+/// format never contains one.
+fn etag_matches(given: &str, etag: &str) -> bool {
+    let ours = without_weakness(etag);
+    given
+        .split(',')
+        .map(str::trim)
+        .any(|tag| tag == "*" || without_weakness(tag) == ours)
+}
+
+fn without_weakness(tag: &str) -> &str {
+    if tag.len() > 2 && tag[..2].eq_ignore_ascii_case("w/") {
+        &tag[2..]
+    } else {
+        tag
+    }
+}
+
+/// Parse an HTTP date: the preferred IMF-fixdate plus the obsolete RFC 850 and two-digit-year
+/// forms a client may still send. Anything else, the asctime form included, is treated as if
+/// the client had not sent it.
+fn parse_http_date(value: &str) -> Option<i64> {
+    const FORMATS: [&str; 6] = [
+        "%a, %d %b %Y %H:%M:%S",
+        "%a, %d %b %y %H:%M:%S",
+        "%a, %d-%b-%Y %H:%M:%S",
+        "%a, %d-%b-%y %H:%M:%S",
+        "%A, %d-%b-%Y %H:%M:%S",
+        "%A, %d-%b-%y %H:%M:%S",
+    ];
+    // A zone name is not something chrono turns into an offset, so take it off by hand: HTTP
+    // dates are UTC, and the timestamp is only shifted when the client sent a real offset.
+    let (stamp, zone) = value.trim().rsplit_once(' ')?;
+    let offset = zone_offset(zone)?;
+    FORMATS
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(stamp, format).ok())
+        .map(|at| at.and_utc().timestamp() - offset)
+}
+
+/// Seconds a `Last-Modified`/`If-Modified-Since` zone token is ahead of UTC. `GMT` is what HTTP
+/// asks for; a numeric offset is honoured, an unfamiliar zone name is not understood.
+fn zone_offset(zone: &str) -> Option<i64> {
+    if zone.eq_ignore_ascii_case("gmt") || zone.eq_ignore_ascii_case("utc") || zone == "Z" {
+        return Some(0);
+    }
+    let (sign, digits) = match zone.as_bytes().first()? {
+        b'+' => (1, &zone[1..]),
+        b'-' => (-1, &zone[1..]),
+        _ => return None,
+    };
+    let digits = digits.replace(':', "");
+    if digits.len() != 4 {
+        return None;
+    }
+    let hours: i64 = digits[..2].parse().ok()?;
+    let minutes: i64 = digits[2..].parse().ok()?;
+    if minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+/// Which bytes of `meta` the request's `Range` header asks for.
+///
+/// Only a single range is honoured: `bytes=a-b`, `bytes=a-` and the suffix form `bytes=-n`,
+/// with `b` clamped to the last byte. A `Range` we cannot make sense of (another unit, a
+/// reversed range, several ranges we would have to send as `multipart/byteranges`) is ignored
+/// and the whole file goes out as `200`, as RFC 9110 allows.
+pub fn range_for(meta: &FileMeta, req: &RequestInfo) -> RangeOutcome {
+    let Some(spec) = condition(req, "range") else {
+        return RangeOutcome::Full;
+    };
+    // RFC 9110 14.2: `If-Range` guards a resumed download. If the validator no longer describes
+    // the file the client is resuming from, the bytes it already holds belong to another
+    // representation, so the whole file goes out instead of a range cut out of the new one.
+    if let Some(validator) = condition(req, "if-range")
+        && !if_range_matches(validator, meta)
+    {
+        return RangeOutcome::Full;
+    }
+    let Some((unit, item)) = spec.split_once('=') else {
+        return RangeOutcome::Full;
+    };
+    let unit = unit.trim();
+    let item = item.trim();
+    if !unit.eq_ignore_ascii_case("bytes") || item.is_empty() || item.contains(',') {
+        return RangeOutcome::Full;
+    }
+    let Some((first, last)) = item.split_once('-') else {
+        return RangeOutcome::Full;
+    };
+    let len = meta.len;
+    let (start, end) = if first.is_empty() {
+        // `bytes=-n`: the last n bytes. A suffix of zero bytes matches nothing.
+        match last.trim().parse::<u64>() {
+            Ok(n) if n > 0 => (len.saturating_sub(n), len.saturating_sub(1)),
+            Ok(_) => return RangeOutcome::Unsatisfiable,
+            Err(_) => return RangeOutcome::Full,
+        }
+    } else {
+        let Ok(start) = first.trim().parse::<u64>() else {
+            return RangeOutcome::Full;
+        };
+        // An open-ended range runs to the end of the file; an explicit end that falls before the
+        // first byte is malformed, not empty, and so is ignored.
+        let end = if last.trim().is_empty() {
+            len.saturating_sub(1)
+        } else {
+            let Ok(end) = last.trim().parse::<u64>() else {
+                return RangeOutcome::Full;
+            };
+            if end < start {
+                return RangeOutcome::Full;
+            }
+            end
+        };
+        (start, end)
+    };
+    // First byte at or past the end: nothing to send, whatever the last byte claimed.
+    if start >= len {
+        return RangeOutcome::Unsatisfiable;
+    }
+    RangeOutcome::Partial(Range {
+        start,
+        end: end.min(len - 1),
+    })
+}
+
+/// One row of a directory listing.
+struct Entry {
+    /// Name as displayed, with `/` on directories.
+    name: String,
+    /// Percent-encoded target of the link, `/`-suffixed for directories.
+    href: String,
+    /// Modification time, for the second column.
+    modified: String,
+    /// `None` for a directory, which has no meaningful size.
+    size: Option<u64>,
+}
+
+/// nginx style directory listing: one row per entry with a relative link, the modification time
+/// in UTC and the size in bytes, names HTML-escaped, directories suffixed with `/` in both the
+/// link text and the target, rows sorted by name, a `../` row above them all, and the page
+/// closed by a footer naming the request path's listing.
+///
+/// `request_path` is only used for the title and to decide whether the `../` row belongs there
+/// (not at the site root). A directory that cannot be read returns its `io::Error` for the
+/// caller to map onto a status; an entry that vanishes while the listing is built is skipped.
+pub fn render_autoindex(dir: &Path, request_path: &str) -> std::io::Result<Vec<u8>> {
+    let mut entries: Vec<Entry> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let raw = entry.file_name();
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        // The link has to name the bytes the file is really made of; the display name may only
+        // stand in for them with U+FFFD.
+        let href = format!(
+            "{}{}",
+            href_encode(&os_bytes(&raw)),
+            if is_dir { "/" } else { "" }
+        );
+        let name = raw.to_string_lossy().into_owned();
+        entries.push(Entry {
+            name: if is_dir { format!("{name}/") } else { name },
+            modified: DateTime::<Utc>::from(meta.modified().unwrap_or(UNIX_EPOCH))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+            size: (!is_dir).then_some(meta.len()),
+            href,
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let width = entries
+        .iter()
+        .map(|entry| entry.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(16, 64);
+    let title = html_escape(request_path);
+    let mut out = String::with_capacity(256 + entries.len() * (width + 48));
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head><title>Index of ");
+    out.push_str(&title);
+    out.push_str("</title><meta charset=\"utf-8\"></head>\n<body>\n<h1>Index of ");
+    out.push_str(&title);
+    out.push_str("</h1>\n<pre>");
+    if request_path != "/" {
+        out.push_str("<a href=\"../\">../</a>\n");
+    }
+    for entry in &entries {
+        let href = html_escape(&entry.href);
+        let name = html_escape(&entry.name);
+        let link = format!("<a href=\"{href}\" title=\"{href}\">{name}</a>");
+        let pad = " ".repeat(width.saturating_sub(entry.name.chars().count()) + 2);
+        let size = match entry.size {
+            Some(size) => format!("{size:>14}"),
+            None => "             -".to_string(),
+        };
+        out.push_str(&link);
+        out.push_str(&pad);
+        out.push_str(&entry.modified);
+        out.push_str(&size);
+        out.push('\n');
+    }
+    out.push_str("</pre>\n<hr><center>Index of ");
+    out.push_str(&title);
+    out.push_str("</center>\n</body>\n</html>\n");
+    Ok(out.into_bytes())
+}
+
+/// Escape the characters that could end the surrounding element or attribute.
+fn html_escape(text: &str) -> Cow<'_, str> {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Percent-encode a file name for use as a relative link target. `/`, `%`, `#`, `?` and `&` have
+/// to go, spaces become `%20`, and so does every byte above 0x7F: a name that is not valid UTF-8
+/// still links to the file it is actually called, not to the replacement character shown beside
+/// the link.
+fn href_encode(name: &[u8]) -> String {
+    let mut out = String::with_capacity(name.len() + 8);
+    for byte in name {
+        if href_safe(*byte) {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Raw bytes of an OS file name; only unix keeps arbitrary bytes there.
+fn os_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+fn href_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b'@'
+                | b':'
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use http::{HeaderName, HeaderValue};
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// Fresh sub-directory of the temp dir, removed again when the test ends.
+    struct Sandbox {
+        dir: PathBuf,
+    }
+
+    impl Sandbox {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "orbweb-staticfile-{name}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create sandbox");
+            Sandbox { dir }
+        }
+
+        /// Write `rel`, creating its parent directories.
+        fn write(&self, rel: &str, body: &str) -> PathBuf {
+            let path = self.dir.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent directory");
+            }
+            fs::write(&path, body).expect("write file");
+            path
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn indexed(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    fn site_at(base: &Path, autoindex: bool, index: &[&str]) -> StaticSite {
+        StaticSite {
+            root: Some(base.to_path_buf()),
+            alias: None,
+            autoindex,
+            index: indexed(index),
+        }
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            let name = HeaderName::from_bytes(name.as_bytes()).expect("valid header name");
+            map.insert(
+                name,
+                HeaderValue::from_str(value).expect("valid header value"),
+            );
+        }
+        map
+    }
+
+    fn request<'a>(path: &'a str, headers: &'a HeaderMap) -> RequestInfo<'a> {
+        RequestInfo {
+            path,
+            method: "GET",
+            headers,
+        }
+    }
+
+    fn meta_of(path: &Path) -> FileMeta {
+        inside(
+            &std::fs::canonicalize(path.parent().unwrap()).unwrap(),
+            path,
+        )
+        .expect("file inside its own directory")
+    }
+
+    fn header_of<'a>(resp: &'a ResponseHeader, name: &str) -> Option<&'a str> {
+        resp.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    fn fixed_meta() -> FileMeta {
+        FileMeta {
+            len: 5,
+            mtime: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            is_dir: false,
+        }
+    }
+
+    /// A listing has to link to the name the file actually has. Displaying U+FFFD is fine;
+    /// pointing at it is not, because no file is called that. (macOS cannot even create such a
+    /// name, so this stays a unit test.)
+    #[test]
+    fn autoindex_links_a_name_by_its_bytes() {
+        let raw = *b"bad\xffname.txt";
+        assert_eq!(href_encode(&raw), "bad%FFname.txt");
+        // `/` goes too: a link segment must stay one path element.
+        assert_eq!(href_encode(b"sub dir/a#b"), "sub%20dir%2Fa%23b");
+        assert_eq!(href_encode(b"plain.css"), "plain.css");
+    }
+
+    /// A resumed `Range` is honoured only while `If-Range` still describes the file: the bytes the
+    /// client already holds have to belong to the representation being cut up.
+    #[test]
+    fn if_range_has_to_describe_the_file() {
+        let meta = fixed_meta();
+        let asked = |if_range: &str| {
+            let map = headers(&[("range", "bytes=1-"), ("if-range", if_range)]);
+            range_for(&meta, &request("/f", &map))
+        };
+        let part = RangeOutcome::Partial(Range { start: 1, end: 4 });
+        assert_eq!(asked(&etag(&meta)), part);
+        assert_eq!(
+            asked(&http_date(DateTime::<Utc>::from(meta.mtime))),
+            part,
+            "the date has to agree to the second with `Last-Modified`"
+        );
+        assert_eq!(asked("\"1-1\""), RangeOutcome::Full);
+        assert_eq!(
+            asked(&http_date(DateTime::<Utc>::from(
+                meta.mtime + Duration::from_secs(1)
+            ))),
+            RangeOutcome::Full
+        );
+        assert_eq!(
+            asked(&format!("W/{}", etag(&meta))),
+            RangeOutcome::Full,
+            "a weak tag cannot prove the bytes are identical"
+        );
+        assert_eq!(asked("not a validator"), RangeOutcome::Full);
+        // Without `If-Range` the range stands on its own.
+        let map = headers(&[("range", "bytes=1-")]);
+        assert_eq!(range_for(&meta, &request("/f", &map)), part);
+    }
+
+    fn date_of(seconds: u64) -> String {
+        http_date(Utc.timestamp_opt(seconds as i64, 0).unwrap())
+    }
+
+    #[test]
+    fn root_and_alias_map_onto_their_base() {
+        let sandbox = Sandbox::new("map");
+        sandbox.write("a.txt", "hello");
+        let none = HeaderMap::new();
+
+        let root = site_at(&sandbox.dir, false, &[]);
+        let decision = root.decide("/docs", &request("/a.txt", &none));
+        assert!(
+            matches!(&decision, Decision::Serve { path } if *path == sandbox.dir.join("a.txt")),
+            "{decision:?}"
+        );
+
+        let alias = StaticSite {
+            root: None,
+            alias: Some(sandbox.dir.clone()),
+            autoindex: false,
+            index: Vec::new(),
+        };
+        // The location prefix is replaced by the base, not looked for inside it.
+        let decision = alias.decide("/static", &request("/static/a.txt", &none));
+        assert!(
+            matches!(&decision, Decision::Serve { path } if *path == sandbox.dir.join("a.txt")),
+            "{decision:?}"
+        );
+        // nginx replaces the prefix text, so a longer path segment keeps its tail.
+        assert!(matches!(
+            alias.decide("/static", &request("/statics/a.txt", &none)),
+            Decision::NotFound
+        ));
+        // A location matching the whole path serves the base itself.
+        assert!(matches!(
+            alias.decide("/", &request("/a.txt", &none)),
+            Decision::Serve { .. }
+        ));
+    }
+
+    #[test]
+    fn traversal_is_rejected_not_normalised() {
+        let sandbox = Sandbox::new("traversal");
+        let base = sandbox.dir.join("www");
+        fs::create_dir_all(&base).expect("create base");
+        fs::write(base.join("a.txt"), "served").expect("write file");
+        fs::write(sandbox.dir.join("secret.txt"), "top secret").expect("write file");
+
+        let site = site_at(&base, true, &[]);
+        let none = HeaderMap::new();
+        for path in [
+            "/../secret.txt",
+            "/..%2fsecret.txt",
+            "/..%2Fsecret.txt",
+            "/%2e%2e/secret.txt",
+            "/%2E%2E%2Fsecret.txt",
+            "/a.txt/../../secret.txt",
+            "/./a.txt",
+            "/a%00.txt",
+            "/%ff%fe.txt",
+        ] {
+            assert!(
+                matches!(site.decide("/x", &request(path, &none)), Decision::NotFound),
+                "{path} should not be served"
+            );
+        }
+        assert!(matches!(
+            site.decide("/x", &request("/a.txt", &none)),
+            Decision::Serve { .. }
+        ));
+        // A base that does not exist, or is not configured at all, serves nothing.
+        let missing_base = site_at(&sandbox.dir.join("nope"), true, &[]);
+        assert!(matches!(
+            missing_base.decide("/x", &request("/a.txt", &none)),
+            Decision::NotFound
+        ));
+        let no_base = StaticSite {
+            root: None,
+            alias: None,
+            autoindex: true,
+            index: Vec::new(),
+        };
+        assert!(matches!(
+            no_base.decide("/x", &request("/a.txt", &none)),
+            Decision::NotFound
+        ));
+    }
+
+    #[test]
+    fn escapes_are_decoded_and_plus_stays_literal() {
+        let sandbox = Sandbox::new("escape");
+        sandbox.write("my file.txt", "x");
+        sandbox.write("a+b.txt", "x");
+        sandbox.write("sub/inner.txt", "x");
+        let site = site_at(&sandbox.dir, false, &[]);
+        let none = HeaderMap::new();
+
+        assert!(matches!(
+            site.decide("/x", &request("/my%20file.txt", &none)),
+            Decision::Serve { .. }
+        ));
+        assert!(matches!(
+            site.decide("/x", &request("/a+b.txt", &none)),
+            Decision::Serve { .. }
+        ));
+        assert!(matches!(
+            site.decide("/x", &request("/my+file.txt", &none)),
+            Decision::NotFound
+        ));
+        // An escaped separator is a separator once decoded, still inside the base.
+        let decision = site.decide("/x", &request("/sub%2finner.txt", &none));
+        assert!(
+            matches!(&decision, Decision::Serve { path } if *path == sandbox.dir.join("sub/inner.txt")),
+            "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn directories_redirect_then_pick_index_then_list() {
+        let sandbox = Sandbox::new("directory");
+        sandbox.write("d/index.htm", "index");
+        sandbox.write("empty/thing.txt", "x");
+        let index = ["index.html", "index.htm"];
+        let listed = site_at(&sandbox.dir, true, &index);
+        let plain = site_at(&sandbox.dir, false, &index);
+        let none = HeaderMap::new();
+
+        // The second index candidate is the one that exists.
+        let decision = listed.decide("/x", &request("/d/", &none));
+        assert!(
+            matches!(&decision, Decision::Serve { path } if *path == sandbox.dir.join("d/index.htm")),
+            "{decision:?}"
+        );
+        // Without the trailing slash the redirect wins over the index, so the relative links
+        // inside the index file keep resolving against the directory.
+        let decision = listed.decide("/x", &request("/d", &none));
+        assert!(
+            matches!(&decision, Decision::Redirect { location } if location == "/d/"),
+            "{decision:?}"
+        );
+        // A directory with no index file is redirected to the absolute path with the slash.
+        let decision = listed.decide("/x", &request("/empty", &none));
+        assert!(
+            matches!(&decision, Decision::Redirect { location } if location == "/empty/"),
+            "{decision:?}"
+        );
+        // With `alias` the redirect keeps the location prefix the client asked for.
+        let aliased = StaticSite {
+            root: None,
+            alias: Some(sandbox.dir.clone()),
+            autoindex: true,
+            index: indexed(&index),
+        };
+        let decision = aliased.decide("/static", &request("/static/empty", &none));
+        assert!(
+            matches!(&decision, Decision::Redirect { location } if location == "/static/empty/"),
+            "{decision:?}"
+        );
+        // No index file: listed when `autoindex` is on, 404 when it is off.
+        let decision = listed.decide("/x", &request("/empty/", &none));
+        assert!(
+            matches!(&decision, Decision::Autoindex { dir } if *dir == sandbox.dir.join("empty")),
+            "{decision:?}"
+        );
+        assert!(matches!(
+            plain.decide("/x", &request("/empty/", &none)),
+            Decision::NotFound
+        ));
+        // The site root is a directory like any other.
+        assert!(matches!(
+            listed.decide("/x", &request("/", &none)),
+            Decision::Autoindex { .. }
+        ));
+    }
+
+    #[test]
+    fn missing_file_is_not_found() {
+        let sandbox = Sandbox::new("missing");
+        sandbox.write("a.txt", "hello");
+        let site = site_at(&sandbox.dir, true, &["index.html"]);
+        let none = HeaderMap::new();
+        for path in ["/nope.txt", "/d/nope.txt", "/a.txt/b"] {
+            assert!(
+                matches!(site.decide("/x", &request(path, &none)), Decision::NotFound),
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_must_not_leave_the_base() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = Sandbox::new("symlink");
+        let base = sandbox.dir.join("www");
+        fs::create_dir_all(base.join("real")).expect("create directories");
+        fs::write(base.join("plain.txt"), "ok").expect("write file");
+        fs::write(base.join("real/index.html"), "inside").expect("write file");
+        fs::write(sandbox.dir.join("secret.txt"), "top secret").expect("write file");
+        sandbox.write("outside/index.html", "outside");
+        symlink(sandbox.dir.join("secret.txt"), base.join("out.txt")).expect("symlink");
+        symlink("plain.txt", base.join("in.txt")).expect("symlink");
+        symlink("nowhere.txt", base.join("dangling.txt")).expect("symlink");
+        symlink(sandbox.dir.join("outside"), base.join("linkdir")).expect("symlink");
+
+        let site = site_at(&base, true, &["index.html"]);
+        let none = HeaderMap::new();
+        // A link to a file inside the base is served, with the target's size and time.
+        let decision = site.decide("/x", &request("/in.txt", &none));
+        let Decision::Serve { path } = decision else {
+            panic!("in.txt should be served: {decision:?}");
+        };
+        let meta = meta_of(&path);
+        assert_eq!(meta.len, 2);
+        // A link out of the base, a dangling one, and a listed symlinked directory are not.
+        assert!(matches!(
+            site.decide("/x", &request("/out.txt", &none)),
+            Decision::NotFound
+        ));
+        assert!(matches!(
+            site.decide("/x", &request("/dangling.txt", &none)),
+            Decision::NotFound
+        ));
+        assert!(matches!(
+            site.decide("/x", &request("/linkdir/index.html", &none)),
+            Decision::NotFound
+        ));
+        // An escaping directory is refused before it can be listed or indexed, while a directory
+        // that stays inside still serves its index.
+        assert!(matches!(
+            site.decide("/x", &request("/linkdir/", &none)),
+            Decision::NotFound
+        ));
+        let inside = site.decide("/x", &request("/real/", &none));
+        assert!(
+            matches!(&inside, Decision::Serve { path } if *path == base.join("real/index.html")),
+            "{inside:?}"
+        );
+    }
+
+    #[test]
+    fn only_get_and_head_are_served() {
+        let sandbox = Sandbox::new("method");
+        sandbox.write("a.txt", "hello");
+        let site = site_at(&sandbox.dir, false, &[]);
+        let none = HeaderMap::new();
+        for method in ["POST", "PUT", "OPTIONS", "post", "DELETE"] {
+            let info = RequestInfo {
+                path: "/a.txt",
+                method,
+                headers: &none,
+            };
+            assert!(
+                matches!(site.decide("/x", &info), Decision::MethodNotAllowed),
+                "{method}"
+            );
+        }
+        for method in ["GET", "HEAD"] {
+            let info = RequestInfo {
+                path: "/a.txt",
+                method,
+                headers: &none,
+            };
+            assert!(
+                matches!(site.decide("/x", &info), Decision::Serve { .. }),
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn response_header_carries_validators_and_type() {
+        let sandbox = Sandbox::new("header");
+        let html = sandbox.write("page.html", "hello");
+        let meta = meta_of(&html);
+        assert_eq!(meta.len, 5);
+        let none = HeaderMap::new();
+
+        let resp = response_header(&html, &meta, &request("/page.html", &none));
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(header_of(&resp, "ETag"), Some(etag(&meta).as_str()));
+        assert_eq!(header_of(&resp, "Content-Length"), Some("5"));
+        assert_eq!(header_of(&resp, "Content-Type"), Some("text/html"));
+        assert_eq!(header_of(&resp, "Accept-Ranges"), Some("bytes"));
+        assert!(header_of(&resp, "Last-Modified").is_some());
+
+        for (name, want) in [
+            ("style.css", "text/css"),
+            ("notes.txt", "text/plain"),
+            ("archive.tar.gz", "application/gzip"),
+            ("mystery.qqqzzz", "application/octet-stream"),
+            ("noextension", "application/octet-stream"),
+        ] {
+            let path = sandbox.write(name, "x");
+            let resp = response_header(&path, &meta_of(&path), &request("/x", &none));
+            assert_eq!(header_of(&resp, "Content-Type"), Some(want), "{name}");
+        }
+
+        // A `Range` never changes this header; the caller turns it into a 206 or a 416.
+        let ranged = headers(&[("range", "bytes=0-2")]);
+        let resp = response_header(&html, &meta, &request("/page.html", &ranged));
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(header_of(&resp, "Content-Length"), Some("5"));
+        assert!(resp.headers.get("Content-Range").is_none());
+    }
+
+    #[test]
+    fn etag_format_and_freshness() {
+        let meta = fixed_meta();
+        assert_eq!(etag(&meta), "\"5-1700000000\"");
+        let path = Path::new("/x/page.html");
+
+        for given in [
+            "\"5-1700000000\"",
+            "W/\"5-1700000000\"",
+            "w/\"5-1700000000\"",
+            "*",
+            "\"other-0\", \"5-1700000000\"",
+            "  \"5-1700000000\"  ",
+        ] {
+            let headers = headers(&[("if-none-match", given)]);
+            let resp = response_header(path, &meta, &request("/x/page.html", &headers));
+            assert_eq!(resp.status, StatusCode::NOT_MODIFIED, "{given}");
+            // A 304 has no body, so it must not claim a length.
+            assert!(resp.headers.get("Content-Length").is_none());
+            assert_eq!(header_of(&resp, "ETag"), Some("\"5-1700000000\""));
+        }
+        for given in [
+            "\"5-1699999999\"",
+            "W/\"5-1699999999\"",
+            "\"\"",
+            "5-1700000000",
+        ] {
+            let headers = headers(&[("if-none-match", given)]);
+            let resp = response_header(path, &meta, &request("/x/page.html", &headers));
+            assert_eq!(resp.status, StatusCode::OK, "{given}");
+        }
+
+        // `Last-Modified` round-trips, so a client echoing it back gets a 304.
+        let fresh = headers(&[("if-modified-since", &date_of(1_700_000_000))]);
+        assert_eq!(
+            response_header(path, &meta, &request("/x/page.html", &fresh)).status,
+            StatusCode::NOT_MODIFIED
+        );
+        let newer = headers(&[("if-modified-since", &date_of(1_700_000_042))]);
+        assert_eq!(
+            response_header(path, &meta, &request("/x/page.html", &newer)).status,
+            StatusCode::NOT_MODIFIED
+        );
+        let stale = headers(&[("if-modified-since", &date_of(1_699_999_999))]);
+        assert_eq!(
+            response_header(path, &meta, &request("/x/page.html", &stale)).status,
+            StatusCode::OK
+        );
+        // Unparseable dates are ignored rather than answered with a 304.
+        for value in ["nonsense", "0", "Wed, 32 Dec 2026 99:99:99 GMT"] {
+            let headers = headers(&[("if-modified-since", value)]);
+            assert_eq!(
+                response_header(path, &meta, &request("/x/page.html", &headers)).status,
+                StatusCode::OK,
+                "{value}"
+            );
+        }
+        // The obsolete RFC 850 and two-digit-year forms are understood, and a numeric offset is
+        // applied rather than ignored.
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-1994 08:49:37 GMT"),
+            Some(784111777)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784111777)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06-Nov-94 08:49:37 GMT"),
+            Some(784111777)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 10:49:37 +0200"),
+            Some(784111777)
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 03:49:37 -0500"),
+            Some(784111777)
+        );
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 EST"), None);
+        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), None);
+
+        // A stale `ETag` outranks a fresh `If-Modified-Since`.
+        let both = headers(&[
+            ("if-none-match", "\"5-1600000000\""),
+            ("if-modified-since", &date_of(1_700_000_000)),
+        ]);
+        assert_eq!(
+            response_header(path, &meta, &request("/x/page.html", &both)).status,
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn ranges_are_parsed_or_refused() {
+        let meta = FileMeta {
+            len: 1000,
+            mtime: UNIX_EPOCH,
+            is_dir: false,
+        };
+        let outcome = |spec: &str| {
+            let headers = headers(&[("range", spec)]);
+            range_for(&meta, &request("/f", &headers))
+        };
+        let partial = |start: u64, end: u64| RangeOutcome::Partial(Range { start, end });
+
+        assert_eq!(outcome("bytes=0-49"), partial(0, 49));
+        assert_eq!(outcome("bytes=950-"), partial(950, 999));
+        assert_eq!(outcome("bytes=-50"), partial(950, 999));
+        assert_eq!(outcome("bytes=0-"), partial(0, 999));
+        assert_eq!(outcome("bytes=100-2000"), partial(100, 999));
+        assert_eq!(outcome("bytes=999-999"), partial(999, 999));
+        assert_eq!(outcome("BYTES=0-9"), partial(0, 9));
+        assert_eq!(outcome(" bytes=0-9 "), partial(0, 9));
+        assert_eq!(outcome("bytes = 0-9"), partial(0, 9));
+        assert_eq!(outcome("bytes=1000-"), RangeOutcome::Unsatisfiable);
+        assert_eq!(outcome("bytes=2000-3000"), RangeOutcome::Unsatisfiable);
+        assert_eq!(outcome("bytes=-0"), RangeOutcome::Unsatisfiable);
+        // Ignored forms: the whole file goes out as 200.
+        for spec in [
+            "items=0-9",
+            "bytes=5-2",
+            "bytes=0-1,4-5",
+            "bytes=abc",
+            "bytes=",
+            "bytes=-",
+            "bytes",
+            "bytes=0-9x",
+            "bytes=x-",
+            "bytes=--",
+        ] {
+            assert_eq!(outcome(spec), RangeOutcome::Full, "{spec}");
+        }
+        assert_eq!(
+            range_for(&meta, &request("/f", &HeaderMap::new())),
+            RangeOutcome::Full
+        );
+
+        // Nothing can be cut out of an empty file.
+        let empty = FileMeta {
+            len: 0,
+            mtime: UNIX_EPOCH,
+            is_dir: false,
+        };
+        let headers = headers(&[("range", "bytes=0-")]);
+        assert_eq!(
+            range_for(&empty, &request("/f", &headers)),
+            RangeOutcome::Unsatisfiable
+        );
+    }
+
+    #[test]
+    fn autoindex_escapes_and_sorts() {
+        let sandbox = Sandbox::new("listing");
+        sandbox.write("beta.txt", "12345");
+        sandbox.write("<script>.html", "x");
+        fs::create_dir_all(sandbox.dir.join("sub dir")).expect("create directory");
+
+        let listing = String::from_utf8(render_autoindex(&sandbox.dir, "/files/").expect("list"))
+            .expect("utf-8 listing");
+        assert!(listing.contains("Index of /files/"));
+        assert!(listing.contains("&lt;script&gt;.html"));
+        assert!(!listing.contains("<script>"));
+        assert!(listing.contains("<a href=\"sub%20dir/\" title=\"sub%20dir/\">sub dir/</a>"));
+        assert!(listing.contains("<a href=\"../\">../</a>"));
+        // Sorted by name, and the escaping keeps the row order check meaningful.
+        let script_at = listing.find("script&gt;").expect("script row");
+        let beta_at = listing.find("beta.txt").expect("beta row");
+        let sub_at = listing.find("sub dir/").expect("sub row");
+        assert!(script_at < beta_at && beta_at < sub_at, "{listing}");
+        // The size column is right-aligned; a directory row has no size to show.
+        let beta_row = listing
+            .lines()
+            .find(|line| line.contains("beta.txt"))
+            .expect("beta row");
+        assert!(beta_row.ends_with(&format!("{:>14}", 5u64)), "{beta_row}");
+        let sub_row = listing
+            .lines()
+            .find(|line| line.contains("sub dir/"))
+            .expect("sub row");
+        assert!(sub_row.ends_with(&format!("{:>14}", "-")), "{sub_row}");
+
+        // At the site root there is nothing above to link to.
+        let root = String::from_utf8(render_autoindex(&sandbox.dir, "/").expect("list"))
+            .expect("utf-8 listing");
+        assert!(!root.contains("<a href=\"../\">../</a>"));
+
+        // Names that would break the link or the markup are encoded.
+        sandbox.write("a&b c?q#d", "x");
+        sandbox.write("100%.txt", "x");
+        let listing =
+            String::from_utf8(render_autoindex(&sandbox.dir, "/f/").expect("list")).expect("utf-8");
+        assert!(listing.contains("a%26b%20c%3Fq%23d"));
+        assert!(listing.contains("100%25.txt"));
+
+        let missing = render_autoindex(&sandbox.dir.join("nope"), "/nope/").err();
+        assert_eq!(
+            missing.map(|e| e.kind()),
+            Some(std::io::ErrorKind::NotFound)
+        );
+    }
+}

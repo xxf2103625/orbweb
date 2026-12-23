@@ -1,0 +1,267 @@
+# orbweb — TODO
+
+基于 [pingora](https://crates.io/crates/pingora) 的 nginx 类高性能反向代理:多站点动态配置 + nginx 基础功能,进阶支持 ACME 证书自动签发/续期与 Web 配置管理。
+
+## 0. 基线与事实(已核实)
+
+| 项 | 结论 |
+| --- | --- |
+| pingora 最新版本 | crates.io `0.9.1` |
+| 本地参考源码 | `/Users/xxf/work/pingora`(workspace,`pingora` crate 为 `0.7.0`,阅读 API 用,依赖版本以 0.9.1 为准) |
+| pingora 可用模块 | `pingora_core`、`pingora_http`、`pingora_proxy`(`ProxyHttp` trait)、`pingora_load_balancing`、`pingora_cache`、`pingora_timeout` |
+| feature 开关 | TLS:`openssl` / `boringssl` / `s2n` / `rustls`(互斥,只能选一个);扩展:`proxy`、`lb`、`cache`、`time`、`connection_filter` |
+| ACME | pingora **无内建 ACME**(`pingora-acme` 未发布)。候选:`acme-lib 0.9.1`、`instant-acme 0.8.6`、`rustls-acme 0.15.4`(rustls 专属) |
+| 可选 LB 算法 | `selection::RoundRobin`、`selection::Random`(两者都是 `Weighted<…>`,**尊重 weight**)、`selection::Consistent`(ketama,做 ip_hash);**pingora 0.9 没有 least-conn**,需要时自实现 `BackendSelection` |
+| 后端池必须跑后台服务 | `LoadBalancer` 的后端集合由 `BackgroundService` 首次 `update()` 填充;即使没有健康检查也必须 `background_service(...)` 注册,否则池为空 → 全部 502 |
+| 头名大小写 | `insert_header(&HeaderName, …)` 上线是小写;要保留配置文件里的写法需传 `Bytes`/`String`(见 `router::HeaderEdit.wire`) |
+| `ServerConf.max_retries` 是**总尝试次数** | 循环是 `while retries < max_retries { retries += 1; proxy_to_upstream() }`;填 0 表示「一次都不碰上游」,响应头都不会写 → 客户端拿到空回复 |
+| `Opt.test` 不做真正预检 | `bootstrap()` 里 `if self.test { exit(0) }` 发生在建 socket 之前(`bootstrap_services.rs:207`),端口占用/证书解析错误都测不出来 → orbweb 自己实现 `preflight()` |
+| 端口重复 = 延迟 30 s 的 panic | `bind_tcp` 对 `AddrInUse` 重试 30×1 s(`listeners/l4.rs:62`),然后 `listeners.build(..).expect("Failed to build listeners")`(`services/listening.rs:293`)在服务内 panic,此时其它监听口已在收流量 |
+| `select_with` 自带去重 | 迭代器被 `UniqueIterator` 包住,每个后端只看一次;`Consistent::iter(key)` 每次都从 `ring.node_idx(key)` 重新开始 → **重试必须换 key**,否则会反复选中刚失败的那个后端 |
+| 重试不会重放非幂等请求 | 默认 `error_while_proxy`(`proxy_trait.rs:596`)在方法非幂等或重试缓冲区被截断时强制 `retry=false`;`fail_to_connect` 里 `set_retry(true)` 只影响连接建立前的失败 |
+| `PeerOptions::new()` 默认 `verify_cert: true` | 健康检查的 peer 模板也用它,不显式继承上游的 `verify_cert: false` 时,自签后端的探测永远失败并被钉成不健康 |
+| `error_log` 只在 daemon 模式生效 | `daemon.rs:398` 才读 `conf.error_log`;前台运行时日志在 stderr |
+| untagged enum 的 `deny_unknown_fields` | serde 不接受变体上的该属性,但**包一层 struct 就生效**;`#[serde(untagged)]` + 内层 struct 是既严格又能编译的写法(代价:报错信息是笼统的 "did not match any variant") |
+| 名称可用性 | crates.io / npm `orbweb` 均空闲;GitHub 仅 1 个 0★ 同名仓库 |
+
+## 1. MVP:静态配置多站点反向代理(M1,已完成)
+
+- [x] 工程骨架:`Server` + `http_proxy_service`,`daemon` / `pid_file` / `threads` / `upgrade_sock` / `error_log` / `grace_period` 由 `orbweb.yaml` 的 `server` 段映射到 `ServerConf`
+- [x] 配置模型(YAML):`server` + `listen` + `upstreams` + `sites`;主配置 `conf/orbweb.yaml` + `include: conf.d`(目录按文件名排序合并,递归 include,重名即报错)
+- [x] `listen` 定义:`id` + `addr` + 可选 `tls{cert,key,h2}`;站点用 `listen: [id]` 绑定监听口,`default_site: true` 兜底未匹配 Host
+- [x] 站点匹配:`server_names` 精确 / 通配 `*.example.com` / 正则 `~^api\.`;Host 归一化(小写、去端口、去尾点)。**SNI 选证书未做**,M1 一个 listener 一张证书,见「已知限制」
+- [x] `location` 匹配:`exact` > `prefix_stop`(`^~`) > `regex`(声明顺序) > 最长 `prefix`,与 nginx 一致
+- [x] upstream:`servers`(字符串或 `{addr, weight}`)+ `round_robin` / `random` / `ip_hash`;前两者尊重 `weight`(1:2 权重实测 10:20 分配)
+- [x] 健康检查:主动 `tcp`/`http`(path、host、interval、fall、rise、port、tls/sni)+ 被动(连续 `fall` 次连接失败摘除 `fail_timeout`,收到响应即恢复);实测摘除与恢复均生效
+- [x] 超时:`connect/read/write timeout` 每 upstream 可配;默认流式转发不缓冲整包。`max_body_size` 未做 → 见第 2 节
+- [x] 头处理:`X-Forwarded-For` 追加(保留既有链)、`X-Forwarded-Proto/Host`、`host_rewrite`、`request_headers`/`append_request_headers`/`clear_request_headers`、`response_headers`/`clear_response_headers`;hop-by-hop 清理由 pingora 负责
+- [x] WebSocket / HTTP Upgrade 透传(实测 101 切换 + 双向消息往返)
+- [x] 访问日志:按站点开关(`access_log`),结构化单行(listener/client/site/location/请求行/status/upstream/backend/耗时/字节/尝试次数/错误)。格式可配与慢请求阈值未做 → 见第 2 节
+- [x] 错误处理:`return`(纯状态码或 `{status, body, content_type}`)、维护模式即 `return: 503`、上游错误映射 502/504/400、无匹配站点 404、未知 Host 走兜底站点
+
+## 1.1 M1 验证记录(已执行)
+
+- `orbweb check`:合法配置输出 listener/upstream/站点路由摘要并退出 0;坏配置一次性输出 9 条错误(缺 key、未知 listen id、path 未以 `/` 开头、未知 upstream、`upstream`+`return` 互斥、正则非法、状态码越界、重名站点)并退出 1
+- 24 项 curl 断言全通过:精确匹配优先、`prefix_stop` 压过 regex、最长前缀、通配域名、兜底站点 503、`return` 本地响应、XFF/Proto/Host、`host_rewrite`、请求/响应头改写与清理、POST 体转发、同连接复用、加权分配(1:2)
+- 主动健康检查:杀掉权重 2 的后端,2 次失败检查后不再被选中;全部后端挂掉 → 502;恢复后重新参与
+- TLS:`https` + ALPN 协商到 HTTP/2,后端看到 `X-Forwarded-Proto: https`,SNI 证书正确
+- `ip_hash`:同一客户端 10 次请求固定落同一后端
+- 被动健康:无主动检查的 upstream 连续 2 次连接失败后 `marked down for 3s`,期间请求全部 200
+- WebSocket:经代理 101 升级并双向收发
+- 待补 → 已在 M2 补齐:`max_body_size`、访问日志格式/慢请求阈值见 2.1;零停机升级受平台限制见 2.1
+
+## 1.1b 第 1 轮代码审查(已修,均已复验)
+
+两个 reviewer 并行审 `proxy.rs`/`pool.rs`/`config.rs`/`router.rs`/`main.rs`,21 项发现,全部落地:
+
+| 发现 | 修法 | 复验结果 |
+| --- | --- | --- |
+| `Config::load` 里 `warnings` 被解构遮蔽,合并阶段的告警被吞 | 改名 `semantic_warnings` 并 extend | `server:` 写在 conf.d 片段里时告警正常打印 |
+| 健康检查忽略 `verify_cert`,自签 TLS 后端被钉成不健康 | 两种探测的 `peer_template.options.verify_cert/verify_hostname` 继承上游配置;http 探测另支持 `sni` | 同一配置修复前 `becomes unhealthy … InvalidCert`,修复后 0 条 |
+| `weight`/`return` 里的键名拼写错误被静默接受 | 变体改包一层带 `deny_unknown_fields` 的 struct | `wieght: 5`、`boddy:` 现在直接报错退出 1 |
+| 证书路径按 CWD 解析,`include` 按配置文件目录解析 | 合并时 `absolutize(cert/key, 文件目录)` | 绝对路径不变,相对路径跟随配置文件 |
+| 两个 listener 同 `addr` 通过 `check`,启动 30 s 后 panic | `validate()` 增加 addr 去重 | 报 `addr 已被其它 listener 使用` |
+| 同 listener 两个站点抢同一 `server_name`,后者静默胜出 | `SiteTable::build` 建 `claimed` 表,冲突报错(nginx conflicting server name) | 报 `server name a.local is claimed by both s1 and s3` |
+| `--test` 不绑端口也不解析证书 | 新增 `preflight()`:`check` 解析证书,`run --test` 再逐个试绑 | 端口被占时报 `bind 127.0.0.1:8081: Address already in use` |
+| IPv6 后端回退 SNI 变成 `"["` | 统一走 `strip_port`;`tls` 无 `sni` 时告警 | 告警可见 |
+| 上游 `retries` 被 `server.max_retries` 静默压制 | `validate()` 告警说明两者关系 | `retries: 5` + `max_retries: 2` 触发告警 |
+| `max_retries: 0` 导致请求空回复 | `validate()` 报错 + `ServerConf` 侧 `.max(1)` 兜底 | `check` 报「必须 >= 1」 |
+| 多行 `X-Forwarded-For` 只保留第一行 | `get_all` 全部拼接后再 insert | 两行 XFF + 客户端 IP 完整到达后端 |
+| 全后端被排除时,fallback 选中的后端仍被重试 N 次 | `Ctx.fallback` 标志,fallback 只跑一次 | 单后端挂掉:首请求 `attempts=2`、冷却期内请求 `attempts=1` |
+| `ip_hash` 重试反复选中刚失败的后端 | `select_key(ip, attempt)` 用尝试次数扰动 key;删掉形同虚设的 `attempts` 参数 | hash 落在死后端时 4/4 请求 `attempts=2` 且 200 |
+| 上游超时映射成 502,下游读超时映射成 400 | 连接/TLS/读/写超时 → 504,下游读超时 → 408 | 只 accept 不响应的后端:`504 in 1.01s`,日志 `err=Upstream ReadTimedout` |
+| 上游中途断流时访问日志记 502(客户端实际收到 200) | 日志优先取 `response_written()` 的状态 | — |
+| 1xx 响应被当成最终响应(耗时统计与头改写落点错) | `response_filter` 对 1xx 提前返回 | — |
+| `host_rewrite`/`return.content_type` 含非 ASCII 时静默丢弃 | `validate()` 用 `HeaderValue::from_str` 预检 | 报 `不是合法的 header 值` |
+| 每次选端都 clone 整个后端集合只为取长度 | `Balancer::pool_size()` 直接取 `Arc<BTreeSet>` 长度 | — |
+| include 合并顺序与文档相反(LIFO) | `VecDeque::pop_front` | — |
+| 某个文件解析失败时附带一堆「no `listen` endpoint」噪音 | 读/解析/include 失败直接返回该文件的错误 | 输出只剩真正的错误行 |
+| `error_log` 前台模式无效却无提示 | 启动时告警 | 示例配置启动即提示 |
+
+## 1.2 已知限制(M1)
+
+- **一个 listener 一张证书**:同端口多域名需要 SNI 选证,走 `TlsAccept::certificate_callback`(openssl 支持 `SSL_use_certificate` 逐连接换证),与 M4 ACME 一起做
+- `least_conn` 不可用(pingora 0.9 未提供),用加权 `random` 近似;真要精确再做 `BackendSelection`
+- 配置热加载已可用(`SIGHUP` / `orbweb reload`),但改 listener 地址、加 listener、加 upstream 仍需 `run --upgrade` 重启进程
+- 零停机升级依赖 pingora 的 fd 继承,**仅 Linux**;开发机上 `--upgrade` 会直接报错退出
+- HTTP/3、压缩、响应缓存未开始(第 2 节);限速、Basic Auth、访问控制、静态文件服务已完成
+
+## 2. nginx 基础功能补齐
+
+- [x] `max_body_size`(请求体上限,超限 413;站点级 + location 级,`0` = 不限,location 的 `0` 可解除站点上限)
+- [x] 访问日志:格式可配(text / JSON)、慢请求阈值、按站点分文件、1s 定时 flush;站点只写 `file` 时其余字段沿用 `server.access_log`
+- [x] `rewrite`(`rewrite: /to` 内部重写并重匹配,保留客户端 query,目标以 `?` 结尾则丢弃;`{to, status}` 外部跳转,默认 302;目标里的 `$host` 是规范化主机名(小写、去端口);链路上限 10 跳,超出按 nginx 回 500)
+- [x] 静态文件服务:`root`/`alias`、`index`、`autoindex`、`ETag`/`Last-Modified`/`If-None-Match`/`If-Modified-Since`/`If-Range`、`Range`(206/416)、目录先补斜杠 301;location 匹配与文件查找都走解码后的路径;能看不能读的文件回 403
+- [x] 限速:令牌桶 `rate`+`burst`、并发数 `concurrent`,超限状态码与 `Retry-After` 可配;闲置键由后台服务回收
+- [x] 访问控制:IP/CIDR `allow`/`deny`(自上而下首次命中)、Basic Auth(htpasswd,明文 + bcrypt)
+- [ ] 响应缓存:`pingora-cache` 内存 + 磁盘,尊重 `Cache-Control`,`purge` 接口,`stale-while-revalidate`
+- [ ] 压缩:gzip/brotli(见「待决策」:首版交给上游应用)
+- [x] `proxy_next_upstream` 语义:`statuses` 列表 + `non_idempotent` 开关,配合 `retries`/`max_retries`
+- [x] 热加载:配置校验通过后原子替换路由表(`ArcSwap`),存量连接不断;`SIGHUP` 或 `orbweb reload` 触发
+- [x] 零停机二进制升级:`upgrade_sock` fd 继承已接好,**只在 Linux 可跑**(pingora 限制),已加启动前检查;打流验证待 Linux CI
+- [x] 运维:systemd unit、Dockerfile、`check`、`run --test`(预检绑定与证书)
+
+## 2.1 M2 验证记录(已执行)
+
+- 单元:`cargo test` 53 项全绿(limits 10、logging 13、access 16、staticfile 13、router 1);`cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
+- 端到端:`tmp/m2_check.sh` 95 项 curl 断言全通过(脚本自带 echo 后端、静态目录、htpasswd、自签证书、独立配置,跑完自清理),分段覆盖:
+  - `check`:接受本配置与重复的 `listen` 项;拒绝 `threads: 0`、未知键、没有任何 action 的 location、坏 bcrypt 哈希、含控制字符的 realm、正则 location 配 `alias`、省略 `status` 的绝对 URL 重写
+  - 路由与改写:`return` 本地响应、兜底站点 404、`request_headers`/`response_headers`、XFF
+  - LB 与健康:1:2 加权分配、主动健康检查 2 次失败后摘除死后端、全死 → 502
+  - 访问控制:`deny 127.0.0.0/8` → 403
+  - Basic Auth:无凭据 401 且 `WWW-Authenticate` 带 realm、错密码 401、明文与 bcrypt 口令各 200
+  - 限速:8 连发出现 429 且带 `Retry-After`、2s 后恢复 200;`concurrent: 2` 时第 3 个并发请求 503
+  - 静态:`Content-Type`、`ETag`、`If-None-Match` → 304、`Range` → 206 带 `Content-Range`、越界 → 416、`If-Range` 匹配续 206 / 不匹配回整包 200、目录 301 且 Location 保留 query(非 ASCII 目录名编码后仍带上)、`index`、`autoindex` 列表、缺失 404、`%2e%2e%2f` 穿越 404、不可读文件 403、POST → 405
+  - 解码路径:`/%61dmin/secret.txt` 命中 `/admin/` 的 403 守卫,而不是绕过它拿到文件
+  - 响应头映射:`response_headers` 对上游、`return`、静态三种响应都生效
+  - 访问日志:JSON 行含 site/status/真实耗时(1.2s 上游请求 `total_ms >= 1000`)、403 与静态请求都落盘、站点单独指定的 `file` 仍按全局 `format: json` 落盘、前台模式下 `error_log` 给出「只在 daemon 模式生效」告警
+  - rewrite:内部重写命中目标 location、保留客户端 query、目标以 `?` 结尾时丢弃、`status: 301` 跳转、省略 status 时默认 302、互指的两条 location 触发 500、`$host` 去掉端口与大小写
+  - `max_body_size: 1k`:2KB 请求体 → 413,10B → 200;同站点内 `max_body_size: 0` 的 location 收 2KB
+  - TLS listener:自签证书握手成功,ALPN 协商到 HTTP/2
+  - 热加载:`orbweb reload` 追加的站点立即生效,期间老站点照常响应
+- 集成期发现并修复:
+
+| 发现 | 修法 | 复验 |
+| --- | --- | --- |
+| 静态目录先试 `index` 再补斜杠:无斜杠请求直接吐 index,页面里的相对链接会解析到上一层 | 目录请求一律先 301 到带斜杠形式,Location 保留原 query | `directory redirects`、`redirect keeps the query`、`redirected directory serves index` |
+| 只写 `rewrite` 的 location 被 `check` 判成「无 action」;放开后运行期可能撞上 `expect` panic | 校验把 `rewrite` 也算 action;重写链回到原地时按 nginx 回 404 | `internal rewrite serves the target`、`check rejects a location with no action` |
+| 非 Linux 上 `--upgrade` 要等 pingora bootstrap 失败,日志只有 `ECONNREFUSED` | `run --upgrade` 启动前直接说明 fd 继承只在 Linux 支持并退出 1 | 手动:旧实例仍在服务时执行 `--upgrade`,退出 1 且旧实例不受影响 |
+| 无人调用的 API:`Acl::is_empty`、`BasicAuth::realm`、`BasicAuth::authorize`、`LogFiles::is_empty` | 删除;测试改走 `authenticate` / `len()` | clippy `-D warnings` 无 dead_code |
+| Basic Auth 排在限速之前:未认证的洪水请求每个都要过一次 bcrypt,限速形同虚设 | 顺序改为 limits → auth → `access:`,与 nginx preaccess/access 两阶段一致 | `rate limit refuses before auth`、`unauthenticated but within rate -> 401` |
+| location 按原始路径匹配,静态服务按解码后路径找文件:`/%61dmin/secret.txt` 绕过 `/admin/` 的 403 | 匹配前先 `staticfile::decode_path`,两边同一字符串 | `guard location matches the encoded path` |
+| `response_headers`/`clear_response_headers` 只在 `response_filter` 生效,静态与 `return` location 的配置静默丢失 | 本地响应统一走 `apply_location_headers`,并套用 nginx 的状态码过滤 | `static location applies its header map`、`return location applies its header map` |
+| 目录 301 的 `Location` 直接取客户端请求目标,含非 ASCII 时 `HeaderValue` 拒收,响应只剩光杆 301 | 写头前百分号编码非法字节 | `non-ascii directory keeps its Location` |
+| 能 `stat` 不能 `open` 的文件回 500(部署属主/权限不对时满屏 error log) | 先 `open` 再 `fstat`,`EACCES` → 403;大小与校验码也由此来自同一个 fd | `unreadable file -> 403` |
+| 从不读 `If-Range`:文件换掉后续传,客户端把新文件的一段接到旧文件后面,静默得到坏文件 | `range_for` 先比校验码(ETag 强比较、日期精确到秒),不匹配就整包 200 | `If-Range that matches keeps the 206`、`If-Range from an older file -> full 200`、单元 `if_range_has_to_describe_the_file` |
+| 内部重写丢掉客户端 query,后端只看到 `/kept` | `set_path` 保留原 query;目标自带 `?` 时按 nginx 丢弃 | `internal rewrite keeps the query`、`rewrite target ending in ? drops the query` |
+| `max_body_size: 0` 把该 location 的每个请求体都判 413(nginx 里 0 是不限) | 运行期只在 `cap > 0` 时比较,`0` 视为「解除上限」 | `max_body_size: 0 lifts the cap`、`the site cap still applies beside it` |
+| 站点只写 `access_log.file` 会把 `format` 打回 text,JSON 采集器读不到那批行 | 站点级改成逐字段继承(`AccessLogOverride` 全 `Option`) | `a site log inherits the global json format` |
+| 重写链走到上限时,拿上一个 location 的动作配新路径把请求发出去 | 计数到 `MAX_REWRITES` 直接 500 并写明站点 | `rewrite cycle ends in 500` |
+| `rewrite: https://cdn/x` 省略 `status` 时静默退化为内部重写,host 被扔掉 | `check` 拒绝并给出正确写法 | `check rejects an absolute rewrite without a status` |
+| `match: regex` 配 `alias` 静默退化成 `root`,整站 404 | `check` 拒绝,提示改用 `root` | `check rejects alias on a regex location` |
+| `listen: [web, web]` 且 `default_site: true` 时报「多个默认站点」,把同一个站点当成冲突 | 每个 listener 的默认站点名单先去重再判定 | `check accepts a repeated listen id` |
+| 大写正则 `server_name`(如 `~^API\\.Example\\.`)永不命中:待匹配主机已转小写 | 按大小写不敏感编译 | 单元 `server_name_regex_ignores_case` |
+| `autoindex` 里非 UTF-8 文件名的链接指向 U+FFFD,点开 404 | href 用 OS 原始字节编码,只有显示名用 lossy | 单元 `autoindex_links_a_name_by_its_bytes`(macOS 连这种文件名都建不出来,只能单元验) |
+| `$host` 保留端口与大小写,`https://$host/` 把人送到 `:18080` | 展开前过 `normalize_host` | `$host drops the port and the case` |
+| 空文件算出 `length = 1`,白做一次 open + read | 长度以 `meta.len` 收敛 | 随静态分段验证 |
+
+## 3. 动态配置(不 reload 生效)
+
+- [ ] 配置分层:文件为唯一真源,内存快照 `ArcSwap<Config>` 读侧无锁
+- [ ] 后端池运行时增删:`Backends` + `Notification` 更新,不重建监听
+- [ ] 路由表原子替换:站点增/删/改、证书换绑,新请求立即生效
+- [ ] 配置 watcher:文件变更检测 + 手动 `reload` 双通道
+- [ ] Admin API(默认 `127.0.0.1:8080`,可绑 unix socket):
+  - `GET/PUT /api/config` 全量读写 + diff
+  - `GET/POST/DELETE /api/sites/{name}` 站点级增删改
+  - `PUT /api/upstreams/{name}/servers` 后端摘除/恢复
+  - `POST /api/check` 校验、`POST /api/reload` 应用
+  - `GET /api/status`、`GET /api/certs`
+- [ ] 变更审计:每次应用记录版本、操作者、diff;`POST /api/rollback/{version}`
+- [ ] 并发写保护:版本号/ETag 乐观锁,避免 Web UI 与文件编辑互相覆盖
+
+## 4. 进阶:HTTPS 证书自动申请与续期(ACME)
+
+- [ ] ACME 客户端选型定案(RFC 8555;HTTP-01 + TLS-ALPN-01)
+- [ ] 账户管理:密钥持久化、注册、ToS 接受、CA 端点可配(默认 Let's Encrypt,可切 STAGING)
+- [ ] 站点开关 `auto_tls: true` 即自动签发;显式配置 `cert/key` 时优先手动证书
+- [ ] challenge 与代理规则共存:ACME 路径(`/.well-known/acme-challenge/`)优先命中内部 handler,不被站点 rewrite/限速/重定向拦截
+- [ ] 证书仓库:`certs/<domain>/`(全链 + 私钥),原子写入 + 权限 0600
+- [ ] 热替换:新证书装入对应 SNI 的 TLS 上下文,不重启、不断连
+- [ ] 续期循环:到期前 30 天触发,失败指数退避;连续失败告警日志 + `/api/certs` 暴露到期倒计时
+- [ ] 多域名/SAN 单证书;通配符需 DNS-01(依赖 DNS provider 插件,列为后续)
+- [ ] 异常兜底:签发失败继续用旧证书;新站点签发期间先用自签/降级 HTTP
+- [ ] OCSP stapling(取决于 TLS 后端能力,见「待决策」)
+
+## 5. 进阶:Web 配置页面
+
+- [ ] Admin API 之上做单页 UI(静态资源内嵌进二进制)
+- [ ] 站点列表:启停、状态、证书到期、后端健康一览
+- [ ] 站点编辑器:表单 + YAML 双向;保存前 `POST /api/check`,展示 diff 预览再应用
+- [ ] upstream 实时视图:每个后端健康状态、摘除原因、手动摘除/恢复按钮
+- [ ] 证书页:列表、到期时间、手动续签按钮、ACME 事件日志
+- [ ] 日志页:access/error log 尾部实时流(SSE 或 WebSocket)
+- [ ] 指标页:QPS、P99 延迟、错误率、缓存命中率(读 `/metrics` 快照)
+- [ ] 认证:token + session 登录、只读/管理员两角色、登录限速、CSRF
+- [ ] UI 自身可走 orbweb 的证书体系(内置站点 `ui.orbweb.local` 之类)
+- [ ] 首版范围收敛:监控只读 + 站点/upstream 编辑 + 证书管理;日志与指标可后置
+
+## 6. 可观测性与运维
+
+- [ ] `/metrics`(Prometheus 文本):活跃连接、每站 QPS、延迟直方图、upstream 健康与重试数、缓存命中率、限速拒绝数、证书到期天数
+- [ ] `GET /healthz`(进程存活)、`GET /readyz`(配置已加载且有健康后端)
+- [ ] 结构化日志 + 运行时调级别(Admin API)
+- [ ] 优雅停机:停止接受新连接 → 等待存量请求(超 `grace_period` 强制)
+
+## 7. 验证方案
+
+- [ ] 单元:location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶
+- [ ] 集成:orbweb + 两个 HTTP 后端,断言 LB 分布、健康摘除与恢复、WebSocket 往返、配置热加载期间请求不失败
+- [ ] ACME:本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路
+- [ ] 基准:`wrk`/`hey` 与 nginx 同机对比(目标:吞吐不低于 nginx,P99 更低,内存占用显著更小)
+- [ ] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误
+
+## 待决策(需拍板)
+
+| 项 | 选项 | 建议 |
+| --- | --- | --- |
+| TLS 后端 | openssl / boringssl / s2n / rustls | `openssl`(生态最稳;rustls 仍标注 highly experimental) |
+| HTTP/3 (QUIC) | 首版做 / 预留 | **已定:预留**,首版只做 HTTP/1.1 + HTTP/2 + WebSocket |
+| 响应压缩 | 自研 filter / 交给上游应用 | **已定:交给上游**,orbweb 首版不压缩(避免破坏流式转发) |
+| ACME 库 | `acme-lib 0.9.1` / `instant-acme 0.8.6` / 自研 | 先 `instant-acme`(更活跃、纯 Rust),不满足再退 `acme-lib` |
+| Admin API 框架 | axum / poem / 手写 | `axum`(与 tokio 生态一致) |
+| 前端形态 | 独立 SPA 部署 / 静态资源内嵌二进制 | 内嵌(`include_dir`),单文件部署 |
+| 配置格式 | YAML / TOML | YAML(延续既有 `conf.yaml` 习惯,注释友好) |
+| 缓存后端 | 仅内存 / 内存+磁盘 | 首版内存,磁盘列为后续 |
+
+## 里程碑
+
+| 里程碑 | 内容 | 退出标准 | 状态 |
+| --- | --- | --- | --- |
+| M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
+| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(缓存、压缩按计划未做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
+| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | 未开始 |
+| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | 未开始 |
+| M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | 未开始 |
+
+## 代码结构(M2 落地后)
+
+:::tree
+orbweb/
+├── Cargo.toml            # pingora 0.9 [lb, openssl, time]
+├── TODO.md
+├── conf/
+│   ├── orbweb.yaml       # 入口配置:server + listen + 本地站点
+│   ├── conf.d/example.yaml  # 示例站点/后端池(include 进来)
+│   └── certs/example.{crt,key}  # 自签示例证书(30 天,仅测试)
+└── src/
+    ├── main.rs           # CLI: run / check / reload;ServerConf 映射;按 listener 建服务;维护服务
+    ├── config.rs         # 配置模型 + include 合并 + 静态校验(含 rewrite/limits/auth 规则)
+    ├── router.rs         # SiteTable(Host 匹配)+ location 优先级 + 头改写表 + rewrite 编译
+    ├── pool.rs           # 后端池:LB 算法、主动/被动健康、后台服务
+    ├── access.rs         # allow/deny 网络匹配 + htpasswd(明文/bcrypt)Basic Auth
+    ├── limits.rs         # 令牌桶限速 + 并发槽位(Permit 随请求上下线)
+    ├── logging.rs        # 访问日志行(text/JSON)、日志文件表、1s flush
+    ├── staticfile.rs     # root/alias 决策、条件请求、Range、autoindex
+    ├── reload.rs         # SIGHUP/reload 服务:重读配置、校验后换表
+    └── proxy.rs          # ProxyHttp:准入(ACL/Auth/限速)→ 路由 → rewrite → 静态/上游 → 日志
+:::
+
+端到端检查(自带 fixture,跑完自清理):
+
+```sh
+./tmp/m2_check.sh                                 # 60 项断言,约 25s
+```
+
+常用命令:
+
+```sh
+cargo run -- check -c conf/orbweb.yaml          # 校验配置,一次性列出所有错误
+cargo run -- run   -c conf/orbweb.yaml          # 启动(RUST_LOG=info 看访问日志)
+cargo run -- run   -c conf/orbweb.yaml --test   # 绑定端口后退出,升级前预检
+cargo run -- run   -c conf/orbweb.yaml --upgrade # 从旧进程接管监听 fd
+```
+
+## 环境备注
+
+- 每次 `cargo` 都会打印 `failed to auto-clean cache data … Permission denied`:全局 registry 里有 3 个 root 属主的旧目录(`num-bigint-0.4.6`、`num-integer-0.1.46`、`yansi-1.0.1`)挡住了 cargo 的缓存 GC。只是警告,不影响构建;彻底消掉需要 `sudo chown -R "$(whoami)" ~/.cargo/registry/src`。

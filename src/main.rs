@@ -1,0 +1,404 @@
+//! orbweb — a pingora-based, nginx-like reverse proxy.
+//!
+//! `orbweb check` validates a configuration, `orbweb run` serves it.
+
+mod access;
+mod config;
+mod limits;
+mod logging;
+mod pool;
+mod proxy;
+mod reload;
+mod router;
+mod staticfile;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use clap::{Parser, Subcommand};
+use pingora::listeners::tls::TlsSettings;
+use pingora::prelude::{Opt, Server, background_service};
+use pingora::proxy::http_proxy_service;
+use pingora::server::ShutdownWatch;
+use pingora::server::configuration::ServerConf;
+use pingora::services::background::BackgroundService;
+
+use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK};
+use crate::limits::Limiters;
+use crate::pool::build_pools;
+use crate::proxy::Orbweb;
+use crate::reload::{ReloadService, ReloadableTable, signal_reload};
+use crate::router::SiteTable;
+
+const DEFAULT_CONFIG: &str = "conf/orbweb.yaml";
+
+#[derive(Parser)]
+#[command(
+    name = "orbweb",
+    version,
+    about = "A pingora-based, nginx-like high performance reverse proxy."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve the configuration.
+    Run {
+        /// Path to the entry configuration file.
+        #[arg(short, long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+        /// Detach into the background.
+        #[arg(long)]
+        daemon: bool,
+        /// Take listening sockets over from a running instance.
+        #[arg(long)]
+        upgrade: bool,
+        /// Parse TLS material, bind every listener, then exit without serving.
+        #[arg(long)]
+        test: bool,
+    },
+    /// Validate the configuration and print a summary.
+    Check {
+        /// Path to the entry configuration file.
+        #[arg(short, long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+    },
+    /// Ask a running instance to re-read its configuration (SIGHUP).
+    Reload {
+        /// Path to the entry configuration file, read for its `pid_file`.
+        #[arg(short, long, default_value = DEFAULT_CONFIG)]
+        config: PathBuf,
+    },
+}
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Check { config } => cmd_check(&config),
+        Command::Reload { config } => cmd_reload(&config),
+        Command::Run {
+            config,
+            daemon,
+            upgrade,
+            test,
+        } => cmd_run(&config, daemon, upgrade, test),
+    }
+}
+
+fn cmd_check(path: &Path) -> ExitCode {
+    let cfg = match Config::load(path) {
+        Ok(cfg) => cfg,
+        Err(errors) => return fail(errors),
+    };
+    for l in &cfg.listen {
+        println!(
+            "listen {}  {}  {}",
+            l.id,
+            l.addr,
+            if l.tls.is_some() { "tls" } else { "plain" }
+        );
+    }
+    for (name, u) in &cfg.upstreams {
+        println!(
+            "upstream {name}  {} server(s)  {:?}{}",
+            u.servers.len(),
+            u.algorithm,
+            match &u.health_check {
+                Some(hc) if hc.enabled => format!("  health check {:?}", hc.kind),
+                _ => "  passive only".to_string(),
+            }
+        );
+    }
+    for l in &cfg.listen {
+        match SiteTable::build(&cfg, &l.id) {
+            Ok(table) => println!("listener {} routes {} site(s)", l.id, table.site_count()),
+            Err(errors) => return fail(errors),
+        }
+    }
+    // Certificates are parsed here so that `check` catches a broken key, not just a missing
+    // one; ports are left alone because a running instance already holds them.
+    if let Err(errors) = preflight(&cfg, false) {
+        return fail(errors);
+    }
+    println!(
+        "{} site(s), {} upstream(s), {} listener(s): configuration is valid",
+        cfg.sites.len(),
+        cfg.upstreams.len(),
+        cfg.listen.len()
+    );
+    ExitCode::SUCCESS
+}
+
+/// `orbweb reload`: the running process owns the SIGHUP handling, this only finds its pid.
+fn cmd_reload(path: &Path) -> ExitCode {
+    let cfg = match Config::load(path) {
+        Ok(cfg) => cfg,
+        Err(errors) => return fail(errors),
+    };
+    let pid_file = cfg
+        .server
+        .pid_file
+        .clone()
+        .unwrap_or_else(|| DEFAULT_PID_FILE.to_string());
+    match signal_reload(Path::new(&pid_file)) {
+        Ok(()) => {
+            println!("orbweb: reload requested from the process in {pid_file}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(vec![e]),
+    }
+}
+
+fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
+    let cfg = match Config::load(path) {
+        Ok(cfg) => Arc::new(cfg),
+        Err(errors) => return fail(errors),
+    };
+
+    // The new process fetches the listening sockets from the old one over the upgrade socket,
+    // which pingora only implements on Linux. Without this the attempt dies inside bootstrap
+    // with a bare `ECONNREFUSED` and nothing says why.
+    if upgrade && !cfg!(target_os = "linux") {
+        return fail(vec![
+            "--upgrade hands listening sockets to the new process, which pingora supports on Linux only"
+                .to_string(),
+        ]);
+    }
+
+    let daemon = cfg.server.daemon || daemon;
+    if cfg.server.error_log.is_some() && !daemon {
+        log::warn!(
+            "server.error_log only takes effect with daemon: true; logs go to stderr in the foreground"
+        );
+    }
+    // pingora only changes account inside `daemonize()`, which it calls when `daemon` is on;
+    // a foreground unit drops privileges with `User=`/`Group=` in the unit file instead.
+    if (cfg.server.user.is_some() || cfg.server.group.is_some()) && !daemon {
+        log::warn!(
+            "server.user/server.group only take effect with daemon: true; run under systemd with User=/Group=, or start orbweb as that account"
+        );
+    }
+    let conf = ServerConf {
+        threads: cfg.server.threads.max(1),
+        daemon,
+        pid_file: cfg
+            .server
+            .pid_file
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PID_FILE.to_string()),
+        upgrade_sock: cfg
+            .server
+            .upgrade_sock
+            .clone()
+            .unwrap_or_else(|| DEFAULT_UPGRADE_SOCK.to_string()),
+        error_log: cfg.server.error_log.clone(),
+        user: cfg.server.user.clone(),
+        group: cfg.server.group.clone(),
+        grace_period_seconds: cfg.server.grace_period.map(|d| d.as_secs()),
+        // 0 would make pingora skip the upstream entirely; validate() rejects it, this keeps
+        // a hand-built ServerConf from doing the same.
+        max_retries: cfg.server.max_retries.max(1),
+        upstream_keepalive_pool_size: cfg.server.upstream_keepalive_pool_size,
+        ..ServerConf::default()
+    };
+
+    let opt = Opt {
+        upgrade,
+        daemon,
+        nocapture: false,
+        test,
+        // orbweb parses its own file; pingora must not try to read it as well.
+        conf: None,
+    };
+    // Pingora's own `--test` exits inside bootstrap before any socket is created, so the
+    // preflight that actually catches an unparseable key or a busy port is ours.
+    if let Err(errors) = preflight(&cfg, test && !upgrade) {
+        return fail(errors);
+    }
+    // pingora only creates `pid_file` when it daemonizes, and `orbweb reload` has to find us
+    // either way — under systemd the process stays in the foreground.
+    if !daemon && let Err(e) = write_pid_file(&conf.pid_file) {
+        log::warn!(
+            "cannot write {}: {e}; `orbweb reload` will not find this process",
+            conf.pid_file
+        );
+    }
+
+    let mut server = Server::new_with_opt_and_conf(Some(opt), conf);
+    // With `--test` pingora exits 0 right after bootstrap.
+    server.bootstrap();
+
+    log::info!(
+        "config {}: {} listener(s), {} site(s), {} upstream(s), {} thread(s)",
+        cfg.path.display(),
+        cfg.listen.len(),
+        cfg.sites.len(),
+        cfg.upstreams.len(),
+        server.configuration.threads
+    );
+
+    let pools = match build_pools(&cfg, &mut server) {
+        Ok(pools) => pools,
+        Err(errors) => return fail(errors),
+    };
+
+    let limits = Arc::new(Limiters::new());
+    let mut reloadable: Vec<Arc<ReloadableTable>> = Vec::with_capacity(cfg.listen.len());
+
+    for listen in &cfg.listen {
+        let table = match SiteTable::build(&cfg, &listen.id) {
+            Ok(table) => Arc::new(ReloadableTable::new(listen.id.clone(), table)),
+            Err(errors) => return fail(errors),
+        };
+        let app = Orbweb::new(
+            listen.id.clone(),
+            table.clone(),
+            pools.clone(),
+            limits.clone(),
+            cfg.server.access_log.clone(),
+        );
+        let mut service = http_proxy_service(&server.configuration, app);
+        match &listen.tls {
+            None => service.add_tcp(&listen.addr),
+            Some(tls) => {
+                let cert = tls.cert.to_string_lossy();
+                let key = tls.key.to_string_lossy();
+                match TlsSettings::intermediate(&cert, &key) {
+                    Ok(mut settings) => {
+                        if tls.h2 {
+                            settings.enable_h2();
+                        }
+                        service.add_tls_with_settings(&listen.addr, None, settings);
+                    }
+                    Err(e) => {
+                        return fail(vec![format!("listen {}: tls settings: {e}", listen.id)]);
+                    }
+                }
+            }
+        }
+        log::info!(
+            "listen {}: {} site(s) on {} ({})",
+            listen.id,
+            table.site_count(),
+            listen.addr,
+            if listen.tls.is_some() { "tls" } else { "plain" }
+        );
+        server.add_service(service);
+        reloadable.push(table);
+    }
+
+    // SIGHUP (or `orbweb reload`) swaps these tables; anything structural still needs
+    // `orbweb run --upgrade`, which the reload service says when it refuses.
+    server.add_service(background_service(
+        "reload",
+        ReloadService::new(cfg.path.clone(), reloadable, &cfg),
+    ));
+    server.add_service(background_service(
+        "maintenance",
+        Maintenance {
+            limits: limits.clone(),
+        },
+    ));
+
+    server.run_forever();
+}
+
+/// Record our pid so `orbweb reload` can signal this process.
+fn write_pid_file(path: &str) -> std::io::Result<()> {
+    if let Some(dir) = Path::new(path).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, std::process::id().to_string())
+}
+
+/// Periodic upkeep. Buffered access-log lines go to the OS every second, so `tail -f` keeps
+/// up and a crash loses at most a second of them; rate limit buckets no client has touched
+/// for ten minutes are forgotten once a minute, so a stream of distinct addresses cannot
+/// grow the table without bound.
+struct Maintenance {
+    limits: Arc<Limiters>,
+}
+
+/// Longest the shutdown drain keeps flushing after the signal, in case a slow upstream keeps
+/// requests finishing forever. Normal drains stop as soon as nothing is buffered.
+const DRAIN_WINDOW: Duration = Duration::from_secs(15);
+
+#[async_trait]
+impl BackgroundService for Maintenance {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        let mut flush = tokio::time::interval(Duration::from_secs(1));
+        let mut sweep = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = flush.tick() => logging::files().flush(),
+                _ = sweep.tick() => {
+                    let dropped = self.limits.rate.evict_idle(Duration::from_secs(600));
+                    if dropped > 0 {
+                        log::debug!(
+                            "limits: forgot {dropped} idle bucket(s), {} left, {} log file(s) open",
+                            self.limits.rate.len(),
+                            logging::files().len(),
+                        );
+                    }
+                }
+            }
+        }
+        // pingora stops this service at the *start* of shutdown, while the proxy keeps
+        // answering for the grace period, and the log registry is a `static` whose `Drop`
+        // never runs: without this the last requests of every restart are buffered when the
+        // process exits and never reach the file. Flush until the traffic stops, capped in
+        // case a slow upstream keeps requests alive, then hand over whatever is left.
+        let deadline = tokio::time::Instant::now() + DRAIN_WINDOW;
+        while logging::files().dirty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            logging::files().flush();
+        }
+        logging::files().flush();
+    }
+}
+
+/// Fail early on what only a real start-up would trip on: a cert/key pair that does not
+/// parse, and with `--test` also a port somebody else already holds.
+fn preflight(cfg: &Config, bind: bool) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for l in &cfg.listen {
+        if let Some(tls) = &l.tls {
+            let cert = tls.cert.to_string_lossy();
+            let key = tls.key.to_string_lossy();
+            if let Err(e) = TlsSettings::intermediate(&cert, &key) {
+                errors.push(format!("listen {}: tls settings: {e}", l.id));
+            }
+        }
+        if bind {
+            match l.addr.parse::<SocketAddr>() {
+                Ok(addr) => {
+                    if let Err(e) = std::net::TcpListener::bind(addr) {
+                        errors.push(format!("listen {}: bind {addr}: {e}", l.id));
+                    }
+                }
+                Err(e) => errors.push(format!("listen {}: `addr` {}: {e}", l.id, l.addr)),
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn fail(errors: Vec<String>) -> ExitCode {
+    for e in &errors {
+        eprintln!("orbweb: {e}");
+    }
+    ExitCode::FAILURE
+}
