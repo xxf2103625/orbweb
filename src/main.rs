@@ -34,7 +34,7 @@ use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, parse_byte_s
 use crate::limits::Limiters;
 use crate::pool::build_pools;
 use crate::proxy::Orbweb;
-use crate::reload::{Applier, ReloadService, ReloadableTable, signal_reload};
+use crate::reload::{Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload};
 use crate::router::SiteTable;
 
 const DEFAULT_CONFIG: &str = "conf/orbweb.yaml";
@@ -330,6 +330,15 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         "reload",
         ReloadService::new(applier.clone()),
     ));
+    // Opt-in poll for out-of-band edits: `orbweb reload` stays the explicit channel, this only
+    // removes the need to remember it. Off by default so a configuration manager that owns the
+    // files is not raced by a second writer.
+    if let Some(interval) = cfg.server.watch_config {
+        server.add_service(background_service(
+            "config watch",
+            ConfigWatcher::new(applier.clone(), interval),
+        ));
+    }
     // Opt-in, because the API writes the configuration file: no `server.admin` section, no port.
     if let Some(admin) = &cfg.server.admin {
         server.add_service(background_service(

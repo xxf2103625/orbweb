@@ -10,6 +10,7 @@
 | 后端池后台服务 | 每个 `upstream` 至少一个 | `pool.rs::build_pools` | pingora `LoadBalancer` 的后端集合首次 `update()`、之后按 `update_frequency` 重跑 discovery(热加载换后端就是靠它)+ 主动健康检查循环 |
 | `Maintenance` | 一个 | `main.rs` | 每秒把缓冲的访问日志落盘、每分钟回收十分钟没动过的限速桶 |
 | `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,把入口文件交给 `Applier`:换路由表 + 原地更新后端池 |
+| `ConfigWatcher` | 零或一个 | `reload.rs` | 配了 `server.watch_config` 才有:按周期比对该配置来源文件的 size+mtime,变了交给同一个 `Applier` |
 | `AdminService` | 零或一个 | `admin.rs` | 配了 `server.admin` 才有的控制 API:读写配置、状态视图、回滚 |
 
 `listen` 与 `http_proxy_service` 一一对应,站点靠 `listen: [id]` 绑到某个 listener;**每个 listener 有自己独立的路由表**(`SiteTable::build(&cfg, &listen.id)` 只收该 listener 的站点),所以 listener A 的站点不可能从 listener B 命中。
@@ -86,6 +87,10 @@ flowchart LR
 
 `server.access_log` 不在结构指纹里:它被 `SiteTable::build` 合并进每个站点,所以热加载就能生效。`server.*` 其余字段喂给 `ServerConf`,pingora 只在启动读一次,改了必须 `--upgrade`。
 
+带外的文件编辑不必记得发信号:`server.watch_config: 5s` 多起一个 `ConfigWatcher`,对「当前配置来自哪些文件」取 size+mtime 指纹(入口文件 + 它 include 到的每个 fragment,列表在每次成功应用后按新配置重建),变了就走同一条 `apply(Source::File)`。比内容哈希便宜,而 reload 本来就要重读这些文件。默认关:Ansible 这类配置管理器持有文件时,不该有第二个写入者来抢。
+
+两个刷新点决定了它不会自己咬自己:成功应用后立刻按新配置重取指纹,所以 Admin API 写文件那一下不算带外编辑;被拒绝的改动(文件写坏、结构改动)也记一次「已见」,同一份坏文件不会每秒报一次错,直到它再变。
+
 ## 零停机升级
 
 `orbweb run --upgrade` 的新进程通过 `server.upgrade_sock` 向旧进程要监听 fd,旧进程收到 pingora 的升级信号后停止接受新连接、移交 fd、退出。fd 继承在 pingora 里只在 Linux 实现,所以非 Linux 上 orbweb 在启动前就报错退出,而不是等 bootstrap 里冒出一个 `ECONNREFUSED`。
@@ -103,7 +108,7 @@ flowchart LR
 | `logging.rs` | 访问日志行(text/JSON)、文件表、缓冲与 flush | 请求上下文构造 |
 | `staticfile.rs` | `root`/`alias` 决策、条件请求、Range、autoindex | pingora session、写响应 |
 | `cache.rs` | 响应缓存:`Storage` 实现、字节预算与 LRU 淘汰、`Cache-Control` 准入判定、`X-Cache` 取值 | 请求阶段判断、写响应(都在 `proxy.rs`) |
-| `reload.rs` | `Applier`:校验→换表、结构指纹、版本与历史、`SIGHUP` | 新配置字段的语义 |
+| `reload.rs` | `Applier`:校验→换表、结构指纹、版本与历史、`SIGHUP`、`ConfigWatcher` 轮询 | 新配置字段的语义 |
 | `admin.rs` | 控制 API 的路由、token、`ETag`/`If-Match`、审计行 | 自己实现一遍校验或换表 |
 | `proxy.rs` | `ProxyHttp`:准入 → 路由 → rewrite → 静态/上游 → 日志、错误映射 | 配置解析 |
 

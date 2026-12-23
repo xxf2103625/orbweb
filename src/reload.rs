@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -108,6 +109,45 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
     parts
 }
 
+/// What the configuration files looked like: size and modification time of each file the running
+/// configuration was built from. Size and mtime rather than contents because the poll runs
+/// constantly while the files change rarely, and a reload re-reads them anyway. A missing file
+/// gets a key no real file can have, so deleting one is a change too.
+fn stat_key(paths: &[PathBuf]) -> Vec<(PathBuf, u64, i64)> {
+    paths
+        .iter()
+        .map(|path| match std::fs::metadata(path) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|when| when.duration_since(UNIX_EPOCH).ok())
+                    .map(|since| since.as_nanos() as i64)
+                    .unwrap_or(i64::MIN);
+                (path.clone(), meta.len(), mtime)
+            }
+            Err(_) => (path.clone(), u64::MAX, i64::MIN),
+        })
+        .collect()
+}
+
+/// The files a configuration came from: the entry file first, then the fragments it included.
+/// `cfg.path` is dropped because the Admin API parses its candidate text from a probe file next
+/// to the real one, and it is the real file the watcher has to watch.
+fn config_paths(cfg: &Config, entry: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![entry.to_path_buf()];
+    paths.extend(cfg.files.iter().filter(|f| f.as_path() != entry).cloned());
+    paths
+}
+
+/// What the watcher compares against: the files the running configuration was built from, and the
+/// key taken from them at the moment it was applied.
+#[derive(Debug)]
+struct WatchState {
+    paths: Vec<PathBuf>,
+    key: Vec<(PathBuf, u64, i64)>,
+}
+
 /// Which entries a reload cannot apply: changed in place, added, or removed.
 fn changed_parts(old: &[(String, String)], new: &[(String, String)]) -> Vec<String> {
     let mut changed = Vec::new();
@@ -189,6 +229,10 @@ pub struct Applier {
     history: Mutex<VecDeque<(u64, String)>>,
     /// Append-only log of accepted changes, for `server.admin.audit_log`.
     audit: Option<PathBuf>,
+    /// The files the running configuration was built from, and what they looked like when it was
+    /// applied. The watcher compares against this, which is also what stops a change the Admin API
+    /// wrote itself from triggering a second reload.
+    watch: Mutex<WatchState>,
 }
 
 /// How many past configurations to keep for `POST /config/rollback`.
@@ -205,6 +249,8 @@ impl Applier {
         // Seed the history with what is running now, so a rollback can always get back to the
         // configuration the process started with.
         let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let watched = config_paths(cfg, &path);
+        let key = stat_key(&watched);
         Arc::new(Applier {
             path,
             tables,
@@ -213,7 +259,43 @@ impl Applier {
             version: AtomicU64::new(1),
             history: Mutex::new(VecDeque::from([(1u64, text)])),
             audit,
+            watch: Mutex::new(WatchState {
+                paths: watched,
+                key,
+            }),
         })
+    }
+
+    fn watch_state(&self) -> WatchState {
+        let state = self
+            .watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        WatchState {
+            paths: state.paths.clone(),
+            key: state.key.clone(),
+        }
+    }
+
+    fn set_watch_state(&self, state: WatchState) {
+        *self
+            .watch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+    }
+
+    /// Has anything the running configuration came from changed on disk since it was applied?
+    pub fn config_changed(&self) -> bool {
+        let state = self.watch_state();
+        stat_key(&state.paths) != state.key
+    }
+
+    /// Take what is on disk as seen, without applying it. A file the parser dislikes is not worth
+    /// another error every poll: it will be picked up again when it changes next.
+    pub fn forgive_change(&self) {
+        let paths = self.watch_state().paths;
+        let key = stat_key(&paths);
+        self.set_watch_state(WatchState { paths, key });
     }
 
     /// The `ETag` value of the configuration now live.
@@ -301,6 +383,14 @@ impl Applier {
         })
     }
 
+    /// A rejection the file on disk caused: take what is there as seen, so the watcher does not
+    /// report the same broken file on every poll. The running configuration is untouched either
+    /// way, and the next edit to the file is noticed again like any other.
+    fn rejected(&self, reject: Reject) -> Reject {
+        self.forgive_change();
+        reject
+    }
+
     /// Apply a change. Nothing is touched until the new configuration is known to be good.
     pub fn apply(&self, source: Source<'_>, actor: &str) -> Result<Applied, Reject> {
         // Reopen the log files first, before anything can bail out: logrotate's `postrotate`
@@ -312,7 +402,10 @@ impl Applier {
             Source::File => self.file_text().map_err(|e| Reject::Invalid(vec![e]))?,
             Source::Text(text) => text.to_string(),
         };
-        let cfg = self.parse_text(&text).map_err(Reject::Invalid)?;
+        let cfg = match self.parse_text(&text) {
+            Ok(cfg) => cfg,
+            Err(errors) => return Err(self.rejected(Reject::Invalid(errors))),
+        };
         let next_key = structural_parts(&cfg);
         let previous_key = self
             .key
@@ -320,21 +413,26 @@ impl Applier {
             .map(|guard| guard.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
         if next_key != previous_key {
-            return Err(Reject::Structural(changed_parts(&previous_key, &next_key)));
+            return Err(self.rejected(Reject::Structural(changed_parts(&previous_key, &next_key))));
         }
-        let built = SiteTable::build_all(&cfg).map_err(Reject::Invalid)?;
+        let built = match SiteTable::build_all(&cfg) {
+            Ok(built) => built,
+            Err(errors) => return Err(self.rejected(Reject::Invalid(errors))),
+        };
         if built.len() != self.tables.len() {
             // `structural_parts` covers `listen:`, so this only fires on a fingerprint bug.
-            return Err(Reject::Invalid(vec![format!(
+            return Err(self.rejected(Reject::Invalid(vec![format!(
                 "configuration has {} listener(s), the process serves {}",
                 built.len(),
                 self.tables.len()
-            )]));
+            )])));
         }
 
         // Backends and per-upstream options move in place, and `Pools::apply` refuses before it
         // touches anything, so a configuration it dislikes still leaves this one intact.
-        self.pools.apply(&cfg).map_err(Reject::Invalid)?;
+        self.pools
+            .apply(&cfg)
+            .map_err(|errors| self.rejected(Reject::Invalid(errors)))?;
 
         // The file goes first: what is on disk must not lag behind what is serving, or the next
         // start-up would silently roll the change back.
@@ -393,6 +491,12 @@ impl Applier {
                 cache.budget()
             );
         }
+        // What is on disk now is what is serving, so the watcher starts from here: an Admin API
+        // write must not look like an out-of-band edit a moment later. Doing it after the swap
+        // also picks up fragments a new `include:` brought in.
+        let paths = config_paths(&cfg, &self.path);
+        let key = stat_key(&paths);
+        self.set_watch_state(WatchState { paths, key });
         self.record(actor, version, &source);
         Ok(Applied {
             version,
@@ -481,6 +585,59 @@ impl BackgroundService for ReloadService {
     }
 }
 
+/// Background service that reloads when the configuration files change on disk
+/// (`server.watch_config: 5s`; off by default).
+///
+/// A poll rather than `inotify`: an operator editing files by hand is a rare event, and a poll
+/// needs no platform-specific watcher, no extra fd budget and no recursive watch over `conf.d/`.
+/// `orbweb reload` keeps working and keeps meaning the same thing — the watcher only removes the
+/// need to remember it. Changes the process made itself are not seen, because every applied
+/// change records what the files look like afterwards.
+pub struct ConfigWatcher {
+    applier: Arc<Applier>,
+    interval: Duration,
+}
+
+impl ConfigWatcher {
+    pub fn new(applier: Arc<Applier>, interval: Duration) -> Self {
+        ConfigWatcher { applier, interval }
+    }
+}
+
+#[async_trait]
+impl BackgroundService for ConfigWatcher {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        log::info!(
+            "watching the configuration every {:?} for changes",
+            self.interval
+        );
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(self.interval) => {
+                    if !self.applier.config_changed() {
+                        continue;
+                    }
+                    match self.applier.apply(Source::File, "watch") {
+                        Ok(applied) => log::info!(
+                            "configuration changed on disk, applied version {}",
+                            applied.version
+                        ),
+                        Err(reject) => {
+                            // `apply` already took the file as seen, so this error is printed once
+                            // and the next edit is noticed like any other.
+                            log::error!(
+                                "watched configuration change refused: {}",
+                                reject.message()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Send `SIGHUP` to the process named in `pid_file`.
 pub fn signal_reload(pid_file: &Path) -> Result<(), String> {
     let text =
@@ -499,5 +656,176 @@ pub fn signal_reload(pid_file: &Path) -> Result<(), String> {
             "cannot signal pid {pid}: {}",
             std::io::Error::last_os_error()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::pool::Pools;
+
+    const BASE: &str = r#"
+server:
+  threads: 1
+  daemon: false
+listen:
+  - id: web
+    addr: 127.0.0.1:18099
+sites:
+  - name: one
+    server_names: [one.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "one\n"
+"#;
+
+    /// Each variant differs in length as well as content: the watcher's key is size plus mtime,
+    /// and two writes in the same instant must not look like no change at all.
+    fn body(text: &str) -> String {
+        BASE.replace("body: \"one\\n\"", &format!("body: \"{text}\\n\""))
+    }
+
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("orbweb-reload-test-{name}"));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("temp dir");
+            Dir(path)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn applier(path: &std::path::Path) -> Arc<Applier> {
+        let cfg = Config::load(path).expect("the configuration loads");
+        let built = SiteTable::build_all(&cfg).expect("the tables build");
+        let tables = built
+            .into_iter()
+            .map(|table| Arc::new(ReloadableTable::new("web".to_string(), table)))
+            .collect();
+        Applier::new(
+            path.to_path_buf(),
+            tables,
+            Arc::new(Pools::empty()),
+            &cfg,
+            None,
+        )
+    }
+
+    /// The watcher must not chase the process's own writes: an Admin API change rewrites the entry
+    /// file, and reloading that again would bump the version twice and audit a change nobody made.
+    #[test]
+    fn a_change_the_process_wrote_is_not_a_pending_change() {
+        let dir = Dir::new("selfwrite");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        let applier = applier(&path);
+        assert!(
+            !applier.config_changed(),
+            "a fresh start has nothing pending"
+        );
+
+        applier
+            .apply(Source::Text(&body("written by the api")), "admin")
+            .expect("the change applies");
+        assert!(
+            !applier.config_changed(),
+            "the file the process wrote itself must not look like an out-of-band edit"
+        );
+
+        std::fs::write(&path, body("edited elsewhere")).expect("write");
+        assert!(
+            applier.config_changed(),
+            "an edit from outside is a pending change"
+        );
+    }
+
+    /// A file the parser dislikes is refused once and then left alone: the running configuration
+    /// keeps serving, the error log does not grow every poll, and the next edit is still picked
+    /// up.
+    #[test]
+    fn a_broken_file_is_refused_once_and_then_forgiven() {
+        let dir = Dir::new("broken");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        let applier = applier(&path);
+
+        std::fs::write(&path, "server: {threads: not a number}\n").expect("write");
+        assert!(applier.config_changed());
+        assert!(
+            applier.apply(Source::File, "watch").is_err(),
+            "an unparsable file is refused"
+        );
+        assert!(!applier.config_changed(), "and not retried on every poll");
+
+        std::fs::write(&path, body("fixed at last")).expect("write");
+        assert!(applier.config_changed(), "the next edit is noticed again");
+        assert!(
+            applier.apply(Source::File, "watch").is_ok(),
+            "and applies once the file is good"
+        );
+    }
+
+    /// An included fragment is part of what the configuration came from, so editing it is a
+    /// change even though the entry file did not move.
+    #[test]
+    fn an_edited_include_is_a_pending_change() {
+        let dir = Dir::new("include");
+        let frag_dir = dir.0.join("conf.d");
+        std::fs::create_dir_all(&frag_dir).expect("conf.d");
+        let fragment = frag_dir.join("10-site.yaml");
+        std::fs::write(
+            &fragment,
+            r#"
+sites:
+  - name: two
+    server_names: [two.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "two\n"
+"#,
+        )
+        .expect("write");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(
+            &path,
+            "server:\n  threads: 1\n  daemon: false\ninclude: [conf.d]\nlisten:\n  - id: web\n    addr: 127.0.0.1:18099\n",
+        )
+        .expect("write");
+        let applier = applier(&path);
+        assert!(!applier.config_changed());
+
+        std::fs::write(
+            &fragment,
+            r#"
+sites:
+  - name: two
+    server_names: [two.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "two, edited\n"
+"#,
+        )
+        .expect("write");
+        assert!(
+            applier.config_changed(),
+            "the fragment is watched, not just the entry file"
+        );
     }
 }

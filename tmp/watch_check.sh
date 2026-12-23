@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# End-to-end check for `server.watch_config`: an edit to the entry file or an included fragment
+# is applied without a signal, a broken edit is refused once and then left alone, and the process
+# never reloads on top of a change it made itself. Run from the project root.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+BIN=target/debug/orbweb
+CFG=tmp/watch.yaml
+FRAG=tmp/watch.d/10-site.yaml
+BASE=http://127.0.0.1:18090
+LOG=tmp/watch-run.log
+pass=0
+fails=()
+
+ok()   { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
+bad()  { fails+=("$1"); printf 'FAIL %s\n       got: %s\n' "$1" "$2"; }
+want() { [ "$2" = "$3" ] && ok "$1" || bad "$1" "want $3, got $2"; }
+has()  { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "no '$3' in: $2";; esac; }
+
+site() { # site BODY -> rewrite the fragment so `body:` says BODY
+  cat > "$FRAG" <<YAML
+sites:
+  - name: one
+    server_names: [watch.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "$1"
+YAML
+}
+
+logs() { cat tmp/watch-error.log "$LOG" 2>/dev/null; }
+served() { curl -sS -m 10 -H 'Host: watch.test' "$BASE/" 2>/dev/null; }
+# The watcher polls once a second; two and a half seconds is two cycles plus slack.
+settled() { sleep 2.5; }
+
+cleanup() {
+  [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
+  site "first"
+  wait 2>/dev/null
+}
+trap cleanup EXIT
+
+# --- what `check` refuses ---------------------------------------------------
+cat > tmp/watch_bad.yaml <<'YAML'
+server: {watch_config: "0s"}
+listen: [{id: web, addr: "127.0.0.1:18098"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations: [{path: /, return: {status: 200, body: "x\n"}}]
+YAML
+has "check refuses an interval with nothing to wait on" \
+  "$($BIN check -c tmp/watch_bad.yaml 2>&1)" 'server.watch_config must be >= 250ms'
+rm -f tmp/watch_bad.yaml
+
+site "first"
+rm -f "$LOG" tmp/watch-error.log
+$BIN run -c $CFG > "$LOG" 2>&1 & ORB=$!
+for _ in $(seq 20); do
+  curl -sS -m 2 -H 'Host: watch.test' "$BASE/" >/dev/null 2>&1 && break
+  sleep 0.25
+done
+
+has "the watcher says what it is doing" "$(logs)" 'watching the configuration every 1s'
+want "the site serves what the fragment says" "$(served)" "first"
+
+# --- an edit nobody announced ------------------------------------------------
+site "second"
+settled
+want "an edited fragment is applied without a signal" "$(served)" "second"
+has "and the log says it came from the watcher" "$(logs)" 'configuration changed on disk, applied version 2'
+
+# --- a broken edit -----------------------------------------------------------
+printf 'sites: [ {this is: not, a valid: site,\n' > "$FRAG"
+settled
+want "a broken fragment leaves the last good configuration serving" "$(served)" "second"
+has "the refusal names what is wrong" "$(logs)" 'watched configuration change refused'
+refusals=$(logs | grep -c 'watched configuration change refused')
+sleep 3
+want "and is not repeated every poll" "$(logs | grep -c 'watched configuration change refused')" "$refusals"
+
+# --- the next edit still lands ----------------------------------------------
+site "third"
+settled
+want "the next edit is picked up after a refusal" "$(served)" "third"
+want "the watcher applied exactly the changes on disk" \
+  "$(logs | grep -c 'configuration changed on disk, applied version')" "2"
+
+# --- an entry-file edit works the same way ----------------------------------
+python3 - <<'PY'
+s = open('tmp/watch.yaml').read()
+open('tmp/watch.yaml', 'w').write(s.replace('addr: 127.0.0.1:18090', 'addr: 127.0.0.1:18090\n# touched'))
+PY
+settled
+want "an entry-file edit is applied too" "$(served)" "third"
+has "as a new version" "$(logs)" 'applied version 4'
+
+kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
+python3 - <<'PY'
+s = open('tmp/watch.yaml').read()
+open('tmp/watch.yaml', 'w').write(s.replace('\n# touched', ''))
+PY
+
+echo
+if [ "${#fails[@]}" -eq 0 ]; then
+  printf '%d checks passed, 0 failed\n' "$pass"
+else
+  printf '%d passed, %d failed:\n' "$pass" "${#fails[@]}"
+  for f in "${fails[@]}"; do printf ' - %s\n' "$f"; done
+  exit 1
+fi

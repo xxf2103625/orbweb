@@ -15,4 +15,8 @@ tmp/tls/
 !tmp/cache.yaml
 !tmp/m3_check.sh
 !tmp/m3.yaml
+!tmp/watch_check.sh
+!tmp/watch.yaml
+!tmp/watch.d/
+!tmp/watch.d/10-site.yaml
 !tmp/echo.py

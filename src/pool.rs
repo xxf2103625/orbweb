@@ -301,6 +301,15 @@ impl Pools {
         self.groups.get(name)
     }
 
+    /// No pools at all: for a test that only exercises the reload path, where no `upstreams:`
+    /// entry is involved.
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Pools {
+            groups: BTreeMap::new(),
+        }
+    }
+
     /// Move the live pools onto a new configuration: membership and per-request options, in
     /// place. Nothing is rebuilt, so listeners, pooled connections and the health state of the
     /// backends that stayed all survive.
@@ -675,6 +684,7 @@ mod tests {
                 .map(|(name, u)| (name.to_string(), (*u).clone()))
                 .collect(),
             sites: Vec::new(),
+            files: Vec::new(),
         }
     }
 
