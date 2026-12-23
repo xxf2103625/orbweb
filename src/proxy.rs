@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::StatusCode;
+use http::{HeaderValue, StatusCode, header};
+use pingora::cache::key::CacheKey;
+use pingora::cache::{NoCacheReason, RespCacheable, filters};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::lb::Backend;
 use pingora::prelude::{Error, ErrorSource, HTTPStatus, HttpPeer, Result};
@@ -20,6 +22,7 @@ use pingora::protocols::l4::socket::SocketAddr;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
+use crate::cache::{self, MemoryCache};
 use crate::config::{AccessLog, ReturnRule};
 use crate::limits::{Limiters, Permit, limit_key};
 use crate::logging::{self, AccessFields};
@@ -41,6 +44,8 @@ pub struct Orbweb {
     limits: Arc<Limiters>,
     /// Access log for requests that never reached a site (unknown `Host`, no location).
     default_log: AccessLog,
+    /// Response store, `None` when `server.cache.max_bytes` is `0`.
+    cache: Option<&'static MemoryCache>,
 }
 
 impl Orbweb {
@@ -50,6 +55,7 @@ impl Orbweb {
         pools: Arc<Pools>,
         limits: Arc<Limiters>,
         default_log: AccessLog,
+        cache: Option<&'static MemoryCache>,
     ) -> Self {
         Orbweb {
             listen_id,
@@ -57,6 +63,7 @@ impl Orbweb {
             pools,
             limits,
             default_log,
+            cache,
         }
     }
 
@@ -435,7 +442,7 @@ impl ProxyHttp for Orbweb {
 
     async fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<()> {
@@ -471,6 +478,19 @@ impl ProxyHttp for Orbweb {
         account_upstream_time(ctx);
 
         if let Some(location) = self.location(ctx) {
+            // Written before the location's own header edits so `response_headers` can override or
+            // `clear_response_headers` drop it: it exists to make cache behaviour visible in a
+            // curl, not to be a contract.
+            if location.cache.is_some() {
+                let verdict = if cache_eligible(session.req_header()) {
+                    cache::verdict(&session.cache.phase())
+                } else {
+                    "BYPASS"
+                };
+                upstream_response
+                    .insert_header("X-Cache", HeaderValue::from_static(verdict))
+                    .ok();
+            }
             for name in &location.clear_response_headers {
                 upstream_response.remove_header(name.as_str());
             }
@@ -481,6 +501,67 @@ impl ProxyHttp for Orbweb {
             }
         }
         Ok(())
+    }
+
+    /// Turn the cache on for requests whose location stores responses.
+    ///
+    /// A request carrying `Authorization` is left out entirely, lookup included: an entry stored
+    /// for an anonymous request would otherwise be handed to a client the origin would have
+    /// answered differently.
+    fn request_cache_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()> {
+        let Some(store) = self.cache else {
+            return Ok(());
+        };
+        if self.location(ctx).and_then(|l| l.cache.as_ref()).is_none() {
+            return Ok(());
+        }
+        if !cache_eligible(session.req_header()) {
+            return Ok(());
+        }
+        session.cache.enable(store, None, None, None, None);
+        Ok(())
+    }
+
+    /// `{scheme}://{host}{path}?{query}`, the same shape nginx uses for `proxy_cache_key`. The
+    /// scheme keeps one backend serving both `http` and `https` listeners from mixing their
+    /// entries; the query is part of the identity because orbweb does not normalise it.
+    fn cache_key_callback(&self, session: &Session, _ctx: &mut Self::CTX) -> Result<CacheKey> {
+        let req = session.req_header();
+        let host = req
+            .headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| req.uri.authority().map(|a| a.as_str()))
+            .unwrap_or("");
+        let scheme = if is_tls(session) { "https" } else { "http" };
+        let path = req.uri.path();
+        let key = match req.uri.query() {
+            Some(query) => format!("{scheme}://{host}{path}?{query}"),
+            None => format!("{scheme}://{host}{path}"),
+        };
+        Ok(CacheKey::new(key, String::new()))
+    }
+
+    /// What the origin allows, inside what the location allows.
+    fn response_cache_filter(
+        &self,
+        session: &Session,
+        resp: &ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<RespCacheable> {
+        let policy = match self.location(ctx).and_then(|l| l.cache.as_ref()) {
+            Some(policy) => policy,
+            None => {
+                return Ok(RespCacheable::Uncacheable(NoCacheReason::Custom(
+                    "location does not cache",
+                )));
+            }
+        };
+        let authorization = session
+            .req_header()
+            .headers
+            .contains_key(header::AUTHORIZATION);
+        Ok(cache::decide(policy, resp, authorization))
     }
 
     /// Count connect failures and cap retries at the upstream's `retries`.
@@ -719,6 +800,13 @@ fn client_addr(session: &Session) -> String {
         }
         (addr, _) => addr.to_string(),
     }
+}
+
+/// Whether this request may use the response cache at all: a safe method and no credentials.
+/// `request_cache_filter` acts on this, `response_filter` reports on it, so the `X-Cache` header
+/// cannot disagree with what was actually done.
+fn cache_eligible(req: &RequestHeader) -> bool {
+    filters::request_cacheable(req) && !req.headers.contains_key(header::AUTHORIZATION)
 }
 
 fn is_tls(session: &Session) -> bool {

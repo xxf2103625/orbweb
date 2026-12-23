@@ -84,6 +84,15 @@ sites:
         path: /api
         upstream: app-a
         host_rewrite: api.internal
+        # Store this location's answers. The origin decides what is fresh (`Cache-Control:
+        # max-age`/`s-maxage`/`Expires`); without such a header nothing is stored unless
+        # `default_ttl` says how long to assume it fresh. `max_ttl` caps whatever the origin asks
+        # for, `stale_while_revalidate` serves an expired entry while one request refetches it.
+        # `cache: true` alone means "exactly what the origin says, up to a day".
+        # Requests carrying `Authorization`, and anything that is not GET/HEAD, never touch it.
+        cache:
+          max_ttl: 1h
+          stale_while_revalidate: 30s
         request_headers:
           X-Orbweb: "1"
         response_headers:

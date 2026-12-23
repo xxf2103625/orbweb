@@ -17,6 +17,16 @@ server:
   # user: nobody
   # group: nobody
 
+  # Response cache budget. Locations opt in with `cache:`; this says how much memory the stored
+  # responses may take in total. When the budget is full the least recently used responses are
+  # dropped, so the process does not grow with the traffic it has ever served.
+  # `max_bytes: 0` turns response caching off everywhere. Both are read at start-up: changing
+  # either one needs `orbweb run --upgrade`, not a reload.
+  cache:
+    max_bytes: 256m
+    # A response bigger than this is streamed to the client and not stored.
+    max_object_size: 4m
+
   # One line per finished request. `format: text` is the nginx `combined`-style line,
   # `format: json` one JSON object. `file` writes to that path instead of the log target
   # `access`; `slow` writes the same line again at warn level under the target `slow`.
