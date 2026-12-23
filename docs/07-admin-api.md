@@ -1,6 +1,6 @@
 # Admin API(M3,已实现)
 
-本文覆盖:已实现的接口与语义、配置字段、与热加载代码的接合点、审计与回滚的实际形态,以及仍停在设计部分的后端集合与 purge。[TODO.md](../TODO.md) 第 3 节记录进度。
+本文覆盖:已实现的接口与语义、配置字段、与热加载代码的接合点、审计与回滚的实际形态,以及仍停在设计部分的 purge 与证书视图。[TODO.md](../TODO.md) 第 3 节记录进度。
 
 ## 目标
 
@@ -32,6 +32,9 @@ server:
 | GET | `/healthz` | — | `200 ok`,不鉴权 |
 | GET | `/status` | — | `200` 版本、pid、uptime、配置路径、每个 listener 的站点数、每个 upstream 的后端列表与 `marked_down` |
 | GET | `/config` | — | `200` 入口文件原文,`ETag: "<version>"` |
+| GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
+| PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}` |
+| PUT | `/upstreams/{name}/servers` | `{"servers":["127.0.0.1:9001",{"addr":"…","weight":2}]}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"upstream":…,"servers":[…]}` |
 | POST | `/check` | 候选 YAML 全文 | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` |
 | PUT | `/config` | 候选 YAML 全文,`If-Match` 必填 | `200 {"ok":true,"version":N,"sites_before":…,"sites_after":…}` |
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
@@ -61,15 +64,29 @@ server:
 
 | 码 | 条件 |
 | --- | --- |
-| 400 | JSON 请求体语法错(目前只有 `/config/rollback` 收 JSON) |
+| 400 | JSON 请求体语法错(`/config/rollback` 与 `/upstreams/{name}/servers` 收 JSON,要带 `Content-Type: application/json`) |
 | 401 | 缺 token、scheme 不是 `Bearer`、token 不符 |
-| 404 | `{"version":N}` 不在内存的历史里 |
+| 404 | `{"version":N}` 不在内存的历史里;`/sites/{name}`、`/upstreams/{name}/…` 在运行配置读的那些文件里找不到这个名字(正文把找过的文件列出来) |
 | 409 | 变更是结构性的,需要 `orbweb run --upgrade`;正文点名是哪一项 |
 | 412 | `If-Match` 缺失或与当前版本不符 |
 | 422 | 配置解析或校验有 error,`error` 字段是 `orbweb check` 同源的那几句话 |
-| 500 | 入口文件读不出来 |
+| 500 | 入口文件读不出来;或配置来源文件在 `locate` 期间消失/读不出 |
 
 结构性变更的判定不重写一遍,直接复用 `reload.rs` 的 `structural_parts` / `changed_parts`:线程数、listener 列表、TLS 材料、upstream 拓扑、`server.cache`。409 的文案与 `SIGHUP` 那条通道一字不差。
+
+## 只改一个条目:`/sites/{name}` 与 `/upstreams/{name}/servers`
+
+`PUT /config` 要求调用方拿着整个入口文件。对「把这台后端摘掉」「给这个站点加个域名」这类操作,那意味着 UI 要持有并回写整个文件 —— 顺带把别人刚写的东西一起覆盖掉。这两个端点只碰一个条目:
+
+1. 在**运行配置真正读过的那些文件**里找这个条目(`Applier::files()`:入口文件 + 全部 include 到的 fragment)。判定归属靠解析 YAML,不是文本匹配:别的条目正文里出现的 `name:` 不算定义。同名条目出现在两个文件里 → `409`,让你去文件里改,不猜。
+2. 只替换那一个条目占的那几行,文件其余部分一字不动 —— 包括注释。`src/edit.rs` 干这件事:定位 `sites:` 里 `name:` 匹配的那一项、或 `upstreams.<name>.servers` 的值块,连缩进一起按原文件的写法写回。整文件 `serde_yaml` 往返也能改,但那会把操作员写的注释全抹掉,diff 变成「整个文件变了」。
+3. 走同一条 `apply`:入口文件被改 → `Source::Text`(探针文件先验后写);fragment 被改 → 先写文件再 `apply`,被拒就把原文写回去(fragment 没法做探针校验:同名的探针会被同一个 `include:` 通配符收进去,配置里就会多出两份那个站点)。写失败与回滚失败都如实报:回滚没成时正文会点名那个文件现在留着被拒的文本。
+
+`PUT /sites/{name}` 的正文会被重新序列化(键顺序与值保留,正文里的注释不保留);`GET /sites/{name}` 返回的是文件里原本那几行,所以带注释读、改完写回去,只有那一项的注释会丢。`PUT /upstreams/{name}/servers` 空数组直接 `422`(空池子等于每个请求 502),地址写错由配置校验拒绝,被拒的文本不会留在磁盘上。
+
+改名不是 `PUT /sites/{name}` 的职责:正文里的 `name` 与路径不一致就是 `422`,改名 = 写一个新站点 + 删掉旧的。
+
+**diff 预览**由调用方做:`GET /sites/{name}` 拿旧的那几行,本地拼出新文件全文,`POST /check` 验一遍 —— 与真正应用时同一套校验,预览不会给出应用时不成立的答案。
 
 ## 与热加载的接合点
 
@@ -77,6 +94,8 @@ server:
 | --- | --- | --- |
 | `Applier::apply(Source, actor)` | `reload.rs` | 两条通道唯一的入口:`Source::File` 给 `SIGHUP`/`POST /reload`,`Source::Text` 给 `PUT`/回滚 |
 | `Applier::check_text` | `reload.rs` | `POST /check` |
+| `Applier::files` / `apply_file_edit` | `reload.rs` | 条目级写入:找定义在哪个文件、写进去并应用,被拒则还原 |
+| `edit::site_span` / `servers_span` / `splice` | `edit.rs` | 只替换那一个条目的那几行 |
 | `Applier::version` / `history` / `historic_text` | `reload.rs` | `ETag`、`/config/history`、回滚 |
 | `SiteTable::build_all(&cfg)` | `router.rs` | 按 `cfg.listen` 顺序编译全部表,`Applier` 与手里的表 zip,顺序是承重的 |
 | `structural_parts` / `changed_parts` | `reload.rs` | 409 判定与文案 |

@@ -185,14 +185,14 @@
   - [x] `GET /config` 原文 + `ETag`;`PUT /config` 全量写(先验后写,`If-Match` 必填)
   - [x] `POST /check` 只验不写、`POST /reload` 应用磁盘上的入口文件
   - [x] `GET /status`:版本、pid、uptime、每个 listener 的站点数、每个 upstream 的后端与 `marked_down`
-  - [ ] `GET/PUT /sites/{name}` 站点级读改写、diff 预览
-  - [ ] `PUT /upstreams/{name}/servers` 后端摘除/恢复
+  - [x] `GET/PUT /sites/{name}` 站点级读改写:在运行配置真正读过的文件里定位那一个条目,只替换它占的那几行(注释与其余条目不动);diff 预览由调用方做(`GET` 旧文 + 本地拼接 + `POST /check`,与应用同源校验)
+  - [x] `PUT /upstreams/{name}/servers` 后端摘除/恢复:写定义该 upstream 的那个文件再走同一条 `apply`,被拒不留在盘上;空数组 `422`
   - [ ] `POST /cache/purge`、`GET /certs`(M4 后)
   - [ ] unix socket 监听、来源白名单、只读角色
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);73 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);99 项端到端断言在 `tmp/m3_check.sh`。
 
 ### 3.1 后端池运行时更新验证(已执行)
 
