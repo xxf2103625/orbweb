@@ -223,6 +223,33 @@ orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
 - 交接要发 fd,所以手工停旧进程时发 `SIGQUIT`。排空本身两个信号都做 —— pingora 0.9.1 的语义是 `SIGQUIT` = graceful **upgrade**(停接受 → 发 fd → 排空),`SIGTERM` = graceful **terminate**(停接受 → 排空,不发 fd),见 `pingora-core/src/server/mod.rs` 的 `init_signals` 注释。
 - 验证:`tmp/upgrade_check.sh`(23 项)只能在 Linux 跑,容器口径见 [06-development.md](06-development.md)。断言的是升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那一项在新进程上开始监听,管理口在交接之后仍然应答(拿旧二进制跑会在这里红:新进程一次 bind 失败就走,管理口整个进程寿命都没了);另外断言冷启动的 `--upgrade` 会 warn 并自己 bind。
 
+### 换二进制的同时不丢 systemd 监管
+
+`orbweb run --upgrade` 自己会发那一枪 `SIGQUIT`,所以它不需要 unit 配合 —— 但手工起来的进程不归 unit 管。反过来,`systemctl restart` 是先 stop 再 start,新进程起来时旧进程早走了,只能冷 bind(实测 16 秒空档,那 15 秒是 `grace_period` 排空上限)。两者拼起来才是零停机且最后仍归 systemd 的顺序:
+
+```bash
+install -m 0755 target/release/orbweb /usr/local/bin/orbweb.new && mv -f /usr/local/bin/orbweb.new /usr/local/bin/orbweb
+mkdir -p /etc/systemd/system/orbweb.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml --upgrade\n' \
+  > /etc/systemd/system/orbweb.service.d/upgrade.conf
+systemctl daemon-reload
+runuser -u orbweb -- setsid /usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml --upgrade &   # 先让接棒的人站好
+sleep 3
+systemctl kill -s QUIT orbweb                                                                  # 在跑的把 fd 推给他
+# 现在服务由那个手工进程顶着,unit 是 dead。再交一次,这次接棒的人是 systemd 起的:
+systemctl restart orbweb        # unit 是 dead,所以这是 start;它带着 --upgrade 等 fd
+sleep 6
+kill -QUIT "$(cat /run/orbweb/orbweb.pid)"   # 手工进程交棒后自己排空退出
+rm -f /etc/systemd/system/orbweb.service.d/upgrade.conf && systemctl daemon-reload
+```
+
+四个坑,每一个都踩过:
+
+- **`systemctl kill -s QUIT orbweb` 不能单独用**。QUIT 之前必须已经有人在等 fd,否则旧进程重试五次(`Max retry: 5 reached … ENOENT`)就当下班处理,继续排空到退出;而它是**干净退出**,`Restart=on-failure` 不管,服务就这么躺平(部署机上实测:80/443 空了 40 秒)。
+- **接棒的手工进程要用服务账号起**(`runuser -u orbweb`)。用 root 起,它期间签出的证与写的状态文件会落在 root 手里,归位之后 unit 里的 `User=orbweb` 反而写不动。
+- **`--upgrade` 的 ExecStart 要留到最后一次交接之后再删**。删早了,systemd 那次 start 会当冷启动去 bind,撞上还没排空的旧进程,管理口只能靠 `bind_waiting` 等。
+- 交接之后核对三件事:`systemctl show -p MainPID --value orbweb` 等于 `cat /run/orbweb/orbweb.pid`、`ss -tlnp` 上 80/443/管理口是同一个 pid、`pgrep -a orbweb` 只剩这一个。
+
 ## systemd
 
 仓库的 unit 在 `deploy/orbweb.service`,关键几行:
