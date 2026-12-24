@@ -27,6 +27,7 @@ use crate::acme::Challenges;
 use crate::cache::{self, MemoryCache};
 use crate::config::{AccessLog, ReturnRule};
 use crate::limits::{Limiters, Permit, limit_key};
+use crate::live;
 use crate::logging::{self, AccessFields};
 use crate::metrics::{self, ActiveGuard, RejectKind, StatusClass};
 use crate::pool::{Pools, UpstreamGroup};
@@ -484,32 +485,24 @@ impl ProxyHttp for Orbweb {
             return Ok(());
         };
 
+        // These three headers are the reason an upstream can name its client, so they go out on
+        // every proxied request — which also makes them the most expensive thing in this file that
+        // a request pays for. Each value below is built without an allocation that can be avoided:
+        // reading a header by its `HeaderName` constant rather than by text (parsing `"X-Forwarded-For"`
+        // allocates), a static `HeaderValue` where the value is one of two constants, and the
+        // client's own `Host` value copied instead of formatted through a `String`.
         if location.proxy_headers {
             if let Some(ip) = ctx.client_ip {
-                // XFF may arrive as several header lines; `insert_header` would collapse them
-                // to the first, so join every existing value before appending the client.
-                let chain = upstream_request
-                    .headers
-                    .get_all("X-Forwarded-For")
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if chain.is_empty() {
-                    upstream_request
-                        .append_header("X-Forwarded-For", ip.to_string())
-                        .ok();
-                } else {
-                    upstream_request
-                        .insert_header("X-Forwarded-For", format!("{chain}, {ip}"))
-                        .ok();
-                }
+                append_xff(upstream_request, ip);
             }
-            let proto = if is_tls(session) { "https" } else { "http" };
             upstream_request
-                .insert_header("X-Forwarded-Proto", proto)
+                .insert_header(
+                    "X-Forwarded-Proto",
+                    HeaderValue::from_static(if is_tls(session) { "https" } else { "http" }),
+                )
                 .ok();
-            if let Some(host) = host_header(session) {
+            if let Some(host) = session.req_header().headers.get(header::HOST) {
+                let host = host.clone();
                 upstream_request
                     .insert_header("X-Forwarded-Host", host)
                     .ok();
@@ -876,6 +869,10 @@ impl ProxyHttp for Orbweb {
                         logging::files().warn_failure(path, &e);
                         break;
                     }
+                    // Offered to `GET /logs/stream` only once the write succeeded: a line the file
+                    // refused would otherwise sit in the page and never appear in the log. (The
+                    // writer batches, so the file can still be a few lines behind the stream.)
+                    live::publish(live::ACCESS, line);
                 }
             }
             None => {
@@ -920,6 +917,51 @@ fn host_header(session: &Session) -> Option<String> {
         return Some(host.to_string());
     }
     req.uri.host().map(|h| h.to_string())
+}
+
+/// `X-Forwarded-For` with this client appended, keeping whatever chain the request arrived with.
+///
+/// The branches follow the traffic, not the spec: a request almost always has no `X-Forwarded-For`
+/// or exactly one, and the general case — several lines, which `insert_header` would silently
+/// collapse to the first — is the rare one that justifies collecting and joining.
+fn append_xff(request: &mut RequestHeader, ip: IpAddr) {
+    let mut existing = request
+        .headers
+        .get_all(&crate::access::X_FORWARDED_FOR)
+        .iter();
+    match (existing.next(), existing.next()) {
+        (None, _) => {
+            request
+                .append_header("X-Forwarded-For", ip.to_string())
+                .ok();
+        }
+        (Some(one), None) => match one.to_str() {
+            Ok(one) => {
+                request
+                    .insert_header("X-Forwarded-For", format!("{one}, {ip}"))
+                    .ok();
+            }
+            // A value that is not text cannot be extended as text. Appending keeps the original
+            // line on the wire and adds ours, which is what the several-lines case does anyway.
+            Err(_) => {
+                request
+                    .append_header("X-Forwarded-For", ip.to_string())
+                    .ok();
+            }
+        },
+        (_, Some(_)) => {
+            let chain = request
+                .headers
+                .get_all(&crate::access::X_FORWARDED_FOR)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect::<Vec<_>>()
+                .join(", ");
+            request
+                .insert_header("X-Forwarded-For", format!("{chain}, {ip}"))
+                .ok();
+        }
+    }
 }
 
 /// The client's address as one comparable address. A dual-stack listener — what `[::]:80`

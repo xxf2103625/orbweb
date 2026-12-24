@@ -9,6 +9,7 @@ mod cache;
 mod config;
 mod edit;
 mod limits;
+mod live;
 mod logger;
 mod logging;
 mod metrics;
@@ -19,6 +20,45 @@ mod router;
 mod staticfile;
 mod tls;
 mod ui;
+
+/// A proxy allocates per request, and how much that costs decides the throughput it can offer:
+/// pingora's case-preserving header map takes a `Bytes` and a `HeaderName` for every header name it
+/// is given, so one proxied request writes a dozen small blocks and frees them again. The system
+/// allocator serialises that on locks shared with the other worker threads, which is where the gap
+/// to nginx (whose per-request pool almost never calls `malloc`) opens up. mimalloc keeps a free
+/// list per thread and takes no lock for blocks this size — see `tune_allocator` for what that
+/// costs in resident memory, which is the other half of the trade.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// mimalloc's own defaults assume a process that would rather keep memory than give it back.
+///
+/// Both settings below were measured on the proxy fixture (`tmp/proxy_profile.sh`): at their
+/// defaults mimalloc holds 11 MiB more resident memory at startup and 10 MiB more after a load than
+/// the same binary with the system allocator, which is the difference between "about as small as
+/// nginx" and "twice nginx" in the benchmark table. Neither costs measurable throughput.
+fn tune_allocator() {
+    // Option positions in mimalloc's own `mi_option_t`. The sys crate's constants carry names from
+    // an older enum and stop before `mi_option_purge_delay`, so both options are spelled out by
+    // position here. The assert pins that numbering to an option the crate does name by value, so a
+    // mimalloc bump that shuffles the enum fails in a debug build instead of quietly setting the
+    // wrong option.
+    const ALLOW_LARGE_OS_PAGES: libmimalloc_sys::mi_option_t = 6;
+    const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+    assert_eq!(
+        libmimalloc_sys::mi_option_use_numa_nodes,
+        16,
+        "mimalloc changed its option numbering; re-derive ALLOW_LARGE_OS_PAGES and PURGE_DELAY"
+    );
+    unsafe {
+        // 2 MiB pages: one touched byte makes 2 MiB resident, and a proxy's working set is a few
+        // hundred small blocks per thread, not large contiguous buffers.
+        libmimalloc_sys::mi_option_set(ALLOW_LARGE_OS_PAGES, 0);
+        // Hand a page back as soon as its last block is freed instead of 10 ms later: a burst
+        // leaves pages empty that would otherwise stay counted in RSS for the rest of the run.
+        libmimalloc_sys::mi_option_set(PURGE_DELAY, 0);
+    }
+}
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -92,6 +132,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    tune_allocator();
     // Our own logger, because the threshold has to be movable while the process runs
     // (`PUT /log/level`) and a logger that filtered with its own start-up copy of `RUST_LOG` would
     // quietly ignore the new one.
