@@ -93,7 +93,7 @@ flowchart LR
 
 ## 零停机升级
 
-`orbweb run --upgrade` 的新进程通过 `server.upgrade_sock` 向旧进程要监听 fd,旧进程收到 pingora 的升级信号后停止接受新连接、移交 fd、退出。fd 继承在 pingora 里只在 Linux 实现,所以非 Linux 上 orbweb 在启动前就报错退出,而不是等 bootstrap 里冒出一个 `ECONNREFUSED`。
+`orbweb run --upgrade` 的新进程先绑住 `server.upgrade_sock`,再对 `pid_file` 里那个还活着的 orbweb 发 `SIGQUIT`;旧进程停止接受新连接、顺着那个 socket 把监听 fd 推过来、排空存量请求后退出。发信号这一下必须来自别处:新进程的 `bootstrap()` 会一直阻塞到 fd 到达,所以它自己发不出去,orbweb 在 `Server::new` 之后、`bootstrap()` 之前用一个线程补上。fd 继承在 pingora 里只在 Linux 实现,所以非 Linux 上 orbweb 在启动前就报错退出,而不是等 bootstrap 里冒出一个 `ECONNREFUSED`。
 
 ## 模块划分
 

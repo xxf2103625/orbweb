@@ -24,3 +24,5 @@ tmp/tls/
 !tmp/metrics_check.sh
 !tmp/m3.d/
 !tmp/m3.d/10-site.yaml
+!tmp/upgrade_check.sh
+!tmp/bench_linux.sh

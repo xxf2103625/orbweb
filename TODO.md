@@ -252,8 +252,9 @@
 
 ### 6.1 M5 可观测性与本轮复审验证(已执行)
 
-- 单元:`cargo test` 126 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染)
+- 单元:`cargo test` 128 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染)
 - 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
+- 只能在 Linux 跑的两条(fd 继承与基准)见 6.2
 - `cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 - 本轮复审修掉并复验的四件事,每件都带上了能挡住回归的断言:
   - `PUT /sites/{name}` 与 `PUT /upstreams/{name}/servers` 改 fragment 时没拿写锁,与 `SIGHUP` 并发会读半个文件、也会把 reload 刚写的东西盖掉 → 与入口路径共用 `apply_inner` 那把锁。新增 12 项:站点定义在 fragment 里(fixture `tmp/m3.d/10-site.yaml`)时读/写点名那个文件、入口文件不动、被拒的 fragment 编辑原文放回、六轮「写入与 `SIGHUP` 同时打」之后文件仍解析且只有一份定义
@@ -267,16 +268,43 @@
   - `server.admin.allow`:省略就是只允许回环,`allow: []` 单独起一个实例验(所有 API 403、`/healthz` 仍 200、启动日志说明「没有来源地址被允许」);`listen: unix:/path` 也单独起实例验 `0600`、只读凭据同样不能写、第二个进程不抢有人在听的名字、`kill -9` 留下的文件下次启动清掉
   - `check` 侧:`unix:/path` 通过,`unix:` 无路径、`allow` 项不像地址、同一 token 配两遍、`role: editor` 都拒绝
 
+### 6.2 Linux 侧验证(已执行)
+
+容器口径:`rust:1-bookworm` 镜像,`linux/arm64`,10 核,Docker Desktop on macOS。仓库只读挂在 `/src`,`CARGO_TARGET_DIR=/target-linux`,跑的时候脚本与 fixture 复制到容器自己的 `/work`(免得以 root 在仓库里留文件)。两条都要 `nginx`、`apache2-utils`、`python3`。
+
+- **零停机升级**(`tmp/upgrade_check.sh`,21 项,连跑三遍全绿):升级期间一条请求都不掉 —— 在途那条(后端睡 2.5s)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那个新 listener 在新进程上开始监听,冷启动的 `--upgrade` warn 之后自己 bind。
+- 跑它的时候撞到一个真 bug,而且是「文档写着一条命令、实际什么都不会发生」那种:pingora 的交接是**旧进程推**fd,而推的条件是收到 `SIGQUIT`(`SIGTERM` 是普通优雅停机,不发 fd)。orbweb 没人发这一枪,于是新进程在 `bootstrap()` 里等几秒拿不到 fd 就退出 1,旧进程压根不知道有人在等 —— 两边各等各的,配置改了、新二进制起了、流量一步没挪。修法:`Server::new` 之后、`bootstrap()` 之前起一个线程,对 `pid_file` 里那个 pid 发 `SIGQUIT`(`src/main.rs:spawn_upgrade_signal`)。四个边界一起处理:
+  - pid 是从**我们自己覆盖 pid 文件之前**读的,否则新进程会给自己发 `SIGQUIT`
+  - 那个 pid 必须还活着且 `/proc/<pid>/exe` 的名字对得上:pid 会被回收,对着一个复用了同一数字的数据库发 `SIGQUIT` 是拿别人的服务换自己一次重启(单测两条)
+  - `--test --upgrade` 不发信号(它是文档里合法的组合,只校验配置),否则一次语法检查就把在跑的代理停了
+  - 没有旧进程时 warn 一句然后自己 bind,不再卡在等 fd 上(原先是等 5 秒退出 1,看起来像启动失败)
+- **基准**(`tmp/bench_linux.sh`,同一容器里 nginx 1.22.1 与 orbweb release 各起两个口:静态文件 / 反代到同一个 nginx 后端;`ab -n 20000 -c 50`,3 轮取中位;两边都是 2 worker/线程):
+
+| server | job | 连接方式 | RPS | 每请求均值 ms | RSS MiB | 线程 |
+| --- | --- | --- | --- | --- | --- | --- |
+| nginx | 静态 | 每请求新建 | 40566 | 1.233 | 13.7 | 3 |
+| orbweb | 静态 | 每请求新建 | 14405 | 3.482 | 26.1 | 42 |
+| nginx | 静态 | keepalive | 179758 | 0.278 | 13.7 | 3 |
+| orbweb | 静态 | keepalive | 15176 | 3.309 | 26.6 | 54 |
+| nginx | 反代 | 每请求新建 | 47247 | 1.013 | 14.1 | 3 |
+| orbweb | 反代 | 每请求新建 | 36337 | 1.376 | 32.6 | 10 |
+| nginx | 反代 | keepalive | 53352 | 0.944 | 14.2 | 3 |
+| orbweb | 反代 | keepalive | 47052 | 1.067 | 32.7 | 10 |
+
+- 读数:**反代路径可用**,比 nginx 低 12–20%,RSS 高(32 MiB vs 14 MiB,线程数一样)。**静态路径是个待查的性能问题**:比 nginx 慢 3 倍(新建连接)到 12 倍(keepalive),而且比 orbweb 自己的反代路径还慢 —— 反代多绕了一整跳网络,静态只多一次 `open`。两条线索:keepalive 对 orbweb 几乎没收益(14.4k → 15.2k,nginx 是 40.6k → 179.8k),说明瓶颈不在建连;静态那一格线程数从 10 涨到 54(反代那一格是 10),像是每个请求都过一次 tokio 阻塞线程池。未定位到具体行,列在 [docs/11-roadmap.md](docs/11-roadmap.md) 的已知限制。
+- 口径的诚实边界:容器在笔记本上,负载生成器也在同一个容器里;`ab` 是每请求一次 HTTP 往返的老工具,百分位表只有 1ms 分辨率(所以表里只有均值毫秒);`wrk`/`hey` 本机没有,没用上。这组数字能用来发现回归,不能用来宣称「比 nginx 快多少」。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 76 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态),`pnpm lint` 与 `pnpm build` 干净
-- [x] 单元:`cargo test` 126 项(location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
+- [x] 单元:`cargo test` 128 项(location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
+- [ ] WebSocket 往返:首版承诺里有它(`docs/01-overview.md`),但 6 套 harness 里 0 条断言,`src/proxy.rs` 也没有 upgrade 处理(全靠 pingora 默认)。要补的是「101 之后字节还能来回、访问日志在流结束时写一条、`limits.concurrent` 什么时候放手」
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
-- [ ] 基准:`wrk`/`hey` 与 nginx 同机对比(目标:吞吐不低于 nginx,P99 更低,内存占用显著更小)
-- [ ] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误
+- [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 21 项,Linux 容器),见 6.2
+- [~] 基准:与 nginx 同容器对比跑过一轮(`tmp/bench_linux.sh`,数字见 6.2)。反代可用,静态待查;`wrk`/`hey` 未用,真机 Linux 上的数字待补
 
 ## 待决策(需拍板)
 
@@ -296,7 +324,7 @@
 | 里程碑 | 内容 | 退出标准 | 状态 |
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
-| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
+| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级已在 Linux 容器里打流验证(`tmp/upgrade_check.sh` 21 项,见 6.2) |
 | M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(214 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项,首次签发手动触发);真实域名签发 + 自动续期待验 |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流与指标图后置,签发本身仍要人点第一次 |

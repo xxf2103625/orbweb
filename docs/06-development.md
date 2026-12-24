@@ -19,6 +19,17 @@ cd web && pnpm lint              # oxlint
 ./tmp/m3_check.sh                # Admin API、运行时改后端与站点启停:214 项断言,约 45 秒
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/acme_check.sh              # ACME 首次签发与续期,要 pebble + challtestsrv:37 项断言,约 100 秒
+
+# 只能在 Linux 跑的两条(fd 继承是 Linux 独有的;基准要 nginx + ab)。容器口径:
+#   docker run -d --name owlinux --platform linux/arm64 -v "$PWD":/src:ro \
+#     -e CARGO_TARGET_DIR=/target-linux rust:1-bookworm sleep infinity
+#   docker exec owlinux bash -c 'apt-get update -qq && apt-get install -y -qq \
+#     libssl-dev pkg-config cmake clang nginx apache2-utils python3'
+#   docker exec owlinux bash -c 'cd /src && cargo build --locked'          # 基准用 --release
+#   docker exec owlinux bash -c 'mkdir -p /work/tmp && cp /src/tmp/*.sh /src/tmp/echo.py /work/tmp/ && \
+#     cd /work && BIN=/target-linux/debug/orbweb RUN=/work/upgrade ./tmp/upgrade_check.sh'
+./tmp/upgrade_check.sh           # 零停机升级:21 项断言,约 45 秒(要 Linux)
+./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存,约 1 分钟(要 Linux + nginx + ab)
 ```
 
 没有 node 也能 `cargo build`:`build.rs` 先把空的 `web/dist` 建出来,`include_dir!` 展开时就看得到目录,`/ui/` 于是回答一句「这个二进制里没有管理页面」而不是编译失败。改过 `web/dist` 会自动重编二进制(`cargo::rerun-if-changed=web/dist`)。前端产物不入库(`web/.gitignore`),所以要带页面的构建必须先 `cd web && pnpm build`;`--no-default-features` 那条路不碰 node。
@@ -36,6 +47,8 @@ cd web && pnpm lint              # oxlint
 | 端到端 | `tmp/watch_check.sh` | 起真进程 + `watch_config: 1s`,断言 fragment 改动无信号生效、坏文件被拒一次且不重复刷、修好后继续应用;另有五轮「被 API 拒掉的写入」,断言那笔写入的还原不会被 watcher 当成「没人做的一次改动」再应用一遍(版本、审计、回滚槽都不该为一次空改动花掉) |
 | 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API(另有 `allow: []` 与 `unix:` 两个小实例),断言鉴权、`ETag`/`If-Match`(含「磁盘上有一次没应用的编辑」那道闸)、先验后写、API 与 `SIGHUP` 共用一条应用路径、回滚、审计行、状态视图、行级视图与启停(`GET /sites` 的 `live`/`file`、`PUT /sites/{name}/enabled` 的只改一行与 `unchanged`、`POST /check/site` 拼回运行配置校验、`GET /whoami` 的角色与地址)、条目级写入(只改那一个条目,注释与邻居不动;换行写的 flow 序列也认;站点定义在 `tmp/m3-live.d/10-site.yaml` 这个 fragment 里时也走一遍,含被拒编辑的还原、以及 fragment 写入与 `SIGHUP` 并发六轮)、写入穿过符号链接且不洗掉 `0600`、`ui: false` 的实例上页面路由不存在而 API 照答、兜底站点被关掉时 `check` 的 warn;配置写在 `tmp/m3-live.yaml` 与 `tmp/m3-live.d/`(每次从 `tmp/m3.yaml` 与 `tmp/m3.d/` 复制,API 只改副本) |
 | 端到端 | `tmp/metrics_check.sh` | 起真进程 + 可计数后端,断言一次抓取与真实流量自洽(请求计数 = 发出的请求数、直方图 `_count` 同数、缓存命中记成 HIT、限速拒绝记成拒绝、后端全挂时 `/readyz` 下去而 `/healthz` 不动)、`cert_expiry_days`、`PUT /log/level` 之后 debug 行真的出现 |
+| 端到端 | `tmp/upgrade_check.sh`(Linux) | 起真进程 + 打流,断言升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应、期间短请求全 200、旧进程退出、`listen:` 里 reload 拒掉的那一项在新进程上起来、旧进程日志里是 `SIGQUIT received` 而不是 terminate、冷启动的 `--upgrade` warn 之后自己 bind |
+| 基准 | `tmp/bench_linux.sh`(Linux) | 同一容器里 nginx 与 orbweb 各起两个口(静态 / 反代到同一个 nginx 后端),`ab` 打流,报 RPS 中位、每请求均值毫秒、RSS 与线程数。数字是容器口径,只用来发现回归 |
 | 端到端 | `tmp/acme_check.sh` | pebble(本地 CA,配成签 120 秒证)+ challtestsrv,断言首次签发**不自动发生**、`POST /certs/issue` 之后 order → HTTP-01 → 安装 → 握手验证通过、续期窗口打开后自动换证、challenge 路径不被站点限速挡住、CA 不可达时从磁盘恢复 |
 
 约定:

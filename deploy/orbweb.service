@@ -8,14 +8,20 @@
 # `orbweb reload -c ...` is the equivalent of the kill below and additionally validates the
 # file before signalling, so `ExecStartPre` does not have to guard against a bad reload.
 #
-# Binary upgrade without dropping connections (the new process inherits the listening
-# sockets over `server.upgrade_sock`):
+# Binary upgrade without dropping connections: the old process has to be *alive* when the new
+# one asks, because the handover is the old process pushing its listening sockets into
+# `server.upgrade_sock`, and it does that when it is quit with SIGQUIT (see `KillSignal`
+# below). Two orders work:
 #
-#   systemctl stop orbweb            # old process quits gracefully within grace_period
-#   orbweb run -c /etc/orbweb/orbweb.yaml --upgrade   # takes the sockets over by hand
+#   orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
+#     # one command: the new process SIGQUITs the pid in server.pid_file once it is
+#     # listening there itself, takes the sockets, and the old one drains and exits
 #
-# or, with the unit managing it, start the new binary with `--upgrade` before stopping the
-# old one; both processes may hold the listeners at the same time.
+#   orbweb run -c /etc/orbweb/orbweb.yaml --upgrade &   # waits for the sockets
+#   systemctl stop orbweb                               # KillSignal=SIGQUIT sends them
+#
+# `systemctl stop` *first* is not an upgrade: the old process is gone, so the new one binds
+# fresh and whatever was connecting in between is refused.
 
 [Unit]
 Description=orbweb reverse proxy

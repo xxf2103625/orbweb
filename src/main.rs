@@ -41,7 +41,9 @@ use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, TlsConfig, p
 use crate::limits::Limiters;
 use crate::pool::build_pools;
 use crate::proxy::Orbweb;
-use crate::reload::{Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload};
+use crate::reload::{
+    Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload, upgrade_source,
+};
 use crate::router::SiteTable;
 use crate::tls::{CertPair, CertStore, SniSelector};
 
@@ -203,19 +205,21 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             "server.user/server.group only take effect with daemon: true; run under systemd with User=/Group=, or start orbweb as that account"
         );
     }
+    let pid_file = cfg
+        .server
+        .pid_file
+        .clone()
+        .unwrap_or_else(|| DEFAULT_PID_FILE.to_string());
+    let upgrade_sock = cfg
+        .server
+        .upgrade_sock
+        .clone()
+        .unwrap_or_else(|| DEFAULT_UPGRADE_SOCK.to_string());
     let conf = ServerConf {
         threads: cfg.server.threads.max(1),
         daemon,
-        pid_file: cfg
-            .server
-            .pid_file
-            .clone()
-            .unwrap_or_else(|| DEFAULT_PID_FILE.to_string()),
-        upgrade_sock: cfg
-            .server
-            .upgrade_sock
-            .clone()
-            .unwrap_or_else(|| DEFAULT_UPGRADE_SOCK.to_string()),
+        pid_file: pid_file.clone(),
+        upgrade_sock: upgrade_sock.clone(),
         error_log: cfg.server.error_log.clone(),
         user: cfg.server.user.clone(),
         group: cfg.server.group.clone(),
@@ -227,8 +231,27 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         ..ServerConf::default()
     };
 
+    // Who we are taking the listeners from, read before our own pid goes into that file. pingora's
+    // handover is push-based on the old side: it sends the descriptors only when it is told to
+    // upgrade, and nothing in pingora does the telling -- the supervisor is expected to `SIGQUIT`
+    // it (`SIGTERM` shuts it down without sending anything). So `--upgrade` with nothing running
+    // would wait for descriptors nobody is going to send, give up after a few seconds and exit;
+    // with something running it would wait just as long while the old process served on, both of
+    // them oblivious to the fact that the other was waiting.
+    let previous = if upgrade && !test {
+        upgrade_source(Path::new(&pid_file))
+    } else {
+        None
+    };
+    if upgrade && !test && previous.is_none() {
+        log::warn!(
+            "--upgrade: {} holds no running orbweb, so there is nothing to take listeners from; \
+             binding fresh instead",
+            pid_file
+        );
+    }
     let opt = Opt {
-        upgrade,
+        upgrade: previous.is_some(),
         daemon,
         nocapture: false,
         test,
@@ -242,14 +265,17 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     }
     // pingora only creates `pid_file` when it daemonizes, and `orbweb reload` has to find us
     // either way — under systemd the process stays in the foreground.
-    if !daemon && let Err(e) = write_pid_file(&conf.pid_file) {
+    if !daemon && let Err(e) = write_pid_file(&pid_file) {
         log::warn!(
             "cannot write {}: {e}; `orbweb reload` will not find this process",
-            conf.pid_file
+            pid_file
         );
     }
 
     let mut server = Server::new_with_opt_and_conf(Some(opt), conf);
+    if let Some(pid) = previous {
+        spawn_upgrade_signal(pid, &upgrade_sock);
+    }
     // With `--test` pingora exits 0 right after bootstrap.
     server.bootstrap();
 
@@ -411,6 +437,33 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     ));
 
     server.run_forever();
+}
+
+/// Tell the process we are upgrading from that it may hand its listeners over.
+///
+/// It cannot be done inline: `Server::bootstrap()` blocks until the descriptors arrive, and they
+/// only arrive once the old process has been told to send them, so the signal has to come from a
+/// second thread. Signalling early is harmless and signalling late is not -- the sender retries
+/// `connect()` for several seconds while this process binds the upgrade socket, and the old process
+/// keeps accepting until the handover has actually happened, so nothing is dropped in the meantime.
+///
+/// The delay is not a guess at when that bind finishes; it is only so the log line below cannot
+/// precede `Bootstrap starting` and read as though the signal had gone out first.
+fn spawn_upgrade_signal(previous: i32, upgrade_sock: &str) {
+    let sock = upgrade_sock.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        match crate::reload::signal_upgrade(previous) {
+            Ok(()) => log::info!(
+                "upgrading from pid {previous}: it sends its listeners to {sock} and then exits; \
+                 a supervisor that prefers to signal it itself should send SIGQUIT, never SIGTERM"
+            ),
+            Err(e) => log::error!(
+                "--upgrade cannot signal pid {previous}: {e}; it keeps the ports and this process \
+                 gives up waiting for listeners nobody will send"
+            ),
+        }
+    });
 }
 
 /// Record our pid so `orbweb reload` can signal this process.

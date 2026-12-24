@@ -974,12 +974,7 @@ impl BackgroundService for ConfigWatcher {
 
 /// Send `SIGHUP` to the process named in `pid_file`.
 pub fn signal_reload(pid_file: &Path) -> Result<(), String> {
-    let text =
-        std::fs::read_to_string(pid_file).map_err(|e| format!("{}: {e}", pid_file.display()))?;
-    let pid: i32 = text
-        .trim()
-        .parse()
-        .map_err(|_| format!("{} does not hold a pid", pid_file.display()))?;
+    let pid = pid_of(pid_file)?;
     // SAFETY: kill(2) accepts any pid/signal pair and only reports an error.
     let rc = unsafe { libc::kill(pid, libc::SIGHUP) };
     if rc == 0 {
@@ -993,11 +988,143 @@ pub fn signal_reload(pid_file: &Path) -> Result<(), String> {
     }
 }
 
+/// The pid a running orbweb recorded in `pid_file`.
+pub fn pid_of(pid_file: &Path) -> Result<i32, String> {
+    let text =
+        std::fs::read_to_string(pid_file).map_err(|e| format!("{}: {e}", pid_file.display()))?;
+    text.trim()
+        .parse()
+        .map_err(|_| format!("{} does not hold a pid", pid_file.display()))
+}
+
+/// Send `SIGQUIT` to one process, which is pingora's graceful *upgrade*: it hands its listening
+/// sockets to whoever is waiting on `upgrade_sock` and then exits. `SIGTERM` shuts a process down
+/// *without* handing them over, which is why a hot restart cannot be done by stopping the old
+/// process, and `SIGHUP` (a reload) is not it either.
+///
+/// This takes a pid rather than a pid file because the process that is starting up has usually
+/// written its own pid into that file before it needs the old one.
+pub fn signal_upgrade(pid: i32) -> Result<(), String> {
+    // SAFETY: kill(2) accepts any pid/signal pair and only reports an error.
+    let rc = unsafe { libc::kill(pid, libc::SIGQUIT) };
+    if rc == 0 {
+        log::info!("SIGQUIT sent to pid {pid}");
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot signal pid {pid}: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+/// Is this pid a process that is still running?
+pub fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 performs the permission/existence check without delivering anything.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// The process a `--upgrade` is supposed to take its listeners from: the pid in `pid_file`, when it
+/// is alive and is an orbweb. A pid that has been recycled to some other program must not be
+/// SIGQUIT'd on the way to restarting a proxy, and a process that is not there at all means there
+/// is nothing to take over from -- waiting for descriptors nobody will send would just hang.
+pub fn upgrade_source(pid_file: &Path) -> Option<i32> {
+    let pid = pid_of(pid_file).ok()?;
+    if pid <= 0 || pid as u32 == std::process::id() || !pid_alive(pid) {
+        return None;
+    }
+    match same_program(pid) {
+        Some(true) => Some(pid),
+        Some(false) => {
+            log::warn!(
+                "{} names pid {pid}, which is not an orbweb: nothing to upgrade from",
+                pid_file.display()
+            );
+            None
+        }
+        // No /proc (or no permission to read it): the liveness check is all there is.
+        None => Some(pid),
+    }
+}
+
+/// Whether `/proc/<pid>/exe` is a binary with our name, or `None` when that cannot be told. The
+/// `(deleted)` suffix is what a replaced binary leaves behind, which is the usual reason for an
+/// upgrade in the first place.
+fn same_program(pid: i32) -> Option<bool> {
+    let ours = std::path::Path::new(&std::env::current_exe().ok()?)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let text = exe.to_string_lossy().into_owned();
+    let text = text.strip_suffix(" (deleted)").unwrap_or(&text);
+    Some(
+        std::path::Path::new(text)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy() == ours),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
     use crate::pool::Pools;
+
+    #[test]
+    fn a_pid_file_naming_nothing_running_is_nothing_to_upgrade_from() {
+        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("orbweb.pid");
+
+        // Gone: reaped, so the pid is free again.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        let dead = child.id();
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        std::fs::write(&file, dead.to_string()).expect("write pid");
+        assert!(!pid_alive(dead as i32), "the child should be gone by now");
+        assert_eq!(
+            upgrade_source(&file),
+            None,
+            "a dead pid is no upgrade source"
+        );
+
+        // Ours: taking over from yourself is a loop, not an upgrade.
+        std::fs::write(&file, std::process::id().to_string()).expect("write pid");
+        assert_eq!(
+            upgrade_source(&file),
+            None,
+            "our own pid is no upgrade source"
+        );
+
+        // Not a pid at all.
+        std::fs::write(&file, "not-a-pid\n").expect("write pid");
+        assert_eq!(upgrade_source(&file), None);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_live_pid_that_is_not_an_orbweb_is_not_signalled() {
+        // The hazard is a recycled pid: SIGQUIT'ing whatever reused it would stop an unrelated
+        // service on the way to restarting a proxy.
+        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("orbweb.pid");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        std::fs::write(&file, child.id().to_string()).expect("write pid");
+        if cfg!(target_os = "linux") {
+            assert_eq!(upgrade_source(&file), None, "`sleep` is not an orbweb");
+        }
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
 
     const BASE: &str = r#"
 server:
