@@ -147,7 +147,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls` | bool | `false` | 与后端讲 TLS | 热加载 |
 | `sni` | 字符串 | 未配 = 第一个后端的主机名(去端口) | `tls: true` 且无 `sni` → warn(RFC 6066 禁止 IP 字面量当 SNI);`tls: false` 时配了 → warn 忽略 | 热加载 |
 | `verify_cert` | bool | `false` | `tls: true` 且 `verify_cert: true` 而 `sni` 未显式给出 → error | 热加载 |
-| `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`) | 热加载 |
+| `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`)。ALPN 只在 TLS 上存在,所以 `tls: false` 时这个开关只是不改行为(`tmp/h2_check.sh` 两种都断言了) | 热加载 |
 | `connect_timeout` | 时长 | `3s` | `0s` → error | 热加载 |
 | `read_timeout` | 时长 | `30s` | `0s` → error;`Upgrade` 隧道也受它管(空闲超过就断),WebSocket 站点必须设得大于客户端 ping 间隔,见 [04-features.md](04-features.md) 的隧道一节 | 热加载 |
 | `write_timeout` | 时长 | `30s` | `0s` → error | 热加载 |

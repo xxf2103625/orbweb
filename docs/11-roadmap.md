@@ -70,7 +70,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | `error_log` 只在 daemon 模式生效 | 前台运行时日志在 stderr,启动时会告警提示 |
 | `--test` 是自建预检 | pingora 的 `Opt.test` 在建 socket 之前就 `exit(0)`;orbweb 的 `preflight()` 才测端口占用与证书解析 |
 | 静态文件的软链接窗口 | 包含性检查与 `open` 之间若有人把子目录换成指向根外的软链接,链接会被跟随;nginx 同样如此,没有 `openat2` 级保护前不假装更严格 |
-| 上游 H2 / gRPC 未验证 | h2 上游透传没有测试覆盖 |
+| 上游 gRPC 未验证 | `upstreams.*.h2` 的回源那一跳有 `tmp/h2_check.sh` 覆盖(ALPN 协商、请求头与 `Host`、多帧请求体、后端错误透传);gRPC 要一个真 gRPC 后端才好验,目前没有 |
 | 部分行为只能在 macOS 开发机上单测 | APFS 拒绝非法 UTF-8 文件名(`EILSEQ`),这类用例(如 autoindex 的非 UTF-8 文件名)只能单元验 |
 | 页面的会话只活在一个进程里 | 顶栏填 token 换会话 cookie(登录限速与 CSRF 都已就位),但会话不写盘:进程重启(含 `--upgrade`)之后页面会再要一次 token,这是「长期凭据不落盘」的直接后果,见 [09-web-ui.md](09-web-ui.md) 的认证与角色 |
 | 指标图的历史在浏览器里 | `/ui/metrics` 的曲线是页面自己每 5 秒抓一次 `/metrics` 差分出来的(见 [09-web-ui.md](09-web-ui.md)):刷新就重新开始,标签页切走会停采样。orbweb 不存时间序列,长期历史、告警、跨进程的窗口交给 Prometheus 抓同一份文本 |

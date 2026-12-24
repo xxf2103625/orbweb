@@ -415,11 +415,12 @@
 
 | 套件 | 结果 |
 | --- | --- |
-| `cargo test` | 182 项全绿 |
+| `cargo test` | 188 项全绿 |
 | `cd web && pnpm test` | 117 项全绿 |
 | `tmp/m2_check.sh` | 190 项全绿 |
 | `tmp/ws_check.sh` | 43 项全绿 |
-| `tmp/cache_check.sh` | 77 项全绿 |
+| `tmp/cache_check.sh` | 111 项全绿 |
+| `tmp/h2_check.sh` | 20 项全绿 |
 | `tmp/watch_check.sh` | 25 项全绿 |
 | `tmp/metrics_check.sh` | 55 项全绿 |
 | `tmp/logs_check.sh` | 35 项全绿 |
@@ -436,6 +437,7 @@
 - [x] 单元:`cargo test` 161 项(管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
 - [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 142 项 + `tmp/m3_check.sh` 238 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
+- [x] 后端 HTTP/2:`tmp/h2_check.sh` 20 项。一个 orbweb 回源到自己(一个站点当前端、另一个当后端),前端只听明文,所以后端日志里的 `HTTP/2.0` 只可能来自回源那一跳;`h2: true` 与 `h2: false` 各断言一次,证明这个字段接在 ALPN 上,另外断言请求头、`Host`、80 KB 请求体(五个 h2 帧)原样到达与后端 500 原样回来
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] 浏览器登录:页面里填 token → `POST /login` → 顶栏出现身份与「退出登录」→ 写一次配置(带 `X-CSRF-Token`)→ 登出后同一 cookie 立刻 `401`;`document.cookie` 里只有 `orbweb_csrf`,凭据那条读不到
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,40 项)
@@ -507,7 +509,8 @@ orbweb/
 
 ```sh
 ./tmp/m2_check.sh                                 # 134 项断言,约 30s
-./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
+./tmp/cache_check.sh                              # 响应缓存 111 项断言,约 30s
+./tmp/h2_check.sh                                 # 后端 HTTP/2:回源这一跳 20 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
 ./tmp/m3_check.sh                                 # Admin API、浏览器登录、站点启停与「页面挂在自己的站点后面」257 项断言,约 60s
 ./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 55 项断言,约 10s
