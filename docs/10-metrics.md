@@ -4,7 +4,7 @@
 
 ## 暴露位置
 
-与 Admin API 同端口同进程,即 `server.admin.listen`(默认 `127.0.0.1:8088`,也可以是 `unix:/path`),同样吃 `server.admin` 的凭据 -- 抓取器要带 `Authorization: Bearer <token>`(见 [07-admin-api.md](07-admin-api.md))。`/metrics` 不挂到业务 listener 上:抓取流量混进访问日志会污染每站 QPS,而且指标本来就不该对公网开放。渲染是拉取时现算 —— gauge 读原子量,histogram 读预置桶,不缓存整篇文本。
+与 Admin API 同端口同进程,即 `server.admin.listen`(默认 `127.0.0.1:8088`,也可以是 `unix:/path`),同样吃 `server.admin` 的凭据 -- 抓取器要带 `Authorization: Bearer <token>`(见 [07-admin-api.md](07-admin-api.md))。`/metrics` 不挂到业务 listener 上:抓取流量混进访问日志会污染每站 QPS,而且指标本来就不该对公网开放。渲染是拉取时现算 —— gauge 读原子量,histogram 读预置桶,不缓存整篇文本。管理页面 `/ui/metrics` 的曲线读的也是这一份文本(`web/src/api/metrics.ts` 做差分与分位插值,与 Prometheus 的 `rate()` / `histogram_quantile()` 同算法),orbweb 自己不存时间序列 —— 长期历史与告警的抓取器该是 Prometheus,不是这个页面。
 
 ## 指标集
 
