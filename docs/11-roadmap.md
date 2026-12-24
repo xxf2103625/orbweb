@@ -66,7 +66,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | `least_conn` 缺失 | pingora 0.9 未提供,先用加权 `random` 近似;要精确得自实现 `BackendSelection` |
 | 缓存只在内存,整存整取 | 响应要等最后一个字节才写入存储,第一个读者承担一次完整回源;没有磁盘后端,重启即空;淘汰是插入前扫一遍找最冷条目,预算打满时才成热点 |
 | `Vary` 要人先声明 | location 用 `cache.vary` 点名的头才进缓存键;源站点名了没声明的头或 `Vary: *` 就不存。按 `Accept-Encoding` 自动协商没做,与磁盘后端一起做 |
-| 缓存没有按站点/前缀的批量失效 | `POST /cache/purge` 只有完整 URL 与前缀两种目标,没有「清掉这个站点的全部条目」 |
+| purge 只会问 URL 与前缀 | `POST /cache/purge` 认三种目标:一个 URL、一个前缀、一个站点名(按路由表把 host 归给站点)。没有「按内容标签清」或 dry-run,也没有通配路径 —— `/img/*.png` 这种要写成前缀加客户端过滤 |
 | `error_log` 只在 daemon 模式生效 | 前台运行时日志在 stderr,启动时会告警提示 |
 | `--test` 是自建预检 | pingora 的 `Opt.test` 在建 socket 之前就 `exit(0)`;orbweb 的 `preflight()` 才测端口占用与证书解析 |
 | 静态文件的软链接窗口 | 包含性检查与 `open` 之间若有人把子目录换成指向根外的软链接,链接会被跟随;nginx 同样如此,没有 `openat2` 级保护前不假装更严格 |

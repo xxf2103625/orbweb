@@ -112,6 +112,25 @@ pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> Stri
     tag
 }
 
+/// The host a stored key was built from: the text between `//` and the next `/`, `?` or `#`, with
+/// userinfo and port removed. `None` when the text is not a key at all, which is a stored entry
+/// nobody asked for — never a host match.
+pub fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|authority| !authority.is_empty())?;
+    // `user:pass@` belongs to the credential, not to the name.
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    Some(match authority.find(']') {
+        // `[::1]:80` — the bracket closes the address, so the separator after it is the port. The
+        // brackets stay: they are how a literal is spelled in a key.
+        Some(end) => &authority[..=end],
+        None => authority.split(':').next().unwrap_or(authority),
+    })
+}
+
 /// Decide whether this response goes into the cache, and for how long.
 ///
 /// The origin's `Cache-Control` wins inside the limits the location sets: `no-store`/`private`
@@ -428,26 +447,24 @@ impl MemoryCache {
         }
     }
 
-    /// Drop the entries stored under `url` — the exact key, or every key starting with it when
-    /// `prefix` — and report how many went and how many bytes came back.
+    /// Drop every stored response whose key text `matches` accepts, reporting how many went and how
+    /// many bytes came back.
     ///
-    /// A scan, not a hash lookup: the map is keyed by the hash of this string, so asking "what
-    /// did you store under `/img/logo.png`?" has to look at the strings. An admin purge runs once
-    /// per deploy, not per request, and it holds the same lock every mutation does.
-    pub fn purge(&self, url: &str, prefix: bool) -> (usize, usize) {
+    /// A scan, not a hash lookup: the map is keyed by the hash of that text, so asking "what did
+    /// you store under `/img/logo.png`?" has to look at the strings. An admin purge runs once per
+    /// deploy, not per request, and it holds the same lock every mutation does.
+    ///
+    /// The question has to be one the text can answer — this URL, this URL as a prefix, this host.
+    /// Who is asking (a site, a tenant, a deploy) is decided by the caller, which is the only place
+    /// that knows what a name means.
+    pub fn purge_matching(&self, matches: impl Fn(&str) -> bool) -> (usize, usize) {
         let Ok(mut table) = self.entries.lock() else {
             return (0, 0);
         };
         let victims: Vec<MapKey> = table
             .map
             .iter()
-            .filter(|(_, entry)| {
-                if prefix {
-                    entry.primary.starts_with(url)
-                } else {
-                    &*entry.primary == url
-                }
-            })
+            .filter(|(_, entry)| matches(&entry.primary))
             .map(|(key, _)| key.clone())
             .collect();
         let mut freed = 0;
@@ -1441,7 +1458,7 @@ mod tests {
         }
         assert_eq!(store.entry_count(), 4);
 
-        let (count, freed) = store.purge("https://a.test/img/logo.png", false);
+        let (count, freed) = store.purge_matching(|u| u == "https://a.test/img/logo.png");
         assert_eq!(
             count, 1,
             "the exact key only: not the sibling under the same directory, not the other host"
@@ -1450,11 +1467,11 @@ mod tests {
         assert!(store.get(&key("https://a.test/img/logo@2x.png")).is_some());
         assert!(store.get(&key("https://b.test/img/logo.png")).is_some());
 
-        let (count, _) = store.purge("https://a.test/img/", true);
+        let (count, _) = store.purge_matching(|u| u.starts_with("https://a.test/img/"));
         assert_eq!(count, 1, "the prefix takes what is left under it");
         assert_eq!(store.entry_count(), 2);
 
-        let (count, freed) = store.purge("https://a.test/", true);
+        let (count, freed) = store.purge_matching(|u| u.starts_with("https://a.test/"));
         assert_eq!(count, 1, "and reaches the entry that was not under /img/");
         assert_eq!(freed, 100 + "https://a.test/index.html".len());
         assert_eq!(
@@ -1464,10 +1481,63 @@ mod tests {
         );
 
         assert_eq!(
-            store.purge("https://a.test/never-stored", false),
+            store.purge_matching(|u| u == "https://a.test/never-stored"),
             (0, 0),
             "purging something that is not there says so"
         );
+    }
+
+    #[test]
+    fn a_stored_key_says_which_host_it_was_asked_for() {
+        for (url, host) in [
+            ("https://a.test/img/logo.png", Some("a.test")),
+            ("http://a.test", Some("a.test")),
+            ("https://a.test:8443/", Some("a.test")),
+            ("https://a.test/x?h=other.test", Some("a.test")),
+            ("https://a.test/x#h=other.test", Some("a.test")),
+            ("https://user:pass@a.test/x", Some("a.test")),
+            ("https://[::1]:18080/x", Some("[::1]")),
+            ("https://A.test/x", Some("A.test")),
+            ("a.test/x", None),
+            ("https:///no-host", None),
+            ("", None),
+        ] {
+            assert_eq!(url_host(url), host, "{url}");
+        }
+    }
+
+    /// A purge by site is a host question the store can answer and a name question only the
+    /// routing table can: the two halves have to line up on the same spelling.
+    #[test]
+    fn a_purge_can_be_asked_for_one_host_of_many() {
+        let store = MemoryCache::new(4_096, 1_024);
+        let meta = || (Vec::new(), Vec::new());
+        let key = |url: &str| map_key(&CacheKey::new(url.as_bytes().to_vec(), ""));
+        for url in [
+            "https://a.test/index.html",
+            "https://a.test:8443/img/logo.png",
+            "https://www.a.test/index.html",
+            "https://b.test/index.html",
+            "https://[::1]:18080/index.html",
+        ] {
+            store.put(
+                key(url),
+                url.to_string(),
+                meta(),
+                Bytes::from(vec![b'x'; 10]),
+            );
+        }
+        let (count, _) = store.purge_matching(|u| url_host(u) == Some("a.test"));
+        assert_eq!(
+            count, 2,
+            "the same host with and without the port is one host; `www.a.test` is another"
+        );
+        assert_eq!(
+            store.purge_matching(|u| url_host(u) == Some("::1")).0,
+            0,
+            "the brackets are part of the spelling a key carries"
+        );
+        assert_eq!(store.entry_count(), 3);
     }
 
     /// The miss path stops buffering as soon as a body passes `max_object_size`.

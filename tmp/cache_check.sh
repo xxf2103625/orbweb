@@ -295,6 +295,23 @@ cache_state "$PVARY" >/dev/null
 want "a purge takes every variant of a URL" \
   "$(purged "$(purge '{"url":"http://cache.test/vary?slot=purge&cc=max-age=60&vary=Origin"}')")" "3"
 want "and the variant really went" "$(cache_state "$PVARY" 'Origin: https://a.test')" "MISS"
+
+# A site purge asks the routing table which hosts belong to a name, so it takes the twin site's
+# entries and leaves this one's alone. Clear whatever the tests above left under `twin.test` first:
+# the count below has to be exact.
+purge '{"site":"twin"}' >/dev/null
+curl -sS -m 10 -o /dev/null -H 'Host: twin.test' "$BASE/hit?cc=max-age=60&slot=twin1" 2>/dev/null
+curl -sS -m 10 -o /dev/null -H 'Host: twin.test' "$BASE/hit?cc=max-age=60&slot=twin2" 2>/dev/null
+get '/hit?cc=max-age=60&slot=cache1' >/dev/null
+want "a site purge takes every entry of that site" \
+  "$(purged "$(purge '{"site":"twin"}')")" "2"
+want "and leaves the other site's entry alone" "$(cache_state '/hit?cc=max-age=60&slot=cache1')" "HIT"
+want "a twin entry really went" "$(curl -sS -m 10 -D - -o /dev/null -H 'Host: twin.test' "$BASE/hit?cc=max-age=60&slot=twin1" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^x-cache: //p' | tr '[:lower:]' '[:upper:]')" "MISS"
+want "a site name nothing answers is refused by name" "$(purge_code '{"site":"nosuch"}')" "422"
+has "and says which names there are" "$(purge '{"site":"nosuch"}')" 'no site named `nosuch`'
+want "a site and a URL in one call is refused" \
+  "$(purge_code '{"url":"http://cache.test/hit","site":"twin"}')" "422"
+
 want "purging a URL that was never stored says zero" \
   "$(purged "$(purge '{"url":"http://cache.test/nothing-stored-here"}')")" "0"
 want "a target without a scheme is refused" "$(purge_code '{"url":"/hit"}')" "422"

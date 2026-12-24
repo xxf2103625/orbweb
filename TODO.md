@@ -127,7 +127,7 @@
   - `max_body_size: 1k`:2KB 请求体 → 413,10B → 200;同站点内 `max_body_size: 0` 的 location 收 2KB
   - TLS listener:自签证书握手成功,ALPN 协商到 HTTP/2
   - 热加载:`orbweb reload` 追加的站点立即生效,期间老站点照常响应
-- 响应缓存(补做,`tmp/cache_check.sh` 105 项断言全通过,配置 `tmp/cache.yaml`、预算 48k / 单对象 24k):
+- 响应缓存(补做,`tmp/cache_check.sh` 111 项断言全通过,配置 `tmp/cache.yaml`、预算 48k / 单对象 24k):
   - `check`:接受 `server.cache` 与 location `cache`;拒绝 `default_ttl > max_ttl`、坏字节数;`return` location 上的 `cache` 给告警
   - 准入:`max-age` 命中(第二次 `X-Cache: HIT` 且后端计数不变)、`no-store`/`private`/`max-age=0`/没被 `cache.vary` 覆盖的 `Vary`/500 每次都 MISS、`Age` 头出现
   - 回源校验:`no-cache` + `ETag` 第二次为 `REVALIDATED`,后端 `fetches` 不变(证明是 304 而非重新取体)
@@ -137,6 +137,7 @@
   - stale-if-error:四个 `max-age=2` 的对象存好之后**停掉后端** —— location 写了 `stale_if_error: 600s` 的那条回 `STALE`(body 与存进去的一模一样、带 `Age`),上游自己说 `stale-if-error=600` 的那条在没配窗口的 location 上也回 `STALE`,再加一个 `proxy-revalidate` 就变 502,两个窗口都没配的 location 与没存过的 URL 也都是 502;`check` 对 `stale_if_error > max_ttl` 给告警
   - location 决定:上游不说话时 `cache: true` 不存、`default_ttl` 存;`Authorization` 请求 `BYPASS` 且每次都回源、也不会污染缓存;POST `BYPASS`;没开 `cache` 的 location 与 `return` location 不发 `X-Cache`
   - 键:query 不同是不同条目(各自先 MISS 后 HIT)、`Host` 不同是不同条目(同名路径的孪生站点仍 MISS)
+  - 按站点清:`{"site":"twin"}` 带走 twin 站点两个条目、不碰同名路径下 `cache.test` 的那一条(再请求仍 `HIT`),被清掉的条目再请求 `MISS`;`{"site":"nosuch"}` `422` 并说没有这个站点,`site` 与 `url` 一起给 `422`
   - `Vary` 变体键:`cache.vary: [origin]` 的 location 上,`Origin` 的三档(两个值 + 根本不发)各自先 MISS 后 HIT,每档 HIT 拿到的是自己那份 body(后端总共只被取三次);换成 location 没声明的 `Accept-Encoding` 或 `Vary: *` 则每次都 MISS;按 URL purge 一次带走三档;`check` 拒绝不是头名的 `vary` 项
   - 上限与淘汰:40k 对象超过 `max_object_size` 两次都 MISS;三个 20k 对象撑爆 48k 预算后最冷的 slot 被逐出(再请求 MISS),最新的仍在(HIT)
   - `server.cache.max_bytes` 改动被 reload 按名拒绝(`server … changed; apply with`),与其余 `server:` 项一致
@@ -197,7 +198,7 @@
   - [x] `GET /status`:版本、pid、uptime、每个 listener 的站点数、每个 upstream 的后端与 `marked_down`
   - [x] `GET/PUT /sites/{name}` 站点级读改写:在运行配置真正读过的文件里定位那一个条目,只替换它占的那几行(注释与其余条目不动);diff 预览由调用方做(`GET` 旧文 + 本地拼接 + `POST /check`,与应用同源校验)
   - [x] `PUT /upstreams/{name}/servers` 后端摘除/恢复:写定义该 upstream 的那个文件再走同一条 `apply`,被拒不留在盘上;空数组 `422`
-  - [x] `POST /cache/purge`:按完整 URL 精确清,或按前缀清一整棵子树;存储里记下键的原文(`scheme://host/path?query`)才认得出「`/img/` 下面都清掉」,响应回 `purged`/`bytes_freed`;没开缓存 `409`,目标不像 URL 或两个键都给 `422`
+  - [x] `POST /cache/purge`:按完整 URL 精确清,按前缀清一整棵子树,或按站点名清 —— 第三种把键里的 host 拿去问路由表「这个名字归谁」,所以 `server_names: [*.example.com]` 的站点与 listener 的 `default_site` 也能一次清干净(`prefix` 写不出这两种名单);存储里记下键的原文(`scheme://host/path?query`)才认得出「`/img/` 下面都清掉」,响应回 `purged`/`bytes_freed`;没开缓存 `409`,目标不像 URL、三个键给多于一、站点名没人应答都 `422` 并点名是哪一个
   - [x] `GET /certs`:SNI 表里每个名字用哪张证(issuer、序列号、`not_after`、剩余秒数),外加 `sni_unmatched`(握手要了这个名字但表里没有,于是回落到 listener 自带的证书);ACME 落地后又补了 `planned`(哪些站点在队列里、有没有证)、`pending`(上次失败原因与下次重试倒计时)与 `renew_before_secs`
   - [x] 监听形态与访问控制:`listen` 除 `IP:port` 外还认 `unix:/path`(建好 `chmod 0600`;名字上有人在听就不抢、记 error,崩溃留下的文件下次启动清掉);`server.admin.allow` 是来源白名单(IP/CIDR/`all`,复用 `access.rs` 的解析),**省略即只允许本机回环**,`/healthz` 不受它管;`server.admin.tokens` 每项带 `role`(`admin` 默认 / `viewer` 只读,写请求得 403)与 `name`,审计在调用方不带 `X-Orbweb-Actor` 时记这个名字
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)

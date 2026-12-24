@@ -1856,53 +1856,104 @@ async fn issue_cert(State(state): State<Arc<AdminState>>, Json(body): Json<Issue
 struct PurgeBody {
     url: Option<String>,
     prefix: Option<String>,
+    site: Option<String>,
 }
 
-/// `POST /cache/purge` `{"url": "https://one.test/logo.png"}` or
-/// `{"prefix": "https://one.test/img/"}` — drop stored responses without waiting for them to
-/// expire, which is the whole point of deploying a new version of a static asset.
+/// `POST /cache/purge` `{"url": "https://one.test/logo.png"}`,
+/// `{"prefix": "https://one.test/img/"}` or `{"site": "one"}` — drop stored responses without
+/// waiting for them to expire, which is the whole point of deploying a new version of an asset.
 ///
-/// The target is the URL the key was built from (`scheme://host/path?query`, the same string
+/// `url` and `prefix` are the key text the store kept (`scheme://host/path?query`, the same string
 /// [`crate::proxy::Orbweb::cache_key_callback`] makes), because the store keys on its hash and a
-/// hash cannot be asked "what did you store under `/img/`?". Nothing is refused here that the
-/// store would not accept: a target that matches nothing purges zero entries and says so.
-async fn purge_cache(Json(body): Json<PurgeBody>) -> Response {
+/// hash cannot be asked "what did you store under `/img/`?".
+///
+/// `site` asks the routing table instead: every stored host that would be handed to that site goes
+/// with it. That covers the two things a name list cannot spell — a site whose `server_names` is
+/// `*.example.com`, and a listener's `default_site`, which answers every host nobody claimed.
+///
+/// Nothing is refused here that the store would not accept: a target that matches nothing purges
+/// zero entries and says so.
+async fn purge_cache(
+    State(state): State<Arc<AdminState>>,
+    Json(body): Json<PurgeBody>,
+) -> Response {
     let Some(store) = crate::cache::handle() else {
         return err(
             StatusCode::CONFLICT,
             "the response cache is off: `server.cache.max_bytes` is 0, so nothing is stored",
         );
     };
-    let (target, prefix) = match (body.url, body.prefix) {
-        (Some(url), None) => (url, false),
-        (None, Some(prefix)) => (prefix, true),
-        (Some(_), Some(_)) => {
-            return err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "give `url` or `prefix`, not both: one is an exact key, the other a subtree",
-            );
+    // A target that cannot be a key would report "purged 0" for a request that was simply wrong.
+    let key_text = |target: &str| target.starts_with("http://") || target.starts_with("https://");
+    let (matcher, what) = match (body.url, body.prefix, body.site) {
+        (Some(url), None, None) => {
+            if !key_text(&url) {
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &format!(
+                        "`{url}` has to start with `http://` or `https://`: a cache key is built \
+                         from the scheme, host and path of the request that stored it"
+                    ),
+                );
+            }
+            let what = format!("url `{url}`");
+            (
+                Box::new(move |stored: &str| stored == url) as Box<dyn Fn(&str) -> bool>,
+                what,
+            )
         }
-        (None, None) => {
+        (None, Some(prefix), None) => {
+            if !key_text(&prefix) {
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &format!(
+                        "`{prefix}` has to start with `http://` or `https://`: a cache key is \
+                         built from the scheme, host and path of the request that stored it"
+                    ),
+                );
+            }
+            let what = format!("prefix `{prefix}`");
+            (
+                Box::new(move |stored: &str| stored.starts_with(prefix.as_str()))
+                    as Box<dyn Fn(&str) -> bool>,
+                what,
+            )
+        }
+        (None, None, Some(site)) => {
+            let tables = state.applier.tables().to_vec();
+            if !tables
+                .iter()
+                .any(|t| t.load().sites().iter().any(|s| *s.name == site))
+            {
+                return err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &format!(
+                        "no site named `{site}` is being served: `GET /status` lists the names \
+                         this process answers for"
+                    ),
+                );
+            }
+            let what = format!("site `{site}`");
+            let matcher = move |stored: &str| match crate::cache::url_host(stored) {
+                // A key whose host the tables cannot place belongs to no site.
+                Some(host) => tables
+                    .iter()
+                    .any(|t| t.load().find(host).is_some_and(|s| *s.name == site)),
+                None => false,
+            };
+            (Box::new(matcher) as Box<dyn Fn(&str) -> bool>, what)
+        }
+        _ => {
             return err(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "one of `{\"url\":\"https://one.test/logo.png\"}` or \
-                 `{\"prefix\":\"https://one.test/img/\"}`",
+                "give exactly one of `url` (one key), `prefix` (a subtree) or `site` (every host \
+                 that site answers), e.g. `{\"url\":\"https://one.test/logo.png\"}`",
             );
         }
     };
-    // A target that cannot be a key would report "purged 0" for a request that was simply wrong.
-    if !(target.starts_with("http://") || target.starts_with("https://")) {
-        return err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!(
-                "`{target}` has to start with `http://` or `https://`: a cache key is built from \
-                 the scheme, host and path of the request that stored it"
-            ),
-        );
-    }
-    let (count, freed) = store.purge(&target, prefix);
+    let (count, freed) = store.purge_matching(matcher);
     log::info!(
-        "admin POST /cache/purge: {count} entr{} purged, {freed} bytes freed",
+        "admin POST /cache/purge {what}: {count} entr{} purged, {freed} bytes freed",
         if count == 1 { "y" } else { "ies" }
     );
     Json(json!({
