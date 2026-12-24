@@ -12,7 +12,10 @@ Routes:
   /hit?cc=CC   counter that only advances on a real fetch, so a body that repeats proves a hit;
                `cc` is the Cache-Control to answer with, `etag` makes it answer 304 to a matching
                If-None-Match (revalidation target), `expires=N` answers an `Expires` header N
-               seconds from now and no Cache-Control (origin-says-freshness-only target)
+               seconds from now and no Cache-Control (origin-says-freshness-only target),
+               `vary=FIELD` answers `Vary: FIELD`
+  /vary?...    the same route under another path, so a location can key on `Vary` without sharing
+               entries with the plain `/hit` tests
 """
 
 import json
@@ -21,7 +24,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port, name = int(sys.argv[1]), sys.argv[2]
-# Advances once per origin fetch of /hit, which is what makes a cache hit observable.
+# Advances once per origin fetch of /hit or /vary, which is what makes a cache hit observable.
 FETCHES = 0
 
 
@@ -43,7 +46,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/size"):
             n = int(path.split("n=")[1].split("&")[0]) if "n=" in path else 1000
             body = b"x" * n
-        elif path.startswith("/hit"):
+        elif path.startswith("/hit") or path.startswith("/vary"):
             global FETCHES
             cc = args.get("cc")
             etag = f'"{name}-{FETCHES}"'

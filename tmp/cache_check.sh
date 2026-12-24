@@ -206,6 +206,50 @@ want "the first query still hits" "$(cache_state '/hit?cc=max-age=60')" "HIT"
 want "the second query then hits" "$(cache_state '/hit?cc=max-age=60&a=1')" "HIT"
 want "a different Host is a different entry" "$(curl -sS -m 10 -D - -o /dev/null -H 'Host: twin.test' "$BASE/hit?cc=max-age=60" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^x-cache: //p' | tr '[:lower:]' '[:upper:]')" "MISS"
 
+# --- `Vary`: one URL, one entry per variant ---------------------------------
+# Every origin fetch bumps the counter inside the backend's body, so a body that repeats is a body
+# that came out of the store, and a body that differs is a second entry rather than a shared one.
+VARY='/vary?slot=v&cc=max-age=60&vary=Origin'
+want "a varying response is stored for the first variant" "$(cache_state "$VARY" 'Origin: https://a.test')" "MISS"
+body_a=$(cat /tmp/orb_cache_body)
+want "and served to the same variant" "$(cache_state "$VARY" 'Origin: https://a.test')" "HIT"
+want "with the body it was stored with" "$(cat /tmp/orb_cache_body)" "$body_a"
+want "a second variant is its own entry" "$(cache_state "$VARY" 'Origin: https://b.test')" "MISS"
+body_b=$(cat /tmp/orb_cache_body)
+[ "$body_b" != "$body_a" ] \
+  && ok "with an answer of its own" \
+  || bad "with an answer of its own" "both variants said $body_a"
+want "and then hits on its own" "$(cache_state "$VARY" 'Origin: https://b.test')" "HIT"
+want "with the body it was stored with" "$(cat /tmp/orb_cache_body)" "$body_b"
+want "no `Origin` at all is a third variant" "$(cache_state "$VARY")" "MISS"
+body_none=$(cat /tmp/orb_cache_body)
+{ [ "$body_none" != "$body_a" ] && [ "$body_none" != "$body_b" ]; } \
+  && ok "which fetched instead of inheriting an answer" \
+  || bad "which fetched instead of inheriting an answer" "$body_none"
+want "which then hits too" "$(cache_state "$VARY")" "HIT"
+want "with the body it was stored with" "$(cat /tmp/orb_cache_body)" "$body_none"
+
+# A field the location does not key on would make the stored answer someone else's.
+want "a `Vary` the key does not cover is not stored" "$(cache_state '/vary?slot=u&cc=max-age=60&vary=Accept-Encoding')" "MISS"
+want "and misses again" "$(cache_state '/vary?slot=u&cc=max-age=60&vary=Accept-Encoding')" "MISS"
+want "`Vary: *` is not stored either" "$(cache_state '/vary?slot=s&cc=max-age=60&vary=*')" "MISS"
+want "nor a second time" "$(cache_state '/vary?slot=s&cc=max-age=60&vary=*')" "MISS"
+
+# `check` refuses a header name it could not put in a key.
+cat > tmp/cache_bad7.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+        cache: {default_ttl: 60s, vary: ["bad name"]}
+YAML
+has "check rejects a `vary` entry that is not a header name" "$($BIN check -c tmp/cache_bad7.yaml 2>&1)" 'is not a header name'
+
 # --- size cap and eviction --------------------------------------------------
 want "a body over max_object_size is not stored" "$(cache_state '/size?n=40000')" "MISS"
 get '/size?n=40000' >/dev/null
@@ -242,6 +286,15 @@ want "a prefix purge takes the subtree" \
   "$(purged "$(purge '{"prefix":"http://cache.test/hit?cc=max-age=60&slot="}')")" "1"
 want "and the entry really went" "$(cache_state '/hit?cc=max-age=60&slot=purge')" "MISS"
 
+# Variants share the URL half of the key, which is what a purge is asked for: one call, all three.
+# Re-store them first; the eviction test above filled the budget in between.
+PVARY='/vary?slot=purge&cc=max-age=60&vary=Origin'
+cache_state "$PVARY" 'Origin: https://a.test' >/dev/null
+cache_state "$PVARY" 'Origin: https://b.test' >/dev/null
+cache_state "$PVARY" >/dev/null
+want "a purge takes every variant of a URL" \
+  "$(purged "$(purge '{"url":"http://cache.test/vary?slot=purge&cc=max-age=60&vary=Origin"}')")" "3"
+want "and the variant really went" "$(cache_state "$PVARY" 'Origin: https://a.test')" "MISS"
 want "purging a URL that was never stored says zero" \
   "$(purged "$(purge '{"url":"http://cache.test/nothing-stored-here"}')")" "0"
 want "a target without a scheme is refused" "$(purge_code '{"url":"/hit"}')" "422"
