@@ -193,7 +193,7 @@
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);213 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);214 项端到端断言在 `tmp/m3_check.sh`。
 
 ### 3.1 后端池运行时更新验证(已执行)
 
@@ -253,13 +253,14 @@
 ### 6.1 M5 可观测性与本轮复审验证(已执行)
 
 - 单元:`cargo test` 126 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染)
-- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 213 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 16 项全绿
+- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
 - `cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 - 本轮复审修掉并复验的四件事,每件都带上了能挡住回归的断言:
   - `PUT /sites/{name}` 与 `PUT /upstreams/{name}/servers` 改 fragment 时没拿写锁,与 `SIGHUP` 并发会读半个文件、也会把 reload 刚写的东西盖掉 → 与入口路径共用 `apply_inner` 那把锁。新增 12 项:站点定义在 fragment 里(fixture `tmp/m3.d/10-site.yaml`)时读/写点名那个文件、入口文件不动、被拒的 fragment 编辑原文放回、六轮「写入与 `SIGHUP` 同时打」之后文件仍解析且只有一份定义
   - `If-Match` 只比版本号,磁盘上有一次没应用的手工改动时写入会静默删掉它 → 版本号之后比文件指纹,变了就 412 并说明怎么办(新增 2 项)
   - 原子写用 `rename` 覆盖,把 `0600` 洗成 `0644`、把符号链接甩断 → 穿过链接写目标并保留 mode/owner(新增 5 项)
   - `PUT /upstreams/{name}/servers` 只替换换行写的 flow 序列的首行,剩下的 `]` 与地址留在原地把文件弄成解析不了 → 替换整个值(新增 4 项,fixture 里加了 `flowed` 这个 upstream)
+- 之后在 M5 复验里撞到的一个竞态(`tmp/watch_check.sh` 16 → 25):watcher 的「文件变了没」这一步不在应用锁里,所以它可能先看一次、再去排队,而排在它前面的正是一笔**被拒掉的** API 写入 —— 那笔写入已经把原文写回去了,只是还没来得及把「文件已看过」重新对齐。watcher 拿到锁后照旧应用,于是版本 +1、审计多一行、回滚槽多一格,而配置一个字没变,每个客户端的 `ETag` 也白换一个。两处一起改:watcher 改走 `apply_watched`(拿到锁之后再判一次,没变就什么都不做),`apply_file_edit` 把「写 → 应用 → 被拒就还原并重新对齐」收成一个临界区。`watch_check` 里那五轮被拒写入就是照着这个窗口打的
 - 之后补的第 3 节遗留三项(`tmp/m3_check.sh` 134 → 163):
   - `server.admin.tokens` 每项一个 `role`:`viewer` 读 `/status`、`/metrics` 都是 200,`PUT /config` 是 403 且回答点名角色、版本不动;`role` 省略就是 `admin`(fixture 里那个 `ci-deploy` 就是这么写的);没配/没带 token 都是 401
   - 审计的 `actor` 在调用方不带 `X-Orbweb-Actor` 时取凭据的 `name`,共用一个 CI token 也分得清哪次是谁
@@ -270,7 +271,7 @@
 
 - [x] 前端:`cd web && pnpm test` 76 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态),`pnpm lint` 与 `pnpm build` 干净
 - [x] 单元:`cargo test` 126 项(location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 213 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 16 项)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
@@ -296,7 +297,7 @@
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
-| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(213 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
+| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(214 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项,首次签发手动触发);真实域名签发 + 自动续期待验 |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流与指标图后置,签发本身仍要人点第一次 |
 
@@ -341,8 +342,8 @@ orbweb/
 ```sh
 ./tmp/m2_check.sh                                 # 97 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
-./tmp/watch_check.sh                              # 配置 watcher 16 项断言,约 30s
-./tmp/m3_check.sh                                 # Admin API 与站点启停 213 项断言,约 45s
+./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
+./tmp/m3_check.sh                                 # Admin API 与站点启停 214 项断言,约 45s
 ./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 55 项断言,约 10s
 ./tmp/acme_check.sh                               # ACME 37 项断言,约 100s(要 pebble + challtestsrv)
 ```
