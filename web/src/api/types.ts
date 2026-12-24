@@ -88,6 +88,8 @@ export interface Certificate {
   /** 到期时刻:unix 秒(后端 `not_after_unix()`),不是 ISO 串 */
   not_after: number;
   seconds_left: number;
+  /** 谁供的这张证:`acme` 会自己续,`config` 跟着 `sites[].tls` 走,`listener` 是监听口那份兜底 */
+  source: "acme" | "config" | "listener";
 }
 
 /** GET /certs 里 `server.auto_tls` 打开才有的三块 */

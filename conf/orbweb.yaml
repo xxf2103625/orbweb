@@ -106,6 +106,14 @@ listen:
   #     key: certs/example.key
   #     h2: true
 
+# A site can carry its own certificate -- a purchased one, an internal CA's, one certbot renews:
+# two files, filed in the SNI store under this site's `server_names`. Reloadable (unlike
+# `listen[].tls`, which is one pair per address and needs `--upgrade`), and orbweb never renews it.
+# Mutually exclusive with `auto_tls: true`, and with any other `auto_tls` site naming the same
+# name: one name, one owner. See docs/08-tls-acme.md.
+#   tls:
+#     cert: /etc/orbweb/certs/mail.example.com.fullchain.pem   # leaf + intermediates
+#     key: /etc/orbweb/certs/mail.example.com.privkey.pem
 sites:
   - name: local
     server_names: ["localhost", "127.0.0.1"]

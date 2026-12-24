@@ -118,7 +118,7 @@ flowchart LR
 
 - **静态文件包含性检查与 open 之间有窗口**:`decide` 先对规范化后的根目录证明包含性,`serve_file` 再 open 该路径并从 fd 取 `metadata`(大小、校验码、字节因此来自同一个文件)。但检查与 open 之间若有人把子目录换成指向根外的软链接,链接会被跟随 —— nginx 同样如此,没有 `openat2` 级别的保护前不假装更严格。
 - **`--test` 是 orbweb 自己实现的预检**:pingora 的 `Opt.test` 在建 socket 之前就 `exit(0)`,测不出端口占用与证书解析错误。
-- **仓库里的证书只有两个来源**:listener 自带的 `tls.cert/key`(只回答不带 SNI 的连接与它自己 SAN 里的名字)与 ACME 签发的。不走 ACME 的域名要放一张自己买的证书,**配置里没有「按名字塞一张」的入口** —— 唯一的入口是磁盘形态:`restore()` 只认 `server.auto_tls.dir/certs/<名字>/{fullchain,privkey}.pem`,不问是谁签的,所以自购证书与 certbot 的旧证都能拷进去按 SAN 生效(代价是续期责任要一起接过来,见 [08-tls-acme.md](08-tls-acme.md) 的预置已有证书)。通配符走 DNS-01(`server.auto_tls.challenge: dns01` + `dns_command`)。
+- **仓库里的证书有三个来源**,每条记着自己的主人(`tls::Origin`):listener 自带的 `tls.cert/key`(只回答不带 SNI 的连接与它自己 SAN 里的名字)、ACME 签发的、以及 `sites[].tls` 由站点自己指的一张。记主人是为了撤得回去:reload 只替换 `Config` 那一批(站点删掉 `tls:` 或改了名字,那张证就从仓库里收回,ACME 与 listener 的一份不动),续期扫描只碰 `Acme` 那一批。不走 ACME 的域名两条路:站点直接指文件(`sites[].tls`,续期归你),或者把证拷进 `server.auto_tls.dir/certs/<名字>/` 让 `restore()` 按 SAN 装进来(续期责任随之过来),见 [08-tls-acme.md](08-tls-acme.md)。通配符走 DNS-01(`server.auto_tls.challenge: dns01` + `dns_command`)。
 - **`least_conn` 缺失**:pingora 0.9 没有,先用加权 `random` 近似,真要精确得自实现 `BackendSelection`。
 - **缓存只在内存,且整存整取**:响应要等到最后一个字节到齐才写入存储,所以第一个读者承担一次完整回源,换来的是读取端无并发写竞争;同键的其余请求不各自回源,而是等写锁(最多 1 秒,等不到就自己去取),条目过期时则由一个请求后台刷新、其余直接吃旧 body(`stale-while-revalidate` 窗口内)。没有磁盘后端,重启即空。淘汰是「插入前扫一遍找最冷的条目」,条目数 = 预算 / 平均对象大小,预算打满时才成为热点,真要更大规模得换真正的 LRU 结构。
 - **不处理 `Vary`**:orbweb 不建变体键,带 `Vary` 的响应一律不缓存。缓存 `Accept-Encoding` 的两种形态需要变体协商,那是磁盘后端一起做的事。

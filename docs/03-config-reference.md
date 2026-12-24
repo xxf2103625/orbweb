@@ -226,8 +226,9 @@ servers:
 | `max_body_size` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限 | 热加载 |
 | `redirect_https` | bool | `false` | 明文连接进来先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`;跳转跑在 `basic_auth`/`access`/location 匹配之前,方法不挑。`listen` 里一个明文 listener 都没有 → warn。TLS 不在 443 时 `$host` 去端口会跳错目标,那种部署用带 `status` 的 `rewrite` 自己写 | 热加载 |
 | `auto_tls` | bool | `false` | 需要 `server.auto_tls`;`server_names` 里至少一个可签发名(`*.` 要 DNS-01、`~` 是集合不是名字,都不行),否则 error;`listen` 里至少一个明文 listener 供 CA 回访,全是 TLS listener → error;那个 listener 端口不是 80 → warn | 热加载(改完下一次扫描就进签发队列,不用重启) |
+| `tls` | `{cert, key}` | 未写 = 没有 | 别人签的证,按这个站点的 `server_names` 进 SNI 仓库(见 [08-tls-acme.md](08-tls-acme.md) 的「站点自己的证书」)。与 `auto_tls` 互斥;这个名字又被另一个 `auto_tls: true` 站点认领 → error;`server_names` 为空或含 regex 名 `~` → error(`*` 只 warn);文件读不到、key 与证不配对、证已过期 → error(`check` 就报,不等启动);站点写的名字不在 SAN 上 → warn | 热加载(换证与撤证都跟着 reload 走;要换的是 `listen[].tls` 才需要 `--upgrade`) |
 
-站点级**没有** TLS 字段(证书在 listener 上),也**没有** location 级的 `limits`/`basic_auth`/`access`(未实现,见 [04-features.md](04-features.md) 的未实现表)。
+站点级只有一个 TLS 字段:`tls`(一张只属于这些名字的证)。握手用哪张证仍然与 listener 无关 —— SNI 查的是全进程共用的仓库,`listen[].tls` 只是那份仓库里唯一按 listener 写的条目。站点也**没有** location 级的 `limits`/`basic_auth`/`access`(未实现,见 [04-features.md](04-features.md) 的未实现表)。
 
 ### `sites[].access_log`
 

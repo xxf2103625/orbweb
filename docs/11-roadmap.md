@@ -56,7 +56,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 限制 | 说明与绕过 |
 | --- | --- |
 | 零停机升级只在 Linux | pingora 的 fd 继承只在 Linux 实现;非 Linux 上 `orbweb run --upgrade` 在启动前就报错退出,不会拖到 bootstrap 里冒 `ECONNREFUSED` |
-| 不走 ACME 的域名没有放证入口 | SNI 逐连接选证与 ACME 签发已实现,但**配置里**没有「按名字给一张证」的字段,自购证书只能当 listener 默认证书。绕过:把证拷进 `server.auto_tls.dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库(续期责任随之过来),见 [08-tls-acme.md](08-tls-acme.md) 的预置已有证书;通配符走 DNS-01 |
+| 站点自己的证书不自动续 | `sites[].tls` 指的文件由别人签、也由别人续:orbweb 只在启动与 reload 时读它,到期了不会替你换。要自动续就走 `auto_tls: true`(通配符用 DNS-01),或者把证拷进 `server.auto_tls.dir/certs/<名字>/`,见 [08-tls-acme.md](08-tls-acme.md) |
 | 配置目录必须对服务用户可写 | 热加载校验要在入口文件旁边写 probe,Admin API 要写回文件;systemd 下 `ReadWritePaths` 少了这个目录就是每一次 reload 都被拒(退出码仍是 0),见 [05-operations.md](05-operations.md) |
 | `try_files` 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件,顺序 `index` → `autoindex` → `fallback`。没有「按列表逐级试多个候选」,而缺掉的文件也会拿到外壳(与 nginx 同一条代价,资源想 404 就单独给一条没有 `fallback` 的 location),见 [04-features.md](04-features.md) |
 | scheme 条件只有整站那一格 | 站点级 `redirect_https: true`:明文连接先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`,一个站点挂两个 listener 就够(以前必须拆成明文/TLS 两套、`server_names` 写两遍、`auto_tls` 只能挂明文那半)。按路径挑跳转仍要拆站点,见 [04-features.md](04-features.md) |

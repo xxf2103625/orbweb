@@ -12,7 +12,7 @@
 | 首次签发 | 已实现,**手动触发** | `POST /certs/issue {"site":"…"}` → `acme::Acme::issue_now`;续期之前没有任何自动下单 |
 | 续期循环与退避 | 已实现 | `acme::AcmeService` 后台服务,60s 一扫,只处理已经签发过的名字 |
 | `GET /certs` | 已实现 | `admin.rs::list_certs`:`sni_unmatched`、每张证的 `not_after`/`seconds_left`,开了 auto_tls 再加 `planned`(含 `awaiting_first_order`/`renewing`)/`pending`/`renew_before_secs` |
-| 接手已有证书(certbot 签过的、自购的) | 已实现,**靠目录形态而不是配置** | 把 `fullchain.pem`+`privkey.pem` 放进 `dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库并按 SAN 回答 SNI;见下面的「预置已有证书」 |
+| 接手已有证书(certbot 签过的、自购的) | 已实现,**两条入口** | 配置:`sites[].tls` 指两个文件,按这个站点的 `server_names` 进仓库,热加载跟着换;磁盘:把 `fullchain.pem`+`privkey.pem` 放进 `dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库并按 SAN 回答 SNI。见下面的「站点自己的证书」与「预置已有证书」 |
 | TLS-ALPN-01 | 未实现 | 只有 HTTP-01。握手侧的挂载点(`SniSelector`)已经在,缺的是 `acme-tls/1` 一次性自签 |
 | DNS-01 / 通配符 | 已实现 | `server.auto_tls.challenge: dns01` + `dns_command`,见「DNS-01 与通配符」 |
 | OCSP stapling | 未定 | 取决于 openssl 侧能力 |
@@ -45,9 +45,35 @@ pingora 提供 `TlsAccept` trait(`pingora-core/src/listeners/mod.rs`),`certifica
 
 `server.auto_tls` 本身在结构指纹里(单独一项,拒绝时点名 `server.auto_tls`):CA、contact、`dir` 是 `acme` 服务建立时读一次的东西,reload 改不动它们,要 `orbweb run --upgrade`。
 
+## 站点自己的证书
+
+`listen[].tls` 是一个地址一份证,所以自购证书、企业内部 CA 的证、或者 certbot 续的那张,以前只能当监听口的默认证书 —— 于是它得替这个地址上**所有**名字应答,而 SNI 的规则是「名字没有自己的证就握手失败」,一张默认证书挡不住第二个域名的握手。`sites[].tls` 让一个站点自己带证:
+
+```yaml
+sites:
+  - name: mail
+    server_names: [mail.example.com]
+    listen: [tls]
+    tls:
+      cert: /etc/orbweb/certs/mail.example.com.fullchain.pem   # 整条链:leaf + 中间证书
+      key: /etc/orbweb/certs/mail.example.com.privkey.pem
+    locations:
+      - path: /
+        upstream: mail
+```
+
+四件事决定了它的行为:
+
+- **进的是同一个仓库**。握手时 SNI 查的还是那张全进程共用的表(`tls::CertStore`),所以站点自己的证与 ACME 签的证、监听口那份证是同一套优先级:精确名 > 覆盖它的通配符 > 没有就握手失败。
+- **它是热加载的**。表是握手随时读的东西,不是烤进 acceptor 的材料,所以换一张证、撤一张证都跟着 `reload` 走 —— 与 `listen[].tls`(结构指纹里,要 `--upgrade`)正相反。撤走的意思是**收回**:站点删掉 `tls:` 或者把名字从 `server_names` 里去掉,那张证就不再应答那个名字,而不是留在仓库里继续顶着。
+- **一个名字只能有一个主人**。`tls` 与 `auto_tls` 互斥,写在同一个站点上是 error;这个名字被另一个 `auto_tls: true` 站点认领也是 error,错误里两个站点都点名。不拦住的后果是仓库里同一个键被两边轮流覆盖,而续期扫描会一直替一个你已经改成手工的域名下单。
+- **续期不归 orbweb**。文件是别人签的、别人续的,orbweb 只在启动与 reload 时读。到期前自己换文件再 `orbweb reload`(或 `orbweb run --upgrade` 之外的任何 reload 通道);想让它自动续,就把 `tls:` 换成 `auto_tls: true`。
+
+`check` 里能查出来的都在 `check` 里说:文件读不到、key 与证不配对、证已经过期都是 error(与 `listen[].tls` 同一套 `CertPair::from_files`,不会等到启动才炸);站点写了 `server_names` 里某个名字而证上没有,是 warn —— 那个名字会拿到仓库里别的东西,通常是什么都没有。`server.auto_tls` 没配也可以用它,配了也不冲突,只要没有站点同时用两个入口要同一个名字。
+
 ## 预置已有证书
 
-仓库的条目只有两个来源(ACME 签的、listener 自带的默认证书),但 `restore()` 只认磁盘目录,不问来路 —— 所以从 nginx/certbot 迁过来时,可以把现成的证**拷进** `dir/certs/<名字>/` 就完成切换,不必等一次签发:
+上面那条走的是配置,这一条走的是磁盘:`restore()` 只认 `dir/certs/<名字>/` 这个目录形态,不问是谁签的 —— 所以从 nginx/certbot 迁过来时,可以把现成的证**拷进** `dir/certs/<名字>/` 就完成切换,不必等一次签发。与 `sites[].tls` 的分别是续期归谁:这条把证交给了 ACME 那一套(名字算「我们签过的」,到期会替它续),`sites[].tls` 不续:
 
 ```text
 /var/lib/orbweb/acme/certs/book.example.com/fullchain.pem   # 整条链:leaf + 中间证书

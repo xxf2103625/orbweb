@@ -257,6 +257,9 @@ pub struct Applier {
     /// Backend pools to move along with the tables. They outlive every reload; only the data
     /// they read changes.
     pools: Arc<crate::pool::Pools>,
+    /// The SNI store, so `sites[].tls` can be re-filed when the configuration changes. Certificates
+    /// a site points at are reloadable; the pair baked into a listener is not.
+    certs: Arc<crate::tls::CertStore>,
     /// Structural fingerprint of the configuration now live.
     key: Mutex<Vec<(String, String)>>,
     /// Bumped on every accepted change; the Admin API's `ETag`.
@@ -288,6 +291,7 @@ impl Applier {
         path: PathBuf,
         tables: Vec<Arc<ReloadableTable>>,
         pools: Arc<crate::pool::Pools>,
+        certs: Arc<crate::tls::CertStore>,
         cfg: &Config,
         audit: Option<PathBuf>,
     ) -> Arc<Self> {
@@ -300,6 +304,7 @@ impl Applier {
             path,
             tables,
             pools,
+            certs,
             key: Mutex::new(structural_parts(cfg)),
             version: AtomicU64::new(1),
             history: Mutex::new(VecDeque::from([(1u64, text)])),
@@ -711,6 +716,12 @@ impl Applier {
         self.pools
             .apply(&cfg)
             .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
+        // `sites[].tls` moves with the same rule as the pools: it can refuse, and it runs after the
+        // file write for the same reason -- one unreadable certificate has to leave the store holding
+        // what it held, with the old configuration still serving.
+        if let Err(errors) = crate::tls::install_site_certs(&cfg, &self.certs) {
+            return Err(self.rejected(Reject::Invalid(errors), &source));
+        }
 
         let mut sites_before = 0;
         let mut sites_after = 0;
@@ -1178,6 +1189,7 @@ sites:
             path.to_path_buf(),
             tables,
             Arc::new(Pools::empty()),
+            Arc::new(crate::tls::CertStore::empty()),
             &cfg,
             None,
         )

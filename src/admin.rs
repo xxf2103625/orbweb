@@ -1675,6 +1675,11 @@ async fn list_certs(State(state): State<Arc<AdminState>>) -> Response {
                 "serial": pair.serial(),
                 "not_after": pair.not_after_unix(),
                 "seconds_left": pair.seconds_left(),
+                // Who owns this entry: `auto_tls` renews what it issued, a reload replaces what a
+                // `sites[].tls` points at, and a listener's own pair answers until something with a
+                // name on it shows up. Without this, "why is this certificate still here after I
+                // removed the site" has no answer in the API.
+                "source": pair.origin().as_str(),
             })
         })
         .collect();

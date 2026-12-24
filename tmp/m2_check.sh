@@ -58,13 +58,16 @@ PY
 printf 'alice:secret\nbob:$2b$04$6y2SKI/OzxfM2q054vzPTOGiQAhX8OB.4O6PkZvB.1DPKZouBcGEi\n' > tmp/htpasswd
 # The self-signed pair the TLS listener points at, same reason: `check` loads and validates it.
 mkdir -p tmp/tls
-# Regenerated when it is missing or will not outlive the run: `check` loads the pair and refuses an
-# expired certificate now, so a fixture older than its own 30 days would fail the suite for a
-# reason that has nothing to do with the change under test.
-if ! openssl x509 -checkend 864000 -noout -in tmp/tls/tls.test.crt >/dev/null 2>&1; then
+# Regenerated when it is missing, will not outlive the run, or does not carry every name the
+# fixture's TLS sites answer for: a name the certificate does not carry gets no certificate at all
+# (see docs/08 -- a handshake fails rather than getting a pair with the wrong name on it), so a
+# fixture older than its own 30 days, or older than the SAN list, fails the suite for a reason that
+# has nothing to do with the change under test.
+if ! openssl x509 -checkend 864000 -noout -in tmp/tls/tls.test.crt >/dev/null 2>&1 \
+  || ! openssl x509 -noout -ext subjectAltName -in tmp/tls/tls.test.crt 2>/dev/null | grep -q redirect.test; then
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout tmp/tls/tls.test.key -out tmp/tls/tls.test.crt -days 30 \
-    -subj '/CN=tls.test' -addext 'subjectAltName=DNS:tls.test' >/dev/null 2>&1
+    -subj '/CN=tls.test' -addext 'subjectAltName=DNS:tls.test,DNS:redirect.test' >/dev/null 2>&1
 fi
 
 # --- config validation -------------------------------------------------------
@@ -565,6 +568,159 @@ YAML
 has "check warns that trusting \`all\` believes any peer" \
   "$($BIN check -c tmp/real-ip-warn.yaml 2>&1)" "trusts \`all\`"
 rm -f tmp/real-ip-bad.yaml tmp/real-ip-warn.yaml
+
+# --- sites[].tls:一张证只属于一个站点 ----------------------------------------
+# `listen[].tls` can only ever give an address one pair, so without this field a certificate from
+# anywhere else could only be that default -- and would then answer for every name on the port.
+ROOT="$PWD"
+for n in site-a site-b; do
+  if ! openssl x509 -checkend 864000 -noout -in "tmp/tls/$n.test.crt" >/dev/null 2>&1; then
+    openssl req -x509 -newkey rsa:2048 -nodes \
+      -keyout "tmp/tls/$n.test.key" -out "tmp/tls/$n.test.crt" -days 30 \
+      -subj "/CN=$n.test" -addext "subjectAltName=DNS:$n.test" >/dev/null 2>&1
+  fi
+done
+san_of() { # san_of NAME -> the SANs the handshake for that name offered
+  echo | openssl s_client -connect 127.0.0.1:18443 -servername "$1" 2>/dev/null \
+    | openssl x509 -noout -ext subjectAltName 2>/dev/null | grep -o 'DNS:[^,]*' | tr '\n' ' '
+}
+
+python3 - "$ROOT" <<'PY'
+import sys
+p = 'tmp/m2.yaml'
+s = open(p).read()
+site = """  - name: own-cert
+    server_names: [site-a.test]
+    listen: [tls]
+    tls:
+      cert: %s/tmp/tls/site-a.test.crt
+      key: %s/tmp/tls/site-a.test.key
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "site a\\n"
+
+""" % (sys.argv[1], sys.argv[1])
+open(p, 'w').write(s.replace('  - name: fallback', site + '  - name: fallback'))
+PY
+$BIN reload -c $CFG >/dev/null 2>&1
+sleep 1
+has "站点自己的证应答自己的名字" "$(san_of site-a.test)" "DNS:site-a.test"
+want "那张证在 https 上照常服务" \
+  "$(curl -ksS -m 5 --resolve site-a.test:18443:127.0.0.1 https://site-a.test:18443/)" "site a"
+has "监听口那份证不受影响" "$(san_of tls.test)" "DNS:tls.test"
+# 没有证的名字握手失败,不是拿监听口那份凑数(见 docs/08:宁可握手失败,不给一张名字不对的证)。
+want "没配证的名字握手失败" "$(san_of site-b.test)" ""
+
+# 撤掉 `tls:` 之后这个名字不再有属于自己的证:证被收回,不是留在仓库里继续应答。
+python3 - <<'PY'
+import re
+p = 'tmp/m2.yaml'
+s = open(p).read()
+# 只动 own-cert 那一段:监听口的 `tls:` 长得一模一样,整文件替换会把监听口的证也删掉。
+block = re.search(r'  - name: own-cert\n(?:.*\n)*?\n(?=  - name: )', s).group(0)
+open(p, 'w').write(s.replace(block, re.sub(r'    tls:\n      cert: .*\n      key: .*\n', '', block)))
+PY
+$BIN reload -c $CFG >/dev/null 2>&1
+sleep 1
+want "撤掉 tls: 之后这个名字的握手失败" "$(san_of site-a.test)" ""
+has "别的名字不受牵连" "$(san_of tls.test)" "DNS:tls.test"
+
+# 恢复现场:后面的段落不该看见一个它们没写的站点。
+python3 - <<'PY'
+import re
+p = 'tmp/m2.yaml'
+s = open(p).read()
+open(p, 'w').write(re.sub(r'\n  - name: own-cert\n(?:.*\n)*?\n(?=  - name: )', '\n', s))
+PY
+$BIN reload -c $CFG >/dev/null 2>&1
+sleep 1
+want "站点撤走之后一切照旧" "$(curl -ksS -m 5 --resolve tls.test:18443:127.0.0.1 https://tls.test:18443/)" "tls ok"
+# 段落自己写的东西自己收干净:上一段留下的改动会让下一段(以及下一次运行)看见一个没人写的配置,
+# 而失败信息里看不到它的名字。
+if git diff --quiet tmp/m2.yaml 2>/dev/null; then
+  ok "配置文件回到运行前的样子"
+else
+  bad "配置文件回到运行前的样子" "$(git diff --stat tmp/m2.yaml | tail -1)"
+fi
+
+# 谁都能要这个名字的证,但只能有一个主人。
+cat > tmp/site-cert.yaml <<YAML
+listen:
+  - id: web
+    addr: 127.0.0.1:18099
+sites:
+  - name: mine
+    server_names: [shared.test]
+    listen: [web]
+    tls:
+      cert: $ROOT/tmp/tls/site-a.test.crt
+      key: $ROOT/tmp/tls/site-a.test.key
+    locations:
+      - path: /
+        return: {status: 200, body: "ok\n"}
+YAML
+want "站点自己指一张证是合法配置" "$($BIN check -c tmp/site-cert.yaml >/dev/null 2>&1; echo $?)" "0"
+
+cat >> tmp/site-cert.yaml <<YAML
+  - name: theirs
+    server_names: [shared.test]
+    listen: [web]
+    auto_tls: true
+    locations:
+      - path: /
+        return: {status: 200, body: "ok\n"}
+server:
+  auto_tls:
+    dir: /tmp/orbweb-cert-owner
+YAML
+has "一个名字两个主人被拒" "$($BIN check -c tmp/site-cert.yaml 2>&1)" "also names with"
+
+python3 - <<'PY'
+p = 'tmp/site-cert.yaml'
+s = open(p).read()
+open(p, 'w').write(s.replace("    auto_tls: true", "    auto_tls: true\n    tls:\n      cert: x\n      key: y"))
+PY
+has "同一个站点不能两个主人都要" "$($BIN check -c tmp/site-cert.yaml 2>&1)" "mutually exclusive"
+
+# 指不到文件就在 `check` 里说文件,而不是等启动时炸。
+cat > tmp/site-cert-missing.yaml <<YAML
+listen:
+  - id: web
+    addr: 127.0.0.1:18099
+sites:
+  - name: mine
+    server_names: [site-a.test]
+    listen: [web]
+    tls:
+      cert: /tmp/orbweb-no-such.crt
+      key: $ROOT/tmp/tls/site-a.test.key
+    locations:
+      - path: /
+        return: {status: 200, body: "ok\n"}
+YAML
+has "指不到文件就说那个文件" "$($BIN check -c tmp/site-cert-missing.yaml 2>&1)" "orbweb-no-such.crt"
+
+# 站点写的名字不在证上:配置合法,但要说清楚那个名字拿不到这张证。
+cat > tmp/site-cert-partial.yaml <<YAML
+listen:
+  - id: web
+    addr: 127.0.0.1:18099
+sites:
+  - name: mine
+    server_names: [site-a.test, other.test]
+    listen: [web]
+    tls:
+      cert: $ROOT/tmp/tls/site-a.test.crt
+      key: $ROOT/tmp/tls/site-a.test.key
+    locations:
+      - path: /
+        return: {status: 200, body: "ok\n"}
+YAML
+has "证上没有的名字会警告" "$($BIN check -c tmp/site-cert-partial.yaml 2>&1)" "is not on the certificate"
+want "警告不算错" "$($BIN check -c tmp/site-cert-partial.yaml >/dev/null 2>&1; echo $?)" "0"
+rm -f tmp/site-cert.yaml tmp/site-cert-missing.yaml tmp/site-cert-partial.yaml
 
 # --- shutdown drain ----------------------------------------------------------
 # The last requests before the signal are still in the 64 KiB buffer; the maintenance
