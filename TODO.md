@@ -327,18 +327,24 @@
 - 延迟终于有百分位了:容器里本来就有 `wrk`(前两轮记的「本机没有」是错的)。`wrk -t4 -c 50 -d 5s` keepalive,2 worker:nginx 48.2k,P50 0.97ms / P99 1.26ms;orbweb 45.6k,1.04ms / 1.66ms(关掉 X-F 47.6k,1.00ms / 1.59ms)。4 worker:nginx 85.1k,555us / 720us;orbweb 71.4k,663us / 1.08ms。P99 更低这条**没达成**。
 - 内存这一格说清楚:2 worker 时 orbweb 31.6 MiB(启动)对 nginx 13.4 MiB,不是「显著更小」。拆开看(`/proc/PID/smaps`):二进制自身映射 9.6 MiB(Rust 二进制的 text 段,pingora + axum + 内嵌页面)、线程栈与运行期 10 MiB(10 个线程)、mimalloc 缓存 10 MiB。nginx 那 13.4 MiB 是三个进程共享同一份 text 的合计。
 - 口径的诚实边界:容器在笔记本上,负载生成器也在同一个容器里;`ab` 是每请求一次 HTTP 往返的老工具,百分位表只有 1ms 分辨率(所以吞吐表里只有均值毫秒,百分位另用 `wrk` 量),`hey` 仍未用。第三轮起脚本会拒绝在「上一轮没死干净」的容器里读数(pingora 的 worker 活得比 shell 起的那个 pid 久,不清理就是把前几轮的 RSS 加进来),吞吐取三轮中位(单轮能摆 15%)。这组数字能用来发现回归,不能用来宣称「比 nginx 快多少」。
+- 第四轮(同一容器、同一 fixture,`tmp/bench_linux.sh`;静态 keepalive 那一格又单独用 `ROUNDS=5` 复测两次):静态 keepalive **66.9k → 97.8k**(96.1k / 99.3k 两次复测中位;nginx 这几轮 170.0k–185.0k),静态新建连接 44.2k(nginx 41.1k),反代两格没动(38.6k / 51.5k,RSS 36.9 MiB 不变)。
+  - `strace -f -c` 数 20000 个 keepalive 请求:每请求 **7 次 `readlinkat`(140000 次全部 `ENOENT`)+ 3 次 `statx`** —— `staticfile::inside` 把候选路径一段一段 `readlinkat` 到底,目录请求还要为每个 `index` 候选再来一遍,而同一个 `index.html` 一秒可以被问六万次。
+  - 改法一:`StaticSite::decide` 的解析结果进一张 1 秒过期的表(`staticfile::TtlTable`,键是解码后的请求路径)。不落上的解析不进表 → 新建的文件立刻看得见;每个请求仍然自己 `open` + `fstat` → 内容改了、文件被删都立刻跟着变;留窗口的只有软链接换向与改名,最多 1 秒(nginx 的 `open_file_cache` 是同一笔交易,默认 60s)。`readlinkat` 从 140000 次降到 77 次,`statx` 从每请求 3 次降到 1 次(那一次是 `open_static` 要的 `fstat`)。66.9k → 92.4k。
+  - 改法二:`ETag`、`Last-Modified`、`Content-Length` 是 `(大小, mtime)` 的纯函数,`Content-Type` 是扩展名的纯函数,每次请求重新格式化一遍(`chrono` 排一次日期 + 三次 `format!` + 一次 mime 查表)是白做的钱 → 按解析出来的路径缓存排好版的四个值(`HeaderTemplate`),用之前先跟这一次 `fstat` 的 meta 比,对不上就重排,所以校验符永远跟着文件走(单测把这条钉住)。92.4k → 96–99k。
+  - 顺手:整份文件都在一块里的那些请求不再造 `tokio::fs::File`(用不上的注册),body 从 `Bytes::from(head)` 切片而来,不再拷一份。
+  - 现在两边的每请求系统调用一样多(`recvfrom`/`openat`/`fstat`/`read`/`sendto`×2 + 每连接一次 `accept`),`epoll_ctl` 0.005 次/请求、`futex` 0.002 次/请求 —— **第三轮记的「每请求 2 次 `epoll_ctl` 与 3–4 次 `futex` 唤醒」到第四轮已经不成立**,按实数改掉。多出来的那一次 `sendto` 是 pingora 把 header 与 body 分两次写(h1 没有 nginx `tcp_nopush` 的合并),要合得改 pingora 的写路径;再往下的差距是 pingora 每请求建 session 与解析的用户态时间。
 
 ## 7. 验证方案
 
-- [x] 前端:`cd web && pnpm test` 83 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传),`pnpm lint` 与 `pnpm build` 干净
-- [x] 单元:`cargo test` 145 项(location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传)
+- [x] 前端:`cd web && pnpm test` 114 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染),`pnpm lint` 与 `pnpm build` 干净
+- [x] 单元:`cargo test` 148 项(location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
 - [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 115 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
 - [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 21 项,Linux 容器),见 6.2
-- [~] 基准:与 nginx 同容器对比跑过三轮(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。`hey` 未用,真机 Linux 上的数字待补
+- [~] 基准:与 nginx 同容器对比跑过四轮(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 当时仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。第四轮把静态 keepalive 从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒,`strace` 数出来的系统调用与 nginx 齐平),`hey` 仍未用,真机 Linux 上的数字待补
 
 ## 待决策(需拍板)
 
