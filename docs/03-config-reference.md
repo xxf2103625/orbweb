@@ -333,7 +333,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 ## `server.admin`
 
-控制 API。整块不写 = 一个监听口都不开。`listen`/`token`/`tokens`/`allow`/`audit_log`/`ui` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),所以 `server.admin` 在结构指纹里:改它 reload 会 `409` 并点名 `server.admin`,而不是回一个 `200` 却继续用旧 token —— 要换得 `orbweb run --upgrade` 或重启。鉴权顺序是**来源地址 → 凭据 → 角色**,语义与端点见 [07-admin-api.md](07-admin-api.md)。
+控制 API。整块不写 = 一个监听口都不开。`listen`/`token`/`tokens`/`allow`/`real_ip_from`/`audit_log`/`ui` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),所以 `server.admin` 在结构指纹里:改它 reload 会 `409` 并点名 `server.admin`,而不是回一个 `200` 却继续用旧 token —— 要换得 `orbweb run --upgrade` 或重启。鉴权顺序是**来源地址 → 凭据 → 角色**,语义与端点见 [07-admin-api.md](07-admin-api.md)。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
@@ -341,6 +341,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `token` | 字符串 | 未配且无 `tokens` = 不认证(warn) | 空串(`""`)→ error,要匿名就别写这个键;与 `tokens` 里某项同值 → error(同一个密钥两个角色,谁生效看遍历顺序) | 启动 |
 | `tokens` | 列表 | 空 | 每项:`token` 必填(空串 → error)、`role` 取 `admin`(默认)或 `viewer`(只读,写请求 `403`)、`name` 写进审计(空串 → error;省略则记 `tokens#N`) | 启动 |
 | `allow` | 字符串列表 | 未配 = 只允许本机回环(`127.0.0.0/8`、`::1/128`) | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。空列表 = 谁都拒,`/healthz` 除外(warn)。`listen` 是 unix 时 warn:socket 没有来源地址可查,访问控制是文件权限 | 启动 |
+| `real_ip_from` | 字符串列表 | 空 = 对端地址就是客户端 | 写法与 `allow` 相同(IP、CIDR、`all`),含义是「这些对端转来的 `X-Forwarded-For` 可以信」:从右往左第一个不属于本表的地址就是客户端。只改两件事 —— `POST /login` 的失败计数按哪个地址记、登录日志写哪个地址;`allow` 与凭据校验照旧看对端地址,那是客户端唯一伪造不了的东西。把页面与 API 挂在自己的站点后面(见 [09-web-ui.md](09-web-ui.md))时要把那个站点的地址写进来,否则全公司的浏览器共用一个失败额度,十次输错口令就一起被锁一分钟 | 启动 |
 | `audit_log` | 路径 | 未配 = 不记 | 不校验存在性;追加写,交给日志轮转归档 | 启动 |
 | `ui` | bool | `true` | 在同一个监听口的 `/ui/` 挂内嵌管理页面,见 [09-web-ui.md](09-web-ui.md)。`false` 时那几条路由根本不注册(`/ui/` 与 `/ui/` 下任何路径都是 404),这台机器只有 API。它不是访问控制:页面本身不含配置,摸得到这个端口的人都能读它,拦事的是每个 API 调用都要凭据。`ui: true` 而这个二进制是 `cargo build --no-default-features` 编的(没把资源编进去)→ warn | 启动 |
 
@@ -503,6 +504,7 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | `admin.listen` 既不是数字 `IP:port` 也不是 `unix:/path` | ``server.admin: `listen` must be a numeric IP:port or `unix:/path`, got `localhost:8088` `` |
 | `admin.listen` 写成 `unix:` 后面没有路径 | ``server.admin: `listen` is `unix:` with no path behind it`` |
 | `admin.allow` 里一项解不出 | ``server.admin: `allow` entry `nope` is not an IP address, a CIDR block or `all` `` |
+| `admin.real_ip_from` 里一项解不出 | ``server.admin: `real_ip_from` entry `loopback` is not an IP, a CIDR like 10.0.0.0/8, or `all` `` |
 | `admin.tokens` 里一项没写 `token` | ``server.admin: a `tokens` entry has no `token` `` |
 | `admin.tokens` 里一项 `name: ""` | ``server.admin: a `tokens` entry has an empty `name` `` |
 | `admin.tokens` 的 `role` 不认识 | ``server.admin.tokens[0].role: unknown variant `editor`, expected `admin` or `viewer` `` |
@@ -552,6 +554,7 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `next_upstream.statuses` 配了但 `retries: 0` | ``upstream `app`: `next_upstream.statuses` has no effect with `retries: 0` `` |
 | `admin` 没配任何凭据 | ``server.admin: no `token`, anyone who can reach the port can change the configuration`` |
 | `admin.allow` 写成空列表 | ``server.admin: `allow` is empty, so every request but `/healthz` is refused`` |
+| `admin.real_ip_from` 写了 `all` | ``server.admin: `real_ip_from` trusts `all`, so any client can name itself in `X-Forwarded-For`; the login throttle and the log line are then only as honest as that header (`allow` still reads the peer address)`` |
 | `admin.allow` 配在 unix socket 上 | ``server.admin: `allow` checks source addresses and a unix socket has none; the socket's own permissions are the access control`` |
 | 某个 listener 的兜底站点被 `enabled: false` 关掉,且它没有别的兜底 | ``listener `web`: its default site(s) app are `enabled: false`, so hosts that match no name get orbweb's own 404`` |
 | `ui: true` 而这个二进制没有页面(只在 `--no-default-features` 的构建里出现) | ``server.admin: `ui` is on, but this binary was built without the embedded page (cargo build --no-default-features); /ui/ will answer 404`` |

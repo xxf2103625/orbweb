@@ -101,7 +101,7 @@
 - [x] `least_conn`:在途请求数 ÷ 权重 最小的后端优先(pingora 0.9 的 selection 模块里它还是个 `// TODO`,所以自己实现 `BackendSelection`)。计数在选中后端的那一刻开始(连接未建就计 —— 一个要 500ms 才答应的后端正是该绕开的那个),请求结束或重试换后端时由 guard 的 `Drop` 归还;计数表挂在 pool 上而不是 balancer 上,reload 重建 balancer 时负载图不清零。并列按选择键轮转。`GET /status` 与配置页面的后端表加 `inflight` 一列
 - [x] location 级门禁 `access:`/`basic_auth:`/`limits:`:写了就是替换站点的那一份(`access:` 是整份名单替换,合并会让站点的 `deny all` 站在一条明摆着要开门的 location 上),没写就用站点的;合并发生在编译期,请求路径只读「这条 location 的门禁」一处。门禁因此挪到 location 落点(含 `rewrite` 落点)之后运行 —— 从开放 location 重写进要证词的 location,落到哪儿就按哪儿问;什么都没落上的路径先过站点门禁再 404,藏在 auth 后面的站点不会说出去哪些路径存在。顺带修掉一个真 bug:`key: client_ip` 的桶以前只以地址为键,全进程所有站点所有 location 共用一份预算,现在键里带上门禁名(站点名,location 自己写了 `limits` 时再加上路径)
 - [x] location 级超时 `connect_timeout`/`read_timeout`/`write_timeout`:写了就盖过 `upstreams.*` 的那一份(在 `upstream_peer` 里覆到 peer 的 `PeerOptions` 上),没写的照旧用 upstream 的。存在的理由是一批后端常同时挂着 WebSocket 隧道与 API —— 隧道的 `read_timeout` 必须大于应用的 ping 间隔,API 想一秒就失败,以前只能再挂一个指向同一批后端的 upstream 名字。`0s` → error;写在 `return`/静态这类不接后端的 location 上 → warn(那个值永远不会被花掉)
-- [ ] 压缩:gzip/brotli(见「待决策」:首版交给上游应用)
+- [x] 压缩:gzip/brotli —— **决定不做**,见「待决策」(交给上游应用,首版不压缩以免破坏流式转发)
 - [x] `proxy_next_upstream` 语义:`statuses` 列表 + `non_idempotent` 开关,配合 `retries`/`max_retries`
 - [x] 热加载:配置校验通过后原子替换路由表(`ArcSwap`),存量连接不断;`SIGHUP` 或 `orbweb reload` 触发
 - [x] 零停机二进制升级:`upgrade_sock` fd 继承已接好,**只在 Linux 可跑**(pingora 限制),已加启动前检查;打流验证待 Linux CI
@@ -200,7 +200,7 @@
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);238 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);257 项端到端断言在 `tmp/m3_check.sh`。
 
 ### 3.1 后端池运行时更新验证(已执行)
 
@@ -229,7 +229,7 @@
 - [x] **真实域名签发**(生产 Let's Encrypt,域名在 Cloudflare 后面):`POST /certs/issue` 下单到装好 8 秒,`GET /certs` 与 `openssl s_client -servername` 都对得上;同一轮带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,摘掉之后立刻签成 —— 「一个名字验证不了整单作废」由此写进文档。自动续期要等窗口打开,见 6.3
 - [x] **作废的 order 点名那个名字**(2026-12-25 在生产 LE 上复验,见 6.3):LE 只把原因写在各 authorization 上,`poll_ready` 回来 `Ok(Invalid)`,原来整句话里没有任何名字;现在判负之后逐个 authorization 再问一次,回答与 `GET /certs` 的 `pending.error` 都是 `order never became ready (status Invalid): <名字>: <CA 的 problem>`
 - [x] **站点自己的证书** `sites[].tls: {cert, key}`:别人签的证(自购、企业内 CA、certbot 续的)按这个站点的 `server_names` 进同一个 SNI 仓库,不再只能当监听口的默认证书。四条设计:①进的是 `CertStore` 那张握手随时读的表,所以**热加载** —— 与 `listen[].tls`(结构指纹,要 `--upgrade`)正相反;②每条证书记录主人(`tls::Origin::{Listener,Acme,Config}`),reload 只替换 `Config` 那一批(站点删掉 `tls:` 或去掉名字 → `retain_owned` 把那张证收回,ACME 与监听口的一份不动),续期扫描只碰 `Acme` 那一批;③一个名字一个主人 —— `tls` 与 `auto_tls` 互斥、这个名字被别的 `auto_tls: true` 站点认领都是 error(否则两边轮流覆盖同一个键,而续期会一直替已经改成手工的域名下单);④orbweb 不续它,到期换文件再 reload。`check` 走同一套 `CertPair::from_files`(读不到、不配对、已过期都是 error),站点写的名字不在 SAN 上是 warn 不是 error(配置合法,只是那个名字拿不到这张证)。`GET /certs` 每张证多一个 `source`,页面证书表多一列「来源」,非 `acme` 的行不再给「强制续签」按钮(点下去只会 404)。见 [docs/08-tls-acme.md](docs/08-tls-acme.md) 的「站点自己的证书」
-- [ ] OCSP stapling(取决于 TLS 后端能力,见「待决策」)
+- [x] OCSP stapling —— **决定不做**,见「待决策」:LE 的 OCSP 服务 2025-08-06 关停,签出来的证书里 AIA 只剩 `CA Issuers`,没有 OCSP URL 可取,也就没有可 stapling 的东西
 - [x] **TLS-ALPN-01** `server.auto_tls.challenge: alpn01`:CA 在 443 的 TLS 握手裡读答案(RFC 8737),站点**不需要明文 listener** —— 代价是仍然签不了通配,握手里的答案是按主机名给的。四条设计:①一个 order 一对临时密钥,CSR 与握手用同一对,每个标识符的 `keyAuthorization` 摘要只活在内存表 `tlsalpn::Answers` 里,order 一结束(成功或失败)就撤,磁盘上不留东西;②那张自签证由 rcgen 写 `acmeIdentifier` 扩展(OID `1.3.6.1.5.5.7.1.31`,critical,值 = 32 字节 `sha256(keyAuthorization)`),单元测试直接查 DER 字节 —— openssl 没有这个扩展的 accessor,而草稿期那个 OID(1.3.6.1.5.2.3.4)只在老服务器上有;③握手侧两处让位:证书回调先问 `Answers`(验证进行中的名字此刻确实还没有证,不发这张自签证就会撞上「名字没有证 → 握手失败」那条规则),ALPN 回调整个换掉 pingora 的(`AlpnPicker`)—— 有待验证答案优先 `acme-tls/1`,否则回到原偏好顺序,换掉就要自己保住 `h2`/`http/1.1`,harness 里各有一项断言;④`check` 问的 listener 换掉:alpn01 要的是 **TLS listener**(只有明文口 → error),HTTP-01 那条「验证 listener 不在 80」的 warn 在 alpn01 下不再说。
 - [ ] 多实例共享 ACME 账户的外部锁
 - 验证:`tmp/acme_check.sh` 47 → 58 项 + `tmp/dns01_check.sh` 32 项全绿(pebble + pebble-challtestsrv,验证端口 8080、证书 120 秒)——`check` 接受并 warn 端口、空仓库时 SNI 回落、站点起来后**没有任何自动下单**且 `awaiting_first_order` 为真、`POST /certs/issue` 之后几秒内完成 order→HTTP-01→安装、未知站点 404、已有证时不带 `force` 409、带 `force` 重新下单且序列号变化、`account.json` 与 0600 私钥落盘、一张证两个 SAN(覆盖站点全部可签发名)、链含中间证书、`openssl s_client -CAfile` 对两个名字都 `Verify return code: 0`、续期窗口打开后自动换证且序列号变化且不断连、30 连发 challenge 全 404(同站点普通路径确实 429)、杀掉 pebble 重启后证书从磁盘恢复、一个名字验证不了整单作废时 502 点得出那个名字且 `GET /certs` 的 pending 留着同一句话;最后一段换一份配置重启实例(`challenge: alpn01`,站点只挂 8443 与 [::1]:8443),order→握手内验证→装证全通,签出来的证对 pebble 根可验、颁发者是 pebble(不是那张同 SAN 的自签)、内容从这张证上取走、`h2`/`http/1.1` 照旧协商、order 结束后 `acme-tls/1` 不再被选中,`check` 拒绝没有 TLS listener 的 alpn01 站点且不再对它说 80 端口。真 LE 也走通了:部署机上临时切 alpn01 + 一个只挂 443 的站点(`alpn-check.backrun.cn`),12.9 秒拿到 `Let's Encrypt YE1` 签的证(SAN 只有一个名字、对系统根 `Verify return code: 0`),同口 `h2` 照旧、order 之后 `acme-tls/1` 不再被选中;两个坑记在 docs/08 —— `challenge` 改了要重启,以及那两个只为领证存在的明文跳转站点在 alpn01 下会被 `check` 判 error。`sites[].tls` 由 `tmp/m2_check.sh`(142 → 156 项)验:同一个 TLS 监听口上两个站点各拿自己的证(按 SNI 取出的 SAN 各自对得上)、那张证在 https 上照常服务、监听口那份不受影响、没配证的名字握手失败而不是拿默认证书凑数、撤掉 `tls:` 之后那个名字的握手失败(证被收回)、别的名字不受牵连;`check` 侧四条:合法、一个名字两个主人被拒(点出两个站点)、同站点 `tls`+`auto_tls` 被拒、文件读不到就点出那个文件,外加「名字不在 SAN 上」warn 但退出码仍是 0。单测三条在 `src/tls.rs`(两个站两张证、reload 只收回 `Config` 那批、三种拒绝)。这一段还顺手补了 m2 的两条老漏洞:夹具那张自签证书以前只有 `DNS:tls.test`,而 `redirect.test` 也挂在同一个监听口上 —— 「没有匹配证就握手失败」落地之后这两条断言其实一直在红,只是没人再跑 m2;现在生成守卫会连 SAN 一起查,缺名字就重签
@@ -244,7 +244,7 @@
 - [x] 日志页:access/error log 尾部实时流 —— `GET /logs`(一次性尾巴)与 `GET /logs/stream`(SSE,`Last-Event-ID` 续传、`gap` 事件说明丢了几行),读的是进程内的环形缓冲(`live.rs`),所以没配 `file` 的访问行与错误日志也在;页面用 `fetch` 读流而不是 `EventSource`(它带不了 `Authorization`)。见 [docs/07-admin-api.md](docs/07-admin-api.md)
 - [x] 指标页:QPS、P50/P99 延迟、错误率、缓存命中率的图 —— 数据只有 `GET /metrics` 一份文本,曲线是页面自己每 5 秒抓一次、拿相邻两次快照差分出来的(`web/src/api/metrics.ts` 解析 exposition 文本,`web/src/chart.ts` 只做坐标几何,都带单测),所以 orbweb 不存时间序列:刷新页面就重新开始,长期历史与告警交给 Prometheus 抓同一份文本。P99 落进 `+Inf` 桶时那条线断开而不是报一个假数字
 - [x] 认证:token + 只读/管理员两角色(UI 按 `/whoami` 收起写控件);浏览器另有 `POST /login` 换会话 cookie(`orbweb_session` HttpOnly + 两条都 `SameSite=Lax`,空闲 8h 滑动 / 绝对 24h,表上限 1024)、写请求双提交 `X-CSRF-Token`(值在可读的 `orbweb_csrf` 里)、按来源地址 10 次/分钟失败限速(`429` + `Retry-After`,成功清零)、`POST /logout` 撤销;`/whoami` 多一个 `via`(`token`/`session`/`anonymous`)让页面知道有没有「退出登录」可点。会话只在进程内存里,重启即全员登出。见 docs/07「会话与 CSRF」
-- [ ] UI 自身可走 orbweb 的证书体系(内置站点 `ui.orbweb.local` 之类)
+- [x] **UI 走 orbweb 自己的证书体系**:不做内置站点,做「把自己代理一遍」—— 一个 TLS 站点(证书走 `sites[].tls` 或 `auto_tls: true`)+ 一个指向 `127.0.0.1:8088` 的 upstream,页面与 API 就都在证书后面,orbweb 代理自己与代理别人是同一条代码路径。这条以前只是文档里一句话,现在 `tmp/m3_check.sh` 最后一段真跑起来逐项断言:页面本体、带 `immutable` 的资源、h2、`POST /login` 发的两个 cookie、会话 + CSRF 的写请求(少了 CSRF 头照样 403)、Bearer token 的调用、日志实时流首帧三秒内到(代理缓冲响应会让这条变红)。过口之后才暴露的那件事补上了:**`server.admin.real_ip_from`** —— 不配它,每个浏览器在 API 眼里都是那个站点,一分钟输错十次口令就全员锁一分钟。取法与站点级 `real_ip_from` 一致(从右往左第一个不属于本表的地址),但只动两件事:失败计数按哪个地址记、`/whoami` 与登录日志写哪个地址;`allow` 与凭据校验照旧只看对端地址(客户端唯一伪造不了的东西)。`check` 拒绝不像地址的项,写 `all` warn 一句(任何人都能自称任意地址)
 - [x] 首版范围收敛:监控只读 + 站点/upstream 编辑 + 证书管理;日志与指标可后置
 
 ### 5.1 M5 Web 页面验证(已执行)
@@ -424,6 +424,7 @@
 | 前端形态 | 独立 SPA 部署 / 静态资源内嵌二进制 | 内嵌(`include_dir`),单文件部署 |
 | 配置格式 | YAML / TOML | YAML(延续既有 `conf.yaml` 习惯,注释友好) |
 | 缓存后端 | 仅内存 / 内存+磁盘 | 首版内存(带字节预算 + LRU),磁盘列为后续 |
+| OCSP stapling | 做 / 不做 | **已定:不做**。Let's Encrypt 2025-08-06 关掉了 OCSP 服务,2025-05-07 起签发的证书里连 OCSP URL 都不写了 —— 本机那张 `backrun.cn` 的 AIA 只剩 `CA Issuers - URI:http://ye2.i.lencr.org/`,没有 OCSP URL,叶子也没有 CRL DP。没有可取的答案,也就没有可 stapling 的东西;Web PKI 的撤销信息现在由客户端取 CRL,不是服务端握手层的事 |
 
 ## 里程碑
 
@@ -477,7 +478,7 @@ orbweb/
 ./tmp/m2_check.sh                                 # 134 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
-./tmp/m3_check.sh                                 # Admin API、浏览器登录与站点启停 238 项断言,约 45s
+./tmp/m3_check.sh                                 # Admin API、浏览器登录、站点启停与「页面挂在自己的站点后面」257 项断言,约 60s
 ./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 55 项断言,约 10s
 ./tmp/acme_check.sh                               # ACME 40 项断言,约 100s(要 pebble + challtestsrv)
 ```

@@ -47,6 +47,7 @@ field() { jq -r "$1" 2>/dev/null; }
 
 cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
+  [ -n "${FRONT_PID:-}" ] && kill "$FRONT_PID" 2>/dev/null
   [ -n "${NOUI:-}" ] && kill "$NOUI" 2>/dev/null
   [ -n "${UD:-}" ] && kill "$UD" 2>/dev/null
   [ -n "${DUP:-}" ] && kill "$DUP" 2>/dev/null
@@ -804,6 +805,127 @@ printf 'listen:\n  - id: web\n    addr: 127.0.0.1:18095\nsites:\n  - name: only\
 want "a site that is not the fallback being off is nothing to warn about" \
   "$($BIN check -c tmp/m3-offsite2.yaml 2>&1 | grep -c 'enabled: false')" "0"
 rm -f tmp/m3-offsite.yaml tmp/m3-offsite2.yaml
+
+# --- the page behind a site of its own ----------------------------------------
+# The documented way to give the management page HTTPS is a site that points back at the admin
+# port. That is only a story worth telling if it survives the extra hop: the page, its assets, a
+# login, a session+CSRF write, a token call and the log stream all have to come through, and the
+# login throttle has to keep counting *browsers* rather than the one front they all arrive from
+# (`server.admin.real_ip_from`).
+FRONT=https://ui.test:18104
+RES="--resolve ui.test:18104:127.0.0.1"
+mkdir -p tmp/m3-front
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout tmp/m3-front/ui.key \
+  -out tmp/m3-front/ui.crt -subj "/CN=ui.test" -addext "subjectAltName=DNS:ui.test" >/dev/null 2>&1
+cat > tmp/m3-front/front.yaml <<YAML
+server:
+  threads: 1
+  daemon: false
+  pid_file: /tmp/orbweb_m3_front.pid
+  upgrade_sock: /tmp/orbweb_m3_front.sock
+  grace_period: 2s
+  admin:
+    listen: 127.0.0.1:18106
+    token: front-token
+    # The front is this box's own proxy, so the browser behind it is the client.
+    real_ip_from: [127.0.0.1]
+
+listen:
+  - id: web-tls
+    addr: "127.0.0.1:18104"
+    tls:
+      cert: /Users/xxf/work/orbweb/tmp/m3-front/ui.crt
+      key: /Users/xxf/work/orbweb/tmp/m3-front/ui.key
+      h2: true
+
+upstreams:
+  admin-api:
+    servers: ["127.0.0.1:18106"]
+
+sites:
+  - name: ui
+    server_names: [ui.test]
+    listen: [web-tls]
+    locations:
+      - path: /
+        upstream: admin-api
+YAML
+$BIN run -c tmp/m3-front/front.yaml > tmp/m3-front/run.log 2>&1 & FRONT_PID=$!
+for _ in $(seq 1 60); do
+  curl -sS -m 2 -o /dev/null http://127.0.0.1:18106/healthz 2>/dev/null && break
+  sleep 0.25
+done
+front() { # front <path> [curl args...] -> "<status>\n<body>"
+  local path=$1
+  shift
+  local code
+  code=$(curl -sk -m 10 $RES -o /tmp/m3_front -w '%{http_code}' "$@" "$FRONT$path" 2>/dev/null)
+  printf '%s\n%s' "$code" "$(cat /tmp/m3_front)"
+}
+want "the page answers through the site that fronts it" "$(front /ui/ | code_of)" "200"
+has "and it is the page, not an empty 200" "$(front /ui/ | body_of)" "/ui/assets/"
+asset=$(front /ui/ | body_of | grep -o '/ui/assets/[^"]*' | head -1)
+front_headers() { # front_headers <path> -> the response headers
+  local path=$1
+  curl -sk -m 10 $RES -o /dev/null -D - "$FRONT$path" 2>/dev/null
+}
+want "an asset answers over the front's own certificate" \
+  "$(front "$asset" | code_of)" "200"
+has "and keeps the immutable cache line through the proxy" \
+  "$(front_headers "$asset" | tr -d '\r')" "cache-control: public, max-age=31536000, immutable"
+has "the front speaks h2 to the browser" "$(front_headers /ui/ | tr -d '\r')" "HTTP/2"
+login_headers=$(curl -sk -m 10 $RES -o /dev/null -D - -X POST \
+  -H 'Content-Type: application/json' -d '{"token":"front-token"}' "$FRONT/login" 2>/dev/null | tr -d '\r')
+has "a login through the front sets the session cookie" "$login_headers" "set-cookie: orbweb_session="
+has "and the CSRF cookie next to it" "$login_headers" "set-cookie: orbweb_csrf="
+curl -sk -m 10 $RES -c /tmp/m3_front_jar -o /dev/null -X POST \
+  -H 'Content-Type: application/json' -d '{"token":"front-token"}' "$FRONT/login" 2>/dev/null
+csrf=$(awk '/orbweb_csrf/ {print $NF}' /tmp/m3_front_jar)
+want "the session alone gets a write through, past the front" \
+  "$(front /check -b /tmp/m3_front_jar -H "X-CSRF-Token: $csrf" \
+      --data-binary @tmp/m3-front/front.yaml | code_of)" "200"
+want "and the CSRF gate is still enforced one hop further out" \
+  "$(front /check -b /tmp/m3_front_jar --data-binary @tmp/m3-front/front.yaml | code_of)" "403"
+want "a bearer token call works through the front too" \
+  "$(front /status -H 'Authorization: Bearer front-token' | code_of)" "200"
+# The log page holds one stream open for minutes. A proxy that buffers responses turns it into a
+# page that looks alive and never updates, so the first frame has to arrive on its own.
+sse_first=$(curl -sk -m 5 -N $RES -H 'Authorization: Bearer front-token' \
+  -o /tmp/m3_front_sse -w '%{time_starttransfer}' "$FRONT/logs/stream" 2>/dev/null)
+[ "$(awk -v t="$sse_first" 'BEGIN { print (t + 0 > 0 && t + 0 < 3) ? "yes" : "no" }')" = yes ] &&
+  ok "the log stream's first frame comes through in under 3s ($sse_first)" ||
+  bad "the log stream's first frame comes through in under 3s" "took $sse_first"
+has "and it is a frame, not an empty 200" "$(cat /tmp/m3_front_sse)" "data:"
+
+# Every browser arrives from the same front, so an address-keyed throttle would count them as one
+# person: ten mistyped tokens in a minute and the whole team is locked out. With the front trusted,
+# the bucket is per browser and the log line names the browser too.
+# One more failure than the limiter allows (`session::MAX_FAILURES`), so the last one is refused.
+for _ in $(seq 11); do
+  curl -sk -m 10 $RES -o /tmp/m3_front_429 -H 'X-Forwarded-For: 203.0.113.1' \
+    -H 'Content-Type: application/json' -d '{"token":"wrong"}' "$FRONT/login" >/dev/null 2>&1
+done
+want "a burst of bad tokens from one browser is throttled" \
+  "$(cat /tmp/m3_front_429 | jq -r 'has("retry_after")')" "true"
+has "and the refusal names the browser, not the front" "$(cat /tmp/m3_front_429)" "203.0.113.1"
+want "while another browser behind the same front still gets its answer" \
+  "$(front /login -H 'X-Forwarded-For: 203.0.113.2' -H 'Content-Type: application/json' \
+      -d '{"token":"front-token"}' | code_of)" "200"
+want "and \`/whoami\` reports the browser, which is how the setting gets checked" \
+  "$(front /whoami -H 'Authorization: Bearer front-token' -H 'X-Forwarded-For: 203.0.113.3' |
+     body_of | jq -r .address)" "203.0.113.3"
+grep -q "logged in from 203.0.113.2" tmp/m3-front/run.log &&
+  ok "the login is logged under the browser's address" ||
+  bad "the login is logged under the browser's address" "$(grep 'logged in' tmp/m3-front/run.log | tail -2)"
+printf 'server:\n  admin:\n    listen: 127.0.0.1:18107\n    real_ip_from: [loopback]\n' > tmp/m3-front/bad.yaml
+has "check rejects a \`real_ip_from\` entry that is not an address" \
+  "$($BIN check -c tmp/m3-front/bad.yaml 2>&1)" 'is not an IP, a CIDR'
+printf 'server:\n  admin:\n    listen: 127.0.0.1:18107\n    real_ip_from: [all]\n' > tmp/m3-front/all.yaml
+has "and warns when the API would believe any client's own header" \
+  "$($BIN check -c tmp/m3-front/all.yaml 2>&1)" 'trusts `all`'
+kill "$FRONT_PID" 2>/dev/null
+wait "$FRONT_PID" 2>/dev/null
+rm -rf tmp/m3-front /tmp/m3_front /tmp/m3_front_jar /tmp/m3_front_sse /tmp/m3_front_429
 
 echo
 if [ "${#fails[@]}" -eq 0 ]; then

@@ -34,6 +34,8 @@ server:
   #       role: viewer
   #       name: prometheus
   #   allow: ["127.0.0.1/32", "::1/128"]  # who may connect; unset means loopback only
+  #   # real_ip_from: ["127.0.0.1"]      # a front whose X-Forwarded-For names the browser: the login
+  #   #                                  # throttle then counts browsers, not the proxy
   #   audit_log: /tmp/orbweb_audit.jsonl
   #   ui: true                              # management page at /ui/ on this port; false = API only
 

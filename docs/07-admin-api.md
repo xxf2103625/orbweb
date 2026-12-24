@@ -61,6 +61,7 @@ server:
 
 - 它在来源地址闸后面(`allow` 不含你 → `403`),所以一个锁住的 API 不能被拿来试 token。
 - 后面紧跟一层按来源地址的失败计数:一分钟内失败满 10 次,之后的**任何**登录先吃 `429`(带 `Retry-After` 头与 `retry_after` 字段),连对的 token 也一样 —— 限速要省的是比对这件事本身,而一次成功清零,所以早上输对一次的人永远不会被要求等。unix socket 没有来源地址,那里所有登录共用一个计数器(socket 自己的权限才是闸)。
+- 这个计数按**哪个地址**记,由 `server.admin.real_ip_from` 决定。页面挂在自己的站点后面(见 [09-web-ui.md](09-web-ui.md))时,每个浏览器对 API 来说长得都一样 —— 都是那个站点;不把站点地址写进 `real_ip_from`,十次输错就是所有人一起等一分钟。写了之后按 `X-Forwarded-For` 从右往左取第一个不属于本表的地址,`/whoami` 的 `address` 与登录日志都跟着它走,这两个字段就是拿来确认这个设置配对了的。`allow` 不看它:来源闸永远只对端地址,那是客户端唯一伪造不了的东西。
 - `token` 与 `tokens` 都没配时答 `409`:端口本身就是闸,匿名可读已经开着,页面不该先要一个不存在的 token。
 
 ## 接口
@@ -229,7 +230,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,238 项断言):
+已验的(`tmp/m3_check.sh`,257 项断言):
 
 - 没有 `server.admin` 就没有端口。
 - 缺 token / 错 token / 少了 `Bearer ` 前缀都 401;`/healthz` 不要 token。
