@@ -13,11 +13,12 @@
 //! outside the root in that window is followed, as it is under nginx.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use http::{HeaderMap, StatusCode};
@@ -45,6 +46,130 @@ pub struct StaticSite {
     /// it becomes a 404, so repointing a `current -> release-2` symlink between deploys costs the
     /// walk again, not the files.
     pub base_canon: OnceLock<PathBuf>,
+    /// 这个 location 的「请求路径 → 磁盘上的哪个文件」缓存,见 [`ResolveCache`]。
+    pub resolve_cache: ResolveCache,
+    /// 同一个文件的响应头排版,见 [`HeaderTemplate`]。
+    pub header_cache: HeaderCache,
+}
+
+/// 一个文件的响应头里那些「要格式化」的值。
+///
+/// `ETag`、`Last-Modified`、`Content-Length` 是 `(大小, mtime)` 的纯函数,`Content-Type` 是扩展名
+/// 的纯函数,而同一个文件每秒可能被问几万次的 —— 每次请求重新格式化一遍(`chrono` 排一次日期、
+/// 三次 `format!`、一次 mime 查表)是白做的钱。nginx 在 `open_file_cache` 里连 header 一起存,这
+/// 里只存排好版的值:header 本身每请求还是要新造(pingora 拿走所有权,location 的自定义头也要往
+/// 上加),但填进去的是现成的字符串。
+///
+/// 用之前先比 `meta`:对不上就重新格式化,所以校验符永远来自这一次请求的 `fstat`。
+#[derive(Debug)]
+pub struct HeaderTemplate {
+    /// 排版时看到的文件;对不上就不能用
+    meta: FileMeta,
+    etag: String,
+    last_modified: String,
+    content_type: &'static str,
+    length: String,
+}
+
+impl HeaderTemplate {
+    fn of(path: &Path, meta: &FileMeta) -> Self {
+        Self {
+            meta: *meta,
+            etag: etag(meta),
+            last_modified: last_modified(meta),
+            content_type: mime_guess::from_path(path)
+                .first_raw()
+                .unwrap_or("application/octet-stream"),
+            length: meta.len.to_string(),
+        }
+    }
+}
+
+/// 进程内短缓存的有效期:路径解析与响应头排版各一张表,都是 1 秒。
+const CACHE_TTL: Duration = Duration::from_secs(1);
+
+/// 一张表最多留多少条:一条是一个请求路径,客户端一人一条就能把表撑大,所以到顶先扔过期的。
+const CACHE_MAX: usize = 4096;
+
+/// 表里的一行:值 + 它是什么时候写进来的。
+type TtlEntries<V> = HashMap<Vec<u8>, (V, Instant)>;
+
+/// 一张按 TTL 过期的表。
+///
+/// 读多写少(一秒里同一个键通常只写一次),所以 `RwLock`:读路径不互相排队。
+#[derive(Debug)]
+pub struct TtlTable<V> {
+    entries: OnceLock<RwLock<TtlEntries<V>>>,
+}
+
+impl<V: Clone> TtlTable<V> {
+    fn get(&self, key: &[u8]) -> Option<V> {
+        let table = self.entries.get()?.read().ok()?;
+        let (value, at) = table.get(key)?;
+        (at.elapsed() < CACHE_TTL).then(|| value.clone())
+    }
+
+    fn put(&self, key: Vec<u8>, value: V) {
+        let Ok(mut table) = self.entries.get_or_init(Default::default).write() else {
+            return;
+        };
+        if table.len() >= CACHE_MAX && !table.contains_key(&key) {
+            table.retain(|_, (_, at)| at.elapsed() < CACHE_TTL);
+            // 一条都没过期(全是这一秒里的不同路径)就整表重开:宁可重做一遍,也不让一张表
+            // 跟着访问者的想象力无界地长。
+            if table.len() >= CACHE_MAX {
+                table.clear();
+            }
+        }
+        table.insert(key, (value, Instant::now()));
+    }
+}
+
+impl<V> Default for TtlTable<V> {
+    fn default() -> Self {
+        Self {
+            entries: OnceLock::new(),
+        }
+    }
+}
+
+/// 「请求路径 → 文件」的短缓存。
+///
+/// 缓存的是**这一步的走法**,不是文件内容:每个请求仍然自己 `open` 并从那个描述符上 `fstat`,
+/// 所以文件改了内容、被删掉、被换成另一个文件,下一个请求就跟着变;`ETag` 与 `Last-Modified`
+/// 也就永远来自这一次请求。留窗口的只有路径解析本身 —— 把 `current -> release-1` 换成
+/// `release-2`,最多 1 秒里还有请求走旧目标;新建一个文件不受影响(没落上的解析不进缓存)。
+///
+/// 值得留这一秒的是它省下的系统调用:`inside` 把候选路径一段一段 `readlinkat` 到底(一棵没有
+/// 软链接的树,每一段都是 `ENOENT`),目录还要为每个 `index` 候选再来一遍。静态基准里这是每请求
+/// 7 次 `readlinkat` + 3 次 `statx`,而同一个 `index.html` 每秒可以被问几万次。nginx 的
+/// `open_file_cache` 是同一笔交易,它的默认有效期是 60s,这里取 1s。
+pub type ResolveCache = TtlTable<Resolved>;
+
+/// 「文件 → 排好版的响应头」的短缓存,见 [`HeaderTemplate`]。
+pub type HeaderCache = TtlTable<Arc<HeaderTemplate>>;
+
+/// 一个请求路径在磁盘上落到哪。
+#[derive(Debug, Clone)]
+pub enum Resolved {
+    /// 打开这个路径(本身就是文件,或者是目录里选出来的 `index` 文件)
+    Serve(PathBuf),
+    /// 目录,而请求没带尾斜杠:301 到带斜杠的形式
+    Redirect,
+    /// 目录、没有 `index`、开了 `autoindex`
+    Autoindex(PathBuf),
+}
+
+impl Resolved {
+    fn into_decision(self, request_path: &str) -> Decision {
+        match self {
+            Resolved::Serve(path) => Decision::Serve { path },
+            Resolved::Redirect => Decision::Redirect {
+                location: with_trailing_slash(request_path),
+            },
+            Resolved::Autoindex(dir) => Decision::Autoindex { dir },
+        }
+    }
 }
 
 /// The part of a request the file decisions depend on.
@@ -58,7 +183,7 @@ pub struct RequestInfo<'a> {
 }
 
 /// What the filesystem says about a file, taken once so the header and the body agree.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileMeta {
     /// Size in bytes.
     pub len: u64,
@@ -164,6 +289,9 @@ impl StaticSite {
         } else {
             decoded.as_slice()
         };
+        if let Some(hit) = self.resolve_cache.get(tail) {
+            return hit.into_decision(req.path);
+        }
         let mut path = PathBuf::from(base);
         for comp in tail.split(|byte| *byte == b'/') {
             if comp.is_empty() {
@@ -186,23 +314,38 @@ impl StaticSite {
         }) else {
             return Decision::NotFound;
         };
-        if !meta.is_dir {
-            return Decision::Serve { path };
-        }
-        if !decoded.ends_with(b"/") {
+        let resolved = if !meta.is_dir {
+            Resolved::Serve(path)
+        } else if !decoded.ends_with(b"/") {
             // nginx redirects before it looks for an index: a directory served at the
             // slashless path resolves every relative link inside it one level too high.
-            return Decision::Redirect {
-                location: with_trailing_slash(req.path),
-            };
+            Resolved::Redirect
+        } else if let Some(index) = self.index_file(base_canon, &path) {
+            Resolved::Serve(index)
+        } else if self.autoindex {
+            Resolved::Autoindex(path)
+        } else {
+            // 没落上的解析不进缓存:新建出来的文件要立刻看得见。
+            return Decision::NotFound;
+        };
+        self.resolve_cache.put(tail.to_vec(), resolved.clone());
+        resolved.into_decision(req.path)
+    }
+
+    /// 这个文件的响应头排版:命中就用,对不上(文件换了)就重排并顶掉旧的。
+    ///
+    /// `meta` 来自调用方这一次 `open` 之后的 `fstat`,所以「命中」的意思是"这个字节数与这个
+    /// mtime 已经排过版了",不是"缓存说文件没变"。
+    pub fn header_template(&self, path: &Path, meta: &FileMeta) -> Arc<HeaderTemplate> {
+        let key = path.as_os_str().as_bytes().to_vec();
+        if let Some(hit) = self.header_cache.get(&key)
+            && hit.meta == *meta
+        {
+            return hit;
         }
-        if let Some(index) = self.index_file(base_canon, &path) {
-            return Decision::Serve { path: index };
-        }
-        if self.autoindex {
-            return Decision::Autoindex { dir: path };
-        }
-        Decision::NotFound
+        let fresh = Arc::new(HeaderTemplate::of(path, meta));
+        self.header_cache.put(key, fresh.clone());
+        fresh
     }
 
     /// First `index` entry below `dir` that exists as a regular file. An entry naming a
@@ -340,31 +483,35 @@ fn epoch_seconds(at: SystemTime) -> i64 {
 /// `Range` is deliberately not applied here: the caller asks [`range_for`] and turns this header
 /// into a `206` or a `416` itself. A `HEAD` request needs no special case either, the caller
 /// writes the header and drops the body.
-pub fn response_header(path: &Path, meta: &FileMeta, req: &RequestInfo) -> ResponseHeader {
-    let etag = etag(meta);
-    if not_modified(&etag, meta, req) {
+///
+/// `template` 是 [`StaticSite::header_template`] 排好的那几个值;它对不上 `meta`(或者没给)就
+/// 现场格式化,所以少了缓存也只是慢一点,不会给出过期的校验符。
+pub fn response_header(
+    path: &Path,
+    meta: &FileMeta,
+    req: &RequestInfo,
+    template: Option<&HeaderTemplate>,
+) -> ResponseHeader {
+    let built;
+    let t = match template.filter(|t| t.meta == *meta) {
+        Some(t) => t,
+        None => {
+            built = HeaderTemplate::of(path, meta);
+            &built
+        }
+    };
+    let etag = t.etag.as_str();
+    if not_modified(etag, meta, req) {
         let mut header = new_header(StatusCode::NOT_MODIFIED, 2);
         header.append_header("ETag", etag).ok();
-        header
-            .append_header("Last-Modified", last_modified(meta))
-            .ok();
+        header.append_header("Last-Modified", &t.last_modified).ok();
         return header;
     }
-    let content_type = mime_guess::from_path(path).first_raw();
     let mut header = new_header(StatusCode::OK, 5);
     header.append_header("ETag", etag).ok();
-    header
-        .append_header("Last-Modified", last_modified(meta))
-        .ok();
-    header
-        .append_header(
-            "Content-Type",
-            content_type.unwrap_or("application/octet-stream"),
-        )
-        .ok();
-    header
-        .append_header("Content-Length", meta.len.to_string())
-        .ok();
+    header.append_header("Last-Modified", &t.last_modified).ok();
+    header.append_header("Content-Type", t.content_type).ok();
+    header.append_header("Content-Length", &t.length).ok();
     header.append_header("Accept-Ranges", "bytes").ok();
     header
 }
@@ -763,6 +910,8 @@ mod tests {
             autoindex,
             index: indexed(index),
             base_canon: OnceLock::new(),
+            resolve_cache: ResolveCache::default(),
+            header_cache: Default::default(),
         }
     }
 
@@ -875,6 +1024,8 @@ mod tests {
             autoindex: false,
             index: Vec::new(),
             base_canon: OnceLock::new(),
+            resolve_cache: ResolveCache::default(),
+            header_cache: Default::default(),
         };
         // The location prefix is replaced by the base, not looked for inside it.
         let decision = alias.decide("/static", &request("/static/a.txt", &none));
@@ -936,6 +1087,8 @@ mod tests {
             autoindex: true,
             index: Vec::new(),
             base_canon: OnceLock::new(),
+            resolve_cache: ResolveCache::default(),
+            header_cache: Default::default(),
         };
         assert!(matches!(
             no_base.decide("/x", &request("/a.txt", &none)),
@@ -1008,6 +1161,8 @@ mod tests {
             autoindex: true,
             index: indexed(&index),
             base_canon: OnceLock::new(),
+            resolve_cache: ResolveCache::default(),
+            header_cache: Default::default(),
         };
         let decision = aliased.decide("/static", &request("/static/empty", &none));
         assert!(
@@ -1135,7 +1290,7 @@ mod tests {
         assert_eq!(meta.len, 5);
         let none = HeaderMap::new();
 
-        let resp = response_header(&html, &meta, &request("/page.html", &none));
+        let resp = response_header(&html, &meta, &request("/page.html", &none), None);
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(header_of(&resp, "ETag"), Some(etag(&meta).as_str()));
         assert_eq!(header_of(&resp, "Content-Length"), Some("5"));
@@ -1151,13 +1306,13 @@ mod tests {
             ("noextension", "application/octet-stream"),
         ] {
             let path = sandbox.write(name, "x");
-            let resp = response_header(&path, &meta_of(&path), &request("/x", &none));
+            let resp = response_header(&path, &meta_of(&path), &request("/x", &none), None);
             assert_eq!(header_of(&resp, "Content-Type"), Some(want), "{name}");
         }
 
         // A `Range` never changes this header; the caller turns it into a 206 or a 416.
         let ranged = headers(&[("range", "bytes=0-2")]);
-        let resp = response_header(&html, &meta, &request("/page.html", &ranged));
+        let resp = response_header(&html, &meta, &request("/page.html", &ranged), None);
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(header_of(&resp, "Content-Length"), Some("5"));
         assert!(resp.headers.get("Content-Range").is_none());
@@ -1227,7 +1382,7 @@ mod tests {
             "  \"5-1700000000\"  ",
         ] {
             let headers = headers(&[("if-none-match", given)]);
-            let resp = response_header(path, &meta, &request("/x/page.html", &headers));
+            let resp = response_header(path, &meta, &request("/x/page.html", &headers), None);
             assert_eq!(resp.status, StatusCode::NOT_MODIFIED, "{given}");
             // A 304 has no body, so it must not claim a length.
             assert!(resp.headers.get("Content-Length").is_none());
@@ -1240,31 +1395,31 @@ mod tests {
             "5-1700000000",
         ] {
             let headers = headers(&[("if-none-match", given)]);
-            let resp = response_header(path, &meta, &request("/x/page.html", &headers));
+            let resp = response_header(path, &meta, &request("/x/page.html", &headers), None);
             assert_eq!(resp.status, StatusCode::OK, "{given}");
         }
 
         // `Last-Modified` round-trips, so a client echoing it back gets a 304.
         let fresh = headers(&[("if-modified-since", &date_of(1_700_000_000))]);
         assert_eq!(
-            response_header(path, &meta, &request("/x/page.html", &fresh)).status,
+            response_header(path, &meta, &request("/x/page.html", &fresh), None).status,
             StatusCode::NOT_MODIFIED
         );
         let newer = headers(&[("if-modified-since", &date_of(1_700_000_042))]);
         assert_eq!(
-            response_header(path, &meta, &request("/x/page.html", &newer)).status,
+            response_header(path, &meta, &request("/x/page.html", &newer), None).status,
             StatusCode::NOT_MODIFIED
         );
         let stale = headers(&[("if-modified-since", &date_of(1_699_999_999))]);
         assert_eq!(
-            response_header(path, &meta, &request("/x/page.html", &stale)).status,
+            response_header(path, &meta, &request("/x/page.html", &stale), None).status,
             StatusCode::OK
         );
         // Unparseable dates are ignored rather than answered with a 304.
         for value in ["nonsense", "0", "Wed, 32 Dec 2026 99:99:99 GMT"] {
             let headers = headers(&[("if-modified-since", value)]);
             assert_eq!(
-                response_header(path, &meta, &request("/x/page.html", &headers)).status,
+                response_header(path, &meta, &request("/x/page.html", &headers), None).status,
                 StatusCode::OK,
                 "{value}"
             );
@@ -1300,7 +1455,7 @@ mod tests {
             ("if-modified-since", &date_of(1_700_000_000)),
         ]);
         assert_eq!(
-            response_header(path, &meta, &request("/x/page.html", &both)).status,
+            response_header(path, &meta, &request("/x/page.html", &both), None).status,
             StatusCode::OK
         );
     }
@@ -1431,5 +1586,98 @@ mod tests {
             missing.map(|e| e.kind()),
             Some(std::io::ErrorKind::NotFound)
         );
+    }
+
+    /// 没落上的解析不进缓存,所以部署新建的文件下一个请求就看得见。
+    #[test]
+    fn a_file_created_after_a_miss_is_served_at_once() {
+        let sandbox = Sandbox::new("resolve-miss");
+        let site = site_at(&sandbox.dir, false, &["index.html"]);
+        let none = HeaderMap::new();
+        assert!(matches!(
+            site.decide("/x", &request("/fresh.txt", &none)),
+            Decision::NotFound
+        ));
+        sandbox.write("fresh.txt", "hello");
+        assert!(matches!(
+            site.decide("/x", &request("/fresh.txt", &none)),
+            Decision::Serve { .. }
+        ));
+    }
+
+    /// 排好的版对不上文件就必须重排:校验符不能来自上一次排版。
+    #[test]
+    fn a_rewritten_file_gets_new_validators_within_the_window() {
+        let sandbox = Sandbox::new("header-template");
+        let site = site_at(&sandbox.dir, false, &["index.html"]);
+        let none = HeaderMap::new();
+
+        let path = sandbox.write("page.html", "one");
+        let first = meta_of(&path);
+        let stale = site.header_template(&path, &first);
+        let resp = response_header(&path, &first, &request("/page.html", &none), Some(&stale));
+        assert_eq!(header_of(&resp, "ETag"), Some(etag(&first).as_str()));
+        assert_eq!(header_of(&resp, "Content-Length"), Some("3"));
+
+        sandbox.write("page.html", "much longer body");
+        let second = meta_of(&path);
+        assert_ne!(second, first);
+        let resp = response_header(&path, &second, &request("/page.html", &none), Some(&stale));
+        assert_eq!(header_of(&resp, "ETag"), Some(etag(&second).as_str()));
+        assert_eq!(header_of(&resp, "Content-Length"), Some("16"));
+
+        // 而文件没变时,拿到的就是表里那份排版,没有重新格式化
+        let fresh = site.header_template(&path, &second);
+        assert_eq!(fresh.etag, etag(&second));
+        assert_eq!(fresh.length, "16");
+        assert!(std::ptr::eq(
+            &*fresh,
+            &*site.header_template(&path, &second)
+        ));
+    }
+
+    /// 缓存的那一秒属于「这个路径是哪类东西」:软链接换向之后,旧的决定最多再用一秒。
+    #[cfg(unix)]
+    #[test]
+    fn a_repointed_symlink_waits_out_the_window() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = Sandbox::new("resolve-symlink");
+        sandbox.write("release-1/index.html", "one");
+        sandbox.write("release-2/readme", "two"); // 新目标没有 index
+        symlink(sandbox.dir.join("release-1"), sandbox.dir.join("current")).expect("symlink");
+
+        let site = site_at(&sandbox.dir, true, &["index.html"]);
+        let none = HeaderMap::new();
+        assert!(matches!(
+            site.decide("/x", &request("/current/", &none)),
+            Decision::Serve { .. }
+        ));
+
+        std::fs::remove_file(sandbox.dir.join("current")).expect("remove link");
+        symlink(sandbox.dir.join("release-2"), sandbox.dir.join("current")).expect("symlink");
+        // 还在窗口里:沿用「这里有 index」那个决定,而不是重新看一眼目录
+        assert!(matches!(
+            site.decide("/x", &request("/current/", &none)),
+            Decision::Serve { .. }
+        ));
+
+        // 让这一条过期(等一秒太慢,直接把它写旧),然后就是新的决定了
+        {
+            let mut table = site
+                .resolve_cache
+                .entries
+                .get()
+                .expect("cached")
+                .write()
+                .unwrap();
+            // 键是解码后的请求路径(root 站点不剥前缀),这里就是 `/current/`
+            let entry = table.get_mut(b"/current/".as_slice()).expect("one entry");
+            entry.1 = Instant::now() - CACHE_TTL;
+        }
+        assert!(matches!(
+            site.decide("/x", &request("/current/", &none)),
+            Decision::Autoindex { .. }
+        ));
     }
 }

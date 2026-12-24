@@ -14,7 +14,7 @@ use crate::config::{
     AccessLog, Config, LimitsConfig, LocationConfig, MatchKind, ReturnRule, RewriteRule,
     SiteConfig, parse_byte_size,
 };
-use crate::staticfile::StaticSite;
+use crate::staticfile::{ResolveCache, StaticSite};
 
 /// One `server_name` entry.
 pub enum NamePattern {
@@ -367,6 +367,8 @@ fn build_static(lc: &LocationConfig) -> Option<StaticSite> {
         autoindex: lc.autoindex,
         index: lc.index.clone(),
         base_canon: OnceLock::new(),
+        resolve_cache: ResolveCache::default(),
+        header_cache: Default::default(),
     })
 }
 

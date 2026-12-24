@@ -1341,7 +1341,7 @@ async fn serve_static(
             }
             Ok(200)
         }
-        Decision::Serve { path } => serve_file(session, &path, location).await,
+        Decision::Serve { path } => serve_file(session, &path, location, files).await,
     }
 }
 
@@ -1393,7 +1393,12 @@ fn open_static(path: &Path) -> std::io::Result<Opened> {
 /// Stream one file, honouring `If-None-Match`/`If-Modified-Since` (304) and a single `Range`
 /// (206). The body is copied in 64 KiB pieces, so a large download does not have to fit in
 /// memory.
-async fn serve_file(session: &mut Session, path: &Path, location: &Location) -> Result<u16> {
+async fn serve_file(
+    session: &mut Session,
+    path: &Path,
+    location: &Location,
+    files: &StaticSite,
+) -> Result<u16> {
     // Open before anything goes downstream: a file the worker can stat but not read is a 403,
     // which a half-written 200 cannot say afterwards. The metadata then comes from the same
     // descriptor, so the size and validators describe the bytes actually being streamed.
@@ -1420,7 +1425,9 @@ async fn serve_file(session: &mut Session, path: &Path, location: &Location) -> 
             method: req.method.as_str(),
             headers: &req.headers,
         };
-        let header = staticfile::response_header(path, &meta, &info);
+        // 排版从缓存里拿,校验符本身还是上面那次 fstat 的:文件真换了就重排。
+        let template = files.header_template(path, &meta);
+        let header = staticfile::response_header(path, &meta, &info, Some(&template));
         // A 304 carries no body, so the range does not matter.
         let outcome = if header.status == StatusCode::NOT_MODIFIED {
             RangeOutcome::Full
@@ -1478,17 +1485,16 @@ async fn serve_file(session: &mut Session, path: &Path, location: &Location) -> 
         return Ok(status);
     }
 
-    let mut file = tokio::fs::File::from_std(opened.file);
     // The head came with the descriptor, so bytes it already covers never go back to the pool.
-    let mut from_head = 0usize;
+    // `Bytes::from` takes the buffer that read filled instead of copying it again, and the slice
+    // below shares that buffer rather than handing the body out of a fresh one.
+    let head = Bytes::from(opened.head);
     let from = start as usize;
-    if from < opened.head.len() {
-        let take = (opened.head.len() - from).min(length as usize);
+    let mut from_head = 0usize;
+    if from < head.len() {
+        let take = (head.len() - from).min(length as usize);
         session
-            .write_response_body(
-                Some(Bytes::copy_from_slice(&opened.head[from..from + take])),
-                length == take as u64,
-            )
+            .write_response_body(Some(head.slice(from..from + take)), length == take as u64)
             .await?;
         from_head = take;
     }
@@ -1496,6 +1502,9 @@ async fn serve_file(session: &mut Session, path: &Path, location: &Location) -> 
     if left == 0 {
         return Ok(status);
     }
+    // 整份文件都在 head 里的那些请求上面就返回了:剩下的字节才需要描述符,而把它交给 tokio 是
+    // 一次注册,不该为用不上它的请求付。
+    let mut file = tokio::fs::File::from_std(opened.file);
     let resume = start + from_head as u64;
     if resume > 0 {
         file.seek(SeekFrom::Start(resume)).await.map_err(|e| {
