@@ -237,17 +237,17 @@ runuser -u orbweb -- setsid /usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml
 sleep 3
 systemctl kill -s QUIT orbweb                                                                  # 在跑的把 fd 推给他
 # 现在服务由那个手工进程顶着,unit 是 dead。再交一次,这次接棒的人是 systemd 起的:
-systemctl restart orbweb        # unit 是 dead,所以这是 start;它带着 --upgrade 等 fd
-sleep 6
-kill -QUIT "$(cat /run/orbweb/orbweb.pid)"   # 手工进程交棒后自己排空退出
+systemctl restart orbweb   # unit 是 dead,所以这是 start;它带着 --upgrade,自己会给手工进程发那一枪
+sleep 6                    # 手工进程交完棒自己排空退出,不用再动它
 rm -f /etc/systemd/system/orbweb.service.d/upgrade.conf && systemctl daemon-reload
 ```
 
-四个坑,每一个都踩过:
+五个坑,每一个都踩过:
 
 - **`systemctl kill -s QUIT orbweb` 不能单独用**。QUIT 之前必须已经有人在等 fd,否则旧进程重试五次(`Max retry: 5 reached … ENOENT`)就当下班处理,继续排空到退出;而它是**干净退出**,`Restart=on-failure` 不管,服务就这么躺平(部署机上实测:80/443 空了 40 秒)。
 - **接棒的手工进程要用服务账号起**(`runuser -u orbweb`)。用 root 起,它期间签出的证与写的状态文件会落在 root 手里,归位之后 unit 里的 `User=orbweb` 反而写不动。
 - **`--upgrade` 的 ExecStart 要留到最后一次交接之后再删**。删早了,systemd 那次 start 会当冷启动去 bind,撞上还没排空的旧进程,管理口只能靠 `bind_waiting` 等。
+- **最后一次交接之后别再照 pid 文件补一枪 QUIT**。带 `--upgrade` 起来的进程自己会读 pid 文件发 QUIT(日志里那句 `SIGQUIT sent to pid …`),而它一启动就把 pid 文件写成了自己的 pid —— 这时 `kill -QUIT "$(cat /run/orbweb/orbweb.pid)"` 打中的是**刚接棒的新进程**:它发完 fd 就干净退出,`Restart=on-failure` 不管,80/443 从此没人听,直到有人手工 restart。2026-12-25 04:13 在部署机上实测:交接本身是成功的(`upgrading from pid 3030913`、同一个 pid 同时持有 80/443),补的这一枪之后 `SIGQUIT received, sending socks` → `All runtimes exited`,端口空了 40 秒。
 - 交接之后核对三件事:`systemctl show -p MainPID --value orbweb` 等于 `cat /run/orbweb/orbweb.pid`、`ss -tlnp` 上 80/443/管理口是同一个 pid、`pgrep -a orbweb` 只剩这一个。
 
 ## systemd
