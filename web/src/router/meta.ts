@@ -21,6 +21,7 @@ export const ROUTE_META: Record<string, RouteMeta> = {
   "/certs": { title: "证书" },
   "/config": { title: "配置" },
   "/logs": { title: "日志" },
+  "/metrics": { title: "指标" },
 };
 
 /** `/site/<名字>` 是动态段,站点名可以带点、横线,所以按前缀认 */

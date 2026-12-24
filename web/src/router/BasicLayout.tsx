@@ -16,6 +16,7 @@ import {
   DashboardOutlined,
   FileSearchOutlined,
   KeyOutlined,
+  LineChartOutlined,
   ProfileOutlined,
   SettingOutlined,
 } from "@ant-design/icons";
@@ -44,6 +45,7 @@ const MENU: MenuProps["items"] = [
   { key: "/certs", icon: <KeyOutlined />, label: "证书" },
   { key: "/config", icon: <SettingOutlined />, label: "配置" },
   { key: "/logs", icon: <FileSearchOutlined />, label: "日志" },
+  { key: "/metrics", icon: <LineChartOutlined />, label: "指标" },
 ];
 
 /**
