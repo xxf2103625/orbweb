@@ -141,6 +141,11 @@ chmod -R u+rwX tmp/web 2>/dev/null
 rm -rf tmp/web
 mkdir -p tmp/web/admin tmp/web/sub tmp/web/listing "tmp/web/café"
 head -c 100 /dev/zero | tr '\0' 'x' > tmp/web/data.txt
+# Bigger than one read chunk (64 KiB): `serve_file` streams that in pieces from the blocking pool
+# instead of answering from the bytes it read when it opened the file, and a `Range` inside such a
+# file has to seek rather than slice. Byte at offset i is `i % 10`, so any range's content is
+# computable without keeping a second copy of the fixture around.
+python3 -c "open('tmp/web/big.txt','w').write(''.join(str(i % 10) for i in range(200 * 1024)))"
 printf '<h1>root index</h1>' > tmp/web/index.html
 printf 'top secret\n' > tmp/web/admin/secret.txt
 printf '<h1>sub index</h1><a href="rel.txt">rel</a>' > tmp/web/sub/index.html
@@ -229,6 +234,20 @@ want "if-none-match -> 304" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H '
 want "range -> 206" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'Range: bytes=0-9' "$BASE/data.txt")" "206"
 has "content-range" "$(curl -sS -m 5 -D - -o /dev/null -H 'Host: static.test' -H 'Range: bytes=0-9' "$BASE/data.txt" | tr -d '\r')" 'Content-Range: bytes 0-9/100'
 want "unsatisfiable range -> 416" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'Range: bytes=200-300' "$BASE/data.txt")" "416"
+md5_of() { python3 -c "import hashlib,sys;print(hashlib.md5(sys.stdin.buffer.read()).hexdigest())"; }
+slice_md5() { python3 -c "import hashlib,sys;print(hashlib.md5(open(sys.argv[1],'rb').read()[int(sys.argv[2]):int(sys.argv[3])+1]).hexdigest())" "$1" "$2" "$3"; }
+want "a file larger than one read chunk arrives whole" \
+  "$(curl -sS -m 10 -H 'Host: static.test' "$BASE/big.txt" | md5_of)" "$(md5_of < tmp/web/big.txt)"
+want "a range across the chunk boundary gets its own bytes" \
+  "$(curl -sS -m 10 -H 'Host: static.test' -H 'Range: bytes=65500-65600' "$BASE/big.txt" | md5_of)" \
+  "$(slice_md5 tmp/web/big.txt 65500 65600)"
+want "a range beyond the first chunk gets its own bytes" \
+  "$(curl -sS -m 10 -H 'Host: static.test' -H 'Range: bytes=150000-150099' "$BASE/big.txt" | md5_of)" \
+  "$(slice_md5 tmp/web/big.txt 150000 150099)"
+has "a range inside a large file says which bytes of how many" \
+  "$(hdrs static.test /big.txt 'Range: bytes=150000-150099')" 'content-range: bytes 150000-150099/204800'
+want "a large file still answers HEAD with no body" \
+  "$(curl -sS -m 10 -I -H 'Host: static.test' "$BASE/big.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^content-length: //p' | tr -d '[:space:]')" "204800"
 want "index file served" "$(req static.test / | tail -n +2)" "<h1>root index</h1>"
 want "directory redirects" "$(hdrs static.test /sub | grep '^location:')" 'location: /sub/'
 want "redirect keeps the query" "$(hdrs static.test '/sub?a=1' | grep '^location:')" 'location: /sub/?a=1'

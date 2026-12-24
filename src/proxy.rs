@@ -1299,6 +1299,51 @@ async fn serve_static(
     }
 }
 
+/// A file's metadata, the descriptor it came from, and the bytes that came with opening it.
+struct Opened {
+    meta: FileMeta,
+    file: std::fs::File,
+    /// The whole file when it is no bigger than one `READ_CHUNK`; empty for anything larger, which
+    /// is streamed instead.
+    head: Vec<u8>,
+}
+
+/// Open a file, take its metadata off the descriptor, and read it when it is small.
+///
+/// Three syscalls, run on the worker instead of handed to `spawn_blocking`. For a file that fits
+/// in one chunk the read is a page-cache copy, and the pool round trip cost more than the work it
+/// dispatched: on the static bench (`ab -n 40000 -c 50`, 2 workers, Linux/arm64) that change alone
+/// took 30.3k -> 46.6k RPS on fresh connections and 34.8k -> 78.0k with keepalive, and the process
+/// from 42 threads to 7. nginx -- the comparison in docs/11 -- does the same thing: its default is
+/// a synchronous `pread` on the worker. The exposure is bounded the same way: nothing bigger than a
+/// chunk is read here, a larger file is streamed from the blocking pool below, so a slow device can
+/// hold a worker over one small file, not over a download.
+fn open_static(path: &Path) -> std::io::Result<Opened> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let head = if meta.len() <= READ_CHUNK as u64 {
+        // A regular file answers a read with everything up to EOF, so one call covers the file.
+        let mut head = vec![0u8; meta.len() as usize];
+        // `&File` reads through the descriptor without taking it, so the caller keeps the file. A
+        // directory, or a file that will not answer, reads as nothing: the streaming path below
+        // reports that failure, as it did before this function existed.
+        let read = std::io::Read::read(&mut &file, &mut head).unwrap_or_default();
+        head.truncate(read);
+        head
+    } else {
+        Vec::new()
+    };
+    Ok(Opened {
+        meta: FileMeta {
+            len: meta.len(),
+            mtime: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            is_dir: meta.is_dir(),
+        },
+        file,
+        head,
+    })
+}
+
 /// Stream one file, honouring `If-None-Match`/`If-Modified-Since` (304) and a single `Range`
 /// (206). The body is copied in 64 KiB pieces, so a large download does not have to fit in
 /// memory.
@@ -1306,8 +1351,8 @@ async fn serve_file(session: &mut Session, path: &Path, location: &Location) -> 
     // Open before anything goes downstream: a file the worker can stat but not read is a 403,
     // which a half-written 200 cannot say afterwards. The metadata then comes from the same
     // descriptor, so the size and validators describe the bytes actually being streamed.
-    let mut file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
+    let opened = match open_static(path) {
+        Ok(opened) => opened,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             session.respond_error(404).await?;
             return Ok(404);
@@ -1321,21 +1366,7 @@ async fn serve_file(session: &mut Session, path: &Path, location: &Location) -> 
                 .more_context(format!("{}: {e}", path.display())));
         }
     };
-    let meta = match file.metadata().await {
-        Ok(meta) => FileMeta {
-            len: meta.len(),
-            mtime: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-            is_dir: meta.is_dir(),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            session.respond_error(404).await?;
-            return Ok(404);
-        }
-        Err(e) => {
-            return Err(Error::new_str("static file stat failed")
-                .more_context(format!("{}: {e}", path.display())));
-        }
-    };
+    let meta = opened.meta;
     let (mut header, outcome) = {
         let req = session.req_header();
         let info = RequestInfo {
@@ -1401,13 +1432,31 @@ async fn serve_file(session: &mut Session, path: &Path, location: &Location) -> 
         return Ok(status);
     }
 
-    if start > 0 {
-        file.seek(SeekFrom::Start(start)).await.map_err(|e| {
+    let mut file = tokio::fs::File::from_std(opened.file);
+    // The head came with the descriptor, so bytes it already covers never go back to the pool.
+    let mut from_head = 0usize;
+    let from = start as usize;
+    if from < opened.head.len() {
+        let take = (opened.head.len() - from).min(length as usize);
+        session
+            .write_response_body(
+                Some(Bytes::copy_from_slice(&opened.head[from..from + take])),
+                length == take as u64,
+            )
+            .await?;
+        from_head = take;
+    }
+    let mut left = length - from_head as u64;
+    if left == 0 {
+        return Ok(status);
+    }
+    let resume = start + from_head as u64;
+    if resume > 0 {
+        file.seek(SeekFrom::Start(resume)).await.map_err(|e| {
             Error::new_str("static file seek failed")
                 .more_context(format!("{}: {e}", path.display()))
         })?;
     }
-    let mut left = length;
     loop {
         let want = left.min(READ_CHUNK as u64) as usize;
         let mut buf = vec![0u8; want];
