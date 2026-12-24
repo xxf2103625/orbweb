@@ -63,6 +63,10 @@ RestrictSUIDSGID=true
 # `orbweb reload` still exiting 0, because that exit code only means the signal landed.
 # The Admin API needs the same write to store a pushed configuration.
 ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run
+# No `RuntimeDirectory=orbweb`: systemd removes that directory on stop, and `server.pid_file`
+# and `server.upgrade_sock` live in it -- without them the next `orbweb run --upgrade` cannot
+# find the process to take listeners from, binds fresh, collides with the one still draining,
+# and dies in the proxy threads. `write_pid_file` creates the directory itself.
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 

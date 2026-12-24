@@ -259,6 +259,7 @@ TimeoutStopSec=45s
   无害 —— 只有 `orbweb run --upgrade` 才需要这批 fd。这就是 unit 默认 `KillSignal=SIGTERM` 的理由:排空语义一模一样,而停机不会平白多出五秒重试和两行没人认领的 ERROR。
 - 部署机上的对照(`grace_period: 15s`,前面是 Cloudflare 这种会长期挂着空闲 keepalive 连接的代理):`KillSignal=SIGQUIT` 的停机先打 `SIGQUIT received, sending socks and gracefully exiting`,五秒之后交不出去,留下上面那两行;换成 SIGTERM 只有 `SIGTERM received, gracefully exiting`,一行 ERROR 都没有。两种信号都要等存量连接排空,所以 `systemctl restart` 实测 16 秒 —— 那 15 秒是排空上限而不是卡住:前置代理的空闲长连接不会自己先走,要快就调小 `server.grace_period`。
 - 二进制升级(unit 注释里的两种做法):手工 `orbweb run ... --upgrade` 一条命令就够(新进程自己 `SIGQUIT` 旧进程);交给 unit 管时顺序反过来 —— 先用新二进制带 `--upgrade` 起(它在等 fd),再 `systemctl kill -s QUIT orbweb` 把 fd 发出去。这一步别用 `systemctl stop`:默认信号是 SIGTERM,fd 不发,交接退化成「旧的走了、新的重新 bind」,那一瞬间会掉连接。
+- **别给这个 unit 加 `RuntimeDirectory=orbweb`**:systemd 在 stop 时删掉整个 `/run/orbweb`,而 `server.pid_file` 与 `server.upgrade_sock` 就住在那儿(`write_pid_file` 自己会建目录,不必让 unit 代劳)。删掉的后果是下一次 `--upgrade` 在 pid 文件里找不到人,于是「热升级」退化成冷 bind:新进程 warn 一句 `holds no running orbweb`、自己去 bind 80/443、撞上还没排空的旧进程、重试到上限之后 proxy 线程 panic,留下一个只有管理口的半死进程 —— 而它已经把 pid 文件写成了自己的 pid,下一个接手的人更找不着。这条是部署机上连踩两次换来的。
 - 手工起的那个进程不归 unit 管:unit 的主进程交接完就干净退出,`Restart=on-failure` 不会补,于是流量在一个 systemd 看不见的进程上。要把它收回 unit 名下,再走一次同样的交接 —— 给 unit 挂一个临时 drop-in 把 `ExecStart` 换成同一行加 `--upgrade`,然后 `systemctl start orbweb`:第三个进程从第二个手里接走 fd,主进程重新是 unit 的,drop-in 删掉就行(放 `/run/systemd/system/` 下的话重启自动消失)。别指望 `systemctl restart` 收尾:那时端口已被手工进程占着,新进程 bind 不上,proxy 线程 panic 之后它只剩一个管理口。
 
 ## Docker
