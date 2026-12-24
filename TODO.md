@@ -351,6 +351,7 @@
 - 静态:200 / 目录无斜杠 301 / 404 / `If-None-Match`→304 / `Range`→206 带正确 `Content-Range` / HEAD 200 / POST 405
 - 反代:`/v1/health/live` 200、`/api/user/create` 405、`/v1/licenses/status` 400,与直连后端逐字一致;访问日志的 `upstream=`/`backend=`/`location=` 都对
 - SPA 深链 200(`fallback: /index.html`,原先是「无点号路径 rewrite 到入口文件」的近似,已切过去:两个 dist 的深链与 `/` 同一张 `ETag`,真实 hash 资源仍是自己的类型,`/v1/`、`/api/` 前缀不被回落吞掉),缺掉的资源现在拿外壳(与 nginx `try_files` 同一条代价)
+- 整站跳转并成一个站点:`book`/`manju`/`rust-ws` 同时挂 `web`+`web-tls` 加 `redirect_https: true`,`auto_tls` 跟着搬进内容站点,三个 `*-http` 站点删掉;`rust-doc` 仍拆两套(apex `rust-doc.com` 在 `server_names` 里却没有 A 记录,并进同一张 order 会整单作废)。四个域名 http 一律 301 且保住 path+query、https 200,明文口的 `/.well-known/acme-challenge/probe` 还是 404 而不是被 301 挡掉,`auto_tls` 计划仍是 5 个站点、5 张证从仓库装回来,没有触发新订单
 - ACME 生产签发 + 热替换;`/.well-known/acme-challenge/*` 在 80 上被内部 handler 接住(404 而不是被整站 301 挡掉)
 - 热加载 `configuration 2 applied, 5 site(s)`;Admin API 与 `/ui/` 正常
 

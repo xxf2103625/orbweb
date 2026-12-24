@@ -179,7 +179,7 @@ sites:
 
 跳转跑在 `basic_auth`、`access` 与 location 匹配**之前** —— nginx 的 `return` 也在 access 之前:明文连接上的请求没有先认证一次的道理,`/admin` 的 401 不会挡在 301 前面。方法不挑,`POST` 也跳。`$host` 是归一化后的名字(小写、去端口),所以 `http://host:8080/x` 跳到 `https://host/x`;TLS 不在 443 上时这条跳法目标就是错的,那种部署回去用带 `status` 的 `rewrite` 自己写目标。`auto_tls` 的连带要求也一起没了:站点自己挂着明文 listener,而 challenge 的处理先于站点查找,跳转挡不住签发。
 
-还需要两套站点的场景只剩两种:跳转要按路径挑(只跳一部分),或者明文与 TLS 两侧内容根本不同。`redirect_https` 只管整站。`check` 会 warn:`listen` 里一个明文 listener 都没有(``site `app`: `redirect_https` has nothing to redirect``),配置写反了通常就是这个。
+还需要两套站点的场景剩三种:跳转要按路径挑(只跳一部分),明文与 TLS 两侧内容根本不同,或者这个站点的 `server_names` 里有一个签不下名的名字 —— `auto_tls` 一旦跟着搬进内容站点,订单里就是它**全部**可签发的名字,一个没有 A 记录的名字会让整张 order 作废(见 [08-tls-acme.md](08-tls-acme.md)),那种站点在 DNS 修好之前只能继续把领证的那一半单独留在明文口。`redirect_https` 只管整站。`check` 会 warn:`listen` 里一个明文 listener 都没有(``site `app`: `redirect_https` has nothing to redirect``),配置写反了通常就是这个。
 
 旧写法仍然有效,而且同一个名字在不同 listener 上由两个站点各自声明时 `check` 不判冲突(冲突只在**同一 listener** 内算,见虚拟主机匹配一节)。
 
