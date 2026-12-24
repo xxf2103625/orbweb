@@ -8,10 +8,16 @@
 //!
 //! pingora 0.9.1 gives that callback through [`TlsAccept`]. Note what the two constructors do:
 //! `TlsSettings::intermediate(cert, key)` sets the certificate and `callbacks: None`;
-//! `TlsSettings::with_callbacks(cb)` sets the callback and installs *no* certificate. Since
-//! `TlsSettings` derefs to the `SslAcceptor` builder, orbweb uses `with_callbacks` and then loads
-//! the listener's own pair onto the builder — the acceptor keeps a default for clients that send
-//! no SNI, and the callback overrides it when the store has a better match.
+//! `TlsSettings::with_callbacks(cb)` sets the callback and installs *no* certificate. orbweb uses
+//! `with_callbacks` and **leaves the acceptor empty**: the callback installs exactly one pair on
+//! every handshake, including the no-SNI case, where it installs the listener's own pair.
+//!
+//! Nothing may sit on the acceptor beside the pair the callback picks. openssl keeps a certificate
+//! per key type and chooses among all of them by the client's `signature_algorithms`, so a default
+//! RSA certificate on the acceptor competes with the EC certificate the store picked -- and wins
+//! whenever the client's ranking prefers it. That is how a browser asking for one site got another
+//! site's certificate while `openssl s_client` with its own defaults saw the right one: the wrong
+//! answer depended on the client's signature algorithms, not on the name it asked for.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -229,9 +235,9 @@ fn key_matches(cert: &X509Ref, key: &PKey<Private>) -> bool {
 /// (`*.example.com`), because that is what an ACME order names them as.
 pub struct CertStore {
     by_name: ArcSwap<BTreeMap<String, Arc<CertPair>>>,
-    /// Handshakes that asked for a name the store has nothing for. The listener's own certificate
-    /// answers them, which is correct but usually means a site was added and its name never got a
-    /// certificate — the counter is how that shows up in `/certs` instead of in a support ticket.
+    /// Handshakes that asked for a name the store has nothing for, which is to say handshakes that
+    /// failed. Usually a site was added and its name never got a certificate -- the counter is how
+    /// that shows up in `/certs` instead of in a support ticket.
     unmatched: AtomicU64,
 }
 
@@ -294,51 +300,83 @@ impl CertStore {
     }
 }
 
-/// The handshake callback: pick the certificate for this connection's SNI.
+/// What a handshake's SNI resolves to. Separate from the callback so the rule can be tested without
+/// a handshake.
+pub enum Pick {
+    /// The client named nothing: there is no name to match, so the listener's own pair answers.
+    NoSni,
+    /// The name this handshake asked for, and the pair that covers it.
+    For(Arc<CertPair>),
+    /// The client named something this listener has nothing for.
+    Unmatched,
+}
+
+/// The rule: a name is answered only by a certificate that covers it.
 ///
-/// Registered on every TLS listener, whether or not anything has been issued yet — with an empty
-/// store it does nothing and the acceptor's own certificate answers, which is exactly the
-/// behaviour before this module existed.
+/// `Unmatched` installs nothing, so the handshake fails with openssl's "no certificate set" and the
+/// client sees a handshake failure that points at this name. Serving the listener's own certificate
+/// there was worse than failing: the browser reported that the server could not prove it was
+/// `www.backrun.cn` because its certificate came from `www.rust-doc.com`, which reads like a
+/// misissued certificate or an interception and sends the operator looking at the wrong thing.
+pub fn pick(store: &CertStore, sni: Option<&str>) -> Pick {
+    let Some(host) = sni.map(str::to_ascii_lowercase) else {
+        return Pick::NoSni;
+    };
+    match store.lookup(&host) {
+        Some(pair) => Pick::For(pair),
+        None => Pick::Unmatched,
+    }
+}
+
+/// The handshake callback: give this connection the one certificate it asked for.
+///
+/// Registered on every TLS listener, whether or not anything has been issued yet: with an empty
+/// store the listener's own pair is what its names resolve to anyway, because `tls_listener` files
+/// that pair in the store under the names printed on it.
 pub struct SniSelector {
     store: Arc<CertStore>,
     listen: String,
+    /// `tls.cert`/`tls.key` for this listener, for the handshakes that name nothing.
+    own: Arc<CertPair>,
 }
 
 impl SniSelector {
-    pub fn new(listen: String, store: Arc<CertStore>) -> SniSelector {
-        SniSelector { store, listen }
+    pub fn new(listen: String, store: Arc<CertStore>, own: Arc<CertPair>) -> SniSelector {
+        SniSelector { store, listen, own }
     }
 }
 
 #[async_trait]
 impl TlsAccept for SniSelector {
     async fn certificate_callback(&self, ssl: &mut TlsRef) {
-        // No SNI (an old client, or a probe with `openssl s_client` and no `-servername`) means the
-        // acceptor's default, which is the listener's own certificate.
-        //
         // Copied out because `servername` borrows `ssl` and installing a certificate mutates it:
         // one small allocation per handshake, next to the several a handshake already makes.
-        let Some(host) = ssl
+        let sni = ssl
             .servername(NameType::HOST_NAME)
-            .map(str::to_ascii_lowercase)
-        else {
-            return;
-        };
-        let Some(pair) = self.store.lookup(&host) else {
-            self.store.unmatched.fetch_add(1, Ordering::Relaxed);
-            log::debug!(
-                "listen {}: no certificate for SNI {host}, using the listener's own",
-                self.listen
-            );
-            return;
+            .map(str::to_ascii_lowercase);
+        let pair = match pick(&self.store, sni.as_deref()) {
+            Pick::NoSni => Arc::clone(&self.own),
+            Pick::For(pair) => pair,
+            Pick::Unmatched => {
+                // Counted rather than logged once per handshake: a scanner probes one unknown name
+                // after another, and `GET /certs` is where the count belongs.
+                self.store.unmatched.fetch_add(1, Ordering::Relaxed);
+                log::debug!(
+                    "listen {}: no certificate for SNI {}; the handshake will fail",
+                    self.listen,
+                    sni.as_deref().unwrap_or_default()
+                );
+                return;
+            }
         };
         if let Err(e) = install(ssl, &pair) {
             // Better to fail loudly here than to let the handshake go out with the wrong
             // certificate: the client will report a name mismatch, which points at the client's
             // expectation and not at our selection.
             log::error!(
-                "listen {}: cannot install the certificate for {host}: {}",
+                "listen {}: cannot install the certificate for {}: {}",
                 self.listen,
+                sni.as_deref().unwrap_or("<no SNI>"),
                 summarize(&e)
             );
         }
@@ -444,6 +482,30 @@ mod tests {
         );
         assert!(store.lookup("other.test").is_none());
         assert_eq!(store.len(), 2);
+    }
+
+    /// The handshake rule without a handshake: a name the store has nothing for gets no certificate
+    /// at all, which is a failed handshake rather than some other site's certificate.
+    #[test]
+    fn only_a_name_the_store_covers_gets_a_certificate() {
+        let store = CertStore::empty();
+        let one = Arc::new(pair("one.test", 30));
+        store.insert("one.test", Arc::clone(&one));
+        store.insert("*.wild.test", Arc::new(pair("*.wild.test", 30)));
+
+        assert!(matches!(pick(&store, None), Pick::NoSni));
+        let Pick::For(chosen) = pick(&store, Some("ONE.test.")) else {
+            panic!("an exact name resolves to its own certificate");
+        };
+        assert!(Arc::ptr_eq(&chosen, &one), "the stored pair, not a copy");
+        assert!(
+            matches!(pick(&store, Some("a.wild.test")), Pick::For(_)),
+            "a wildcard covers one label"
+        );
+        assert!(
+            matches!(pick(&store, Some("other.test")), Pick::Unmatched),
+            "a name nothing covers gets no certificate"
+        );
     }
 
     /// Renewal replaces one name while the rest keep serving: the store is swapped as a whole, so

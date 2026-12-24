@@ -21,18 +21,21 @@
 
 pingora 提供 `TlsAccept` trait(`pingora-core/src/listeners/mod.rs`),`certificate_callback(&self, ssl: &mut TlsRef)` 在握手中被调用,实现者用 `SSL_use_certificate` / `SSL_use_private_key` 换证 —— **只有 openssl 与 boringssl 支持**,本项目 TLS 走 openssl,正好可用。
 
-一个坑要先说清:pingora 0.9.1 里 `TlsSettings::intermediate(cert, key)` 把 `callbacks` 置为 `None`,而 `TlsSettings::with_callbacks(cb)` 建出的 acceptor 不带任何证书,两者没有 setter 可以合并。所以带 SNI 的 listener 必须走 `with_callbacks`,并由回调负责所有情况:
+一个坑要先说清:pingora 0.9.1 里 `TlsSettings::intermediate(cert, key)` 把 `callbacks` 置为 `None`,而 `TlsSettings::with_callbacks(cb)` 建出的 acceptor 不带任何证书,两者没有 setter 可以合并。orbweb 走 `with_callbacks` 并且**让 acceptor 一直空着**,由回调负责所有情况:
 
 ```text
 握手开始
   ├─ ssl.servername(HOST_NAME) 取 SNI,规范化:小写、去尾点(与 SiteTable 的 Host 归一化同一函数)
   ├─ 精确命中仓库 → 装该证书
   ├─ 否则试通配 `*.example.com`(与站点 `server_names` 同一套匹配语义)
-  ├─ 否则装默认证书(listener 自己 `tls.cert/key` 那张,或自签)并计数 +1
+  ├─ 都没有 SNI → 装 listener 自己的 `tls.cert/key` 那张(没有名字可匹配,发它不算撒谎)
+  ├─ 有 SNI 但仓库里没有覆盖它的证 → 什么都不装:握手失败,`sni_unmatched` +1
   └─ 仓库是 ArcSwap<BTreeMap<String, Arc<CertPair>>>,回调只 load 一次快照,不加锁
 ```
 
-没有 SNI 的老客户端拿到默认证书,行为与现在一致。默认站点因此仍然有意义:它决定「证书发给了错的域名」时客户端看到哪个站点。
+**acceptor 上不许留任何证书**,这是真的踩过才写下来的:openssl 按密钥类型各存一张证书,握手时按客户端的 `signature_algorithms` 从这些里面挑 —— 于是 acceptor 上那张 RSA 的 `tls.cert` 会和仓库里为这个名字选中的 EC 证书竞争,客户端的排序偏好 RSA 时(浏览器正是)赢的那张是错的。表现是「同一个 URL,`openssl s_client` 拿对证、浏览器拿错证」,而且错的那张永远来自另一个站点,读起来像证书发错了或者被中间人换了。生产上第一次遇到就是这个:`www.backrun.cn` 的浏览器拿到 `CN=www.rust-doc.com`。
+
+**没有匹配的证书就让它失败**,也不发兜底证:客户端会得到一次干净的握手失败(alert 40),而 `GET /certs` 的 `sni_unmatched` 会涨。发别的站点的证只是把失败推迟成一句让人去查错地方的话。没有 SNI 的客户端(IP 直连、老客户端、扫描器)仍然拿 `tls.cert`,那里没有名字可比。启动时每个 TLS listener 会 warn 出「哪些站点名字还没有证书」(`auto_tls` 的名字不 warn,它们在等的就是签发),`check` 与日志先说,别让浏览器第一个发现。
 
 ## 热替换
 
@@ -87,7 +90,7 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 - **短寿命 CA**:如果 CA 签出的证书寿命本来就短于 `renew_before`(pebble、多数私有 CA),签发成功后不会每分钟重下一单:下一次下单排在 `(剩余寿命 - renew_before)`,已经必然在窗口内时排 `renew_before/4`(最少 60s),并 warn 一次说明这个 CA 满足不了那个窗口。
 - **账户**:`dir/account.json` 在就先 `from_credentials`,不在就注册一次并**立刻**落盘(LE 按 IP 统计注册数,注册成功却没存下密钥比重试一次贵得多)。`ca_root` 用来信任 pebble 或私有 ACME 的根。账户相关的错误都带上文件名与 CA 地址,否则「删掉 account.json 重来」这条出路没人知道。
 - **退避**:按 primary 名 `60s · 2^(n-1)`,封顶 6h;连续第 3 次失败 `log::error!` **一次**,之后同一个原因不再每小时刷屏;成功即清零,但成功也会把该名字排到上面那条时间。`GET /certs` 的 `pending` 给出 `failures` / `error` / `retry_in_secs`(只列真失败的,成功后排定的复查不算)。
-- **兜底**:失败只更新状态,绝不把仓库里的旧证摘掉;新站在拿到第一张证之前,由 listener 自带的 `tls.cert`(或 SNI 回落)服务,HTTP 侧一直正常。
+- **兜底**:失败只更新状态,绝不把仓库里的旧证摘掉;新站在拿到第一张证之前,HTTP 侧一直正常,但 **TLS 握手对它失败**(名字还没有覆盖它的证,见「SNI 逐连接选证」),不是悄悄发一张别的站点的证。
 - **重启**:`AcmeService::start` 先 `restore()` 扫 `dir/certs/*` 装回仓库,并打一行 `N issued certificate(s) restored from <dir>`;恢复回来的名字算「已签发」,所以重启后只续期、不重复首签。CA 完全不可达时,重启后的进程仍然服务上个月的证书。目录名只决定文件放哪,**能服务哪些名字以 SAN 列表为准**;目录名不在 SAN 里会 warn,并且不会替那个名字挡下单。
 
 ## 依赖选型
@@ -104,14 +107,15 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 
 ## 验证方式
 
-`tmp/acme_check.sh`(需要 pebble 与 pebble-challtestsrv,脚本头部有取法)。它把 pebble 配成「验证端口 8080、签 120 秒证书」,于是续期窗口在签发后约一分钟打开,续期与热替换在同一次运行里可观测。40 项断言全绿:
+`tmp/acme_check.sh`(需要 pebble 与 pebble-challtestsrv,脚本头部有取法)。它把 pebble 配成「验证端口 8080、签 120 秒证书」,于是续期窗口在签发后约一分钟打开,续期与热替换在同一次运行里可观测。47 项断言全绿:
 
 - `check` 接受这份 auto_tls 配置,并 warn 验证 listener 不在 80。
-- 仓库为空时,`acme.test` 的握手拿到 listener 自带的 fallback 证书。
+- 仓库为空时:`acme.test` 的握手**失败**(没有覆盖这个名字的证),不带 SNI 的握手与 `fallback.test` 的握手都拿到 listener 自带的 `tls.cert`,`-tls1_2` 在空 acceptor 上也能握手(1.2 的密码套件选择比 1.3 更早需要证书),`/certs` 的 `sni_unmatched` 已经 +1。
 - 站点起来足够一轮扫描之后:`/certs` 说它 `awaiting_first_order`,日志里有「等你下单」那行,并且**一条 `ordering` 都没有** —— 没有任何自动下单。
 - `POST /certs/issue {"site":"nosuch"}` → 404;`{"site":"acme"}` → 200 并回一张证书的 names 与倒计时,日志写明这单是 API 要求的;`awaiting_first_order` 转 false。再下一单不带 force → 409 且回答里给出 force;带 `force:true` → 200 且序列号变化(顺带证明同名 order 的闸门会释放)。
 - 几秒内走完 order → HTTP-01(两个名字各一次,由 pebble 的 VA 打到 `[::1]:8080`)→ 安装;`account.json` 落盘;`dir/certs/acme.test/` 两个文件、私钥 0600;一张证书两个 SAN;链是 leaf + intermediate 两段。
 - `openssl s_client -CAfile <pebble 签发根证书>` 对 `acme.test` 与 `www.acme.test` 都是 `Verify return code: 0`,TLS 站点返回预期 body。`/certs` 里能看到这张证与倒计时。
+- 签发之后,一条**偏向 RSA 的 `signature_algorithms`**(`RSA-PSS+SHA256:…:ECDSA+SHA256:…`)对 `acme.test` 仍然拿到 pebble 那张 SAN 里有 `acme.test` 的证,对 `fallback.test` 仍然拿到自己那张 —— 这条断言就是「acceptor 上不许留证书」的守门人:留了就会在这里红(它当初让浏览器拿到的是 `fallback.test`)。
 - 续期在窗口打开后的下一轮扫描落地(约一分钟,日志里那条是 `(inside the renewal window)`),序列号变化,新链同样验证通过 —— 没重启、没断连,也没有人再下单。
 - 连打 30 次 challenge 路径全是 404,一次 429/301/200 都没有;而同一个站点的 `limits.rate: 1` 对普通路径确实会 429。这条断言防的就是「用户配置挡住签发」的回归。
 - 一个名字验证不了整单作废:清空 challtestsrv 的默认地址、只给 `acme.test` 留记录,`POST /certs/issue {"force":true}` → 502,回答里点得出 `www.acme.test`,`GET /certs` 的 pending 里留着同一句话与 `failures`。pebble 把原因挂在 order 上,`poll_ready` 直接报错,所以这条走的是「CA 已经点名、orbweb 只补没点到的」那一半;LE 那一半(`Ok(Invalid)`,名字要从 authorization 里挖)只能对生产 CA 验,见下面两条。
