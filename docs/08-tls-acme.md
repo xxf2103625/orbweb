@@ -13,7 +13,7 @@
 | 续期循环与退避 | 已实现 | `acme::AcmeService` 后台服务,60s 一扫,只处理已经签发过的名字 |
 | `GET /certs` | 已实现 | `admin.rs::list_certs`:`sni_unmatched`、每张证的 `not_after`/`seconds_left`,开了 auto_tls 再加 `planned`(含 `awaiting_first_order`/`renewing`)/`pending`/`renew_before_secs` |
 | 接手已有证书(certbot 签过的、自购的) | 已实现,**两条入口** | 配置:`sites[].tls` 指两个文件,按这个站点的 `server_names` 进仓库,热加载跟着换;磁盘:把 `fullchain.pem`+`privkey.pem` 放进 `dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库并按 SAN 回答 SNI。见下面的「站点自己的证书」与「预置已有证书」 |
-| TLS-ALPN-01 | 未实现 | 只有 HTTP-01。握手侧的挂载点(`SniSelector`)已经在,缺的是 `acme-tls/1` 一次性自签 |
+| TLS-ALPN-01 | 已实现 | `server.auto_tls.challenge: alpn01`:自签证与 CSR 在 `src/tlsalpn.rs`,握手侧两个回调在 `src/tls.rs`(选证让位给待验证的名字、ALPN 谈 `acme-tls/1`),见「TLS-ALPN-01」 |
 | DNS-01 / 通配符 | 已实现 | `server.auto_tls.challenge: dns01` + `dns_command`,见「DNS-01 与通配符」 |
 | OCSP stapling | 未定 | 取决于 openssl 侧能力 |
 
@@ -154,6 +154,24 @@ orbweb 不认识任何 DNS provider。它只跑一个程序,契约全在环境�
 
 通配证落地之后,SNI 那条规则没有特例:`*.example.com` 是一张普通的证,按 SAN 进仓库(`dir/certs/*.example.com/`,目录名里那个星号在 shell 里要引号),`a.example.com` 命中它,`deep.a.example.com` 不命中(通配只吃一层),于是那个握手失败 —— 与「名字压根没有证」是同一条路径,见「SNI 逐连接选证」。
 
+## TLS-ALPN-01
+
+`server.auto_tls.challenge: alpn01` 让 CA 在 443 的 TLS 握手裡读答案(RFC 8737)。它买到的东西只有一样:站点**不需要明文 listener** —— 80 端口可以给别的程序、被 NAT 挡住、或者压根没开。它换不来的是通配符:握手里的答案是按主机名给的,`*.example.com` 在这里仍然签不出来,那仍是 DNS-01 独占的能力。
+
+一个 order 里发生的事:
+
+1. orbweb 为这个 order 生成一对临时密钥(CSR 用它,握手也用它),把每个标识符的 `keyAuthorization` 摘要挂到一张内存表上(`src/tlsalpn.rs` 的 `Answers`),order 一结束就撤 —— 磁盘上不留东西,它只活几十秒。
+2. 摘要写进一张自签证的 `acmeIdentifier` 扩展(OID `1.3.6.1.5.5.7.1.31`,`critical`,值就是那 32 字节 `sha256(keyAuthorization)`),证的主人与使用者都是这个主机名,有效期一天足够。
+3. CA 拨 `<名字>:443`,ALPN 里带 `acme-tls/1`;服务端选中它并发出上面那张自签证。CA 自己算一遍摘要,对上了就把证签给你。
+4. 签回来的证进 `CertStore`,下一次握手按 SNI 拿到真证,`Answers` 里那条同时撤掉。
+
+握手侧要改两处,都不在 ACME 模块里(`src/tls.rs`):
+
+- **发证**:证书回调先问 `Answers` 有没有这个名的待验证答案,有就发那张自签证,没有才走正常的 SNI 查表。「名字没有证 → 握手失败」那条规则在这里必须让一步:验证进行中的名字此刻确实还没有证,但它必须能握手。
+- **谈 ALPN**:pingora 的回调只认 `h2`/`http/1.1`,orbweb 整个换掉它(`AlpnPicker`):有待验证答案的名字优先 `acme-tls/1`,否则回到原来的偏好顺序。这条路径从此是 orbweb 的代码,所以 `h2`、`http/1.1` 照常协商,以及「order 结束就不再提供 `acme-tls/1`」,在 `tmp/acme_check.sh` 里各有一项断言。
+
+`check` 跟着改:alpn01 的站点要的是 **TLS listener**(CA 拨的是 443),只有明文口 → error;HTTP-01 那条「验证 listener 不在 80」的 warn 在 alpn01 下不再说。
+
 ## 验证方式
 
 `tmp/acme_check.sh`(需要 pebble 与 pebble-challtestsrv,脚本头部有取法)。它把 pebble 配成「验证端口 8080、签 120 秒证书」,于是续期窗口在签发后约一分钟打开,续期与热替换在同一次运行里可观测。47 项断言全绿:
@@ -171,6 +189,8 @@ orbweb 不认识任何 DNS provider。它只跑一个程序,契约全在环境�
 - 杀掉 pebble 再重启 orbweb:证书从磁盘恢复并继续通过验证,启动日志说明恢复了几张。
 - 真实域名(生产 Let's Encrypt、域名在 Cloudflare 后面)签过一张:`POST /certs/issue {"site":…,"force":true}` 之后 8 秒拿到证,`GET /certs` 与 `openssl s_client -servername` 都对得上新证;同一轮里带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,去掉那个名字之后立刻签成 —— 上面那条「整单作废」就是这么数出来的,只是那时候整句话里没有名字。自动续期要等到窗口打开,记录在 TODO.md 的 6.3。
 - `tmp/dns01_check.sh`(32 项,同样要 pebble + challtestsrv):`challenge: dns01` 的配置在**没有任何明文 listener** 的情况下被 `check` 接受、也不再 warn 80 端口;缺 `dns_command` / 相对路径 / 没有可执行位各报各的;只有通配名的站点在 http01 下被拒、在 dns01 下进计划;hook 被要求写 `_acme-challenge.dns01.test`,一个 order 只写一条、只等一次传播窗口;签出来的证 SAN 是 `*.dns01.test`,`a.dns01.test` 拿它、`deep.a.dns01.test` 握手失败,精确名的站点拿自己的证而不是通配那张;两个 order 都撤了记录;hook 非 0 退出时 order 带着它最后一行失败,`GET /certs` 的 pending 里留着同一句话。
+- `tmp/acme_check.sh` 的最后一段换一份配置重启实例(`challenge: alpn01`、站点只挂 TLS 口):签出来的证对 pebble 根可验、内容从这张证上取走、`h2`/`http/1.1` 照旧协商、order 结束后 `acme-tls/1` 不再被选中;`check` 拒绝没有 TLS listener 的 alpn01 站点,也不再对它说 80 端口。
+- 2026-12-25 在部署机上用真 LE 走了一遍 TLS-ALPN-01:`server.auto_tls.challenge: alpn01` + 一个只挂 443 的站点(`alpn-check.backrun.cn`,靠 `*.backrun.cn` 的通配 A 记录指过来),`POST /certs/issue` 12.9 秒拿到证 —— 颁发者 `Let's Encrypt YE1`、SAN 只有那一个名字、对系统根 `Verify return code: 0`,内容从这张证上取走;同一个监听口上 `h2` 照旧协商,order 结束之后同一个名字再问 `acme-tls/1` 得到 `No ALPN negotiated`。两处坑:①`challenge` 是启动时读的,改它要重启而不是 reload;②切到 alpn01 之后,那两个只为领证存在的明文跳转站点(`backrun-http`、`rust-doc-http`)会被 `check` 判 error —— 它们没有 TLS listener,这正是该有的行为,但切换当天得先把它们的 `auto_tls: true` 摘掉,测完还原。测完撤掉临时站点与它落盘的证(LE 那张证没撤销,90 天自己过期)。
 - 2026-12-25 在部署机上用 `backrun.cn` 复验点名(生产 LE):把 NXDOMAIN 的 `orbweb-check-7q9k.com` 临时加进 `server_names`,`POST /certs/issue` → 502 `order never became ready (status Invalid): orbweb-check-7q9k.com: API error: DNS problem: NXDOMAIN looking up A … (urn:ietf:params:acme:error:dns)`,`GET /certs` 的 pending 里留着同一句话。摘掉它重签,15 秒拿到 `backrun.cn`+`www.backrun.cn`(notAfter 2027-03-24)。两个坑:`.invalid` 结尾的名字 LE 在下单时就拒(`rejectedIdentifier`),走不到「验证后判 Invalid」;通配 A 记录会把随便编的子域都指到本机,演不出「没有 A 记录」。
 
 真实域名的签发 + 自动续期是 M4 的退出标准(见 [11-roadmap.md](11-roadmap.md)),pebble 只证明协议与热替换正确,不证明速率限制处理正确。

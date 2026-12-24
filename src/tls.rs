@@ -36,12 +36,14 @@ use openssl::x509::{X509, X509Ref};
 // `openssl` directly: that is how pingora sets a certificate in `TlsAccept`, and the same calls
 // are what a `boringssl` build of pingora would run. The types around them are `openssl`'s, which
 // is what the `openssl` feature of pingora is built on.
+use openssl::ssl::{AlpnError, select_next_proto};
 use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::TlsRef;
 use pingora::tls::ext::{ssl_add_chain_cert, ssl_use_certificate, ssl_use_private_key};
 
 use crate::config::{Config, SiteConfig};
 use crate::router::normalize_host;
+use crate::tlsalpn::{self, Answers};
 
 /// Who put a certificate in the store, which is the only thing that says who may take it away
 /// again. A reload replaces the sites it read `tls:` for and must not touch what ACME issued; the
@@ -496,11 +498,23 @@ pub struct SniSelector {
     listen: String,
     /// `tls.cert`/`tls.key` for this listener, for the handshakes that name nothing.
     own: Arc<CertPair>,
+    /// Names a TLS-ALPN-01 validation is waiting on, which outrank the store for this handshake.
+    alpn: Arc<Answers>,
 }
 
 impl SniSelector {
-    pub fn new(listen: String, store: Arc<CertStore>, own: Arc<CertPair>) -> SniSelector {
-        SniSelector { store, listen, own }
+    pub fn new(
+        listen: String,
+        store: Arc<CertStore>,
+        own: Arc<CertPair>,
+        alpn: Arc<Answers>,
+    ) -> SniSelector {
+        SniSelector {
+            store,
+            listen,
+            own,
+            alpn,
+        }
     }
 }
 
@@ -512,6 +526,25 @@ impl TlsAccept for SniSelector {
         let sni = ssl
             .servername(NameType::HOST_NAME)
             .map(str::to_ascii_lowercase);
+        // A name under TLS-ALPN-01 validation answers with its challenge certificate, whatever the
+        // store holds for it: the CA dialled this name right now to read that certificate, and a
+        // renewal has a perfectly good real certificate to be mistaken for it. This callback cannot
+        // see the client's ALPN list (openssl has not looked at it yet), so it decides by name
+        // alone; [`AlpnPicker`], which runs next in the same ClientHello, puts back the real
+        // certificate for the clients that turn out not to be the CA.
+        if let Some(name) = sni.as_deref()
+            && let Some(answer) = self.alpn.lookup(name)
+        {
+            if let Err(e) = answer.install(ssl) {
+                log::error!(
+                    "listen {}: cannot install the TLS-ALPN-01 answer for {}: {}",
+                    self.listen,
+                    name,
+                    summarize(&e)
+                );
+            }
+            return;
+        }
         let pair = match pick(&self.store, sni.as_deref()) {
             Pick::NoSni => Arc::clone(&self.own),
             Pick::For(pair) => pair,
@@ -538,6 +571,88 @@ impl TlsAccept for SniSelector {
                 summarize(&e)
             );
         }
+    }
+}
+
+/// pingora's preference lists, in the wire form ALPN uses. `ALPN::to_wire_preference` is crate
+/// private, and these are the two pingora itself would negotiate.
+const H2H1: &[u8] = b"\x02h2\x08http/1.1";
+const H1: &[u8] = b"\x08http/1.1";
+
+/// The ALPN answer for a listener that may be mid-validation.
+///
+/// pingora's own selection offers `h2` and `http/1.1` and nothing else, which is right until a CA
+/// arrives offering only `acme-tls/1`: it would be refused, and TLS-ALPN-01 is defined by that
+/// token being negotiated. So orbweb sets this in its place -- the same choice for everyone else,
+/// plus the token for a name with a pending answer.
+///
+/// It also undoes what [`SniSelector`] did: that callback runs first, sees only the name, and so
+/// hands the challenge certificate to anything that asks for a name under validation. By the time
+/// this runs the client's ALPN list is in hand, and a browser is put back on the name's real
+/// certificate instead of being shown a self-signed one for the seconds an order is open.
+pub struct AlpnPicker {
+    answers: Arc<Answers>,
+    store: Arc<CertStore>,
+    own: Arc<CertPair>,
+}
+
+impl AlpnPicker {
+    pub fn new(answers: Arc<Answers>, store: Arc<CertStore>, own: Arc<CertPair>) -> AlpnPicker {
+        AlpnPicker {
+            answers,
+            store,
+            own,
+        }
+    }
+
+    /// `h2` is the listener's `tls.h2`: with it off, pingora negotiates `http/1.1` only, and this
+    /// has to agree with what the HTTP stack on the other side of the socket will try to speak.
+    pub fn select<'a>(
+        &self,
+        ssl: &mut TlsRef,
+        offered: &'a [u8],
+        h2: bool,
+    ) -> Result<&'a [u8], AlpnError> {
+        // What pingora does with an empty list: no opinion, and the handshake goes on without
+        // ALPN. Anything else openssl has already parsed into a length-prefixed list.
+        if offered.is_empty() {
+            return Err(AlpnError::NOACK);
+        }
+        let name = ssl
+            .servername(NameType::HOST_NAME)
+            .map(str::to_ascii_lowercase);
+        let pending = name.as_deref().and_then(|n| self.answers.lookup(n));
+        if pending.is_some()
+            && let Some(token) = select_next_proto(tlsalpn::ACME_TLS_ALPN, offered)
+        {
+            // The certificate is already the answer: the SNI callback installed it above.
+            return Ok(token);
+        }
+        let preference = if h2 { H2H1 } else { H1 };
+        // No overlap is `NOACK` rather than a fatal alert, which is pingora's choice too: a client
+        // that offered something exotic still gets HTTP/1.1.
+        let chosen = select_next_proto(preference, offered).ok_or(AlpnError::NOACK)?;
+        if pending.is_some() {
+            // Not the CA, after all. Back to the certificate this name is supposed to have -- and
+            // when the store has none yet (the first issuance is still in progress) there is nothing
+            // to go back to, and the client sees the challenge certificate for a second or two.
+            // Before that name had any certificate at all it got a failed handshake instead, which
+            // is not a worse thing to have given up.
+            let Some(name) = name.as_deref() else {
+                return Ok(chosen);
+            };
+            let pair = self
+                .store
+                .lookup(name)
+                .unwrap_or_else(|| Arc::clone(&self.own));
+            if let Err(e) = install(ssl, &pair) {
+                log::error!(
+                    "cannot put the certificate back for {name}: {}",
+                    summarize(&e)
+                );
+            }
+        }
+        Ok(chosen)
     }
 }
 

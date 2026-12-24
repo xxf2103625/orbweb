@@ -47,13 +47,18 @@ server:
     # A response bigger than this is streamed to the client and not stored.
     max_object_size: 4m
 
-  # Automatic certificates (RFC 8555, HTTP-01). Off unless this section exists; a site then opts
+  # Automatic certificates (RFC 8555). Off unless this section exists; a site then opts
   # in with `auto_tls: true`. orbweb orders a certificate covering that site's `server_names`,
   # answers the CA's validation itself (ahead of every site rule, so a rate limit or a redirect
   # cannot break issuance), and renews in the background from then on.
   #
   # `challenge: http01` (the default) means the CA must be able to reach a *plain* listener of that
   # site on port 80 — `check` warns when the listener it would use is somewhere else.
+  #
+  # `challenge: alpn01` moves the answer into the TLS handshake on 443 (RFC 8737): the CA dials a
+  # *TLS* listener of the site, negotiates `acme-tls/1`, and reads a digest out of a throwaway
+  # self-signed certificate — orbweb signs it for the order and drops the key when the order ends.
+  # Use it when port 80 is not yours; like HTTP-01, it cannot issue for `*.example.com`.
   #
   # `challenge: dns01` proves the name with a TXT record instead: orbweb runs one program you own
   # (`dns_command`, absolute path) with the record and its value in the environment, waits
@@ -70,6 +75,7 @@ server:
   #   dir: /var/lib/orbweb/acme
   #   renew_before: 30d          # Let's Encrypt issues for 90 days; 30d matches certbot
   #   # ca_root: certs/pebble-root.pem   # extra root to trust: pebble or a private ACME server
+  #   # challenge: alpn01        # answer in the 443 handshake; no plain listener needed
   #   # challenge: dns01         # TXT record instead of a port-80 fetch; needed for wildcards
   #   # dns_command: /usr/local/bin/acme-dns01.sh   # ORBWEB_ACME_ACTION/NAME/DOMAIN/VALUE
   #   # dns_propagate: 30s       # 0s when the hook waits for its own record

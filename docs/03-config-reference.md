@@ -102,7 +102,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `dir` | 路径 | `/var/lib/orbweb/acme` | 非空;启动时 `create_dir_all`,建不出来就直接启动失败(消息里有路径)。里面长 `account.json` 与 `certs/<domain>/{fullchain,privkey}.pem`(0600) | 启动 |
 | `renew_before` | 时长 | `30d` | `> 0`;`> 45d` → error(比 CA 签发的 90 天整条生命周期还长,等于每次扫都判定该续,先撞上 CA 的速率限制) | 启动 |
 | `ca_root` | 路径 | 未配 = 只信系统根 | `check` 会真读一次,读不到 → error;pebble 或私有 ACME 服务器要配 | 启动 |
-| `challenge` | `http01` \| `dns01` | `http01` | 只有这两个值。`dns01` 用 TXT 记录证明域名是你的:唯一能签 `*.example.com` 的办法,也是主机在 80 端口上打不通时唯一的办法 | 启动 |
+| `challenge` | `http01` \| `alpn01` \| `dns01` | `http01` | 只有这三个值。`alpn01` 让 CA 在 443 的 TLS 握手裡读答案(RFC 8737):站点不需要明文口,但签不了 `*.example.com`。`dns01` 用 TXT 记录证明域名是你的:唯一能签 `*.example.com` 的办法,也是主机在 80 端口上打不通时唯一的办法 | 启动 |
 | `dns_command` | 路径 | 未配 | `challenge: dns01` 时必填;必须是**绝对路径**(它是被执行的程序,不是被读的文件,不跟着配置文件解析);不存在或不是文件 → error;没有可执行位 → warn。契约见 [08-tls-acme.md](08-tls-acme.md) 的 DNS-01 | 启动 |
 | `dns_propagate` | 时长 | `30s` | hook 返回之后再等这么久才让 CA 去查 TXT。`0s` = 信 hook 已经等到记录生效。整个 order 只等一次,不是每个名字等一次 | 启动 |
 | `dns_cleanup` | bool | `true` | order 结束(成功或失败)后拿 `ORBWEB_ACME_ACTION=cleanup` 再调一次 hook,把 TXT 记录撤掉 | 启动 |
@@ -110,6 +110,8 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 全局校验另有两条:`server.auto_tls` 配了却没有任何站点 `auto_tls: true` → warn `nothing will be issued`;`contact` 为空不报错,但 Let's Encrypt 到期提醒就没地方发。
 
 `challenge: dns01` 还改掉两条 HTTP-01 的规则:站点**不再需要有明文 listener**(证明在 DNS 里完成,orbweb 不用被 CA 连上),`check` 那条「验证 listener 不在 80」的 warn 也不再说;`*.example.com` 从「直接 error」变成一个普通名字 —— 前提是这个站点确实开了 `auto_tls: true`,通配名本身照旧要过 `server_names` 的通配校验。
+
+`challenge: alpn01` 只改掉一条:站点要的是 **TLS listener**(CA 拨的是 443),只有明文口 → error,那条「验证 listener 不在 80」的 warn 同样不再说。通配名照旧签不出来 —— 握手里的答案是按主机名给的。
 
 `check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe、`PUT /config` 要写回这里;`fallback` 指的那个入口文件不在 → warn `is not a file, every miss here will still 404`。这些都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
 
@@ -449,6 +451,7 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | 被动 `fall` 为 0 | ``upstream `app`: passive `fall` must be >= 1`` |
 | 站点没有 `name` | ``a `sites` entry needs a `name` `` |
 | 站点名重复 | ``duplicate site `app` `` |
+| `challenge: alpn01` 的站点没有 TLS listener | ``site `app`: `challenge: alpn01` needs one TLS listener for the CA to dial on port 443, and every listener it names speaks plaintext`` |
 | `challenge: dns01` 没配 `dns_command` | ``server.auto_tls: `challenge: dns01` needs `dns_command`: the program that writes the `_acme-challenge` TXT record`` |
 | `dns_command` 是相对路径 | ``server.auto_tls: `dns_command` hooks/dns01.sh must be an absolute path`` |
 | `dns_command` 打不开 / 不是文件 | ``server.auto_tls: `dns_command` /usr/local/bin/dns01.sh: No such file or directory (os error 2)`` |

@@ -100,8 +100,9 @@ pub struct AutoTlsConfig {
     /// ACME server in production. The public CAs need nothing here.
     pub ca_root: Option<PathBuf>,
     /// How the CA proves the name is yours. `http01` (default) answers a token over plain port 80;
-    /// `dns01` has a command you own write a TXT record, which is the only way to get
-    /// `*.example.com` and the way that works for a host nothing can reach on port 80.
+    /// `alpn01` answers inside the TLS handshake on port 443, for a host that has HTTPS but no
+    /// reachable port 80; `dns01` has a command you own write a TXT record, which is the only way
+    /// to get `*.example.com` and the way that works for a host nothing can reach at all.
     pub challenge: AcmeChallenge,
     /// The program `dns01` runs to put the TXT record down and take it away again. Absolute path,
     /// required by `dns01`; contract in [08-tls-acme.md](../docs/08-tls-acme.md).
@@ -124,12 +125,20 @@ pub enum AcmeChallenge {
     Http01,
     /// RFC 8555 §8.4: a TXT record `_acme-challenge.<name>`, written by `dns_command`.
     Dns01,
+    /// RFC 8737: a self-signed certificate for the name, read out of a TLS handshake on port 443
+    /// that negotiated `acme-tls/1`. Answered in-process, by [crate::tlsalpn].
+    Alpn01,
 }
 
 impl AutoTlsConfig {
     /// Whether names are proven with a TXT record rather than a port-80 fetch.
     pub fn dns01(&self) -> bool {
         matches!(self.challenge, AcmeChallenge::Dns01)
+    }
+
+    /// Whether the CA reads its answer out of a TLS handshake on this host's port 443.
+    pub fn alpn01(&self) -> bool {
+        matches!(self.challenge, AcmeChallenge::Alpn01)
     }
 }
 
@@ -1633,11 +1642,13 @@ impl Config {
 
 /// What a site asking for an automatic certificate has to be able to deliver.
 ///
-/// HTTP-01 is the only challenge orbweb answers, and it has two hard requirements the operator's
-/// own configuration can silently defeat: a plain HTTP listener for the CA to reach, and names an
-/// ACME CA can issue for. DNS-01 — the only way to get a wildcard — needs provider credentials and
-/// is a later milestone, so a wildcard-only site is refused here rather than failing an order
-/// minutes later in a log line nobody is watching.
+/// Each challenge orbweb answers reaches this host differently, and the operator's own listener
+/// layout can silently defeat that: HTTP-01 needs a plain listener for the CA to fetch from,
+/// TLS-ALPN-01 needs a TLS listener for it to dial, and DNS-01 needs neither (it needs
+/// `dns_command`, checked where the rest of the DNS settings are). Names are the other way round:
+/// a wildcard can only be proven by a TXT record, and a `~` regex is a set of hosts, not a
+/// subjectAltName. Both are refused here rather than failing an order minutes later in a log line
+/// nobody is watching.
 fn validate_auto_tls(
     cfg: &Config,
     site: &SiteConfig,
@@ -1654,6 +1665,7 @@ fn validate_auto_tls(
     }
     let auto = cfg.server.auto_tls.as_ref().expect("checked above");
     let dns01 = auto.dns01();
+    let alpn01 = auto.alpn01();
     // A wildcard is a name a certificate can carry, it just cannot be proven over port 80. A `~`
     // regex never can: it names a set of hosts, not a subjectAltName.
     let issuable = site
@@ -1666,9 +1678,14 @@ fn validate_auto_tls(
              needs `server.auto_tls.challenge: dns01` and a `~` regex names a set, not a certificate"
         ));
     }
-    // HTTP-01 is answered by this process, so it needs a plaintext listener of its own. DNS-01 is
-    // answered by a program the operator runs, against a name that may not resolve here at all.
-    if !dns01
+    // HTTP-01 is answered by this process over plaintext, TLS-ALPN-01 by its TLS handshake; DNS-01
+    // is answered by a program the operator runs, against a name that may not resolve here at all.
+    let (plain_needed, tls_needed) = match (dns01, alpn01) {
+        (true, _) => (false, false),
+        (false, true) => (false, true),
+        (false, false) => (true, false),
+    };
+    if plain_needed
         && !site
             .listen
             .iter()
@@ -1679,8 +1696,20 @@ fn validate_auto_tls(
              every listener it names terminates TLS"
         ));
     }
-    if dns01 {
-        // The CA never dials this host, so which port the site listens on is none of its business.
+    if tls_needed
+        && !site
+            .listen
+            .iter()
+            .any(|id| !plain.get(id.as_str()).copied().unwrap_or(false))
+    {
+        errors.push(format!(
+            "{at}: `challenge: alpn01` needs one TLS listener for the CA to dial on port 443, and \
+             every listener it names speaks plaintext"
+        ));
+    }
+    if dns01 || alpn01 {
+        // Neither CA fetches a URL from this host, so which port the site listens on is none of its
+        // business: DNS-01 is answered in the zone, TLS-ALPN-01 in the handshake.
         return;
     }
     // The CA dials port 80 of the public address. A validation listener on another port only works

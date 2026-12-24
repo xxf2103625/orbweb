@@ -51,7 +51,8 @@ waitfor() {
 }
 
 pids=()
-start() { # start <logfile> <command...>
+last_pid=
+start() { # start <logfile> <command...>  (also leaves the pid in $last_pid)
   local log=$1
   shift
   # A new session per process: whatever cleans up the shell that launched this script (a CI
@@ -64,6 +65,7 @@ start() { # start <logfile> <command...>
     "$@" >"$log" 2>&1 &
   fi
   pids+=($!)
+  last_pid=$!
 }
 
 finish() {
@@ -102,7 +104,7 @@ cat >"$D/pebble.json" <<JSON
     "certificate": "$PEBBLE_SRC/test/certs/localhost/cert.pem",
     "privateKey": "$PEBBLE_SRC/test/certs/localhost/key.pem",
     "httpPort": 8080,
-    "tlsPort": 5001,
+    "tlsPort": 8443,
     "ocspResponderURL": "",
     "externalAccountBindingRequired": false,
     "keyAlgorithm": "ecdsa",
@@ -213,6 +215,12 @@ served_cn() {
   echo | openssl s_client -connect 127.0.0.1:8443 -servername "$1" 2>/dev/null |
     openssl x509 -noout -subject 2>/dev/null
 }
+# What tells the throwaway challenge certificate from the issued one is the issuer: both carry the
+# same SAN, and a pebble leaf has an empty subject (`served_san` below reads the names).
+served_issuer() {
+  echo | openssl s_client -connect 127.0.0.1:8443 -servername "$1" 2>/dev/null |
+    openssl x509 -noout -issuer 2>/dev/null
+}
 
 # macOS curl is SecureTransport/LibreSSL and will not take a private root from --cacert, so chain
 # verification is done with openssl and the body is fetched with -k: two separate claims.
@@ -271,10 +279,13 @@ grep -q "auto_tls: ordering" "$D/orbweb.log" &&
 # on; the common cause is a name with no A record at all. Done before the first successful order
 # because a CA reuses an authorization it validated recently: with `www.acme.test` already valid,
 # pebble would not look it up again and the order would simply succeed.
-# 这个版本的 challtestsrv 没有 clear-default-ipv4(404),把默认地址设成空串就是清掉
+# 这个版本的 challtestsrv 没有 clear-default-ipv4(404),把默认地址设成空串就是清掉;它也没有
+# /set-hosts —— 按名字给地址要用 /add-a 与 /add-aaaa(`addresses` 是数组)。用错端点不会报错,
+# curl 只是拿到 404,于是两个名字都解析不到,pebble 报哪一个就看谁先跑完 —— 下面那条断言会红。
 curl -s -o /dev/null -d '{"ip":""}' http://127.0.0.1:8055/set-default-ipv4
 curl -s -o /dev/null -d '{"ip":""}' http://127.0.0.1:8055/set-default-ipv6
-curl -s -o /dev/null -d '{"host":"acme.test","ip":"127.0.0.1"}' http://127.0.0.1:8055/set-hosts
+curl -s -o /dev/null -d '{"host":"acme.test","addresses":["127.0.0.1"]}' http://127.0.0.1:8055/add-a
+curl -s -o /dev/null -d '{"host":"acme.test","addresses":["::1"]}' http://127.0.0.1:8055/add-aaaa
 # `force` so the order is started even when a certificate survived from an earlier run
 code=$(issue '{"site":"acme","force":true}')
 [ "$code" = "502" ] &&
@@ -291,6 +302,8 @@ curl -s http://127.0.0.1:8088/certs |
   no "GET /certs keeps the named failure for the next retry: $(curl -s http://127.0.0.1:8088/certs)"
 curl -s -o /dev/null -d '{"ip":"127.0.0.1"}' http://127.0.0.1:8055/set-default-ipv4
 curl -s -o /dev/null -d '{"ip":"::1"}' http://127.0.0.1:8055/set-default-ipv6
+curl -s -o /dev/null -d '{"host":"acme.test"}' http://127.0.0.1:8055/clear-a
+curl -s -o /dev/null -d '{"host":"acme.test"}' http://127.0.0.1:8055/clear-aaaa
 
 code=$(issue '{"site":"acme"}')
 [ "$code" = "200" ] &&
@@ -444,6 +457,133 @@ limited=$(
 printf '%s\n' "$limited" | grep -q 429 &&
   ok "the site's own rate limit is armed, so the check above proves something" ||
   no "the site's own rate limit is armed, so the check above proves something ($limited)"
+
+# --- TLS-ALPN-01: the same CA, answered in the handshake ----------------------
+# A second instance on the same state directory, configured for the other challenge: pebble dials
+# `tlsPort` (8443, orbweb's TLS listener), offers `acme-tls/1`, and reads the digest out of the
+# certificate it gets. This site has no plain listener at all — nothing here could answer HTTP-01,
+# so a certificate appearing is the challenge's own doing.
+cat >"$D/orbweb-alpn.yaml" <<YAML
+server:
+  threads: 2
+  daemon: false
+  pid_file: $D/orbweb.pid
+  upgrade_sock: $D/orbweb.sock
+  grace_period: 2s
+  admin:
+    listen: 127.0.0.1:8088
+  auto_tls:
+    ca: https://127.0.0.1:14000/dir
+    contact: ["ops@orbweb.test"]
+    dir: $STATE
+    ca_root: $ROOT
+    renew_before: 110s
+    challenge: alpn01
+
+listen:
+  - id: web-tls
+    addr: "127.0.0.1:8443"
+    tls:
+      cert: $D/bootstrap.crt
+      key: $D/bootstrap.key
+      h2: true
+  # 和 HTTP-01 那边同一个理由:pebble 的验证器优先用它拿到的 AAAA
+  - id: web-tls6
+    addr: "[::1]:8443"
+    tls:
+      cert: $D/bootstrap.crt
+      key: $D/bootstrap.key
+      h2: true
+
+sites:
+  - name: alpn
+    server_names: ["alpn.test"]
+    listen: [web-tls, web-tls6]
+    auto_tls: true
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "alpn01 site\n"
+YAML
+kill "$last_pid" 2>/dev/null
+for _ in $(seq 20); do
+  curl -s -o /dev/null -m 1 http://127.0.0.1:8088/healthz && sleep 0.5 || break
+done
+start "$D/orbweb-alpn.log" "$BIN" run -c "$D/orbweb-alpn.yaml"
+waitfor "the alpn01 site is in the issuance plan" 20 \
+  bash -c "curl -s http://127.0.0.1:8088/certs |
+    jq -e '.planned[] | select(.site == \"alpn\" and .awaiting_first_order == true)' >/dev/null" || {
+  tail -30 "$D/orbweb-alpn.log"
+  exit 1
+}
+# Over TLS there is nothing to see yet: the name has no certificate, and a named client gets a
+# failed handshake instead of the listener's bootstrap certificate.
+[ -z "$(served_cn alpn.test)" ] &&
+  ok "the alpn01 site fails its handshake until the certificate arrives" ||
+  no "the alpn01 site fails its handshake until the certificate arrives (got $(served_cn alpn.test))"
+code=$(issue '{"site":"alpn"}')
+[ "$code" = "200" ] &&
+  ok "TLS-ALPN-01 issues for a site with no plain listener at all" ||
+  no "TLS-ALPN-01 issues for a site with no plain listener at all (got $code: $(cat "$D/issue"))"
+waitfor "the TLS-ALPN-01 certificate verifies" 20 verifies alpn.test
+served_issuer alpn.test | grep -qi "pebble" &&
+  served_san alpn.test | grep -q "DNS:alpn.test" &&
+  ok "a browser gets the CA-issued certificate, not the self-signed one the CA read" ||
+  no "a browser gets the CA-issued certificate, not the self-signed one the CA read
+     (issuer $(served_issuer alpn.test), san $(served_san alpn.test | tr -d '\n'))"
+curl -sf -k --resolve alpn.test:8443:127.0.0.1 https://alpn.test:8443/ |
+  grep -q "alpn01 site" &&
+  ok "the site serves its content over the certificate TLS-ALPN-01 issued" ||
+  no "the site serves its content over the certificate TLS-ALPN-01 issued"
+
+# Negotiating `acme-tls/1` is the whole challenge, so orbweb had to take ALPN selection away from
+# pingora — which means it also has to keep doing what pingora did for everyone else, and to stop
+# offering the token once the validation is over.
+negotiated() { # negotiated <offered> <sni> -> the protocol the server chose, empty for none
+  echo | openssl s_client -connect 127.0.0.1:8443 -servername "$2" -alpn "$1" 2>/dev/null |
+    sed -n 's/^ALPN protocol: //p' | head -1
+}
+[ "$(negotiated h2 alpn.test)" = "h2" ] &&
+  ok "h2 is still negotiated on a listener that answers TLS-ALPN-01" ||
+  no "h2 is still negotiated (got '$(negotiated h2 alpn.test)')"
+[ "$(negotiated http/1.1 alpn.test)" = "http/1.1" ] &&
+  ok "http/1.1 is still negotiated" ||
+  no "http/1.1 is still negotiated (got '$(negotiated http/1.1 alpn.test)')"
+[ -z "$(negotiated acme-tls/1 alpn.test)" ] &&
+  ok "acme-tls/1 is not negotiated once no validation is waiting on the name" ||
+  no "acme-tls/1 is not negotiated once the order is over (got '$(negotiated acme-tls/1 alpn.test)')"
+
+# And `check` knows which listener the CA dials: with alpn01 it is the TLS one, so a site that only
+# has plaintext cannot answer, and the port-80 advice belongs to HTTP-01 alone.
+cat >"$D/orbweb-alpn-bad.yaml" <<YAML
+server:
+  daemon: false
+  auto_tls:
+    ca: https://127.0.0.1:14000/dir
+    dir: $D/alpn-bad-state
+    challenge: alpn01
+listen:
+  - id: web
+    addr: "127.0.0.1:18080"
+sites:
+  - name: alpn
+    server_names: ["alpn.test"]
+    listen: [web]
+    auto_tls: true
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "x\n"
+YAML
+"$BIN" check -c "$D/orbweb-alpn-bad.yaml" >"$D/alpn-bad.log" 2>&1
+grep -q "needs one TLS listener" "$D/alpn-bad.log" &&
+  ok "check refuses an alpn01 site with no TLS listener" ||
+  no "check refuses an alpn01 site with no TLS listener: $(cat "$D/alpn-bad.log")"
+grep -q "port 80" "$D/alpn-bad.log" &&
+  no "check does not give HTTP-01's port-80 advice to an alpn01 site" ||
+  ok "check does not give HTTP-01's port-80 advice to an alpn01 site"
 
 # --- persistence with the CA gone ---------------------------------------------
 for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done

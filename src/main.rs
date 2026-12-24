@@ -20,6 +20,7 @@ mod router;
 mod session;
 mod staticfile;
 mod tls;
+mod tlsalpn;
 mod ui;
 
 /// A proxy allocates per request, and how much that costs decides the throughput it can offer:
@@ -59,7 +60,7 @@ use crate::reload::{
     Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload, upgrade_source,
 };
 use crate::router::SiteTable;
-use crate::tls::{CertPair, CertStore, Origin, SniSelector, install_site_certs};
+use crate::tls::{AlpnPicker, CertPair, CertStore, Origin, SniSelector, install_site_certs};
 
 const DEFAULT_CONFIG: &str = "conf/orbweb.yaml";
 
@@ -338,12 +339,16 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     // plain one, but nothing in the configuration says which of them that is, and answering on a
     // TLS listener too costs nothing.
     let challenges = Arc::new(acme::Challenges::default());
+    // Same arrangement for TLS-ALPN-01: the CA dials the TLS listener, so that listener's
+    // callbacks read this map, and only the order that published an answer takes it away again.
+    let alpn_answers = Arc::new(tlsalpn::Answers::default());
     let acme = match &cfg.server.auto_tls {
         None => None,
         Some(auto) => match acme::Acme::open(
             auto.clone(),
             Arc::clone(&certs),
             Arc::clone(&challenges),
+            Arc::clone(&alpn_answers),
             acme::plan(),
         ) {
             Ok(acme) => Some(Arc::new(acme)),
@@ -395,7 +400,12 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         let mut service = http_proxy_service(&server.configuration, app);
         match &listen.tls {
             None => service.add_tcp(&listen.addr),
-            Some(tls) => match tls_listener(&listen.id, tls, Arc::clone(&certs)) {
+            Some(tls) => match tls_listener(
+                &listen.id,
+                tls,
+                Arc::clone(&certs),
+                Arc::clone(&alpn_answers),
+            ) {
                 Ok(settings) => service.add_tls_with_settings(&listen.addr, None, settings),
                 Err(e) => return fail(vec![e]),
             },
@@ -644,7 +654,12 @@ fn preflight(cfg: &Config, bind: bool) -> Result<(), Vec<String>> {
 /// The listener's own pair is filed in the store under the names printed on it, so a manually
 /// configured certificate answers for its own names even after ACME starts issuing into the same
 /// store.
-fn tls_listener(id: &str, tls: &TlsConfig, store: Arc<CertStore>) -> Result<TlsSettings, String> {
+fn tls_listener(
+    id: &str,
+    tls: &TlsConfig,
+    store: Arc<CertStore>,
+    alpn: Arc<tlsalpn::Answers>,
+) -> Result<TlsSettings, String> {
     let pair = Arc::new(
         CertPair::from_files(&tls.cert, &tls.key, Origin::Listener)
             .map_err(|e| format!("listen {id}: tls: {e}"))?,
@@ -653,11 +668,17 @@ fn tls_listener(id: &str, tls: &TlsConfig, store: Arc<CertStore>) -> Result<TlsS
         id.to_string(),
         Arc::clone(&store),
         Arc::clone(&pair),
+        Arc::clone(&alpn),
     )))
     .map_err(|e| format!("listen {id}: tls settings: {e}"))?;
     if tls.h2 {
         settings.enable_h2();
     }
+    // Ours last, so it wins: pingora's selection knows `h2` and `http/1.1` only, and a CA offering
+    // `acme-tls/1` alone would be refused before it could show its certificate.
+    let picker = AlpnPicker::new(alpn, Arc::clone(&store), Arc::clone(&pair));
+    let h2 = tls.h2;
+    settings.set_alpn_select_callback(move |ssl, offered| picker.select(ssl, offered, h2));
     for name in &pair.names {
         if store.lookup(name).is_some() {
             log::debug!("listen {id}: {name} already has a certificate, keeping the first one");
