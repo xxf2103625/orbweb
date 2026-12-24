@@ -12,9 +12,9 @@
 //! of sites, not to traffic.
 //!
 //! Naming follows the Prometheus conventions: unit in the name, `_total` on counters, present
-//! tense on gauges. Status is bucketed into `status_class` (`2xx`…`5xx`, `err`) rather than the
-//! numeric code, because one site that answers 404 to everything would otherwise mint dozens of
-//! series on its own.
+//! tense on gauges. Status is bucketed into `status_class` (`2xx`…`5xx`, `upgrade`, `err`) rather
+//! than the numeric code, because one site that answers 404 to everything would otherwise mint
+//! dozens of series on its own.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -46,15 +46,21 @@ pub enum StatusClass {
     S3,
     S4,
     S5,
+    /// A protocol switch: the `101` was answered and the connection became something else. It has
+    /// no response body and no completion in the HTTP sense, and it is not a failure -- a
+    /// WebSocket session that runs for an hour and closes cleanly is this one. Counting it as
+    /// `err` makes a healthy WebSocket site look broken on the graph.
+    Upgrade,
     /// No response reached the client: the connection died, or orbweb gave up on the upstream.
     Err,
 }
 
-const CLASSES: [StatusClass; 5] = [
+const CLASSES: [StatusClass; 6] = [
     StatusClass::S2,
     StatusClass::S3,
     StatusClass::S4,
     StatusClass::S5,
+    StatusClass::Upgrade,
     StatusClass::Err,
 ];
 
@@ -65,12 +71,17 @@ impl StatusClass {
         if errored {
             return StatusClass::Err;
         }
+        if status == 101 {
+            return StatusClass::Upgrade;
+        }
         match status / 100 {
             2 => StatusClass::S2,
             3 => StatusClass::S3,
             4 => StatusClass::S4,
             5 => StatusClass::S5,
-            // 1xx got here without a final response, which counts as no response.
+            // Any other 1xx got here without a final response, which counts as no response. A 101
+            // is the exception because it *is* the response: the tunnel that follows has no
+            // status of its own.
             _ => StatusClass::Err,
         }
     }
@@ -81,12 +92,16 @@ impl StatusClass {
             StatusClass::S3 => "3xx",
             StatusClass::S4 => "4xx",
             StatusClass::S5 => "5xx",
+            StatusClass::Upgrade => "upgrade",
             StatusClass::Err => "err",
         }
     }
 
     fn index(self) -> usize {
-        CLASSES.iter().position(|c| *c == self).unwrap_or(4)
+        CLASSES
+            .iter()
+            .position(|c| *c == self)
+            .unwrap_or(CLASSES.len() - 1)
     }
 }
 
@@ -165,7 +180,8 @@ pub struct ListenerMetrics {
 pub struct SiteMetrics {
     pub listener: String,
     pub site: String,
-    requests: [AtomicU64; 5],
+    // One counter per `StatusClass`, indexed by `StatusClass::index`.
+    requests: [AtomicU64; CLASSES.len()],
     duration: Histogram,
     rejected: [AtomicU64; 2],
 }
@@ -654,7 +670,25 @@ mod tests {
         assert_eq!(StatusClass::of(502, false).label(), "5xx");
         // A 200 header whose body died is not a success.
         assert_eq!(StatusClass::of(200, true).label(), "err");
-        assert_eq!(StatusClass::of(101, false).label(), "err");
+        // A protocol switch is its own class: neither a completed response nor a failure.
+        assert_eq!(StatusClass::of(101, false).label(), "upgrade");
+        // A 100 or 103 that never got a final response behind it is still no response, and an
+        // upgrade that pingora says went wrong is still an error.
+        assert_eq!(StatusClass::of(100, false).label(), "err");
+        assert_eq!(StatusClass::of(103, false).label(), "err");
+        assert_eq!(StatusClass::of(101, true).label(), "err");
+        // Every class has a slot in the counter array, in the order they are rendered.
+        for (want, class) in [
+            ("2xx", StatusClass::S2),
+            ("3xx", StatusClass::S3),
+            ("4xx", StatusClass::S4),
+            ("5xx", StatusClass::S5),
+            ("upgrade", StatusClass::Upgrade),
+            ("err", StatusClass::Err),
+        ] {
+            assert_eq!(class.label(), want);
+            assert!(class.index() < 6, "{want} has no counter slot");
+        }
     }
 
     #[test]

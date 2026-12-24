@@ -783,12 +783,16 @@ impl ProxyHttp for Orbweb {
     async fn logging(&self, session: &mut Session, error: Option<&Error>, ctx: &mut Self::CTX) {
         // What the client actually got wins: if the upstream died mid-body the error code is
         // 502 while a 200 header block was already written.
-        let status = session
-            .as_downstream()
-            .response_written()
-            .filter(|h| !h.status.is_informational())
-            .map(|h| h.status.as_u16())
-            .unwrap_or(ctx.status);
+        let written = session.as_downstream().response_written();
+        let status = match written.filter(|h| !h.status.is_informational()) {
+            Some(header) => header.status.as_u16(),
+            // A tunnel has no final response: the `101` is the whole HTTP exchange, and what came
+            // after it has no status of its own. Without this a WebSocket session logs status 0 --
+            // and `StatusClass::of(0)` is `err`, so an hour-long connection that closed cleanly
+            // shows up as a failed request.
+            None if session.as_downstream().was_upgraded() => 101,
+            None => ctx.status,
+        };
         // Counted whether or not the access log is on: a site that does not want log lines still
         // wants to be graphable, and a scrape that disagrees with the access log is worse than one
         // that does not exist.

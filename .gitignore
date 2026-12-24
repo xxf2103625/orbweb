@@ -26,3 +26,7 @@ tmp/tls/
 !tmp/m3.d/10-site.yaml
 !tmp/upgrade_check.sh
 !tmp/bench_linux.sh
+!tmp/ws_check.sh
+!tmp/ws.yaml
+!tmp/ws_echo.py
+!tmp/ws_client.py
