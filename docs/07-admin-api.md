@@ -150,7 +150,7 @@ server:
 
 ## 清缓存:`POST /cache/purge`
 
-缓存键是 `scheme://host/path?query`(`proxy.rs::cache_key_callback` 从请求行与 `Host` 拼出来,不含 method 与请求头),存储里真正当键的是它的哈希。所以 purge 的正文要写**完整 URL**,并且和当初存进去的那次请求一致:scheme 要一样(`http://` 与 `https://` 是两个条目)、host 要一样(虚机按 `Host` 分家)、query 要一模一样(`?v=2` 不会命中 `?v=1` 的条目)。
+缓存键是 `scheme://host/path?query`(`proxy.rs::cache_key_callback` 从请求行与 `Host` 拼出来,不含 method 与请求头),存储里真正当键的是它的哈希。所以 purge 的正文要写**完整 URL**,并且和当初存进去的那次请求一致:scheme 要一样(`http://` 与 `https://` 是两个条目)、host 要一样(虚机按 `Host` 分家)、query 要一模一样(`?v=2` 不会命中 `?v=1` 的条目)。location 配了 `cache.vary` 时键还有第二半(变体标签),但 purge 匹配的是前一半:按 URL 清一次就带走这个 URL 的全部变体。
 
 ```console
 $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \

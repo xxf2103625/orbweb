@@ -38,6 +38,14 @@ sites:
         cache:
           default_ttl: 60s
           max_ttl: 120s
+      # Responses that vary by a request header. `vary` is what makes them storable at all: the key
+      # carries this request's value for each header listed, and a `Vary` naming anything else is
+      # refused rather than guessed at.
+      - path: /vary
+        upstream: echo
+        cache:
+          default_ttl: 60s
+          vary: [origin]
       # No cache at all: the response must not carry X-Cache.
       - path: /nocache
         upstream: echo

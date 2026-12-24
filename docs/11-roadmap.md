@@ -25,7 +25,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证与角色、UI 自身证书 | 页面全部落地:概览、站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(按 id 续传)、四张指标图;浏览器口令登录也已落地(会话 cookie + CSRF + 登录限速);UI 走 HTTPS 走「自己代理自己」那条路,过口的每一样都有断言,见 [09-web-ui.md](09-web-ui.md) | [09-web-ui.md](09-web-ui.md) |
 | 6 | `/metrics`、`/healthz`、`/readyz`、运行时调日志级别、优雅停机核对 | 已完成 | [10-metrics.md](10-metrics.md) |
 
-第 2 节还剩两项:压缩(见下,决定不做)、缓存的磁盘后端与 `Vary` 变体键(列为后续,不属于任何里程碑)。
+第 2 节还剩一项:压缩(见下,决定不做);缓存的磁盘后端列为后续,不属于任何里程碑。
 
 ## 验证方案(TODO.md 第 7 节)
 
@@ -65,8 +65,8 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 结构性变更必须换进程 | 线程数、listener 地址/增删、TLS 材料、upstream 拓扑、`server.cache` 由 `reload.rs::structural_parts` 判定,`reload` 会整次拒绝并点名是哪几项,要 `orbweb run --upgrade` |
 | `least_conn` 缺失 | pingora 0.9 未提供,先用加权 `random` 近似;要精确得自实现 `BackendSelection` |
 | 缓存只在内存,整存整取 | 响应要等最后一个字节才写入存储,第一个读者承担一次完整回源;没有磁盘后端,重启即空;淘汰是插入前扫一遍找最冷条目,预算打满时才成热点 |
-| 不处理 `Vary` | 带 `Vary` 的响应一律不缓存;变体键与磁盘后端一起做 |
-| 缓存 `purge` 没有对外入口 | `cache.rs` 的 `Storage::purge` 已实现,缺 HTTP 侧(M3) |
+| `Vary` 要人先声明 | location 用 `cache.vary` 点名的头才进缓存键;源站点名了没声明的头或 `Vary: *` 就不存。按 `Accept-Encoding` 自动协商没做,与磁盘后端一起做 |
+| 缓存没有按站点/前缀的批量失效 | `POST /cache/purge` 只有完整 URL 与前缀两种目标,没有「清掉这个站点的全部条目」 |
 | `error_log` 只在 daemon 模式生效 | 前台运行时日志在 stderr,启动时会告警提示 |
 | `--test` 是自建预检 | pingora 的 `Opt.test` 在建 socket 之前就 `exit(0)`;orbweb 的 `preflight()` 才测端口占用与证书解析 |
 | 静态文件的软链接窗口 | 包含性检查与 `open` 之间若有人把子目录换成指向根外的软链接,链接会被跟随;nginx 同样如此,没有 `openat2` 级保护前不假装更严格 |

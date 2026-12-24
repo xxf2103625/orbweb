@@ -710,7 +710,12 @@ impl ProxyHttp for Orbweb {
     /// `{scheme}://{host}{path}?{query}`, the same shape nginx uses for `proxy_cache_key`. The
     /// scheme keeps one backend serving both `http` and `https` listeners from mixing their
     /// entries; the query is part of the identity because orbweb does not normalise it.
-    fn cache_key_callback(&self, session: &Session, _ctx: &mut Self::CTX) -> Result<CacheKey> {
+    ///
+    /// A location with `cache.vary` adds the second half of the key: this request's values for the
+    /// headers it keys on, so the variants of one URL live side by side instead of overwriting each
+    /// other. `POST /cache/purge` matches on the first half, so a purge takes every variant of the
+    /// URL with it.
+    fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
         let req = session.req_header();
         let host = req
             .headers
@@ -724,7 +729,11 @@ impl ProxyHttp for Orbweb {
             Some(query) => format!("{scheme}://{host}{path}?{query}"),
             None => format!("{scheme}://{host}{path}"),
         };
-        Ok(CacheKey::new(key, String::new()))
+        let tag = match self.location(ctx).and_then(|l| l.cache.as_ref()) {
+            Some(policy) => cache::variant_key(&req.headers, &policy.vary),
+            None => String::new(),
+        };
+        Ok(CacheKey::new(key, tag))
     }
 
     /// Whether an expired body already in the store may answer while it is refreshed.

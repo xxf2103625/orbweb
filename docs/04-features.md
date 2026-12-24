@@ -431,11 +431,13 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 ## 响应缓存
 
-开关两层:`server.cache.max_bytes`(`256m`,`0` 关掉整个缓存)+ location 的 `cache: true` 或映射形式(`default_ttl` / `max_ttl` / `stale_while_revalidate`)。只有 `upstream` location 有缓存策略:`return` 或 `root`/`alias` location 上写 `cache` 会被 `check` 警告 `cache has no effect here`,并在建表时丢弃。`cache.default_ttl > cache.max_ttl` 是配置错误。
+开关两层:`server.cache.max_bytes`(`256m`,`0` 关掉整个缓存)+ location 的 `cache: true` 或映射形式(`default_ttl` / `max_ttl` / `stale_while_revalidate` / `vary`)。只有 `upstream` location 有缓存策略:`return` 或 `root`/`alias` location 上写 `cache` 会被 `check` 警告 `cache has no effect here`,并在建表时丢弃。`cache.default_ttl > cache.max_ttl` 是配置错误。
 
 请求侧准入(`cache_eligible`):方法必须是 `GET`/`HEAD`,且请求**没有** `Authorization`。不满足时连查找都不做。带凭据的请求整体排除是刻意的:匿名请求存下的条目不该交给一个上游本来会不同应答的客户端。
 
 缓存键:`{scheme}://{Host}{path}?{query}`。query 参与身份且不做任何规范化(`?a=1` 与 `?a=1&b=2` 是两条);`Host` 不同是两条;同一后端同时挂 http 与 https 时,scheme 让两者不串。
+
+配了 `cache.vary` 的 location 在这半截之后再接一半:本请求在这些头上的取值(`名字=值`,用 `\x01` 分隔,没发这个头记成 `-`,所以「不带 `Origin`」自己是一档而不是空值那一档)。同一 URL 的不同变体因此各存各的,互不覆盖;purge 匹配的是前一半,一次调用带走这个 URL 的全部变体。
 
 响应准入(`cache::decide`),按顺序判:
 
@@ -443,7 +445,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 | --- | --- |
 | 请求带 `Authorization` | 不存 |
 | 状态不在 `200 203 301 302 304 307 308 404 410` | 不存(RFC 9111 可启发缓存的集合,去掉 204/206,加上常用重定向) |
-| 有 `Vary` | 不存(orbweb 不建变体键) |
+| 有 `Vary` | 它点名的头全在 `cache.vary` 里 → 存;否则不存。`Vary: *`、空 `Vary`、非 ASCII 的值都算点名的头没被覆盖 → 不存 |
 | `Cache-Control: no-store` 或 `private` | 不存 |
 | `s-maxage`/`max-age`/`Expires`/`default_ttl` 四者皆无 | 不存(`OriginNotCache`):没有任何东西说过这份响应能放多久 |
 | `no-cache` 或 `must-revalidate` | **存**,但新鲜期为 0,每次复用都回源校验(校验命中就是 304,省的是 body 不是往返) |
@@ -468,7 +470,8 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 可验证的表述:
 
 - 上游回 `Cache-Control: max-age=60`,同一 URL 第一次 `X-Cache: MISS`,第二次 `X-Cache: HIT` 且带 `Age`(秒,存量年龄),后端侧的请求计数不再增加。
-- `no-store` / `private` / `max-age=0`(无 `default_ttl`)/ 带 `Vary` / 状态 500:每次都 `MISS`。
+- `no-store` / `private` / `max-age=0`(无 `default_ttl`)/ 带 location 没覆盖的 `Vary` / 状态 500:每次都 `MISS`。
+- 上游回 `Vary: Origin`、location 写 `cache: {vary: [origin]}`:`https://a.test`、`https://b.test`、不带 `Origin` 三档各自 `MISS` 一次再各自 `HIT`,后端一共只被取了三次,每档 HIT 时拿到的是自己那份 body。同一个响应换成 location 没写的 `Accept-Encoding`,或换成 `Vary: *`:每次都 `MISS`。
 - 上游回 `no-cache` + `ETag`:第二次 `X-Cache: REVALIDATED`,后端计数 +1 但 `fetches` 不变(证明是 304 而非重新取体)。
 - 带 `Authorization` 或 `POST`:每次都 `BYPASS`,且不会污染缓存(随后匿名请求仍 `MISS`)。
 - 请求带 `Cache-Control: no-cache` 或 `max-age=0`:即使有新鲜条目也 `BYPASS` 回源,条目本身留着,下一个普通请求照样 `HIT`。
@@ -477,7 +480,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 命中响应由 pingora 生成:插入 `Age`,响应版本按存储时的 h1.1 处理,缺 `Content-Length` 时补 `Transfer-Encoding: chunked`。`response_headers` / `clear_response_headers` 对命中响应同样生效(`response_filter` 在命中路径上也会跑)。
 
-未实现:磁盘后端(重启即空)、`Vary` 变体键(带 `Vary` 的响应干脆不存)、`stale-if-error`(上游报错时不发过期体,只有 stale-while-revalidate 窗口会)。主动失效有:`POST /cache/purge` 按完整 URL 或前缀清,见 [07-admin-api.md](07-admin-api.md)。
+未实现:磁盘后端(重启即空)、`stale-if-error`(上游报错时不发过期体,只有 stale-while-revalidate 窗口会)。主动失效有:`POST /cache/purge` 按完整 URL 或前缀清,见 [07-admin-api.md](07-admin-api.md)。
 
 ## 响应头改写与 `clear_*`
 
@@ -608,7 +611,8 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | gzip / brotli 压缩 | 未排期 | TODO 里倾向首版交给上游应用 |
 | 多区间 `Range` | 已实现 | `206` + `multipart/byteranges`,见「静态文件」 |
 | `If-Match` / `If-Unmodified-Since` | 已实现 | 前置条件失败回 412,排在 304 判定之前,见「静态文件」 |
-| 缓存磁盘后端、`Vary` 变体键 | 未排期 | 重启即空;带 `Vary` 的响应不存(变体键要做成用户/压缩等维度的键空间才行)。立即失效已可用:`POST /cache/purge` |
+| 缓存磁盘后端 | 未排期 | 重启即空。立即失效已可用:`POST /cache/purge` |
+| `Vary` 变体键 | 已实现 | location 用 `cache.vary` 声明它按哪些请求头分档:声明齐了才存带 `Vary` 的响应,键里带上这些头的取值,同一 URL 的各变体互不覆盖;`Vary: *` 与没覆盖到的字段仍不存。见响应缓存一节 |
 | 按站点配证书路径 | 已实现 | `sites[].tls: {cert, key}` 把一个站点自己的证按 `server_names` 装进 SNI 仓库,热加载跟着换、撤掉就收回;`listen.tls.cert/key` 退回它该有的角色(这个地址的默认那一份)。已有证书也可以按 `server.auto_tls.dir` 的目录形态预置,区别是续期归谁,见 [08-tls-acme.md](08-tls-acme.md) |
 | `try_files` | 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件(顺序 `index` → `autoindex` → `fallback`)。不是完整的 `try_files` —— 没有「按列表逐级试多个候选」,见静态文件一节 |
 | location 级超时 | 已实现 | `connect_timeout`/`read_timeout`/`write_timeout` 写在 location 上就盖过 upstream 的那一份,没写的仍用 upstream 的;`0s` 被 `check` 拒,写在 `return`/静态 location 上 warn(不会被花掉)。见 [03-config-reference.md](03-config-reference.md) 的 location 表 |

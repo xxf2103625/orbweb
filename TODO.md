@@ -97,7 +97,7 @@
 - [x] 限速:令牌桶 `rate`+`burst`、并发数 `concurrent`,超限状态码与 `Retry-After` 可配;闲置键由后台服务回收
 - [x] 访问控制:IP/CIDR `allow`/`deny`(自上而下首次命中)、Basic Auth(htpasswd,明文 + bcrypt)
 - [x] 客户端地址:`listen[].real_ip_from` 点名「哪些代理可以替客户端报名」,名单里的对端送来的 `X-Forwarded-For` 从右往左取**第一个不在名单里**的地址;默认空 = 只认套接字对端,客户端自己写的头一概不信。判定一次,`access:`、`key: client_ip` 的桶、`ip_hash` 的键、追加给后端的 XFF、访问日志的 `client` 五处共用
-- [x] 响应缓存(内存部分):location 级 `cache`,`pingora-cache` + 自带内存存储(`server.cache.max_bytes` 预算,满了按 LRU 淘汰);准入跟随上游 `Cache-Control`(`s-maxage` 优先、`no-store`/`private`/`Vary`/带 `Authorization` 的请求不存,`no-cache`/`must-revalidate` 存下来但每次回源校验)与 `Expires`(只它一个也按它存,已过期或无法解析则不存),`max_ttl` 封顶,`default_ttl` 兜底,`stale-while-revalidate` 可配(上游 `must-revalidate` 时关闭);请求带 `Cache-Control: no-cache`/`max-age=0` 一律 BYPASS 回源;同键回源由 cache-key 锁合并,等锁上限 1s,过期条目在 stale 窗口内由一个请求后台刷新、其余吃旧 body;`X-Cache: HIT/MISS/STALE/REVALIDATED/BYPASS` 便于排查。未做:磁盘后端、`purge` 接口(需要 Admin API)、`Vary` 变体键
+- [x] 响应缓存(内存部分):location 级 `cache`,`pingora-cache` + 自带内存存储(`server.cache.max_bytes` 预算,满了按 LRU 淘汰);准入跟随上游 `Cache-Control`(`s-maxage` 优先、`no-store`/`private`/带 `Authorization` 的请求不存,带 `Vary` 的要 location 用 `cache.vary` 声明了同一批头才存,`no-cache`/`must-revalidate` 存下来但每次回源校验)与 `Expires`(只它一个也按它存,已过期或无法解析则不存),`max_ttl` 封顶,`default_ttl` 兜底,`stale-while-revalidate` 可配(上游 `must-revalidate` 时关闭);请求带 `Cache-Control: no-cache`/`max-age=0` 一律 BYPASS 回源;同键回源由 cache-key 锁合并,等锁上限 1s,过期条目在 stale 窗口内由一个请求后台刷新、其余吃旧 body;`X-Cache: HIT/MISS/STALE/REVALIDATED/BYPASS` 便于排查。未做:磁盘后端(当时 `purge` 接口与 `Vary` 变体键也还没做,现在都有了,见下面两条)
 - [x] `least_conn`:在途请求数 ÷ 权重 最小的后端优先(pingora 0.9 的 selection 模块里它还是个 `// TODO`,所以自己实现 `BackendSelection`)。计数在选中后端的那一刻开始(连接未建就计 —— 一个要 500ms 才答应的后端正是该绕开的那个),请求结束或重试换后端时由 guard 的 `Drop` 归还;计数表挂在 pool 上而不是 balancer 上,reload 重建 balancer 时负载图不清零。并列按选择键轮转。`GET /status` 与配置页面的后端表加 `inflight` 一列
 - [x] location 级门禁 `access:`/`basic_auth:`/`limits:`:写了就是替换站点的那一份(`access:` 是整份名单替换,合并会让站点的 `deny all` 站在一条明摆着要开门的 location 上),没写就用站点的;合并发生在编译期,请求路径只读「这条 location 的门禁」一处。门禁因此挪到 location 落点(含 `rewrite` 落点)之后运行 —— 从开放 location 重写进要证词的 location,落到哪儿就按哪儿问;什么都没落上的路径先过站点门禁再 404,藏在 auth 后面的站点不会说出去哪些路径存在。顺带修掉一个真 bug:`key: client_ip` 的桶以前只以地址为键,全进程所有站点所有 location 共用一份预算,现在键里带上门禁名(站点名,location 自己写了 `limits` 时再加上路径)
 - [x] location 级超时 `connect_timeout`/`read_timeout`/`write_timeout`:写了就盖过 `upstreams.*` 的那一份(在 `upstream_peer` 里覆到 peer 的 `PeerOptions` 上),没写的照旧用 upstream 的。存在的理由是一批后端常同时挂着 WebSocket 隧道与 API —— 隧道的 `read_timeout` 必须大于应用的 ping 间隔,API 想一秒就失败,以前只能再挂一个指向同一批后端的 upstream 名字。`0s` → error;写在 `return`/静态这类不接后端的 location 上 → warn(那个值永远不会被花掉)
@@ -126,15 +126,16 @@
   - `max_body_size: 1k`:2KB 请求体 → 413,10B → 200;同站点内 `max_body_size: 0` 的 location 收 2KB
   - TLS listener:自签证书握手成功,ALPN 协商到 HTTP/2
   - 热加载:`orbweb reload` 追加的站点立即生效,期间老站点照常响应
-- 响应缓存(补做,`tmp/cache_check.sh` 65 项断言全通过,配置 `tmp/cache.yaml`、预算 48k / 单对象 24k):
+- 响应缓存(补做,`tmp/cache_check.sh` 95 项断言全通过,配置 `tmp/cache.yaml`、预算 48k / 单对象 24k):
   - `check`:接受 `server.cache` 与 location `cache`;拒绝 `default_ttl > max_ttl`、坏字节数;`return` location 上的 `cache` 给告警
-  - 准入:`max-age` 命中(第二次 `X-Cache: HIT` 且后端计数不变)、`no-store`/`private`/`max-age=0`/`Vary`/500 每次都 MISS、`Age` 头出现
+  - 准入:`max-age` 命中(第二次 `X-Cache: HIT` 且后端计数不变)、`no-store`/`private`/`max-age=0`/没被 `cache.vary` 覆盖的 `Vary`/500 每次都 MISS、`Age` 头出现
   - 回源校验:`no-cache` + `ETag` 第二次为 `REVALIDATED`,后端 `fetches` 不变(证明是 304 而非重新取体)
   - 请求侧 `Cache-Control`:已缓存的对象,带 `no-cache` 或 `max-age=0` 的请求 `BYPASS` 且真的回源(`fetches` 变化),随后的普通请求照常 `HIT`
   - `Expires`:上游只给 `Expires: +600s` 时先 MISS 后 HIT;`Expires` 已过期的响应不入库(单元覆盖,含无法解析的日期)
   - stale-while-revalidate:`max-age=1,stale-while-revalidate=30` 的对象过期后 1.4s 请求回 `STALE`(旧 body、`fetches` 不变),后台刷新完成后下一次请求 `HIT` 且 `fetches + 1`
   - location 决定:上游不说话时 `cache: true` 不存、`default_ttl` 存;`Authorization` 请求 `BYPASS` 且每次都回源、也不会污染缓存;POST `BYPASS`;没开 `cache` 的 location 与 `return` location 不发 `X-Cache`
   - 键:query 不同是不同条目(各自先 MISS 后 HIT)、`Host` 不同是不同条目(同名路径的孪生站点仍 MISS)
+  - `Vary` 变体键:`cache.vary: [origin]` 的 location 上,`Origin` 的三档(两个值 + 根本不发)各自先 MISS 后 HIT,每档 HIT 拿到的是自己那份 body(后端总共只被取三次);换成 location 没声明的 `Accept-Encoding` 或 `Vary: *` 则每次都 MISS;按 URL purge 一次带走三档;`check` 拒绝不是头名的 `vary` 项
   - 上限与淘汰:40k 对象超过 `max_object_size` 两次都 MISS;三个 20k 对象撑爆 48k 预算后最冷的 slot 被逐出(再请求 MISS),最新的仍在(HIT)
   - `server.cache.max_bytes` 改动被 reload 按名拒绝(`server … changed; apply with`),与其余 `server:` 项一致
   - 配置防呆:拼错的 `cache` 键被拒(`max_tll`、`max_byte`)、`max_object_size > max_bytes` 直接报错、`stale_while_revalidate > max_ttl` 给告警

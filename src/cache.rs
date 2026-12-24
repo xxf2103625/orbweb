@@ -58,6 +58,9 @@ pub struct CachePolicy {
     pub max_ttl: Duration,
     /// Freshness to serve stale while revalidating, when the origin does not say.
     pub stale_while_revalidate: Duration,
+    /// Request headers this location's responses are keyed by, so a response that says `Vary:
+    /// origin` can be stored at all. Lower-cased, in the order the configuration listed them.
+    pub vary: Vec<http::HeaderName>,
 }
 
 impl Default for CachePolicy {
@@ -66,17 +69,54 @@ impl Default for CachePolicy {
             default_ttl: None,
             max_ttl: Duration::from_secs(86_400),
             stale_while_revalidate: Duration::ZERO,
+            vary: Vec::new(),
         }
     }
+}
+
+impl CachePolicy {
+    /// Whether every field the origin says the response varies by is a dimension this location
+    /// keys on. An empty `Vary` (a header with nothing in it) is refused rather than trusted: it
+    /// is a malformed answer, not a promise of invariance.
+    fn covers_vary(&self, named: &[&str]) -> bool {
+        !named.is_empty()
+            && named.iter().all(|name| {
+                self.vary
+                    .iter()
+                    .any(|key| key.as_str().eq_ignore_ascii_case(name))
+            })
+    }
+}
+
+/// The second half of the stored key: this request's values for the headers the location says its
+/// responses vary by. A header the client did not send is a dimension too -- `-` keeps a request
+/// without `Origin` from landing on the entry stored for one with it -- and the separator is a
+/// control character so a header value cannot spell out the next dimension's name.
+pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> String {
+    let mut tag = String::new();
+    for name in vary {
+        tag.push_str(name.as_str());
+        tag.push('=');
+        match headers.get(name) {
+            // Bytes, lossily: an opaque value still tells two requests apart, which is all the
+            // key needs it to do.
+            Some(value) => tag.push_str(&String::from_utf8_lossy(value.as_bytes())),
+            None => tag.push('-'),
+        }
+        tag.push('\u{1}');
+    }
+    tag
 }
 
 /// Decide whether this response goes into the cache, and for how long.
 ///
 /// The origin's `Cache-Control` wins inside the limits the location sets: `no-store`/`private`
 /// are refused, `s-maxage` beats `max-age`, `no-cache`/`must-revalidate` store the entry but make
-/// it expire immediately (so every reuse revalidates), and `Vary` is refused because orbweb does
-/// not build variance keys. A request carrying `Authorization` is never stored: the entry would be
-/// served to clients that never sent those credentials.
+/// it expire immediately (so every reuse revalidates). A response carrying `Vary` is stored only
+/// when the location keys on every field the origin names (`cache.vary`); otherwise the entry
+/// would be handed to a client whose answer was supposed to differ. A request carrying
+/// `Authorization` is never stored: the entry would be served to clients that never sent those
+/// credentials.
 pub fn decide(
     policy: &CachePolicy,
     resp: &ResponseHeader,
@@ -92,7 +132,29 @@ pub fn decide(
         return uncacheable("status");
     }
     if resp.headers.contains_key(http::header::VARY) {
-        return uncacheable("vary");
+        // The field names come from the response, in whatever spelling and however many lines the
+        // origin chose; `*` means "something you cannot name", which no key can cover.
+        let mut named: Vec<&str> = Vec::new();
+        let mut unnamed = false;
+        for value in resp.headers.get_all(http::header::VARY) {
+            match value.to_str() {
+                Ok(text) => {
+                    for field in text.split(',') {
+                        let field = field.trim();
+                        if field == "*" {
+                            unnamed = true;
+                        } else if !field.is_empty() {
+                            named.push(field);
+                        }
+                    }
+                }
+                // A `Vary` that is not even ASCII names no field this cache can match on.
+                Err(_) => unnamed = true,
+            }
+        }
+        if unnamed || !policy.covers_vary(&named) {
+            return uncacheable("vary");
+        }
     }
 
     let control = CacheControl::from_headers_named("cache-control", &resp.headers);
@@ -690,6 +752,125 @@ mod tests {
 
     fn decide_with(policy: &CachePolicy, resp: &ResponseHeader) -> RespCacheable {
         decide(policy, resp, false)
+    }
+
+    fn named(names: &[&str]) -> Vec<http::HeaderName> {
+        names
+            .iter()
+            .map(|n| http::HeaderName::from_lowercase(n.as_bytes()).expect("a header name"))
+            .collect()
+    }
+
+    fn request_headers(pairs: &[(&str, &str)]) -> http::HeaderMap {
+        let mut map = http::HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(
+                http::HeaderName::from_lowercase(name.as_bytes()).expect("a header name"),
+                http::HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn a_varying_response_is_stored_only_when_the_key_covers_every_field() {
+        let fresh = &[("cache-control", "max-age=60")];
+        let by_origin = CachePolicy {
+            vary: named(&["origin"]),
+            ..CachePolicy::default()
+        };
+        let mut with_vary = vec![("vary", "Origin")];
+        with_vary.extend_from_slice(fresh);
+        assert!(
+            decide_with(&by_origin, &response(200, &with_vary)).is_cacheable(),
+            "the origin varies by `Origin` and the key carries `Origin`"
+        );
+
+        let mut lower = vec![("vary", "origin")];
+        lower.extend_from_slice(fresh);
+        assert!(
+            decide_with(&by_origin, &response(200, &lower)).is_cacheable(),
+            "the field name is matched case-insensitively"
+        );
+
+        let mut two_lines = vec![("vary", "origin"), ("vary", "Origin")];
+        two_lines.extend_from_slice(fresh);
+        assert!(
+            decide_with(&by_origin, &response(200, &two_lines)).is_cacheable(),
+            "`Vary` may be split over lines"
+        );
+
+        let mut one_more = vec![("vary", "Origin, Accept-Encoding")];
+        one_more.extend_from_slice(fresh);
+        assert!(
+            !decide_with(&by_origin, &response(200, &one_more)).is_cacheable(),
+            "one field the key does not carry is enough to make the entry someone else's answer"
+        );
+
+        for spelling in ["*", "Origin, *"] {
+            let mut star = vec![("vary", spelling)];
+            star.extend_from_slice(fresh);
+            assert!(
+                !decide_with(&by_origin, &response(200, &star)).is_cacheable(),
+                "`Vary: {spelling}` names a field no key can hold"
+            );
+        }
+
+        let mut empty = vec![("vary", "")];
+        empty.extend_from_slice(fresh);
+        assert!(
+            !decide_with(&by_origin, &response(200, &empty)).is_cacheable(),
+            "an empty `Vary` is a malformed answer, not a promise of invariance"
+        );
+
+        let unconfigured = CachePolicy::default();
+        assert!(
+            !decide_with(&unconfigured, &response(200, &with_vary)).is_cacheable(),
+            "a location that keys on nothing still refuses a varying response"
+        );
+    }
+
+    #[test]
+    fn the_variant_key_tells_apart_the_requests_the_origin_varies_by() {
+        let vary = named(&["origin", "accept-language"]);
+        let a = request_headers(&[("origin", "https://a.test"), ("accept-language", "en")]);
+        let b = request_headers(&[("origin", "https://b.test"), ("accept-language", "en")]);
+        let no_language = request_headers(&[("origin", "https://a.test")]);
+        let empty_language =
+            request_headers(&[("origin", "https://a.test"), ("accept-language", "")]);
+        assert_ne!(
+            variant_key(&a, &vary),
+            variant_key(&b, &vary),
+            "two origins are two entries"
+        );
+        assert_eq!(
+            variant_key(&a, &vary),
+            variant_key(
+                &request_headers(&[("origin", "https://a.test"), ("accept-language", "en")]),
+                &vary
+            ),
+            "the same request shape lands on the same entry every time"
+        );
+        assert_ne!(
+            variant_key(&no_language, &vary),
+            variant_key(&empty_language, &vary),
+            "an absent header is its own dimension value, not the empty string"
+        );
+        // Each dimension writes its own name, and the separator is a control character a valid
+        // header value cannot contain, so no value can impersonate the dimension after it.
+        let folded = request_headers(&[
+            ("origin", "https://a.test;accept-language=en"),
+            ("accept-language", ""),
+        ]);
+        assert_ne!(
+            variant_key(&folded, &vary),
+            variant_key(&a, &vary),
+            "a header value cannot impersonate the dimension after it"
+        );
+        assert!(
+            variant_key(&a, &[]).is_empty(),
+            "a location that keys on nothing keeps the plain key it always had"
+        );
     }
 
     /// An HTTP date `offset_secs` from now, negative for the past. The `GMT` spelling is not

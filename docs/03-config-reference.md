@@ -304,6 +304,9 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `default_ttl` | 时长 | 未配 = 源站没说新鲜度就**不存** | 大于 `max_ttl` → error | 热加载 |
 | `max_ttl` | 时长 | `86400s`(一天) | 无 | 热加载 |
 | `stale_while_revalidate` | 时长 | 未配 = 0(不开这个窗口) | 大于 `max_ttl` → warn(会被压到 `max_ttl`) | 热加载 |
+| `vary` | 字符串列表 | 未配 = 空 | 每一项按上面的头名合法性校验,非法 → error;空列表与不写等价 | 热加载 |
+
+`vary` 决定带 `Vary` 的响应能不能存:源站说 `Vary: origin`,这个 location 的键里就必须有 `origin`,不然这份响应干脆不存(见 [04-features.md](04-features.md) 的响应缓存)。
 
 只有 `upstream` location 有缓存策略:在 `return` 或 `root`/`alias` 的 location 上开 `cache` 是 warning(`cache has no effect here, only upstream responses are stored`),并且建表时被丢弃。缓存预算在 `server.cache`,准入规则见 [04-features.md](04-features.md) 的响应缓存。
 

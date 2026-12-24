@@ -837,6 +837,11 @@ pub struct CacheRules {
     /// Serve a stale entry while refetching it, when the origin does not say its own SWD.
     #[serde(with = "humantime_serde", default)]
     pub stale_while_revalidate: Option<Duration>,
+    /// Request headers the stored responses vary by. Each one becomes part of the stored key, and
+    /// it is what makes a response carrying `Vary` storable at all: without a key dimension for the
+    /// field the origin says it varies on, the cache would hand one client's answer to another.
+    #[serde(default)]
+    pub vary: Vec<String>,
 }
 
 fn default_cache_max_ttl() -> Duration {
@@ -853,6 +858,15 @@ impl LocationCache {
                 default_ttl: rules.default_ttl,
                 max_ttl: rules.max_ttl,
                 stale_while_revalidate: rules.stale_while_revalidate.unwrap_or(Duration::ZERO),
+                // `check` has already refused the names that do not parse, so a failure here means
+                // a policy built without going through `check`.
+                vary: rules
+                    .vary
+                    .iter()
+                    .filter_map(|name| {
+                        http::HeaderName::from_lowercase(name.to_ascii_lowercase().as_bytes()).ok()
+                    })
+                    .collect(),
             }),
         }
     }
@@ -860,7 +874,7 @@ impl LocationCache {
     /// `default_ttl` above `max_ttl` would be clamped by the cache anyway; refusing it is clearer
     /// than silently applying a shorter lifetime than the operator wrote.
     pub fn check(&self) -> Vec<String> {
-        match self {
+        let mut errors = match self {
             LocationCache::Rules(rules) if rules.default_ttl > Some(rules.max_ttl) => {
                 vec![format!(
                     "`cache.default_ttl` {:?} exceeds `cache.max_ttl` {:?}, entries will live at most \
@@ -870,7 +884,18 @@ impl LocationCache {
                 )]
             }
             _ => Vec::new(),
+        };
+        if let LocationCache::Rules(rules) = self {
+            for name in &rules.vary {
+                if !valid_header_name(name) {
+                    errors.push(format!(
+                        "`cache.vary` entry `{name}` is not a header name: letters, digits, `-`, \
+                         `_`, `.` and `!`, no `:` at the start"
+                    ));
+                }
+            }
         }
+        errors
     }
 
     /// Settings the cache will quietly clamp: worth a warning, not a refusal, because the shorter
