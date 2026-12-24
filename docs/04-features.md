@@ -312,18 +312,22 @@ locations:
 
 ## 限速与并发
 
-顺序:**限速 → Basic Auth → `access:` → location 匹配**(nginx 的 preaccess 早于 access)。这样不带凭据的洪水请求不会每个都过一次 bcrypt。
+顺序:**location 匹配(含 `rewrite` 落点)→ 限速 → Basic Auth → `access:`**(nginx 的 preaccess 早于 access)。这样不带凭据的洪水请求不会每个都过一次 bcrypt。
+
+门禁排在 location 落点之后,是因为「用哪一份门禁」本身就是 location 决定的:`rewrite: /private/x` 从一条开放的 location 跳进一条要证词的 location,落到哪儿就按哪儿的门禁问。什么都没落上的路径先用**站点**的门禁过一遍再 404,所以藏在 `basic_auth` 后面的站点不会把「哪些路径存在」说出去。
 
 键(`limit_key`):
 
 | `limits.key` | 键 | 说明 |
 | --- | --- | --- |
-| `client_ip`(默认) | 客户端地址字符串(判定见下面的「客户端地址」:配了 `real_ip_from` 就是代理转发的地址) | 拿不到地址(unix 监听等)时退化为**站点名** |
-| `server_name` | 站点名 | — |
+| `client_ip`(默认) | `<门禁名>:<客户端地址>`(地址判定见下面的「客户端地址」:配了 `real_ip_from` 就是代理转发的地址) | 拿不到地址(unix 监听等)时退化为**门禁名** |
+| `server_name` | 门禁名 | — |
+
+「门禁名」= 站点名,location 自己写了 `limits` 时再加上它的路径(如 `shop /strict`)。
 
 客户端地址是 IPv4-mapped 还原后的地址:`[::]:80` 上 IPv4 客户端以 `::ffff:a.b.c.d` 到达,还原后与直接用 IPv4 进来共用同一个桶。
 
-`Limiters` 是**进程内共享**的一份,跨 listener、跨站点。所以 `key: client_ip` 是全局桶:同一 IP 打 A 站点的请求会消耗它打 B 站点的令牌;要按站点分桶用 `key: server_name`。
+`Limiters` 是**进程内共享**的一份存储(一张桶表、一套分片),但桶的**键**带门禁名,所以 A 站点与 B 站点、站点自己与某条写了 `limits` 的 location 各有各的桶 —— 存储共享,计数不共享。
 
 令牌桶(`limits.rate` + `limits.burst`):
 
@@ -338,7 +342,19 @@ locations:
 
 并发表基于 count-min sketch(为了键数量无界):与别的键哈希冲突只会**提前**拒绝;多线程同时回滚时可能短暂超出上限一两个请求,但用于判定上限的计数本身不会超过 `max`。
 
-`limits` 需要至少给 `rate` 或 `concurrent` 之一,两者配 0 都是配置错误。**只有站点级**:location 级 `limits`、`basic_auth`、`access` 均未实现(未排期)。
+`limits` 需要至少给 `rate` 或 `concurrent` 之一,两者配 0 都是配置错误。
+
+### 门禁写在 location 上
+
+`access:`、`basic_auth:`、`limits:` 三个都能写在 location 上,写了就是**替换**站点的那一份而不是叠加:
+
+| 字段 | location 写了 | location 没写 |
+| --- | --- | --- |
+| `access:` | 用它这一份**完整**名单(站点名单一个字都不参与 —— 合并会让站点的 `deny all` 站在一条明摆着要开门的 location 上) | 用站点的名单 |
+| `basic_auth:` | 换一份 htpasswd、换一个 realm(同样是启动与 reload 时读进内存) | 用站点的那份;没有「本站点要证词、这一条不要」的写法,那是要拆站点 |
+| `limits:` | 自己的桶:这里打爆不花站点那份预算,站点那份也不花它的 | 用站点的 `limits`,花站点的桶 |
+
+合并发生在 `check`/编译期(`router::build_location`),请求路径上只有「这条 location 的门禁」一处可读,不存在「到底算谁的」两种解释。典型形状:整站要证词、`/metrics` 换一份只读口令、`/api` 用更狠的 `rate`。
 
 ## 客户端地址:对端与 `X-Forwarded-For`
 
@@ -361,7 +377,7 @@ locations:
 
 ## 访问控制与 Basic Auth
 
-比较用的地址见上面的「客户端地址」。`access:` 自上而下,**第一条**网络匹配的规则决定结果。没有任何规则匹配 → **允许**(这就是 nginx 需要显式 `deny all` 的原因);`access:` 为空 → 全允许。`all`/`any` 展开成 `0.0.0.0/0` 与 `::/0` 两条规则(保留声明顺序,后面的更具体规则仍可覆盖单一族)。裸 IP 变成 `/32` 或 `/128`。被拒 → **403**。拿不到客户端地址的连接(unix 套接字)跳过 ACL,与 nginx 对 `unix:` 的处理一致。
+比较用的地址见上面的「客户端地址」。`access:` 可以写在站点上,也可以写在任何一条 location 上(写了就整份替换站点那份,见「门禁写在 location 上」)。`access:` 自上而下,**第一条**网络匹配的规则决定结果。没有任何规则匹配 → **允许**(这就是 nginx 需要显式 `deny all` 的原因);`access:` 为空 → 全允许。`all`/`any` 展开成 `0.0.0.0/0` 与 `::/0` 两条规则(保留声明顺序,后面的更具体规则仍可覆盖单一族)。裸 IP 变成 `/32` 或 `/128`。被拒 → **403**。拿不到客户端地址的连接(unix 套接字)跳过 ACL,与 nginx 对 `unix:` 的处理一致。
 
 `basic_auth` 在被拒时是 **401** + `WWW-Authenticate: Basic realm="..."`(realm 里的 `"` 与 `\` 用反斜杠转义)+ body `authentication required\n`。因为限速在前,401 之前不会先跑 bcrypt。
 
@@ -574,7 +590,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
 | `least_conn` | 未排期 | pingora 0.9 无,先用加权 `random` |
-| location 级 `limits` / `basic_auth` / `access` | 未排期 | 当前只有站点级 |
+| location 级 `limits` / `basic_auth` / `access` | 已实现 | 写了就是替换站点的那一份(`access:` 是整份名单替换),没写就用站点的;自己的 `limits` 用自己的桶。见「限速与并发」 |
 | gzip / brotli 压缩 | 未排期 | TODO 里倾向首版交给上游应用 |
 | 多区间 `Range` | 未排期 | 不生成 `multipart/byteranges`,多区间回整包 200 |
 | `If-Match` / `If-Unmodified-Since` | 未排期 | 只实现 `If-None-Match` / `If-Modified-Since` / `If-Range` |

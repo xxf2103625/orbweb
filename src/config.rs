@@ -746,6 +746,18 @@ pub struct LocationConfig {
     /// Store upstream responses for this location. Absent, or `cache: false`, serves every request
     /// from the origin.
     pub cache: Option<LocationCache>,
+    /// `access:` rules for this location only. A non-empty list here *replaces* the site's -- the
+    /// whole list, not the entries it happens to share, which is how nginx's `allow`/`deny`
+    /// inheritance works. Absent means the site's list.
+    pub access: Vec<AccessRule>,
+    /// Basic auth for this location only, replacing the site's (a different htpasswd file, a
+    /// different realm). Absent means the site's; there is no way to require *no* auth on one
+    /// location of a site that has it, which is what splitting the site is for.
+    pub basic_auth: Option<BasicAuthConfig>,
+    /// Rate and concurrency limits for this location only, replacing the site's. A location with
+    /// its own `limits` gets its own buckets: it does not spend the site's budget, and the site's
+    /// does not spend its own.
+    pub limits: Option<LimitsConfig>,
 }
 
 impl Default for LocationConfig {
@@ -773,6 +785,9 @@ impl Default for LocationConfig {
             read_timeout: None,
             write_timeout: None,
             cache: None,
+            access: Vec::new(),
+            basic_auth: None,
+            limits: None,
         }
     }
 }
@@ -1116,6 +1131,9 @@ impl Config {
                     }
                     if let Some(alias) = &mut loc.alias {
                         *alias = absolutize(alias, Some(&dir));
+                    }
+                    if let Some(auth) = &mut loc.basic_auth {
+                        auth.file = absolutize(&auth.file, Some(&dir));
                     }
                 }
                 if out.sites.iter().any(|e| e.name == s.name) {
@@ -1768,6 +1786,13 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
         }
         for (i, loc) in site.locations.iter().enumerate() {
             let at = format!("{at} location #{i}");
+            validate_gates(
+                &at,
+                &loc.access,
+                loc.basic_auth.as_ref(),
+                &loc.limits,
+                errors,
+            );
             if let Some(size) = &loc.max_body_size
                 && let Err(e) = parse_byte_size(size)
             {
@@ -2129,6 +2154,62 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 "upstream `{name}`: `next_upstream.statuses` has no effect with `retries: 0`"
             ));
         }
+    }
+}
+
+/// The three gates a request passes on its way in: `access:`, `basic_auth:`, `limits:`. A site
+/// writes them, and so may any one of its locations -- the same checks either way, which is why
+/// they live in one function rather than in two copies that drift apart.
+fn validate_gates(
+    at: &str,
+    access: &[AccessRule],
+    basic_auth: Option<&BasicAuthConfig>,
+    limits: &Option<LimitsConfig>,
+    errors: &mut Vec<String>,
+) {
+    for rule in access {
+        let value = match (&rule.allow, &rule.deny) {
+            (Some(v), None) | (None, Some(v)) => v.clone(),
+            _ => {
+                errors.push(format!(
+                    "{at}: each `access` entry needs exactly one of `allow` or `deny`"
+                ));
+                continue;
+            }
+        };
+        if !matches!(value.as_str(), "all" | "any")
+            && value.parse::<ipnet::IpNet>().is_err()
+            && value.parse::<std::net::IpAddr>().is_err()
+        {
+            errors.push(format!(
+                "{at}: `access` value `{value}` is not an IP, a CIDR like 10.0.0.0/8, or `all`"
+            ));
+        }
+    }
+    if let Some(auth) = basic_auth {
+        if auth.realm.trim().is_empty() {
+            errors.push(format!("{at}: `basic_auth.realm` is required"));
+        } else if auth
+            .realm
+            .chars()
+            .any(|ch| (ch.is_ascii_control() && ch != '\t') || ch == '\u{7f}')
+        {
+            // The realm goes out verbatim inside `WWW-Authenticate`; a control character
+            // (a YAML block scalar will do it) makes the header illegal and the challenge
+            // would simply vanish from every 401.
+            errors.push(format!(
+                "{at}: `basic_auth.realm` must not contain control characters"
+            ));
+        }
+        if auth.file.as_os_str().is_empty() || !auth.file.exists() {
+            errors.push(format!(
+                "{at}: `basic_auth.file` not found: {}",
+                auth.file.display()
+            ));
+        }
+    }
+    if let Some(limits) = limits {
+        validate_limits(limits, at, errors);
     }
 }
 
