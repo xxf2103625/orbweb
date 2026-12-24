@@ -39,7 +39,7 @@
 ## 格式与基数约定
 
 - 文本格式 v0.0.4:每个指标一组 `# HELP` + `# TYPE`,随后是样本;`# EOF` 不写。直方图的样本落在 `<name>_bucket{le="…"}` / `_sum` / `_count` 上,`# TYPE` 只打在 `<name>` 上 —— 解析器按 `_bucket` 后缀找桶,少了这个后缀样本会被当成一个带陌生标签的普通指标。
-- 标签集合固定,启动时定下,不在运行期新增取值。基数按最坏情况核:每站点一组 histogram(13 桶 + `_sum` + `_count`),站点数 × 15 条时间序列;每后端一条 `orbweb_backend_healthy`。状态用 `status_class`(`2xx`/`3xx`/`4xx`/`5xx`/`err`)而不是 `status`,否则一个爱回 4xx 的站点能凭空造出几十条序列。
+- 标签集合固定,启动时定下,不在运行期新增取值。基数按最坏情况核:每站点一组 histogram(13 桶 + `_sum` + `_count`),站点数 × 15 条时间序列;每后端一条 `orbweb_backend_healthy`。状态用 `status_class`(`2xx`/`3xx`/`4xx`/`5xx`/`upgrade`/`err`)而不是 `status`,否则一个爱回 4xx 的站点能凭空造出几十条序列。`upgrade` 只收 `101`:协议切换的会话没有响应体,把它记成 `err` 会让一个健康的 WebSocket 站点在图上看像坏了(见 [04-features.md](04-features.md) 的隧道一节)。
 - 不放的标签:客户端 IP(基数无上限)、完整 path、user agent。这些留在访问日志里,指标只回答量级问题。
 - 计数器只增不减,进程重启归零,`rate()` 自己处理 counter reset。
 - histogram 桶:`2ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s, +Inf`。P99 是验收项(与 nginx 的对比目标),桶要能区分「亚毫秒」和「几毫秒」,否则本地回环上的数据全挤在第一个桶里。

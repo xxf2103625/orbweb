@@ -1,0 +1,86 @@
+# Fixture for tmp/ws_check.sh: what a WebSocket tunnel has to survive.
+# Ports 18600/18643/18688, backend 18601 (tmp/ws_echo.py).
+
+server:
+  threads: 2
+  daemon: false
+  pid_file: tmp/ws.pid
+  upgrade_sock: tmp/ws.sock
+  access_log:
+    enabled: true
+    file: /Users/xxf/work/orbweb/tmp/ws-access.log
+    format: json
+  admin:
+    listen: 127.0.0.1:18688
+    token: wstokens
+
+listen:
+  - id: web
+    addr: 127.0.0.1:18600
+  # A browser reaches `wss://` over a connection that negotiated ALPN; both h1 and h2 are on
+  # offer here, and the two behave differently for `Upgrade` (see the checks).
+  - id: tls
+    addr: 127.0.0.1:18643
+    tls:
+      cert: /Users/xxf/work/orbweb/tmp/tls/tls.test.crt
+      key: /Users/xxf/work/orbweb/tmp/tls/tls.test.key
+
+upstreams:
+  ws:
+    servers: ["127.0.0.1:18601"]
+  # The same backend behind a 1s read timeout, for the idle check.
+  ws-short-read:
+    servers: ["127.0.0.1:18601"]
+    read_timeout: 1s
+
+sites:
+  - name: ws
+    server_names: [ws.test]
+    listen: [web, tls]
+    locations:
+      - path: /
+        upstream: ws
+        # The reload check rewrites this to `two`: a hot change that must reach new requests
+        # while a tunnel opened under the old table keeps carrying bytes.
+        response_headers:
+          x-ws-marker: one
+
+  # A caching location: a 101 is not a cacheable response, and a tunnel must not be served out
+  # of the store as if it were.
+  - name: ws-cache
+    server_names: [wscache.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: ws
+        cache:
+          default_ttl: 60s
+
+  # One tunnel at a time: the permit is taken before the handshake and has to come back when the
+  # tunnel ends, not when the 101 is written.
+  - name: ws-conc
+    server_names: [wsconc.test]
+    listen: [web]
+    limits:
+      concurrent: 1
+    locations:
+      - path: /
+        upstream: ws
+
+  - name: ws-acl
+    server_names: [wsacl.test]
+    listen: [web]
+    access:
+      - deny: all
+    locations:
+      - path: /
+        upstream: ws
+
+  # A read timeout bounds the next read from the upstream. A tunnel is not an HTTP response, so
+  # what that does to an idle tunnel is what the idle check reports.
+  - name: ws-idle
+    server_names: [wsidle.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: ws-short-read

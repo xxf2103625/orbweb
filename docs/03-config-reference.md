@@ -134,7 +134,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `verify_cert` | bool | `false` | `tls: true` 且 `verify_cert: true` 而 `sni` 未显式给出 → error | 热加载 |
 | `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`) | 热加载 |
 | `connect_timeout` | 时长 | `3s` | `0s` → error | 热加载 |
-| `read_timeout` | 时长 | `30s` | `0s` → error | 热加载 |
+| `read_timeout` | 时长 | `30s` | `0s` → error;`Upgrade` 隧道也受它管(空闲超过就断),WebSocket 站点必须设得大于客户端 ping 间隔,见 [04-features.md](04-features.md) 的隧道一节 | 热加载 |
 | `write_timeout` | 时长 | `30s` | `0s` → error | 热加载 |
 | `retries` | 整数 | `2` | `0..=10`,超出 error;`retries + 1 > server.max_retries` → warn(全局上限赢);配了 `next_upstream.statuses` 而 `retries: 0` → warn「has no effect」 | 热加载 |
 | `health_check` | 映射 | 未配 = **没有主动检查**(warn) | 见下 | `--upgrade` |

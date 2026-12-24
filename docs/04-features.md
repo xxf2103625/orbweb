@@ -298,6 +298,25 @@ htpasswd 在**启动与 reload 时**读进内存,所以 `orbweb reload` 也会�
 
 401/403/429 这些「还没选 location 就拒掉」的响应**不带**该 location 的 `response_headers`。
 
+## WebSocket 与其它 `Upgrade` 隧道
+
+没有开关:请求带 `Connection: Upgrade` + `Upgrade: <协议>`,后端回 **101**,orbweb 之后把这条连接双向原样搬过去。所以 WebSocket 之外,任何走 `Upgrade` 的协议都是同一条路。
+
+orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,它搬的是字节。帧的规矩是客户端与后端之间的事;代价是 orbweb 也就不用懂某个具体版本的 WebSocket。
+
+握手之前,站点规则一条不少地照常跑:`access:`(拒绝就是普通 403,不会先给一个 101)、`limits`(含 `concurrent`:许可在**隧道结束**时归还,不是 101 写出去时 —— 否则一条长连接就把额度吃干)、Basic Auth、`real_ip_from`、`request_headers` 与 `proxy_headers`(转发的 `X-Forwarded-For` 照追加)。
+
+握手之后:
+
+- **日志与指标**:隧道没有响应体,`101` 就是这次会话的全部 HTTP,所以访问日志的 `status` 是 101,指标落在 `status_class="upgrade"` 而不是 `err`(见 [10-metrics.md](10-metrics.md))。`sent`/`recv` 是隧道字节数,`total_ms` 是整条隧道的长度 —— 这一行在隧道结束时才写,不是握手时。
+- **空闲会被 `read_timeout` 掐断**:后端方向的空闲就是一次不来的读,所以 `upstreams.*.read_timeout`(默认 30s)对隧道生效。WebSocket 站点的这个值必须大于客户端的 ping 间隔,否则一条安静的连接会在 30 秒被拆掉。
+- **热加载不断已有隧道**:站点改动 reload 之后,旧隧道继续搬字节,新请求用新表(实测,`tmp/ws_check.sh`)。零停机升级时隧道跟着旧进程走完 `grace_period`。
+- `cache:` 的位置照常隧道:1xx 不可缓存,握手不会被当成一个可以复用的响应。
+
+**HTTP/2 上没有这件事**:`Connection` 与 `Upgrade` 是连接专用头,h2 里不允许出现,所以 h2 连接上一个写着 `Upgrade: websocket` 的请求就是普通 GET(后端看到什么就回什么,orbweb 不报错也不隧道)。浏览器为 `wss://` 在 ALPN 里给的是 `http/1.1`,orbweb 的 ALPN 是 `h2, http/1.1`,所以 wss 落在 HTTP/1.1 上正常工作;在 h2 上跑 WebSocket 的 RFC 8441(extended CONNECT)未实现,列在 [11-roadmap.md](11-roadmap.md)。
+
+端到端断言在 `tmp/ws_check.sh`(43 项):握手与转发头、101 之后双向字节(含 66000 字节这种一帧装不下的、分片的、ping/pong)、`concurrent` 的归还、ACL 拒绝、reload 前后、`read_timeout` 掐断、TLS 上 h1 隧道与 h2 不隧道。
+
 ## 响应缓存
 
 开关两层:`server.cache.max_bytes`(`256m`,`0` 关掉整个缓存)+ location 的 `cache: true` 或映射形式(`default_ttl` / `max_ttl` / `stale_while_revalidate`)。只有 `upstream` location 有缓存策略:`return` 或 `root`/`alias` location 上写 `cache` 会被 `check` 警告 `cache has no effect here`,并在建表时丢弃。`cache.default_ttl > cache.max_ttl` 是配置错误。

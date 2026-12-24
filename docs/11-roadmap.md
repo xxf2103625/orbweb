@@ -33,13 +33,13 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | --- | --- | --- |
 | 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 138 项(见 TODO.md 6.1) |
 | 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态 | **已过**:`cd web && pnpm test` 76 项(见 [09-web-ui.md](09-web-ui.md)) |
-| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应 | **已过**:`tmp/m2_check.sh` 115 项断言。WebSocket 往返原先也记在这里,实际没有断言,已单列为待办 |
+| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应 | **已过**:`tmp/m2_check.sh` 115 项断言 |
+| 集成 | WebSocket:101 之后字节还能来回、日志在隧道结束时写一条、`limits.concurrent` 什么时候放手 | **已过**:`tmp/ws_check.sh` 43 项断言(裸 socket 自己写帧的编解码)。原先这条记在上一行下面,实际 0 断言 |
 | ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 37 项全绿(pebble 配 8080 验证端口、120 秒证书) |
 | 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | **已测两轮**(Linux 容器,arm64,10 核,`ab -n 20000 -c 50`,3 轮取中位,数字见 [TODO.md](../TODO.md) 的 6.2)。第一轮静态那一格比 nginx 慢 3–12 倍,查出来是每请求三次阻塞线程池往返,修完之后**静态 45.3k 对 nginx 40.2k(新建连接)、73.5k 对 184.1k(keepalive)**,静态 RSS 22.2 vs 13.7 MiB;反代仍比 nginx 低 12–25%,RSS 是它的 2 倍。`wrk`/`hey` 没用上(本机没有),`ab` 的百分位表只有 1ms 分辨率,所以延迟只报均值 |
 | 升级 | fd 继承期间持续打流,断言 0 连接错误 | **已过**(`tmp/upgrade_check.sh` 21 项,连跑三遍):在途请求拿到完整响应、升级期间 0 连接错误、旧进程退出、reload 拒掉的 listener 在新进程上起来。顺带修了一个真 bug:`--upgrade` 原先没人给旧进程发 `SIGQUIT`,两个进程互相等到天黑,见 [05-operations.md](05-operations.md) 的零停机升级 |
 
 ## 明确不做的
-
 | 项 | 理由 |
 | --- | --- |
 | 响应压缩(gzip/brotli) | nginx 的 `gzip` 要在代理路径上缓冲响应,与「流式转发不整包缓冲」直接冲突;交给上游应用或 CDN。静态服务里「已存在 `.gz` 就直接发」这类零拷贝形态不在排除范围 |
@@ -47,6 +47,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 邮件代理、TCP/UDP 流代理 | pingora 的强项是 HTTP,流代理是另一类工具 |
 | HTTP/3 (QUIC) | 已定预留,首版只做 HTTP/1.1 + HTTP/2 + WebSocket |
 | TOML 配置 | 已定 YAML,延续既有习惯,注释友好 |
+| WebSocket over HTTP/2(RFC 8441 extended CONNECT) | h2 连接上 `Connection`/`Upgrade` 是连接专用头,不能发,h2 上的 `Upgrade: websocket` 就是普通 GET。浏览器的 `wss://` 在 ALPN 里给 `http/1.1`,orbweb 的 ALPN 是 `h2, http/1.1`,所以 wss 落在 HTTP/1.1 上正常(`tmp/ws_check.sh` 两条都断言了);真要在 h2 上跑 WebSocket 得实现 extended CONNECT |
 
 ## 已知限制
 
