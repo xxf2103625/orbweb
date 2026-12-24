@@ -35,6 +35,7 @@ server:
   #       name: prometheus
   #   allow: ["127.0.0.1/32", "::1/128"]  # who may connect; unset means loopback only
   #   audit_log: /tmp/orbweb_audit.jsonl
+  #   ui: true                              # management page at /ui/ on this port; false = API only
 
   # Response cache budget. Locations opt in with `cache:`; this says how much memory the stored
   # responses may take in total. When the budget is full the least recently used responses are

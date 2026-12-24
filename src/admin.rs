@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Extension, Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -32,7 +32,7 @@ use serde_yaml_ng::Value as Yaml;
 use tokio::net::{TcpListener, UnixListener};
 
 use crate::acme::Acme;
-use crate::config::{AdminConfig, AdminRole, ServerEntry};
+use crate::config::{AdminConfig, AdminRole, Config, ServerEntry};
 use crate::edit;
 use crate::limits::Limiters;
 use crate::metrics;
@@ -74,6 +74,8 @@ struct AdminState {
     /// True when the listener is a unix socket: there is no peer address, so `allow` is not
     /// consulted and the socket's own mode is the access control.
     socket: bool,
+    /// `server.admin.ui`: serve the embedded page under `/ui/`.
+    ui: bool,
     started: Instant,
 }
 
@@ -136,6 +138,7 @@ impl AdminService {
                 creds,
                 allow,
                 socket: cfg.listen.starts_with("unix:"),
+                ui: cfg.ui,
                 started: Instant::now(),
             }),
         }
@@ -152,6 +155,18 @@ impl AdminService {
                 "{len} bearer tokens, {} of them read-only",
                 creds.iter().filter(|c| c.role == AdminRole::Viewer).count()
             ),
+        }
+    }
+
+    /// The page half of the start-up line. `ui: true` in a binary built without assets is a switch
+    /// pointing at nothing, and the operator finds that out fastest when the line says so.
+    fn page_note(&self) -> String {
+        if !self.state.ui {
+            "page off (server.admin.ui: false)".into()
+        } else if crate::ui::EMBEDDED {
+            "page at /ui/".into()
+        } else {
+            "ui is on but this binary carries no page".into()
         }
     }
 
@@ -193,10 +208,11 @@ impl AdminService {
             }
         };
         log::info!(
-            "admin api on http://{} ({}; sources: {})",
+            "admin api on http://{} ({}; sources: {}; {})",
             self.listen,
             self.creds_note(),
-            self.allow_note()
+            self.allow_note(),
+            self.page_note()
         );
         let app = router(self.state.clone()).into_make_service_with_connect_info::<SocketAddr>();
         if let Err(e) = axum::serve(listener, app)
@@ -276,7 +292,11 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/config/rollback", post(rollback))
         .route("/check", post(check))
         .route("/reload", post(reload))
+        .route("/sites", get(list_sites))
         .route("/sites/{name}", get(get_site).put(put_site))
+        .route("/sites/{name}/enabled", put(put_site_enabled))
+        .route("/check/site", post(check_site))
+        .route("/whoami", get(whoami))
         .route("/upstreams/{name}/servers", put(put_servers))
         .route("/cache/purge", post(purge_cache))
         .route("/certs", get(list_certs))
@@ -289,12 +309,78 @@ fn router(state: Arc<AdminState>) -> Router {
             state.clone(),
             authenticate,
         ));
+    // The page and its bundle are outside the API's authentication on purpose: an HTML shell and a
+    // script carry no configuration, and the token is asked for by the page's first `fetch`, not by
+    // the file that asks for it. `ui: false` leaves the routes unregistered, so the box answers 404
+    // for `/ui/` and the API is all there is.
+    let page = if state.ui {
+        Router::new()
+            .route("/ui", get(ui_shell))
+            .route("/ui/", get(ui_shell))
+            .route("/ui/{*path}", get(ui_asset))
+    } else {
+        Router::new()
+    };
     // Liveness stays open so a monitor does not need the token.
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(readyz))
         .merge(api)
+        .merge(page)
         .with_state(state)
+}
+
+/// Everything the page is served with. `unsafe-inline` for styles is vite's doing — it inlines the
+/// critical CSS into `index.html` — while scripts stay `'self'`, which is the part that matters:
+/// nothing can add a script to this origin without the token anyway, but a page that can be
+/// injected into is a page that can be made to send the token somewhere.
+fn asset_headers(asset: &crate::ui::Asset) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&asset.content_type)
+            .unwrap_or(HeaderValue::from_static("text/plain")),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if asset.immutable {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-store"
+        }),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers
+}
+
+fn serve_ui(path: &str) -> Response {
+    match crate::ui::lookup(path) {
+        Some(asset) => (StatusCode::OK, asset_headers(&asset), asset.bytes).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            crate::ui::MISSING,
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_shell() -> Response {
+    serve_ui("")
+}
+
+async fn ui_asset(Path(path): Path<String>) -> Response {
+    serve_ui(&path)
 }
 
 /// `GET /metrics`: the Prometheus text exposition, rendered now rather than cached.
@@ -432,6 +518,21 @@ async fn authenticate(
             ),
         );
     }
+    // The same answer, for the one caller that has to know it before it renders anything: the Web
+    // UI asks `/whoami` once and hides the write controls for a `viewer` instead of letting someone
+    // press a button and read a 403.
+    let address = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip().to_string());
+    req.extensions_mut().insert(Whoami {
+        name: who.clone(),
+        role: match role {
+            AdminRole::Admin => "admin",
+            AdminRole::Viewer => "viewer",
+        },
+        address,
+    });
     // What the audit log records when the caller does not say who it is: the credential's configured
     // `name`, so a shared CI token's writes are still attributable to the job that holds it.
     if !req.headers().contains_key(ACTOR_HEADER) {
@@ -734,35 +835,9 @@ async fn put_site(
     if let Some(stale) = precondition(&state, &headers) {
         return stale;
     }
-    let doc: Yaml = match serde_yaml_ng::from_str(&body) {
-        Ok(doc) => doc,
-        Err(e) => {
-            return err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &format!("the body is not a YAML document: {e}"),
-            );
-        }
-    };
-    // Accept a bare mapping (`name: …`) or the one-item list `GET /sites/{name}` returns, so the
-    // text a client read is the text it can write back.
-    let site = match &doc {
-        Yaml::Mapping(map) => Yaml::Mapping(map.clone()),
-        Yaml::Sequence(items) if items.len() == 1 => items[0].clone(),
-        Yaml::Sequence(items) => {
-            return err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &format!(
-                    "the body is {} sites; PUT /sites/{{name}} takes one, PUT /config takes the file",
-                    items.len()
-                ),
-            );
-        }
-        _ => {
-            return err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "the body must be a site mapping (`name: …`) or a list holding exactly one",
-            );
-        }
+    let site = match one_site_yaml(&body) {
+        Ok(site) => site,
+        Err(response) => return response,
     };
     match site.get("name").and_then(Yaml::as_str) {
         Some(found) if found == name => {}
@@ -788,7 +863,11 @@ async fn put_site(
         Ok(None) => return not_found(&state, "site", &name),
         Err(response) => return response,
     };
-    let block = edit::site_block(&site, span.item_indent, span.anchor.as_deref());
+    // The caller's own text, not a re-render of what it parsed: a comment typed into the editor
+    // has to come back out of the file, which is the whole point of editing one entry at a time.
+    // The one thing the file keeps for itself is the entry's `&anchor`, which `*anchor` elsewhere
+    // in the file resolves through.
+    let block = edit::site_text(&body, span.item_indent, span.anchor.as_deref());
     let edited = edit::splice(&text, &span.span, &block);
     let what = format!("PUT /sites/{name}");
     let response = if path == state.applier.path() {
@@ -806,6 +885,247 @@ async fn put_site(
         .into_response()
     } else {
         response
+    }
+}
+
+/// Read a request body as exactly one site: a bare mapping (`name: …`) or the one-item list
+/// `GET /sites/{name}` returns, so the text a client read is the text it can write back. Shared by
+/// `PUT /sites/{name}` and `POST /check/site`, which must refuse the same shapes for the same
+/// reasons or a body that checks is not a body that saves.
+fn one_site_yaml(body: &str) -> Result<Yaml, Response> {
+    let doc: Yaml = match serde_yaml_ng::from_str(body) {
+        Ok(doc) => doc,
+        Err(e) => {
+            return Err(err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &format!("the body is not a YAML document: {e}"),
+            ));
+        }
+    };
+    match &doc {
+        Yaml::Mapping(map) => Ok(Yaml::Mapping(map.clone())),
+        Yaml::Sequence(items) if items.len() == 1 => Ok(items[0].clone()),
+        Yaml::Sequence(items) => Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!(
+                "the body is {} sites; PUT /sites/{{name}} takes one, PUT /config takes the file",
+                items.len()
+            ),
+        )),
+        _ => Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the body must be a site mapping (`name: …`) or a list holding exactly one",
+        )),
+    }
+}
+
+/// Who got past [`authenticate`], attached to the request for `GET /whoami`. On a unix socket
+/// there is no source address to report, which is the truth rather than a gap: the socket's own
+/// permissions are what let this caller through.
+#[derive(Clone)]
+struct Whoami {
+    name: String,
+    role: &'static str,
+    address: Option<String>,
+}
+
+/// `GET /whoami`: the credential that just authenticated, and nothing else. Deliberately not a
+/// guess from the token -- it is what the middleware already decided.
+async fn whoami(Extension(who): Extension<Whoami>) -> Response {
+    Json(json!({
+        "name": who.name,
+        "role": who.role,
+        "address": who.address,
+    }))
+    .into_response()
+}
+
+/// `GET /sites`: one row per `sites:` entry in the files the running configuration reads, with the
+/// two things a list cannot leave out -- whether the block is actually live, and which file a write
+/// would edit. `GET /status` counts sites per listener; this is the row-level view the UI needs.
+async fn list_sites(State(state): State<Arc<AdminState>>) -> Response {
+    let cfg = match Config::load(state.applier.path()) {
+        Ok(cfg) => cfg,
+        Err(errors) => return err(StatusCode::UNPROCESSABLE_ENTITY, &errors.join("; ")),
+    };
+    let stale = state.applier.stale_files();
+    // One read per file, then a name lookup per site: the same scan `locate` does, for every name
+    // at once instead of one at a time.
+    let defined_in: Vec<(PathBuf, Vec<String>)> = state
+        .applier
+        .files()
+        .into_iter()
+        .filter_map(|file| {
+            let text = std::fs::read_to_string(&file).ok()?;
+            site_names_in(&text).map(|names| (file, names))
+        })
+        .collect();
+    let sites = cfg
+        .sites
+        .iter()
+        .map(|site| {
+            let defined = defined_in
+                .iter()
+                .find(|(_, names)| names.iter().any(|n| n == &site.name));
+            let mut upstreams: Vec<&str> = site
+                .locations
+                .iter()
+                .filter_map(|loc| loc.upstream.as_deref())
+                .collect();
+            upstreams.sort_unstable();
+            upstreams.dedup();
+            json!({
+                "name": site.name,
+                "server_names": site.server_names,
+                "listen": site.listen,
+                "default_site": site.default_site,
+                "enabled": site.enabled,
+                // On disk but not in the tables: someone edited a fragment and no reload has
+                // taken it. Saying so here is cheaper than a request hitting the old routing.
+                "live": defined.is_some_and(|(path, _)| !stale.contains(path)),
+                "locations": site.locations.len(),
+                "upstreams": upstreams,
+                "auto_tls": site.auto_tls,
+                "max_body_size": site.max_body_size,
+                "file": defined
+                    .map(|(path, _)| path.display().to_string())
+                    .unwrap_or_else(|| state.applier.path().display().to_string()),
+            })
+        })
+        .collect::<Vec<_>>();
+    Json(json!({ "sites": sites })).into_response()
+}
+
+/// The `name:` of every `sites:` entry in one file's text.
+fn site_names_in(text: &str) -> Option<Vec<String>> {
+    serde_yaml_ng::from_str::<Yaml>(text).ok().and_then(|doc| {
+        doc.get("sites").and_then(Yaml::as_sequence).map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("name").and_then(Yaml::as_str).map(str::to_string))
+                .collect()
+        })
+    })
+}
+
+#[derive(Deserialize)]
+struct EnabledBody {
+    enabled: bool,
+}
+
+/// `PUT /sites/{name}/enabled`: the one field worth a button of its own, because "take this site
+/// out of service" happens at 3am, and rewriting the whole block from a form to do it would strip
+/// every comment out of the file. So this edits the one key.
+async fn put_site_enabled(
+    State(state): State<Arc<AdminState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<EnabledBody>,
+) -> Response {
+    if let Some(stale) = precondition(&state, &headers) {
+        return stale;
+    }
+    let (path, text, span) = match locate(&state, "site", &name, defines_site, edit::site_span) {
+        Ok(Some(found)) => found,
+        Ok(None) => return not_found(&state, "site", &name),
+        Err(response) => return response,
+    };
+    let block = text
+        .lines()
+        .skip(span.span.start)
+        .take(span.span.end - span.span.start)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let replacement = match edit::set_enabled(&block, body.enabled) {
+        Ok(block) => block,
+        Err(e) => return err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+    };
+    let edited = edit::splice(&text, &span.span, &replacement);
+    if edited == text {
+        // Already in that state: no version for a change that changed nothing.
+        return Json(json!({
+            "ok": true,
+            "unchanged": true,
+            "version": state.applier.version(),
+            "site": name,
+            "enabled": body.enabled,
+        }))
+        .into_response();
+    }
+    let what = format!("PUT /sites/{name}/enabled");
+    let response = if path == state.applier.path() {
+        apply(&state, Source::Text(&edited), &what, &actor(&headers))
+    } else {
+        apply_edit(&state, &path, &edited, &what, &actor(&headers))
+    };
+    if response.status().is_success() {
+        Json(json!({
+            "ok": true,
+            "version": state.applier.version(),
+            "site": name,
+            "enabled": body.enabled,
+            "file": path.display().to_string(),
+        }))
+        .into_response()
+    } else {
+        response
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckSiteBody {
+    name: String,
+    text: String,
+}
+
+/// `POST /check/site` — is this block a legal replacement for that site, in the configuration that
+/// is actually running? Validating a block on its own would miss the two failures that matter
+/// here: an `upstream:` that names nothing, and a listener id that does not exist.
+async fn check_site(
+    State(state): State<Arc<AdminState>>,
+    Json(body): Json<CheckSiteBody>,
+) -> Response {
+    let site = match one_site_yaml(&body.text) {
+        Ok(site) => site,
+        Err(response) => return response,
+    };
+    match site.get("name").and_then(Yaml::as_str) {
+        Some(found) if found == body.name => {}
+        Some(found) => {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &format!(
+                    "the body's `name` is `{found}`, the request names `{}`: checking a new site \
+                     means checking the whole file with it added",
+                    body.name
+                ),
+            );
+        }
+        None => {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the body has no `name`, which is the site being replaced",
+            );
+        }
+    }
+    let (path, text, span) = match locate(&state, "site", &body.name, defines_site, edit::site_span)
+    {
+        Ok(Some(found)) => found,
+        Ok(None) => return not_found(&state, "site", &body.name),
+        Err(response) => return response,
+    };
+    let block = edit::site_text(&body.text, span.item_indent, span.anchor.as_deref());
+    let edited = edit::splice(&text, &span.span, &block);
+    let errors = state.applier.check_file_edit(&path, &edited);
+    if errors.is_empty() {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "ok": false, "errors": errors })),
+        )
+            .into_response()
     }
 }
 

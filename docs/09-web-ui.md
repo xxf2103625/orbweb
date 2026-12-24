@@ -1,69 +1,78 @@
-# Web 配置页面(M5,未实现)
+# Web 配置页面(M5,已实现)
 
-本文范围:管理页面的形态、表单与 YAML 的关系、实时视图的数据来源、认证与静态资源打包。[TODO.md](../TODO.md) 第 5 节全部条目未勾选。它依赖的 Admin API 已经有一半了 —— 配置读写、`ETag`/`If-Match`、审计、回滚、状态视图都在([07-admin-api.md](07-admin-api.md)),站点级与后端级接口还没有,所以本文基本是设计。
+本文范围:管理页面的形态、表单与 YAML 的关系、实时视图的数据来源、认证与角色、静态资源打包。
+它依赖的 Admin API 见 [07-admin-api.md](07-admin-api.md);证书那一页背后的机制在 [08-tls-acme.md](08-tls-acme.md)。
 
 ## 形态
 
-单二进制内嵌:前端产物用 `include_dir` 编进可执行文件,与 Admin API 同进程、同 listener(`axum`)。
+单二进制内嵌:`web/` 用 pnpm + vite 编出 `web/dist`,`src/ui.rs` 用 `include_dir` 把它编进可执行文件,与 Admin API 同进程、同 listener(`axum`)。
 
 ```text
-GET  /ui/              → index.html(内嵌)
-GET  /ui/assets/*      → 前端静态资源(内嵌,带内容哈希的长缓存)
-GET  /config /status … → Admin API(已实现,路径没有 /api 前缀)
-GET  /logs/stream      → SSE(计划)
+GET  /ui/              → index.html(内嵌,no-store)
+GET  /ui/assets/*      → 带内容哈希的前端资源(内嵌,一年 immutable)
+GET  /config /status … → Admin API(路径没有 /api 前缀)
+GET  /logs/stream      → SSE(未实现,日志页因此后置)
 ```
 
-UI 自身可以走 orbweb 的证书体系:内置一个站点(`ui.orbweb.local` 之类),于是管理页面也是 HTTPS,不需要为它单独准备证书。代价是要小心「UI 挂了自己改不了自己」,所以 Admin listener 允许 `server.admin.listen: 127.0.0.1:8088` 明文兜底(已实现,见 [07-admin-api.md](07-admin-api.md)),内置站点只是可选加成。
+三条边界:
+
+- **`server.admin.ui: false`** 时 `/ui*` 路由根本不注册,那台机器只有 API。它不是安全开关:页面本身不含配置,谁能在网络上摸到这个端口谁就能读页面,真正拦事的是每个 API 调用都要凭据。
+- **`cargo build --no-default-features`** 编出的二进制不带资源(`ui` 是默认 feature)。这时候 `/ui/` 回答一句人话说明这个二进制里没有页面,而不是一个空目录假装是页面;`check` 也会警告「`ui` 开着但这个二进制没有页面」。
+- **没有 `web/dist` 也能 `cargo build`**:`build.rs` 先把空目录建出来,`include_dir!` 展开时才看得到东西。CI 里只编后端不需要 node。
+
+页面挂在 admin listener 上,所以它跟着 `server.admin.allow` 与 `token` 走,默认只监听 `127.0.0.1:8088`。想让它走自己的 HTTPS,再配一个指向它的站点即可(内置站点 `ui.orbweb.local` 那套还没做);管理页面自己不需要证书也能用,因为默认就是明文回环。
+
+响应头:`index.html` 与资源都带 CSP(`script-src 'self'`,样式允许 `unsafe-inline` 因为 vite 把关键 CSS 内联进 HTML)、`X-Content-Type-Options: nosniff`;`/assets/` 下一年的 `immutable`,`index.html` 是 `no-store` —— 缓存错了就等于升级之后还在跑旧页面。
 
 ## 页面范围
 
-首版收敛为「只读监控 + 站点/upstream 编辑 + 证书管理」,日志页与指标页后置。
-
-| 页面 | 内容 | 依赖接口 | 首版 |
+| 页面 | 内容 | 依赖接口 | 状态 |
 | --- | --- | --- | --- |
-| 站点列表 | 启停、绑定的 listener、location 数、证书到期、后端健康摘要 | `GET /sites`(计划)、`GET /status`(已有) | 是 |
-| 站点编辑器 | 表单 + YAML 双向,保存前校验,diff 预览后应用 | `POST /check`(已有)、`PUT /sites/{name}`(计划) | 是 |
-| upstream 视图 | 每个后端健康状态、摘除原因、手动摘除/恢复 | `GET /upstreams`(计划)、`PUT /upstreams/{name}/servers`(计划) | 是 |
-| 证书页 | 列表、到期时间、手动续签、ACME 事件日志 | `GET /certs`(M4) | 是 |
-| 日志页 | access/error log 尾部实时流 | `GET /logs/stream` | 后置 |
-| 指标页 | QPS、P99、错误率、缓存命中率 | 读 `/metrics` 快照([10-metrics.md](10-metrics.md)) | 后置 |
+| 概览 | 需要人看的事(未生效的文件、快到期与待签发的证书、被摘除的后端)在最前,其后是版本/站点/监听口/缓存与后端健康、证书摘要 | `GET /status`、`GET /sites`、`GET /certs` | 已实现 |
+| 站点列表 | 每行一个 `sites:` 条目:Host、监听口、路由数、后端、证书剩余、定义它的文件、启停开关 | `GET /sites`、`PUT /sites/{name}/enabled` | 已实现 |
+| 站点编辑器 | 该条目在文件里的那几行,YAML 直接编辑;校验、diff 预览、写回;412 给两条出路 | `GET/PUT /sites/{name}`、`POST /check/site` | 已实现 |
+| 后端视图 | 每个后端的可用性、被动摘除的剩余冷却、失败计数;整组替换 `servers:`(摘除与恢复) | `GET /status`、`PUT /upstreams/{name}/servers` | 已实现 |
+| 证书页 | 已签发(到期、剩余、强制续签)、`planned`(首次签发按钮)、`pending`(失败原因与下次重试) | `GET /certs`、`POST /certs/issue` | 已实现 |
+| 配置页 | 入口文件原文编辑 + 校验 + diff 写回、应用磁盘上的改动、历史与回滚、日志级别、清响应缓存 | `GET/PUT /config`、`POST /reload`、`/config/history`、`/config/rollback`、`GET/PUT /log/level`、`POST /cache/purge` | 已实现 |
+| 日志页 | access/error log 尾部实时流 | `GET /logs/stream` | 后置(未实现) |
+| 指标页 | QPS、P99、错误率、命中率的图 | 读 `/metrics` 快照([10-metrics.md](10-metrics.md)) | 后置(未实现) |
 
 ## 表单与 YAML 的关系
 
-真源是 YAML,不是表单。理由:配置字段多且还在增加,表单永远落后于 `config.rs`;更要紧的是 `docs/06-development.md` 的加字段流程不应该因为要加表单项而从六步变成八步。规则:
+真源是 YAML,不是表单。理由不变:配置字段多且还在增加,表单永远落后于 `config.rs`;更要紧的是 `docs/06-development.md` 的加字段流程不应该因为要加表单项而从六步变成八步。
 
-- 表单的 schema 由配置模型的元数据生成,字段说明与默认值只写一处。
-- 表单改动落到 YAML 文本时做**定点修改**:改哪个键就只重写那个键所在的行区间,注释、键顺序、`include` 结构都保留。整篇反序列化再序列化会把注释洗掉,而注释是配置可读性的一半。
-- 直接编辑 YAML 后,表单按解析结果重新渲染;解析失败时表单只读并显示 `POST /check` 的 `errors`。
-- 「同步」的定义是两边产生同一份文本,不是各自维护一份状态。
+现在落地的是这条规则的直接形态:**编辑器改的就是文件里的那几行**。
+
+- `GET /sites/{name}` 返回文件里的那几行,`PUT /sites/{name}` 把正文**原样**写回去,只按文件的缩进整体平移(`src/edit.rs::site_text`)。所以在编辑器里加的注释、`server_names: [a.test]` 这种紧凑写法、键顺序,保存之后还在原地;只有你动过的那几行变。早先这里会把正文解析后重新序列化,一次保存把操作员写的注释抹掉,那等于让 UI 反过来惩罚用注释的人。
+- 整份入口文件同理:`PUT /config` 写正文,`check` 不过就什么都不动。
+- **唯一的表单控件是启停开关**,因为「把这个站点摘下来」是凌晨三点做的事,而为了它把整块从表单重生成一遍会顺手洗掉别人的注释。它走 `PUT /sites/{name}/enabled`,后端只改那一行的 `enabled:` 键(`edit::set_enabled`),没有这个键就写在 `name:` 下面。
+- 表单与 YAML 双向(表单 schema 由配置模型元数据生成)未做。要做的字段应该先在后端有 `check` 的说明与默认值,再谈表单。
 
 ## 预览后应用
 
 保存不直接生效:
 
-1. `POST /check` 拿 `errors`(现在只有 error,warning 不拦);有 error 就地停住。
-2. 本地算 unified diff 展示,连同目标 `ETag`。
-3. 确认按钮发 `PUT` + `If-Match`。412 说明别人在这期间改过:重新拉取、重算 diff、让用户确认合并,不静默覆盖。
+1. 校验。站点编辑器发 `POST /check/site`(把这块拼回**运行中的那份配置**再校验,所以 `upstream:` 指不存在的后端会被抓住);配置页发 `POST /check`。这一步在「确认写回」的那一刻做,而不是指望用户先点一次「校验」—— 正文随时会被改,只有此刻这次对得上要写出去的内容。
+2. 本地算 unified diff 展示(公共前后缀先切掉,中间行级 LCS,改动上下各留三行,其余收成 `… 省略 N 行 …`)。
+3. 确认按钮发 `PUT` + `If-Match`。412 说明别人在这期间改过:页面停下来给「重新拉取(放弃我这份)」和「用我这份覆盖(`If-Match: *`)」两个按钮,不静默覆盖。
+4. 返回体里 `unchanged: true` 就是什么都没写(文件里已经是这个内容),页面说「没有产生新版本」而不是报「已生效」。
 
-这条流程是乐观锁唯一能被用户看见的地方,细节见 [07-admin-api.md](07-admin-api.md)。
+乐观锁的另一个入口是版本号来源:`GET /config`/`GET /sites/{name}` 的 `ETag` 给编辑器;启停开关和后端整组替换用 `GET /status` 的 `version`(同一个计数器),所以 `/status` 还没回来之前这些按钮是关着的 —— 发 `If-Match: "0"` 注定是一次 412。
 
 ## 实时视图的数据来源
 
-后端健康视图要的是「每个后端 + 当前状态 + 摘除原因」。现在 `pool.rs` 只有选端用的读接口:`Pools::get`、`UpstreamGroup::backend_count()`、`UpstreamGroup::passive_available(&backend)`、`select_any`。缺一个快照方法(未实现),要新增:返回 `BTreeMap<Backend, BackendStatus>`,`BackendStatus` 至少含主动健康检查结论、被动摘除的剩余冷却时间(来自 `Passive` 的 `fail_timeout`)、最近一次失败原因。
+后端健康视图读 `GET /status`:每个 upstream 的后端、主动健康检查结论、`marked_down`、`passive_fails`、`passive_down_secs_left`。三种红法分开说,因为处置不同:被动摘除会自己回来(冷却 `passive.fail_timeout`),主动检查失败要么后端真挂了要么 `health_check` 配错了路径,只有 `passive_fails` 非零是还在观察。
 
-刷新用 5s 轮询,不用 WebSocket:健康状态变化本身以 `health_check.interval` 为尺度,推流不会更快,反而要多维护一路连接。日志才需要推(见下)。
+手动摘除/恢复是**整组替换** `servers:`(`PUT /upstreams/{name}/servers`),写的是定义这个 upstream 的文件,所以摘掉的那台重启之后还是摘着 —— 它不是熔断器,`passive:` 才是自动的那一套。页面上这句话写在弹窗里。
 
-## 日志流
-
-SSE 尾随 `access_log.file` 与 `server.error_log`:按 1s 轮询 inode + offset,增量写出。1s 是对的,因为访问日志本来就是 1s 批量落盘(`logging.rs` 的缓冲 + `flush`),更快的轮询只是空转。必须处理 inode 变化 —— `LogFiles::reopen()` 服务 logrotate 的 `postrotate`,文件被换掉后要继续读新文件而不是停在旧 offset 上。`server.error_log` 只在 daemon 模式写文件,前台模式下日志在 stderr,日志页要能说明这一点而不是显示空面板。
+刷新用轮询,不用 WebSocket:健康状态变化本身以 `health_check.interval` 为尺度,推流不会更快,反而要多维护一路连接。`["status"]` 只有一个 query key,顶栏与概览/后端页共用一次往返;标签页切走停止轮询(`hooks/useHiddenTab.ts`)。还没开始读的查询(`enabled: false`,即还没填凭据)显示「还没开始读」而不是一段永远转不完的骨架屏。
 
 ## 认证与角色
 
-- 两种凭据:长期 token(`Authorization: Bearer`,给脚本与 CI)与 session cookie(给浏览器,登录得到)。**长期 token 已实现**:`server.admin.tokens` 每项一个 `role` 与 `name`,来源白名单 `server.admin.allow`、`unix:` 监听都在,见 [07-admin-api.md](07-admin-api.md)。session cookie 这一路还没做,下面三条都是它的。
-- 两个角色:`viewer` 只能 `GET`(准确说是 `GET`/`HEAD`),`admin` 可写;写接口一律要求 admin,读接口允许任一 —— 已实现,`viewer` 的写请求得到 403。
-- 口令存 `state/ui/credentials.json`,bcrypt 哈希,校验直接复用 `access.rs` 里 htpasswd 的 bcrypt 路径,不引第二套实现。
-- 登录接口套 `limits.rs` 的令牌桶(按来源 IP),否则爆破无成本。
-- CSRF:cookie 用 `SameSite=Lax`,写接口额外校验 `Origin` 与自身监听地址一致;token 请求不受影响,因为它不带 cookie。
+- 首版只有长期 token(`Authorization: Bearer`),浏览器里存在 sessionStorage:管理端口上借来的 token 不该在关掉标签之后还留在这台机器上。填 token 就是「登录」:填完问一次 `GET /whoami`,它答这把凭据的 `name`、`role`、来源地址(unix socket 没有地址)。
+- 两个角色:`viewer` 只能 `GET`/`HEAD`,`admin` 可写。判定在服务端(写请求 403),页面按 `/whoami` 的 `role` 把写按钮收起来,免得让人点一下才读到 403;顶栏同时挂出「只读凭据」那条说明。
+- session cookie 那一路还没做。要做的时候三条都在:口令存 `state/ui/credentials.json`(bcrypt,复用 `access.rs` 的 htpasswd 校验路径)、登录接口套 `limits.rs` 的按 IP 令牌桶、cookie `SameSite=Lax` 且写接口额外校验 `Origin`。
+- 没配任何凭据时 API 匿名可读,`/whoami` 也匿名过 —— 页面据此直接开始读,不会先要一个不存在的 token。
 
 ## 静态资源内嵌的取舍
 
@@ -75,12 +84,26 @@ SSE 尾随 `access_log.file` 与 `server.error_log`:按 1s 轮询 inode + offset
 | 运行时路径 | 无外部路径依赖,升级即换 UI | `root` 配错就白屏 |
 | 故障域 | UI 与代理同进程,UI 的 bug 可能拖慢代理 | 隔离 |
 
-选内嵌。独立部署唯一的收益是故障隔离,但代价是配置里出现自指:管理页面自己需要一个站点配置,而这个配置写坏时你得先找到另一个能改文件的地方。UI 侧的代码约束(不在请求线程上做大 JSON 序列化、静态资源直接返回 `include_dir` 的字节切片)比隔离更划算。
+选了内嵌。独立部署唯一的收益是故障隔离,但代价是配置里出现自指:管理页面自己需要一个站点配置,而这个配置写坏时你得先找到另一个能改文件的地方。
+
+## 开发
+
+```bash
+cd web && pnpm install && pnpm dev     # 页面开发;API 按白名单代理到 admin 监听口
+cd web && pnpm build                   # 产出 web/dist
+cargo build                            # 产物编进二进制;改过 dist 会自动重编
+cargo test                             # 含 ui.rs 对资源的解析测试
+```
+
+`web/vite.config.ts` 的 `base` 与 `web/src/router/index.tsx` 的 `basename` 都是 `/ui`,两处必须一致。开发期代理不能整段转发 `/ui`,否则页面自己被代理走。
 
 ## 验收标准
 
-- 浏览器完成「新建站点 → 填表单 → 看 diff → 应用 → 立刻可访问」,不发信号不重启。
-- 两个人同时打开同一站点的编辑器,后保存者看到 412 提示与合并视图,谁的改动都不丢。
-- 表单改一个键之后保存,`git diff` 只显示那一行(注释与顺序未被打乱)。
-- 杀掉一个后端,upstream 视图在 `health_check.interval` 内变红并给出原因;手动摘除的后端不参与选择但仍在列表里,可一键恢复。
-- 未登录访问写接口回 401,`viewer` 角色发 `PUT` 回 403。
+- 浏览器完成「新建站点 → 填名字/Host/监听口 → 看到要写进文件的几行 → 校验并创建 → 立刻出现在列表里」,不发信号不重启。已验。
+- 站点编辑器里加一行注释再保存,`git diff` 只有那一行;同一条目里别人写的注释与紧凑写法原样保留。已验(注释与 `server_names: [docs.test]` 都在)。
+- 两个人同时打开同一站点,后保存者看到 412 说明与「重新拉取 / 明确覆盖」,谁的改动都不丢。已验。
+- 启停开关只改 `enabled:` 那一行;文件里本来就是这个值时页面说「没有产生新版本」。已验。
+- `role: viewer` 的 token:写按钮全部收起、开关不可点、顶栏标出「只读」。已验。
+- 未鉴权访问写接口回 401、`viewer` 回 403 —— 服务端行为,见 [07-admin-api.md](07-admin-api.md) 的验收。
+- 后端摘掉一台后在 `health_check.interval` 内变红并给出原因;冷却剩余时间显示出来。已验(主动检查失败那一类)。
+- 日志页与指标页是后置项,`GET /logs/stream` 与指标图未实现。

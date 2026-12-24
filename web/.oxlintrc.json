@@ -1,0 +1,21 @@
+{
+  // 前端静态检查。用 oxlint 而不是 eslint：typescript-eslint 8.77 在 import 时就
+  // 硬拒 TS 7（peer 上限 <6.1，本项目 typescript 7.1.2），eslint 生态追上之前
+  // 没有能解析本项目 TS 的 eslint parser。oxlint 自带 parser，规则覆盖这里真正
+  // 需要的两类：hooks 正确性 + 可疑写法。
+  // 口径：correctness + suspicious 全部按 error（`make check` 会因此失败），
+  // style/pedantic 那套（id-length、sort-keys、no-ternary）是口味不是缺陷，不开。
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "rules": {
+    // rules-of-hooks 在 oxlint 里归 pedantic，但它是这里最值钱的规则：条件里调
+    // hook 会静默错位，靠 tsc 抓不到
+    "react/rules-of-hooks": "error",
+    // 首帧主题脚本挂在 window 上的排查变量，下划线前缀是有意的
+    "eslint/no-underscore-dangle": ["error", { "allow": ["__themeBoot"] }]
+  },
+  "ignorePatterns": ["dist", "node_modules"]
+}

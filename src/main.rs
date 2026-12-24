@@ -18,6 +18,7 @@ mod reload;
 mod router;
 mod staticfile;
 mod tls;
+mod ui;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

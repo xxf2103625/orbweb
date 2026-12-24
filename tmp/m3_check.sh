@@ -47,6 +47,7 @@ field() { jq -r "$1" 2>/dev/null; }
 
 cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
+  [ -n "${NOUI:-}" ] && kill "$NOUI" 2>/dev/null
   [ -n "${UD:-}" ] && kill "$UD" 2>/dev/null
   [ -n "${DUP:-}" ] && kill "$DUP" 2>/dev/null
   [ -n "${ALP:-}" ] && kill "$ALP" 2>/dev/null
@@ -56,7 +57,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Start from the committed baseline every run: the API writes the live copy.
+# Start from the committed baseline every run: the API writes the live copy. `rm -f` first because
+# the symlink test below leaves the live copy as a link, and `cp` would write through it.
+rm -f $CFG tmp/m3-live-target.yaml
 cp tmp/m3.yaml $CFG
 rm -rf tmp/m3-live.d
 cp -R tmp/m3.d tmp/m3-live.d
@@ -290,6 +293,127 @@ has "the rewritten entry is what the file says" "$(api GET /sites/one | body_of)
 has "the other site is still there" "$(grep -c 'name: gone' $CFG)" "1"
 has "and the file's own comments survived" "$(grep -c '# Nothing listens here' $CFG)" "1"
 
+# --- the row-level view the page is built on ----------------------------------
+# `GET /status` counts sites per listener and knows nothing about files. The page needs the row
+# level: which entries the files define, whether each is actually routed, and which file a write to
+# it would edit.
+want "GET /sites lists every entry the files define" \
+  "$(api GET /sites '' | field '[.sites[].name]|sort|join(",")')" "frag,gone,one"
+want "and names the fragment as the file for the site that lives there" \
+  "$(api GET /sites '' | field '.sites[]|select(.name=="frag").file')" "tmp/m3-live.d/10-site.yaml"
+want "with the pools each site routes to" \
+  "$(api GET /sites '' | field '.sites[]|select(.name=="one").upstreams|join(",")')" "app-a"
+want "and every entry live, since nothing is waiting to be applied" \
+  "$(api GET /sites '' | field '[.sites[].live]|all')" "true"
+
+# `live: false` is for the state an operator cannot see from a request: a fragment edited by hand,
+# no signal sent, so the routing tables still hold the previous block.
+printf '\n# waiting for a reload\n' >> tmp/m3-live.d/10-site.yaml
+want "a fragment nobody has applied makes its site not live" \
+  "$(api GET /sites '' | field '.sites[]|select(.name=="frag").live')" "false"
+want "while a site in a file nobody touched still reads live" \
+  "$(api GET /sites '' | field '.sites[]|select(.name=="one").live')" "true"
+want "POST /reload takes the edit" "$(api POST /reload '' | code_of)" "200"
+want "and the list says every entry is live again" \
+  "$(api GET /sites '' | field '[.sites[].live]|all')" "true"
+
+# The switch itself: one key in one file, and the routing table without it.
+ver=$(api GET /status '' | field .version)
+want "flipping it needs the version like every other write" \
+  "$(api PUT /sites/gone/enabled '{"enabled":false}' 'Content-Type: application/json' | code_of)" "412"
+want "a read-only credential cannot flip it" \
+  "$(api PUT /sites/gone/enabled '{"enabled":false}' 'Content-Type: application/json' 'Authorization: Bearer m3viewer' "If-Match: $ver" | code_of)" \
+  "403"
+want "an unknown site is 404" \
+  "$(api PUT /sites/nosuch/enabled '{"enabled":false}' 'Content-Type: application/json' 'If-Match: *' | code_of)" "404"
+want "a body without `enabled` is refused" \
+  "$(api PUT /sites/gone/enabled '{}' 'Content-Type: application/json' 'If-Match: *' | code_of)" "422"
+r=$(api PUT /sites/gone/enabled '{"enabled":false}' 'Content-Type: application/json' "If-Match: $ver")
+want "PUT /sites/{name}/enabled switches the site off" "$(printf '%s' "$r" | code_of)" "200"
+want "and answers with the version it wrote" "$(printf '%s' "$r" | field .version)" "$((ver + 1))"
+want "the list now says it is off" \
+  "$(api GET /sites '' | field '.sites[]|select(.name=="gone").enabled')" "false"
+want "its name stopped answering, and the answer is orbweb's own 404" "$(req dead.test / | code_of)" "404"
+want "the file gained exactly the one key" "$(grep -c '^    enabled: false' $CFG)" "1"
+has "and kept the comment on the pool it did not touch" "$(grep -c '# Nothing listens here' $CFG)" "1"
+ver=$(api GET /status '' | field .version)
+r=$(api PUT /sites/gone/enabled '{"enabled":false}' 'Content-Type: application/json' "If-Match: $ver")
+want "switching something already off produces no version" "$(printf '%s' "$r" | field .unchanged)" "true"
+want "and the version did not move" "$(printf '%s' "$r" | field .version)" "$ver"
+want "switching it back on is a write like any other" \
+  "$(api PUT /sites/gone/enabled '{"enabled":true}' 'Content-Type: application/json' 'If-Match: *' | code_of)" "200"
+want "and the site answers again" "$(req dead.test / | code_of)" "502"
+
+# A one-line flow entry (`- {name: …}`) has no `enabled:` line to point at, and inventing one inside
+# the braces would rewrite the shape the file was written in. The endpoint says so and writes nothing.
+printf '  - {name: flowy, server_names: [flowy.test], listen: [web], locations: [{path: /, return: {status: 200, body: "flow\\n"}}]}\n' \
+  >> tmp/m3-live.d/10-site.yaml
+want "a flow-style entry parses and reloads" "$(api POST /reload '' | code_of)" "200"
+want "and serves" "$(req flowy.test / | body_of)" "flow"
+want "switching that shape off is refused with a reason" \
+  "$(api PUT /sites/flowy/enabled '{"enabled":false}' 'Content-Type: application/json' 'If-Match: *' | code_of)" "422"
+has "  which names the shape, not the site" \
+  "$(api PUT /sites/flowy/enabled '{"enabled":false}' 'Content-Type: application/json' 'If-Match: *' | body_of)" \
+  "one-line flow mapping"
+want "and the refused write left the file alone" "$(grep -c 'enabled' tmp/m3-live.d/10-site.yaml)" "0"
+
+# `POST /check/site` validates the block against the configuration that is running. Checked on its
+# own every one of these blocks is legal: what fails is the reference to something else.
+good='name: one
+server_names: [one.test]
+listen: [web]
+locations:
+  - path: /
+    upstream: app-a
+'
+check_site() { # check_site NAME TEXT -> "<status>\n<body>"
+  api POST /check/site "$(jq -Rs --arg n "$1" '{name:$n,text:.}' <<<"$2")" 'Content-Type: application/json'
+}
+want "a block that fits the running configuration passes" "$(check_site one "$good" | code_of)" "200"
+want "a pool that does not exist is caught before the save, not after" \
+  "$(check_site one "$(sed 's/upstream: app-a/upstream: nosuch/' <<<"$good")" | code_of)" "422"
+has "  and the error names the pool" \
+  "$(check_site one "$(sed 's/upstream: app-a/upstream: nosuch/' <<<"$good")" | body_of)" "nosuch"
+want "a listener id nobody defined is caught the same way" \
+  "$(check_site one "$(sed 's/listen: \[web\]/listen: [nosuch]/' <<<"$good")" | code_of)" "422"
+want "a body naming another site is not a check of that other site" \
+  "$(check_site one "$(sed 's/name: one/name: other/' <<<"$good")" | code_of)" "422"
+want "and a site nobody defined is 404" \
+  "$(check_site nosuch "$(sed 's/name: one/name: nosuch/' <<<"$good")" | code_of)" "404"
+want "checking does not apply: the site still serves what it served" \
+  "$(req one.test / | grep -o '"backend": "a[12]"')" '"backend": "a2"'
+
+# `GET /whoami` answers, from the decision the middleware already made, which buttons to draw.
+want "the shorthand token is an admin, named after the setting it comes from" \
+  "$(api GET /whoami '' | field '.role + "/" + .name')" "admin/token"
+want "and it sees the address the request came from" "$(api GET /whoami '' | field .address)" "127.0.0.1"
+want "the read-only token is a viewer under its configured name" \
+  "$(api GET /whoami '' 'Authorization: Bearer m3viewer' | field '.role + "/" + .name')" "viewer/grafana"
+want "and it is authenticated, so the answer is 200 and not 401" \
+  "$(api GET /whoami '' 'Authorization: Bearer m3viewer' | code_of)" "200"
+want "no token is 401, which is a different question" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$ADMIN/whoami")" "401"
+# The sections below write with the version they read from the one before, so hand it on current.
+ver=$(api GET /status '' | field .version)
+
+# The page and its bundle sit outside the API's authentication: an HTML shell carries no
+# configuration. Whether this binary carries one at all is a build-time thing
+# (`--no-default-features`, or a checkout that never ran `pnpm build`), so the build-independent
+# assertion is that the answer is one of the two, and that the missing one names the switch.
+ui_code=$(curl -sS -m 10 -o /tmp/m3_ui -D /tmp/m3_ui_h -w '%{http_code}' "$ADMIN/ui/")
+case "$ui_code" in
+  200|404) ok "the page answers at /ui/ with a page or with the reason there is none" ;;
+  *) bad "the page answers at /ui/ with a page or with the reason there is none" "$ui_code" ;;
+esac
+if [ "$ui_code" = 200 ]; then
+  has "the shell is HTML, so the browser renders it instead of downloading it" \
+    "$(tr -d '\r' < /tmp/m3_ui_h | tr '[:upper:]' '[:lower:]')" 'content-type: text/html'
+  has "and its scripts may only come from this origin" \
+    "$(tr -d '\r' < /tmp/m3_ui_h | tr '[:upper:]' '[:lower:]')" "script-src 'self'"
+else
+  has "a build without the page says which switch left it out" "$(cat /tmp/m3_ui)" '--no-default-features'
+fi
+
 # --- backends, without a YAML editor -----------------------------------------
 # `PUT /upstreams/{name}/servers` is the "take this backend out" button: same file-first rule,
 # and the same refusal semantics as any other write.
@@ -476,6 +600,11 @@ want "and the text landed in the file the link points at" \
   "$(grep -c 'written through the link' tmp/m3-live-target.yaml)" "1"
 want "the 0600 mode of a token-bearing config survives the write" \
   "$(stat -f %Lp tmp/m3-live-target.yaml)" "600"
+# Hand the live copy back as the regular file the next run expects: leaving the link here makes the
+# next run's `cp` write through it, and the `mv` above then moves the link onto its own target name,
+# which is a loop the linker notices before the assertions do.
+rm -f "$CFG"
+mv tmp/m3-live-target.yaml "$CFG"
 
 kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
 grep -q 'admin api on http://127.0.0.1:18088' tmp/m3-run.log \
@@ -502,6 +631,8 @@ want "and still cannot write over it" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' --unix-socket "$UDS" -X PUT \
       -H 'Authorization: Bearer m3viewer' -H 'If-Match: "1"' -d 'server: {}' http://orbweb/config)" \
   "403"
+want "and \`/whoami\` on a socket has no source address to report" \
+  "$(uds "$AUTH" /whoami | jq -r '.address')" "null"
 
 # A second process on the same socket: taking the name would leave the first serving on an unlinked
 # inode while this one answers on the path.
@@ -560,6 +691,44 @@ grep -q 'no source address is allowed' tmp/m3-allow-run.log \
   || bad "start-up says the API is answering nobody" "$(grep 'admin api' tmp/m3-allow-run.log)"
 kill "$ALP" 2>/dev/null; wait "$ALP" 2>/dev/null
 rm -f tmp/m3-allow.yaml tmp/m3-allow-run.log
+
+# --- a box that wants the API and nothing else --------------------------------
+# `ui: false` is not "an empty page", it is "those routes were never registered".
+printf 'server:\n  pid_file: /tmp/orbweb_m3_noui.pid\n  upgrade_sock: /tmp/orbweb_m3_noui.sock\n  admin:\n    listen: 127.0.0.1:18097\n    token: m3token\n    ui: false\nlisten:\n  - id: web\n    addr: 127.0.0.1:18094\nsites:\n  - name: s\n    server_names: [s.test]\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: "x\\n"\n' \
+  > tmp/m3-noui.yaml
+[ "$($BIN check -c tmp/m3-noui.yaml >/dev/null 2>&1; echo $?)" = 0 ] \
+  && ok "check accepts \`ui: false\`" || bad "check accepts \`ui: false\`" "$($BIN check -c tmp/m3-noui.yaml 2>&1 | head -3)"
+$BIN run -c tmp/m3-noui.yaml > tmp/m3-noui-run.log 2>&1 & NOUI=$!
+for _ in $(seq 1 60); do
+  curl -sS -m 2 -o /dev/null http://127.0.0.1:18097/healthz 2>/dev/null && break
+  sleep 0.25
+done
+want "with \`ui: false\` the page route does not exist" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:18097/ui/)" "404"
+want "nor does any route under it" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:18097/ui/sites)" "404"
+want "while the API next to it still answers" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H "$AUTH" http://127.0.0.1:18097/status)" "200"
+grep -q 'page off (server.admin.ui: false)' tmp/m3-noui-run.log \
+  && ok "start-up says the page is off by configuration, not by build" \
+  || bad "start-up says the page is off by configuration, not by build" "$(grep 'admin api' tmp/m3-noui-run.log)"
+kill "$NOUI" 2>/dev/null; wait "$NOUI" 2>/dev/null
+rm -f tmp/m3-noui.yaml tmp/m3-noui-run.log
+
+# --- a site that is defined but switched off ----------------------------------
+# The one thing `enabled: false` can silently do is leave a listener with no fallback: hosts that
+# match no name then get orbweb's own 404 instead of the catch-all the operator still believes in.
+printf 'listen:\n  - id: web\n    addr: 127.0.0.1:18095\nsites:\n  - name: only\n    default_site: true\n    enabled: false\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: "x\\n"\n' \
+  > tmp/m3-offsite.yaml
+has "check warns when the only default site is switched off" \
+  "$($BIN check -c tmp/m3-offsite.yaml 2>&1)" 'its default site(s) only are `enabled: false`'
+want "and the configuration is still usable, so it exits 0" \
+  "$($BIN check -c tmp/m3-offsite.yaml >/dev/null 2>&1; echo $?)" "0"
+printf 'listen:\n  - id: web\n    addr: 127.0.0.1:18095\nsites:\n  - name: only\n    default_site: true\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: "x\\n"\n  - name: other\n    server_names: [other.test]\n    enabled: false\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: "y\\n"\n' \
+  > tmp/m3-offsite2.yaml
+want "a site that is not the fallback being off is nothing to warn about" \
+  "$($BIN check -c tmp/m3-offsite2.yaml 2>&1 | grep -c 'enabled: false')" "0"
+rm -f tmp/m3-offsite.yaml tmp/m3-offsite2.yaml
 
 echo
 if [ "${#fails[@]}" -eq 0 ]; then

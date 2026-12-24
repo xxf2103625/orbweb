@@ -122,11 +122,11 @@ impl SiteTable {
         // reported instead of the later definition silently winning (nginx's
         // "conflicting server name" equivalent).
         let mut claimed: HashMap<String, Arc<Site>> = HashMap::new();
-        for sc in cfg
-            .sites
-            .iter()
-            .filter(|s| s.listen.iter().any(|l| l == listen_id))
-        {
+        for sc in cfg.sites.iter().filter(|s| {
+            // `enabled: false` is not in the table at all: no name claimed, no fallback slot, so a
+            // switched-off site cannot conflict with the site that replaced it.
+            s.enabled && s.listen.iter().any(|l| l == listen_id)
+        }) {
             match build_site(sc, &cfg.server.access_log, listen_id) {
                 Ok(site) => {
                     let site = Arc::new(site);
@@ -159,6 +159,7 @@ impl SiteTable {
                         errors.push(format!("site on listener `{listen_id}` has an empty name"));
                     }
                     if sc.default_site && table.default.is_some() {
+                        // (only enabled sites get this far, so a switched-off default is not a rival)
                         // validate() reports this too; keep the first one and move on
                     } else if sc.default_site {
                         table.default = Some(site);

@@ -1,0 +1,81 @@
+/* 全局样式：只承载 antd token 覆盖不到的装饰层。色值与 styles/theme.ts 的
+   AdminLTE 4 色板同源（sky #127caf、indigo #6f60ea、teal #12827d、navy #1d2d4c），
+   antd cssVar 开着，能取到 --ant-* 的地方一律取变量，不重复写死。 */
+
+/* 页面底色必须落在 html/body 上：antd 的 --ant-* 变量作用域在组件包裹层，
+   body 取不到；不设则暗色主题下 body 默认白底 + 8px 外边距会露出一圈白边。
+   两个死值与 theme.ts 的 colorBgLayout 同值，改那边要改这里。 */
+html,
+body {
+  margin: 0;
+  background: #f8f9fa;
+}
+
+html[data-theme="dark"],
+html[data-theme="dark"] body {
+  background: #16191d;
+}
+
+.app-logo-mark {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 700;
+  background: linear-gradient(135deg, #127caf, #6f60ea);
+}
+
+.login-bg {
+  position: relative;
+  display: flex;
+  min-height: 100vh;
+  align-items: center;
+  justify-content: center;
+  background:
+    radial-gradient(1100px 560px at 15% 10%, rgba(18, 124, 175, 0.14), transparent 60%),
+    radial-gradient(900px 480px at 85% 90%, rgba(111, 96, 234, 0.12), transparent 60%),
+    var(--ant-color-bg-layout, #f8f9fa);
+}
+
+.login-card {
+  box-shadow: 0 24px 64px rgba(33, 37, 41, 0.16);
+}
+
+[data-theme="dark"] .login-bg {
+  background:
+    radial-gradient(1100px 560px at 15% 10%, rgba(75, 163, 212, 0.2), transparent 60%),
+    radial-gradient(900px 480px at 85% 90%, rgba(111, 96, 234, 0.2), transparent 60%),
+    var(--ant-color-bg-layout, #16191d);
+}
+
+[data-theme="dark"] .login-card {
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+}
+
+.stat-icon {
+  display: flex;
+  width: 48px;
+  height: 48px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  color: #fff;
+  font-size: 22px;
+}
+
+/* sky → teal：两支白字都过 4.5:1 的相邻冷色，配 AdminLTE 的 small-box 图标位 */
+.stat-icon-primary {
+  background: linear-gradient(135deg, #127caf, #12827d);
+}
+
+/* 暗色的实心状态标签：theme.ts 把状态色的字换成了提亮档（filled/outlined 靠它才过 4.5:1），
+   于是实心档的底也变成浅色，而 antd 给 .ant-tag-solid 一律配白字（只有 1.5:1）。
+   antd 没有分开这两者的 token，只能在这里把暗色实心状态标签的字换成深墨（≥6:1）。
+   预设色（red/blue/...）的实心底仍是种子，白字本来就够，不受这条影响。 */
+[data-theme="dark"] .ant-tag-solid:is(.ant-tag-success, .ant-tag-error, .ant-tag-warning, .ant-tag-processing) {
+  color: #1b1f24;
+}

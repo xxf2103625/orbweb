@@ -193,7 +193,7 @@
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);163 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);213 项端到端断言在 `tmp/m3_check.sh`。
 
 ### 3.1 后端池运行时更新验证(已执行)
 
@@ -223,16 +223,25 @@
 
 ## 5. 进阶:Web 配置页面
 
-- [ ] Admin API 之上做单页 UI(静态资源内嵌进二进制)
-- [ ] 站点列表:启停、状态、证书到期、后端健康一览
-- [ ] 站点编辑器:表单 + YAML 双向;保存前 `POST /api/check`,展示 diff 预览再应用
-- [ ] upstream 实时视图:每个后端健康状态、摘除原因、手动摘除/恢复按钮
-- [ ] 证书页:列表、到期时间、手动续签按钮、ACME 事件日志
-- [ ] 日志页:access/error log 尾部实时流(SSE 或 WebSocket)
-- [ ] 指标页:QPS、P99 延迟、错误率、缓存命中率(读 `/metrics` 快照)
-- [ ] 认证:token + session 登录、只读/管理员两角色、登录限速、CSRF
+- [x] Admin API 之上做单页 UI(静态资源内嵌进二进制)—— `web/`(React + antd,vite)编出来由 `src/ui.rs` 用 `include_dir` 编进二进制,挂在 admin 监听口的 `/ui/`;`server.admin.ui: false` 或 `cargo build --no-default-features` 就退回纯 API。见 [docs/09-web-ui.md](docs/09-web-ui.md)
+- [x] 站点列表:启停、状态、证书到期、后端健康一览 —— `GET /sites` 给"文件里定义的"每一行(含定义它的文件与是否已生效),启停走 `PUT /sites/{name}/enabled`,只改那一行的 `enabled:`
+- [x] 站点编辑器:YAML 原文编辑,保存前 `POST /check/site` + diff 预览再应用;412 给「重新拉取 / 明确覆盖」两条出路 —— 表单与 YAML 双向(表单 schema 由配置模型生成)未做,真源是 YAML
+- [x] upstream 实时视图:每个后端健康状态、被动摘除的剩余冷却、失败计数;摘除/恢复用 `PUT /upstreams/{name}/servers` 整组替换(写回定义它的文件)
+- [x] 证书页:已签发列表(到期与剩余)、`planned` 的首次签发按钮、`pending` 的失败原因与下次重试;强制续签走 `force`
+- [ ] 日志页:access/error log 尾部实时流(SSE 或 WebSocket)—— 后置,`GET /logs/stream` 还没做;配置页先给了运行期日志级别开关
+- [ ] 指标页:QPS、P99 延迟、错误率、缓存命中率(读 `/metrics` 快照)—— 后置,概览页只报缓存占用
+- [x] 认证:token + 只读/管理员两角色(UI 按 `/whoami` 收起写控件)。**session 登录、登录限速、CSRF 未做**:浏览器里用的是长期 token,存 sessionStorage
 - [ ] UI 自身可走 orbweb 的证书体系(内置站点 `ui.orbweb.local` 之类)
-- [ ] 首版范围收敛:监控只读 + 站点/upstream 编辑 + 证书管理;日志与指标可后置
+- [x] 首版范围收敛:监控只读 + 站点/upstream 编辑 + 证书管理;日志与指标可后置
+
+### 5.1 M5 Web 页面验证(已执行)
+
+- 后端:`GET /sites`、`PUT /sites/{name}/enabled`、`POST /check/site`、`GET /whoami`、`sites[].enabled`、`server.admin.ui` 与 `ui` feature 已过 `tmp/m3_check.sh`(163 → 213 项),逐条见 [docs/07-admin-api.md](docs/07-admin-api.md) 的验收标准
+- 前端:`cd web && pnpm test` 76 项(diff 的切分与上下文折叠、新建站点的 YAML 骨架、主题的持久化与跟随系统、`QueryState` 的四种查询状态)、`pnpm lint`(oxlint)干净、`pnpm build` 产出 `web/dist` 并由 `build.rs` + `include_dir` 编进二进制
+- 浏览器走查(真二进制 + 一份临时配置,逐条对过 [docs/09-web-ui.md](docs/09-web-ui.md) 的验收标准):新建站点 → 看到要写进文件的几行 → 校验并创建 → 立刻出现在列表里,不发信号不重启;站点编辑器里加一行注释再保存,`git diff` 只有那一行,同一条目里别人写的注释与 `server_names: [docs.test]` 原样保留;两个标签页改同一站点,后保存者看到 412 与「重新拉取 / 明确覆盖」两条出路;启停开关只改 `enabled:` 那一行,重复关同一个站点回答「没有产生新版本」;`role: viewer` 的 token 收起全部写按钮、顶栏标出只读;后端摘掉一台在 `health_check.interval` 内变红并给出冷却剩余
+- 复验时补的两处:
+  - `PUT /sites/{name}` 的正文原先被解析后重新序列化,一次保存会抹掉操作员写在条目里的注释并把 flow 写法展开成块 → 改成原样写回,只按文件的缩进整体平移(`edit::site_text`);连带发现文件里那个 `&anchor` 只是被读出来、没人写回,裸 mapping 正文一存就把 `- &shared` 洗掉,文件里任何 `*shared` 从此解析不了 → 现在把锚点放回 dash 那一行(正文自带锚点时以正文为准),单测两条,其中一条断 `*shared` 真的解析回整个条目
+  - `tmp/m3_check.sh` 连跑两遍会自己咬自己:符号链接那一节把入口文件留在链接状态,下一轮的 `cp` 写穿它、`mv` 又把链接挪到它自己的目标名上成了环,于是第二轮从第一条断言起全红 → 断言完把入口文件还原成普通文件,连跑两遍各 213 项全绿
 
 ## 6. 可观测性与运维
 
@@ -243,8 +252,8 @@
 
 ### 6.1 M5 可观测性与本轮复审验证(已执行)
 
-- 单元:`cargo test` 117 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染)
-- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 163 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 16 项全绿
+- 单元:`cargo test` 126 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染)
+- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 213 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 16 项全绿
 - `cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 - 本轮复审修掉并复验的四件事,每件都带上了能挡住回归的断言:
   - `PUT /sites/{name}` 与 `PUT /upstreams/{name}/servers` 改 fragment 时没拿写锁,与 `SIGHUP` 并发会读半个文件、也会把 reload 刚写的东西盖掉 → 与入口路径共用 `apply_inner` 那把锁。新增 12 项:站点定义在 fragment 里(fixture `tmp/m3.d/10-site.yaml`)时读/写点名那个文件、入口文件不动、被拒的 fragment 编辑原文放回、六轮「写入与 `SIGHUP` 同时打」之后文件仍解析且只有一份定义
@@ -259,8 +268,10 @@
 
 ## 7. 验证方案
 
-- [x] 单元:`cargo test` 117 项(location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 163 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 16 项)
+- [x] 前端:`cd web && pnpm test` 76 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态),`pnpm lint` 与 `pnpm build` 干净
+- [x] 单元:`cargo test` 126 项(location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 213 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 16 项)
+- [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
 - [ ] 基准:`wrk`/`hey` 与 nginx 同机对比(目标:吞吐不低于 nginx,P99 更低,内存占用显著更小)
@@ -285,20 +296,25 @@
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
-| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(163 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
+| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(213 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项,首次签发手动触发);真实域名签发 + 自动续期待验 |
-| M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **可观测性已完成**(`/metrics`、`/healthz`、`/readyz`、运行时日志级别,`tmp/metrics_check.sh` 55 项);**Web UI 未开始** —— 浏览器全流程要等第 5 节 |
+| M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流与指标图后置,签发本身仍要人点第一次 |
 
 ## 代码结构(M5)
 
 :::tree
 orbweb/
-├── Cargo.toml            # pingora 0.9 [lb, openssl, time, cache]
+├── Cargo.toml            # pingora 0.9 [lb, openssl, time, cache];feature `ui`(默认开)= 内嵌页面
+├── build.rs              # 没有 web/dist 时先建一个空目录,让没跑过 pnpm 的检出也能编译
 ├── TODO.md
 ├── conf/
 │   ├── orbweb.yaml       # 入口配置:server + listen + 本地站点
 │   ├── conf.d/example.yaml  # 示例站点/后端池(include 进来)
 │   └── certs/example.{crt,key}  # 自签示例证书(30 天,仅测试)
+├── web/                  # 管理页面(React 19 + antd 6 + vite,pnpm);产物 web/dist 不入库
+│   ├── src/api/          # 唯一的 HTTP 出口(orbweb 没有 `/api` 前缀,信封是状态码 + `{"error"}`)
+│   ├── src/pages/        # 概览 / 站点列表 / 站点编辑器 / 后端 / 证书 / 配置
+│   └── src/components/   # diff 预览、YAML 编辑器、查询状态、新建站点表单
 └── src/
     ├── main.rs           # CLI: run / check / reload;ServerConf 映射;按 listener 建服务;维护服务
     ├── config.rs         # 配置模型 + include 合并 + 静态校验(含 rewrite/limits/auth 规则)
@@ -316,6 +332,7 @@ orbweb/
     ├── reload.rs         # Applier:校验→换表、结构指纹、版本与历史、文件指纹;SIGHUP/watcher
     ├── edit.rs           # 条目级 YAML 编辑:只替换那一个条目占的那几行
     ├── admin.rs          # Admin API:token、ETag/If-Match、审计、状态视图、证书与日志级别(axum)
+    ├── ui.rs             # `web/dist` 编进二进制后的资源查找(SPA 回退、哈希资源长缓存)
     └── proxy.rs          # ProxyHttp:challenge→准入(ACL/Auth/限速)→ 路由 → rewrite → 静态/上游 → 日志
 :::
 
@@ -325,7 +342,7 @@ orbweb/
 ./tmp/m2_check.sh                                 # 97 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 16 项断言,约 30s
-./tmp/m3_check.sh                                 # Admin API 163 项断言,约 20s
+./tmp/m3_check.sh                                 # Admin API 与站点启停 213 项断言,约 45s
 ./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 55 项断言,约 10s
 ./tmp/acme_check.sh                               # ACME 37 项断言,约 100s(要 pebble + challtestsrv)
 ```

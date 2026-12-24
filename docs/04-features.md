@@ -460,6 +460,5 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 同端口多证书(SNI 逐连接选证) | M4 | 当前一个 listener 一张证书 |
 | OCSP stapling | M4 | 取决于 TLS 后端能力 |
 | HTTP/3 | 未开始 | |
-| 指标端点、运行时改日志级别 | M5 | |
 
 里程碑状态见 [11-roadmap.md](11-roadmap.md),验证记录见 [TODO.md](../TODO.md)。
