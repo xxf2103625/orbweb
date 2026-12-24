@@ -4,7 +4,7 @@
 //! Unknown keys are rejected so that a typo in production is a start-up error, not a silent default.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1034,6 +1034,17 @@ impl Config {
         if unreadable {
             return Err(errors);
         }
+        // 配置目录写不下去 = 这个进程以后每一次 reload、每一次 `PUT /config` 都会被拒,而
+        // `orbweb reload` 的退出码只表示信号送到了。现场就是这么埋了一整台机器:
+        // `ProtectSystem=strict` 把 `/etc` 挂成只读,`check` 与启动都漂亮,第一次 reload 才现形。
+        if let Some(problem) = write_probe_error(path) {
+            warnings.push(format!(
+                "{}: {problem}; a reload validates the new configuration by writing a probe file \
+                 next to the entry file, and `PUT /config` writes the configuration back here, so \
+                 both will be refused",
+                path.display()
+            ));
+        }
         // Merge problems (duplicate names) and semantic problems are reported together: one
         // `check` run should surface everything that is wrong.
         let Report {
@@ -1623,6 +1634,32 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                     "{at}: no `index` file and `autoindex` off, directory requests will 404"
                 ));
             }
+            if files {
+                // 根目录不在这里,整条 location 就是 404,而请求日志只会说"没有这个文件"。
+                // `ProtectHome=true` 给服务看到的是空的 /home,站点放在家目录时就是这样一台机器
+                // 上四个站点一起 404,`check` 与启动日志却一声不响。
+                let base = loc
+                    .root
+                    .as_ref()
+                    .or(loc.alias.as_ref())
+                    .expect("root or alias");
+                let hint = if base.starts_with("/home") {
+                    "; under systemd, `ProtectHome=true` shows the service an empty /home"
+                } else {
+                    ""
+                };
+                match fs::metadata(base) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => warnings.push(format!(
+                        "{at}: `{}` is not a directory, every request here will 404{hint}",
+                        base.display()
+                    )),
+                    Err(e) => warnings.push(format!(
+                        "{at}: `{}` cannot be read ({e}), every request here will 404{hint}",
+                        base.display()
+                    )),
+                }
+            }
             if let Some(rule) = &loc.rewrite {
                 let to = rule.to();
                 if to.is_empty() {
@@ -1860,6 +1897,24 @@ fn entry_dir(path: &Path) -> PathBuf {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
+    }
+}
+
+/// 这个目录现在能不能写:建一个文件再删掉。除此之外没有别的办法 —— `Permissions::readonly()`
+/// 只看写位,看不出「属主是 root 而进程跑在 `User=orbweb`」,也看不出只读挂载。
+///
+/// 返回操作系统给的原因(`None` = 能写)。它测的是**当前这个用户**:root 手跑 `check` 通过,
+/// 不代表跑在 `User=orbweb` 下的服务写得进去。
+pub fn write_probe_error(entry: &Path) -> Option<String> {
+    let dir = entry_dir(entry);
+    let probe = dir.join(format!(".orbweb-writable.{}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            None
+        }
+        Err(e) => Some(format!("cannot be written ({e})")),
     }
 }
 

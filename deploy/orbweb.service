@@ -46,11 +46,17 @@ LimitNOFILE=1048576
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
+# Static roots live under /home on many hosts; ProtectHome=true mounts an empty /home
+# for the service and every such site answers 404.
+ProtectHome=read-only
 ProtectKernelTunables=true
 RestrictSUIDSGID=true
-# Certificates, access logs and the ACME store are the only writable state.
-ReadWritePaths=/var/lib/orbweb /var/log/orbweb /run
+# Certificates, access logs and the ACME store are the only writable state, plus the
+# configuration directory: validating a reload writes `<entry>.probe.<pid>.<n>` next to
+# the entry file (reload.rs), so a read-only /etc/orbweb rejects every reload — with
+# `orbweb reload` still exiting 0, because that exit code only means the signal landed.
+# The Admin API needs the same write to store a pushed configuration.
+ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 

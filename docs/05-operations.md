@@ -20,7 +20,7 @@
 - `check` 会解析证书但不绑端口;`run --test` 才绑端口。
 - **`--test` 是 orbweb 自己实现的预检**(`main.rs::preflight`):解析每个 listener 的 cert/key,`--test` 时再逐个 `TcpListener::bind` 试一遍,然后退出。原因是 pingora 的 `Opt.test` 在 `bootstrap()` 里建 socket 之前就 `exit(0)`,端口占用与证书解析错误都测不出来,详见 [02-architecture.md](02-architecture.md) 的「已知取舍」。
 - `--test` 与 `--upgrade` 同时给时**跳过绑端口**(接管 fd 的新进程本来就不该自己 bind),只做证书解析。
-- `reload` 的退出码只表示「信号发出去了」:配置读不出 pid_file、pid 文件缺失/内容不是数字、进程不存在 → 退出 1;信号已送达但运行中的进程**拒绝**应用新配置 → 仍然退出 0,原因写在 error log 里(见「热加载」)。
+- `reload` 的退出码只表示「信号发出去了」:配置读不出 pid_file、pid 文件缺失/内容不是数字、进程不存在 → 退出 1;信号已送达但运行中的进程**拒绝**应用新配置 → 仍然退出 0,原因写在 error log 里(见「热加载」)。唯一提前拦下的一种:发信号之前 `reload` 会先在入口文件旁边试写一个探针再删掉,写不进去就退 1 并说明原因 —— 那种 reload 是注定被拒的,不该让人去 error log 里找。
 
 上线前的推荐顺序:
 
@@ -126,6 +126,15 @@ server:
 | 站点级 `access_log` 覆盖 | `upstreams` 的增删(池的集合)、`algorithm`(换一个 `BackendSelection` 就是换一个服务)、`health_check`(探针由那个服务持有) |
 | `upstreams` 的 `servers` 与权重、`tls`/`sni`/`verify_cert`/`h2`、三个超时、`retries`、`next_upstream`、`passive`:池原地更新 | |
 
+**校验新配置不是原地做的**:`Applier` 把待校验的文本写到入口文件旁边一个 `<入口>.probe.<pid>.<n>` 里(`with_extension` 会把原扩展名换掉,`orbweb.yaml` 变的是 `orbweb.probe.1234.5`),再 `Config::load` 那个文件,读完删掉(`reload.rs`)。所以**配置目录必须对服务用户可写** —— 只读的 `/etc/orbweb`(`ProtectSystem=strict` 的默认结果,或者目录属主是 root)会让每一次 reload 都失败:
+
+```text
+[ERROR orbweb::reload] reload failed, keeping the running configuration:
+  cannot write /etc/orbweb/orbweb.probe: Read-only file system (os error 30)
+```
+
+这条依赖在三个地方都会说话,不必等第一次 reload 失败才知道:`check` 与启动都会 warn `<入口文件>: cannot be written (…)`,后面跟着「reload 与 `PUT /config` 都会被拒」;`orbweb reload` 在发信号**之前**自己试写一次,写不进去就退 1(它原来的退出码只表示信号送达,注定被拒的一次也不例外)。Admin API 的 `PUT /config` 要写的是配置文件本身,同一个目录,所以「控制口能改配置」也依赖这一条。`check` 为了这条会写一个 `.orbweb-writable.<pid>` 再删掉,其余只读。
+
 被拒绝时报文点名是哪几项(逐项指纹,不是整体哈希),`added`/`removed` 也会标出来:
 
 ```text
@@ -230,8 +239,18 @@ TimeoutStopSec=45s
 - `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
 - `KillSignal=SIGQUIT` 是优雅停机,也正是 pingora 的交接信号:如果这时有一个带 `--upgrade` 的新进程在等 fd,fd 会先交出去再退出。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
-- `ProtectSystem=strict` 下只有 `ReadWritePaths=/var/lib/orbweb /var/log/orbweb /run` 可写:证书/ACME 状态、访问日志、pid 与 upgrade socket。
+- `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
+- **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin token,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。
+- **`ProtectHome=true` 会吃掉 `/home` 下的静态根**:静态 `root`/`alias` 指到 `/home/...` 时(把站点放在用户家目录是很常见的临时做法),`ProtectHome=true` 给服务看到的是空的 `/home`,那些站点**全部 404**。`check` 与启动现在会 warn `site … location #N: /home/… cannot be read (No such file or directory), every request here will 404; under systemd, ProtectHome=true shows the service an empty /home`(根是一个文件时换成 `is not a directory`),但仍然是 warn 不是 error —— 部署还没落文件是合法状态。用 `ProtectHome=read-only`(仓库 unit 已改)。
+- **`KillSignal=SIGQUIT` 在普通停机时会留下两行 ERROR**:SIGQUIT 同时也是 fd 交接信号,于是停机时进程会试着把监听 fd 发给「等它的新进程」,没人等就重试到上限:
+
+  ```text
+  ERROR pingora_core::services::listening] Max retry: 5 reached. Giving up sending socket to: /run/orbweb/orbweb.sock, error: ENOENT
+  ERROR pingora_core::server] Unable to send listener sockets to new process: ENOENT: No such file or directory
+  ```
+
+  无害 —— 只有 `orbweb run --upgrade` 才需要这批 fd。别为了消掉它把 `KillSignal` 改回 `SIGTERM`,那会同时改掉优雅停机的语义。
 - 二进制升级(unit 注释里的两种做法):手工 `orbweb run ... --upgrade` 一条命令就够(新进程自己 `SIGQUIT` 旧进程);交给 unit 管时顺序反过来 —— 先用新二进制带 `--upgrade` 起(它在等 fd),再 `systemctl stop`,unit 的 `KillSignal=SIGQUIT` 完成交接。`systemctl stop` 若被改成发 `SIGTERM`,fd 就不发了,交接退化成「旧的走了、新的重新 bind」,那一瞬间会掉连接。
 
 ## Docker
@@ -275,6 +294,10 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项走 `orbweb run --upgrade`。 |
 | 启动卡约 30 秒后 panic | 端口被别的进程占着:pingora 的 `bind_tcp` 对 `EADDRINUSE` 重试 30×1s,然后在服务里 panic,此时别的 listener 已经在收流量 | 先 `orbweb run -c ... --test`,它自己会逐个试绑并报 `listen <id>: bind <addr>: Address already in use`。`check` 不绑端口,查不出这个。 |
 | `check` 通过但起不来 | 端口占用、证书文件权限、`pid_file` 目录不可写 | 用 `--test`;`ProtectSystem=strict` 下确认路径在 `ReadWritePaths` 里。 |
+| reload 被拒 `cannot write <入口文件>.probe: Read-only file system` 或 `Permission denied` | 配置目录对服务用户不可写:`ProtectSystem=strict` 把 `/etc` 挂成只读,或者目录属主是 root 而进程跑在 `User=orbweb` 下 | 把配置目录加进 `ReadWritePaths` 并让它对服务账号可写(见 systemd 一节)。`check`、启动日志与 `orbweb reload` 的退出码现在都会说出这件事,但测的是**跑这条命令的那个用户**:root 手跑通过,不代表 `User=orbweb` 的服务写得进去 |
+| 静态站点全 404,`root` 指向 `/home/...` | unit 的 `ProtectHome=true` 给服务看到的是空的 `/home` | 改 `ProtectHome=read-only`;`check` 会先 warn(见 systemd 一节),确认方式是 `systemctl edit` 加一行 `ProtectHome=false` 再请求一次 |
+| 带 `.`/`..` 段的路径 404,而 nginx 回 200 | orbweb 不规范化点段,逐段拼接时直接拒绝 | 让客户端或前面那层代理先规范化;复现方式 `curl --path-as-is`,见 [04-features.md](04-features.md) 的静态文件 |
+| journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话。pingora 把这些报成 ERROR | 客户端侧行为,与业务无关。`RUST_LOG` 分不开它们(`pingora*` 的 target 都归到 `orbweb`),要清静就在 journald 侧过滤;别调级别,调级别会连真错误一起丢 |
 | `cargo` 打印 `failed to auto-clean cache data … Permission denied` | 全局 registry 里有 root 属主的旧目录挡住 cargo 的缓存 GC | 与 orbweb 运行无关,只是构建期告警。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。 |
 | 启动就一条 `server.error_log only takes effect …` | 前景模式跑,配了 `error_log` | 预期告警。systemd 下让 journald/stderr 收日志,或改 `daemon: true`。 |
 | 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |

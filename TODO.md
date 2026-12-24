@@ -218,6 +218,8 @@
 - [x] 续期循环:60s 扫一次计划,**只处理已经签发过的名字**,`seconds_left < server.auto_tls.renew_before`(默认 30d)触发;失败按 primary 名退避 `60s·2^(n-1)` 封顶 6h,连续第 3 次 `log::error!` 一次不刷屏,`GET /certs` 的 `pending` 给出原因与下次重试时间
 - [x] 多域名/SAN 单证书:一个站点的可签发名进同一个 order,仓库里每个名字指向同一个 `CertPair`;通配符需 DNS-01(未实现,只有通配名的站点被 `check` 拒绝)
 - [x] 异常兜底:失败不动仓库里的旧证;新站第一张证之前由 listener 默认证书服务;重启时 `restore()` 从磁盘装回并打日志,CA 不可达也照服务
+- [x] **预置已有证书**(从 certbot / 自购证书迁移):把 `fullchain.pem`+`privkey.pem` 拷进 `dir/certs/<名字>/`,`restore()` 不问来路照样装进仓库并按 SAN 回答 SNI。配了 `server.auto_tls` 但不给任何站点 `auto_tls: true` 时仓库仍然装满,续期留在 certbot,代价是 `check` 一条 `nothing will be issued` 的 warn。要拷副本不要软链接到 certbot 的 `live/`(续期的 tmp+rename 会把那层链接换成普通文件)。见 [docs/08-tls-acme.md](docs/08-tls-acme.md) 的预置已有证书
+- [x] **真实域名签发**(生产 Let's Encrypt,域名在 Cloudflare 后面):`POST /certs/issue` 下单到装好 8 秒,`GET /certs` 与 `openssl s_client -servername` 都对得上;同一轮带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,摘掉之后立刻签成 —— 「一个名字验证不了整单作废」由此写进文档。自动续期要等窗口打开,见 6.3
 - [ ] OCSP stapling(取决于 TLS 后端能力,见「待决策」)
 - [ ] TLS-ALPN-01;DNS-01 与通配符;多实例共享账户的外部锁
 - 验证:`tmp/acme_check.sh` 37 项全绿(pebble + pebble-challtestsrv,验证端口 8080、证书 120 秒)——`check` 接受并 warn 端口、空仓库时 SNI 回落、站点起来后**没有任何自动下单**且 `awaiting_first_order` 为真、`POST /certs/issue` 之后几秒内完成 order→HTTP-01→安装、未知站点 404、已有证时不带 `force` 409、带 `force` 重新下单且序列号变化、`account.json` 与 0600 私钥落盘、一张证两个 SAN(覆盖站点全部可签发名)、链含中间证书、`openssl s_client -CAfile` 对两个名字都 `Verify return code: 0`、续期窗口打开后自动换证且序列号变化且不断连、30 连发 challenge 全 404(同站点普通路径确实 429)、杀掉 pebble 重启后证书从磁盘恢复
@@ -334,11 +336,40 @@
   - 顺手:整份文件都在一块里的那些请求不再造 `tokio::fs::File`(用不上的注册),body 从 `Bytes::from(head)` 切片而来,不再拷一份。
   - 现在两边的每请求系统调用一样多(`recvfrom`/`openat`/`fstat`/`read`/`sendto`×2 + 每连接一次 `accept`),`epoll_ctl` 0.005 次/请求、`futex` 0.002 次/请求 —— **第三轮记的「每请求 2 次 `epoll_ctl` 与 3–4 次 `futex` 唤醒」到第四轮已经不成立**,按实数改掉。多出来的那一次 `sendto` 是 pingora 把 header 与 body 分两次写(h1 没有 nginx `tcp_nopush` 的合并),要合得改 pingora 的写路径;再往下的差距是 pingora 每请求建 session 与解析的用户态时间。
 
+### 6.3 真机部署验证:xg(顶替 nginx,已执行)
+
+环境:Ubuntu 24.04.4,4 核 / 7.8G,域名在 Cloudflare 后面;原来跑 nginx 1.24.0 + certbot,四个站点(两个纯静态、两个「SPA + 反代」,其中一个带 WebSocket 路径)。node 从发行版的 18.19.1 换到 NodeSource 22.24.0(`web/engines.node >=22.22.0` 在 18 上装都装不上),`pnpm install --frozen-lockfile && pnpm build` 出 `web/dist`,`cargo build --release` 7m26s。切换就是 `systemctl stop nginx` → `orbweb run --test` → `systemctl start orbweb`,配置逐条翻译自 `sites-enabled/{book,manju,rust_ws}`,certbot 的四张证拷成副本预置进 ACME 目录。
+
+验过的(全部对着 127.0.0.1 用 `--resolve` 打真域名,公网侧再经 Cloudflare 复核一遍):
+
+- 80→443:四个域名 301 且保住 path+query;未知 Host 在两个 listener 上都是 404
+- SNI 逐名选证:四个名字各自拿到自己的证(预置的四张被 `restore()` 装回仓库,`4 issued certificate(s) restored`)
+- 静态:200 / 目录无斜杠 301 / 404 / `If-None-Match`→304 / `Range`→206 带正确 `Content-Range` / HEAD 200 / POST 405
+- 反代:`/v1/health/live` 200、`/api/user/create` 405、`/v1/licenses/status` 400,与直连后端逐字一致;访问日志的 `upstream=`/`backend=`/`location=` 都对
+- SPA 深链 200(rewrite 回退),真实 hash 资源 200
+- ACME 生产签发 + 热替换;`/.well-known/acme-challenge/*` 在 80 上被内部 handler 接住(404 而不是被整站 301 挡掉)
+- 热加载 `configuration 2 applied, 5 site(s)`;Admin API 与 `/ui/` 正常
+
+发现的:
+
+| 发现 | 修法 | 复验 |
+| --- | --- | --- |
+| 照 `deploy/orbweb.service` 原样装,每一次 reload 都被拒:`cannot write /etc/orbweb/orbweb.probe: Read-only file system`,而 `orbweb reload` 照样退 0 | 配置目录进 `ReadWritePaths`(仓库 unit 已改),目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb`;文档写清 probe 与退出码的坑。**代码侧收口**:`check` 与启动 warn `<入口文件>: cannot be written (…)`(`config.rs::write_probe_error`,建一个文件再删 —— `Permissions::readonly()` 看不出只读挂载与属主不对),`orbweb reload` 发信号之前自己先试写一次,写不进去直接退 1,不再"退 0 但没应用" | `orbweb reload` 之后 error log 出现 `listener web: configuration 2 applied, 5 site(s)` |
+| `ProtectHome=true` 下三个静态站点全 404(`root` 在 `/home` 下),`check` 与启动日志一声不响 | unit 改 `ProtectHome=read-only`(仓库 unit 已改)。**代码侧收口**:`check` 与启动对每个静态 `root`/`alias` 做一次 `metadata`,打不开就 warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`,路径在 `/home` 下时补一句 `ProtectHome=true` 的提示;是 warn 不是 error —— 部署还没落文件是合法状态 | 四个域名 `GET /` 全 200 |
+| 把没有 A 记录的 apex 放进 `auto_tls` 站点,整张 order 判 `Invalid`,同单里能验证的 www 也签不下来 | 从领证站点的 `server_names` 摘掉它(443 的内容站点保留),文档写明 order 是原子的。**代码侧收口**:order 判负之后逐个 authorization 再问一次(`acme.rs::refused_names`),把 CA 认为验证不了的名字连它给的原因一起写进失败回答与 `GET /certs` 的 `pending.error`,不再只有 `status Invalid` | 摘掉之后同一站点立刻签成 |
+| 站点同时挂明文与 TLS listener 时,`rewrite` 到 `https://$host$request_uri` 在 443 上自己跳自己 | 80 一套跳转站点、443 一套内容站点,`auto_tls` 挂在明文那套(它要求领证站点必须有明文 listener) | 80 上 301、443 上 200,同一 URL 不循环 |
+| `systemctl stop nginx` 不等于 disable:nginx 单元还是 `enabled`,一重启就回来抢 80/443 | `systemctl disable nginx` | `systemctl is-enabled nginx` → `disabled` |
+| WebSocket 隧道在真机上拿不到 101:后端 `/api/room/join/<token>` 恒 401,直连后端 9080 也一样,nginx 历史 access.log 里这条路径从来没有一条 101 | 不是代理的问题,记为「未能在真机验」;隧道行为仍由 `tmp/ws_check.sh`(43 项)覆盖 | orbweb 侧与直连后端的响应逐字一致,日志 `location=/api/room/ upstream=rust-ws-room backend=127.0.0.1:9080` |
+
+与 nginx 的口径差(能力差,不是 bug,已逐条写进文档):没有 `try_files`(SPA 回退用 rewrite 近似,代价是根目录无扩展名文件被当路由)、没有 scheme 条件、超时只有 upstream 级、不压缩、请求体上限默认不限(nginx 默认 1m)、`.`/`..` 段直接 404、Cloudflare 这类前置代理后面要配 `real_ip_from` 才有真实客户端地址。
+
+待观察:`auto_tls` 的自动续期要等窗口打开(预置进来的那张到期前 30 天)。部署机上的完整记录:`/root/orbweb-xg-issues.md`。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 114 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染),`pnpm lint` 与 `pnpm build` 干净
 - [x] 单元:`cargo test` 148 项(location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 115 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 120 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
@@ -366,7 +397,7 @@
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级已在 Linux 容器里打流验证(`tmp/upgrade_check.sh` 21 项,见 6.2) |
 | M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(214 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
-| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项,首次签发手动触发);真实域名签发 + 自动续期待验 |
+| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项,首次签发手动触发);**真实域名签发已过**(生产 LE,穿过 Cloudflare,见 6.3);自动续期待窗口打开(预置进来的证到期前 30 天) |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流已做(`tmp/logs_check.sh` 35 项),指标图已做(浏览器里对着 127/s 的流量验过四张图与窗口/筛选/暂停),签发本身仍要人点第一次 |
 
 ## 代码结构(M5)

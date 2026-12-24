@@ -36,6 +36,8 @@ cd web && pnpm lint              # oxlint
 
 没有 node 也能 `cargo build`:`build.rs` 先把空的 `web/dist` 建出来,`include_dir!` 展开时就看得到目录,`/ui/` 于是回答一句「这个二进制里没有管理页面」而不是编译失败。改过 `web/dist` 会自动重编二进制(`cargo::rerun-if-changed=web/dist`)。前端产物不入库(`web/.gitignore`),所以要带页面的构建必须先 `cd web && pnpm build`;`--no-default-features` 那条路不碰 node。
 
+前端工具链的版本要求写死在 `web/package.json`:`engines.node >=22.22.0` 与 `packageManager: pnpm@<版本>`。Ubuntu 24.04 这类发行版的仓库里还是 node 18,连依赖都装不上,要先换源升 node(NodeSource 或 nvm)。pnpm 走 corepack(`corepack enable pnpm`),它按 `packageManager` 那一行下载指定版本 —— `corepack enable` 自己先下到的那个版本被回掉是正常的,不是装错。`web/` 下如果躺着 `package-lock.json`,那是 npm 的历史遗留:项目只用 pnpm,入库的锁文件是 `pnpm-lock.yaml`,`npm ci` 会装出另一棵树。
+
 `cargo` 每次都会打印 `failed to auto-clean cache data … Permission denied`:全局 registry 里有几个 root 属主的旧目录挡住 cargo 的缓存 GC,与本项目无关。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。
 
 ## 测试分层
