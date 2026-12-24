@@ -837,6 +837,10 @@ pub struct CacheRules {
     /// Serve a stale entry while refetching it, when the origin does not say its own SWD.
     #[serde(with = "humantime_serde", default)]
     pub stale_while_revalidate: Option<Duration>,
+    /// Answer from a stored-but-expired body when the origin is failing, for responses that do not
+    /// say their own `stale-if-error`.
+    #[serde(with = "humantime_serde", default)]
+    pub stale_if_error: Option<Duration>,
     /// Request headers the stored responses vary by. Each one becomes part of the stored key, and
     /// it is what makes a response carrying `Vary` storable at all: without a key dimension for the
     /// field the origin says it varies on, the cache would hand one client's answer to another.
@@ -858,6 +862,7 @@ impl LocationCache {
                 default_ttl: rules.default_ttl,
                 max_ttl: rules.max_ttl,
                 stale_while_revalidate: rules.stale_while_revalidate.unwrap_or(Duration::ZERO),
+                stale_if_error: rules.stale_if_error.unwrap_or(Duration::ZERO),
                 // `check` has already refused the names that do not parse, so a failure here means
                 // a policy built without going through `check`.
                 vary: rules
@@ -901,18 +906,24 @@ impl LocationCache {
     /// Settings the cache will quietly clamp: worth a warning, not a refusal, because the shorter
     /// lifetime is still a sane one.
     pub fn clamps(&self) -> Vec<String> {
-        match self {
-            LocationCache::Rules(rules) if rules.stale_while_revalidate > Some(rules.max_ttl) => {
-                vec![format!(
-                    "`cache.stale_while_revalidate` {:?} exceeds `cache.max_ttl` {:?}: a stored \
-                     entry is never older than `max_ttl`, so the window is effectively the shorter \
-                     of the two",
-                    rules.stale_while_revalidate.unwrap_or(Duration::ZERO),
+        let LocationCache::Rules(rules) = self else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        for (field, window) in [
+            ("stale_while_revalidate", rules.stale_while_revalidate),
+            ("stale_if_error", rules.stale_if_error),
+        ] {
+            if window > Some(rules.max_ttl) {
+                warnings.push(format!(
+                    "`cache.{field}` {:?} exceeds `cache.max_ttl` {:?}: a stored entry is never \
+                     older than `max_ttl`, so the window is effectively the shorter of the two",
+                    window.unwrap_or(Duration::ZERO),
                     rules.max_ttl
-                )]
+                ));
             }
-            _ => Vec::new(),
         }
+        warnings
     }
 }
 

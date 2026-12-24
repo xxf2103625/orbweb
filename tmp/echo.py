@@ -16,6 +16,7 @@ Routes:
                `vary=FIELD` answers `Vary: FIELD`
   /vary?...    the same route under another path, so a location can key on `Vary` without sharing
                entries with the plain `/hit` tests
+  /sie?...     the same route again, for the location with `cache.stale_if_error`
 """
 
 import json
@@ -46,7 +47,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/size"):
             n = int(path.split("n=")[1].split("&")[0]) if "n=" in path else 1000
             body = b"x" * n
-        elif path.startswith("/hit") or path.startswith("/vary"):
+        elif path.startswith(("/hit", "/vary", "/sie")):
             global FETCHES
             cc = args.get("cc")
             etag = f'"{name}-{FETCHES}"'

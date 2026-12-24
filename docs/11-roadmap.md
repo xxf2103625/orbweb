@@ -72,7 +72,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 静态文件的软链接窗口 | 包含性检查与 `open` 之间若有人把子目录换成指向根外的软链接,链接会被跟随;nginx 同样如此,没有 `openat2` 级保护前不假装更严格 |
 | 上游 H2 / gRPC 未验证 | h2 上游透传没有测试覆盖 |
 | 部分行为只能在 macOS 开发机上单测 | APFS 拒绝非法 UTF-8 文件名(`EILSEQ`),这类用例(如 autoindex 的非 UTF-8 文件名)只能单元验 |
-| 浏览器里没有「用户」这个凭据 | 页面用的是长期 token(存 sessionStorage)。口令登录、登录限速、CSRF 未做,做的时候三条一起上,见 [09-web-ui.md](09-web-ui.md) 的认证与角色 |
+| 页面的会话只活在一个进程里 | 顶栏填 token 换会话 cookie(登录限速与 CSRF 都已就位),但会话不写盘:进程重启(含 `--upgrade`)之后页面会再要一次 token,这是「长期凭据不落盘」的直接后果,见 [09-web-ui.md](09-web-ui.md) 的认证与角色 |
 | 指标图的历史在浏览器里 | `/ui/metrics` 的曲线是页面自己每 5 秒抓一次 `/metrics` 差分出来的(见 [09-web-ui.md](09-web-ui.md)):刷新就重新开始,标签页切走会停采样。orbweb 不存时间序列,长期历史、告警、跨进程的窗口交给 Prometheus 抓同一份文本 |
 | 反代新建连接每 worker 不如 nginx | 2 worker 时 40.9k 对 nginx 48.5k(−15%),pingora 的 accept→task 交接比 nginx 的每 worker 独立 epoll 贵;但 nginx 加 worker 是倒贴(49.4k → 37.6k → 27.2k,共享 listen socket 惊群),4 worker 起 orbweb 反超。要再快得少 per-connection 的注册与唤醒,见 6.2 第三轮 |
 | 静态文件的 keepalive 仍是 nginx 的六成 | 第四轮数出来的每请求 7 次 `readlinkat`(全部 `ENOENT`)+ 3 次 `statx` 已经拿掉(`staticfile::TtlTable`:路径解析与响应头排版各缓存 1 秒,校验符仍来自这一次请求的 `fstat`),这一格从 66.9k 到 97.8k(nginx 这轮 170.0k)。每请求的系统调用现在两边一样多(`recvfrom`/`openat`/`fstat`/`read`/`sendto`×2,`epoll_ctl` 0.005 次、`futex` 0.002 次),多出来的那一次 `sendto` 是 pingora 把 header 与 body 分两次写(h1 没有 nginx `tcp_nopush` 那种合并),要合得改 pingora 的写路径;再往下的差距是 pingora 每请求建 session 与解析的用户态时间,不在 orbweb 这一层 |

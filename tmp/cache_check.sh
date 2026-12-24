@@ -221,7 +221,7 @@ body_b=$(cat /tmp/orb_cache_body)
   || bad "with an answer of its own" "both variants said $body_a"
 want "and then hits on its own" "$(cache_state "$VARY" 'Origin: https://b.test')" "HIT"
 want "with the body it was stored with" "$(cat /tmp/orb_cache_body)" "$body_b"
-want "no `Origin` at all is a third variant" "$(cache_state "$VARY")" "MISS"
+want 'no `Origin` at all is a third variant' "$(cache_state "$VARY")" "MISS"
 body_none=$(cat /tmp/orb_cache_body)
 { [ "$body_none" != "$body_a" ] && [ "$body_none" != "$body_b" ]; } \
   && ok "which fetched instead of inheriting an answer" \
@@ -230,9 +230,9 @@ want "which then hits too" "$(cache_state "$VARY")" "HIT"
 want "with the body it was stored with" "$(cat /tmp/orb_cache_body)" "$body_none"
 
 # A field the location does not key on would make the stored answer someone else's.
-want "a `Vary` the key does not cover is not stored" "$(cache_state '/vary?slot=u&cc=max-age=60&vary=Accept-Encoding')" "MISS"
+want 'a `Vary` the key does not cover is not stored' "$(cache_state '/vary?slot=u&cc=max-age=60&vary=Accept-Encoding')" "MISS"
 want "and misses again" "$(cache_state '/vary?slot=u&cc=max-age=60&vary=Accept-Encoding')" "MISS"
-want "`Vary: *` is not stored either" "$(cache_state '/vary?slot=s&cc=max-age=60&vary=*')" "MISS"
+want '`Vary: *` is not stored either' "$(cache_state '/vary?slot=s&cc=max-age=60&vary=*')" "MISS"
 want "nor a second time" "$(cache_state '/vary?slot=s&cc=max-age=60&vary=*')" "MISS"
 
 # `check` refuses a header name it could not put in a key.
@@ -248,7 +248,7 @@ sites:
         upstream: echo
         cache: {default_ttl: 60s, vary: ["bad name"]}
 YAML
-has "check rejects a `vary` entry that is not a header name" "$($BIN check -c tmp/cache_bad7.yaml 2>&1)" 'is not a header name'
+has 'check rejects a `vary` entry that is not a header name' "$($BIN check -c tmp/cache_bad7.yaml 2>&1)" 'is not a header name'
 
 # --- size cap and eviction --------------------------------------------------
 want "a body over max_object_size is not stored" "$(cache_state '/size?n=40000')" "MISS"
@@ -306,6 +306,49 @@ want "a purge without the token is 401" \
 
 want "status reports what the cache holds" \
   "$(curl -sS -m 10 "$ADMIN/status" -H "$AUTH" 2>/dev/null | sed -n 's/.*"budget":\([0-9]*\).*/\1/p')" "49152"
+
+# --- stale-if-error: a failing origin does not take the answer with it ------
+# The shared backend has to be the thing that fails, so this section runs last and stops it.
+SIE='/sie?cc=max-age=2&slot=sie'
+PLAIN='/hit?cc=max-age=2&slot=sieplain'
+ORIGIN='/hit?cc=max-age=2,stale-if-error=600&slot=sieorigin'
+# `proxy-revalidate` rather than `must-revalidate`: it closes the window the same way (RFC 9111
+# §4.2.4) without also forcing the entry to be revalidated on every reuse, which would make it
+# impossible to tell "the window is closed" from "there was never an entry".
+OVERRIDE='/hit?cc=max-age=2,proxy-revalidate,stale-if-error=600&slot=sieoverride'
+cache_state "$SIE" >/dev/null
+cache_state "$PLAIN" >/dev/null
+cache_state "$ORIGIN" >/dev/null
+cache_state "$OVERRIDE" >/dev/null
+want "the three targets with a window are stored" \
+  "$(cache_state "$SIE")$(cache_state "$PLAIN")$(cache_state "$ORIGIN")" "HITHITHIT"
+want "and so is the one whose override closes the window" "$(cache_state "$OVERRIDE")" "HIT"
+get "$SIE" >/dev/null
+body_sie=$(cat /tmp/orb_cache_body)
+sleep 2.4  # every one of them is past `max-age=2` now
+kill "$E1"
+want "the location's window answers when the origin says nothing" "$(cache_state "$SIE")" "STALE"
+want "with the body that was stored" "$(cat /tmp/orb_cache_body)" "$body_sie"
+has "and says how old it is" "$(hdrs "$SIE")" 'age:'
+want "the origin's own window works on a location that set none" "$(cache_state "$ORIGIN")" "STALE"
+want "an override in the response closes the window" "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: cache.test' "$BASE$OVERRIDE" 2>/dev/null)" "502"
+want "and a location with no window gives the client the failure" "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: cache.test' "$BASE$PLAIN" 2>/dev/null)" "502"
+want "a request for something never stored is still a plain failure" "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: cache.test' "$BASE/sie?cc=max-age=60&slot=never" 2>/dev/null)" "502"
+
+# `check` warns about a window the entry can never be old enough to need.
+cat > tmp/cache_bad8.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+        cache: {default_ttl: 60s, max_ttl: 1h, stale_if_error: 2h}
+YAML
+has 'check warns that a `stale_if_error` over `max_ttl` is clamped' "$($BIN check -c tmp/cache_bad8.yaml 2>&1)" 'stale_if_error'
 
 # --- the budget is a start-up setting ---------------------------------------
 # Changing it must be refused by name, not silently applied to a live store.
