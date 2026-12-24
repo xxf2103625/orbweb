@@ -3,6 +3,7 @@
 //! `orbweb check` validates a configuration, `orbweb run` serves it.
 
 mod access;
+mod acme;
 mod admin;
 mod cache;
 mod config;
@@ -272,6 +273,27 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     // One store for every TLS listener: certificates are selected per connection from here, and an
     // ACME renewal that lands in it is serving new bytes on the next handshake without a reload.
     let certs = Arc::new(CertStore::empty());
+    // Automatic certificates. The state directory is opened here, at start-up, so a `dir` that
+    // cannot be written is a start-up failure naming the path rather than a renewal that silently
+    // never happens. `challenges` goes to every listener: the validation request arrives on the
+    // plain one, but nothing in the configuration says which of them that is, and answering on a
+    // TLS listener too costs nothing.
+    let challenges = Arc::new(acme::Challenges::default());
+    let acme = match &cfg.server.auto_tls {
+        None => None,
+        Some(auto) => match acme::Acme::open(
+            auto.clone(),
+            Arc::clone(&certs),
+            Arc::clone(&challenges),
+            acme::plan(),
+        ) {
+            Ok(acme) => Some(Arc::new(acme)),
+            Err(e) => return fail(vec![e]),
+        },
+    };
+    acme::publish_plan(&cfg);
+    let challenge_answers = acme.as_ref().map(|_| Arc::clone(&challenges));
+    let mut admin_acme: Option<Arc<acme::Acme>> = None;
     let mut reloadable: Vec<Arc<ReloadableTable>> = Vec::with_capacity(cfg.listen.len());
 
     for listen in &cfg.listen {
@@ -286,6 +308,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             limits.clone(),
             cfg.server.access_log.clone(),
             cache,
+            challenge_answers.clone(),
         );
         let mut service = http_proxy_service(&server.configuration, app);
         match &listen.tls {
@@ -347,11 +370,21 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             ConfigWatcher::new(applier.clone(), interval),
         ));
     }
+    // The renewal loop. A background service rather than a timer inside the proxy because it has
+    // nothing to do with a request: it wakes, looks at what the plan asks for, and goes back to
+    // sleep — and an order that takes two minutes holds no part of the data path while it waits.
+    if let Some(acme) = acme {
+        server.add_service(background_service(
+            "acme",
+            acme::AcmeService::new(Arc::clone(&acme)),
+        ));
+        admin_acme = Some(acme);
+    }
     // Opt-in, because the API writes the configuration file: no `server.admin` section, no port.
     if let Some(admin) = &cfg.server.admin {
         server.add_service(background_service(
             "admin",
-            AdminService::new(admin, applier, pools, Arc::clone(&certs)),
+            AdminService::new(admin, applier, pools, Arc::clone(&certs), admin_acme),
         ));
     }
     server.add_service(background_service(

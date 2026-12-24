@@ -53,6 +53,9 @@ pub struct ServerConfig {
     pub cache: CacheConfig,
     /// The control API. Absent (the default) opens no listener at all.
     pub admin: Option<AdminConfig>,
+    /// Automatic certificates. Absent (the default) means no ACME traffic at all, whatever the
+    /// sites ask for; a site opts in with `auto_tls: true`.
+    pub auto_tls: Option<AutoTlsConfig>,
 }
 
 impl Default for ServerConfig {
@@ -72,7 +75,82 @@ impl Default for ServerConfig {
             access_log: AccessLog::default(),
             cache: CacheConfig::default(),
             admin: None,
+            auto_tls: None,
         }
+    }
+}
+
+/// Automatic certificate issuance and renewal (RFC 8555, HTTP-01).
+///
+/// Read once when the `acme` service is built, so editing it is an `--upgrade` like the other
+/// `server:` settings that own a resource at start-up.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AutoTlsConfig {
+    /// `letsencrypt`, `letsencrypt-staging`, or the URL of an ACME directory.
+    pub ca: String,
+    /// Contact addresses for expiry and problem notices. `mailto:` is added when missing.
+    pub contact: Vec<String>,
+    /// Holds `account.json` and `certs/<domain>/{fullchain,privkey}.pem`. Created if absent.
+    pub dir: PathBuf,
+    /// Renew once the certificate has less than this much life left.
+    #[serde(with = "humantime_serde")]
+    pub renew_before: Duration,
+    /// Extra PEM root to trust when talking to the CA: pebble's self-signed CA in tests, a private
+    /// ACME server in production. The public CAs need nothing here.
+    pub ca_root: Option<PathBuf>,
+}
+
+impl Default for AutoTlsConfig {
+    fn default() -> Self {
+        AutoTlsConfig {
+            ca: "letsencrypt".to_string(),
+            contact: Vec::new(),
+            dir: PathBuf::from("/var/lib/orbweb/acme"),
+            // Let's Encrypt issues for 90 days; renewing at 30 days left matches certbot's default
+            // and leaves two full retry windows at the 6-hour backoff cap before expiry.
+            renew_before: Duration::from_secs(30 * 86_400),
+            ca_root: None,
+        }
+    }
+}
+
+impl AutoTlsConfig {
+    /// The ACME directory URL `ca` names. Aliases keep the common case free of a URL an operator
+    /// has to copy from the right documentation page.
+    pub fn directory_url(&self) -> Result<String, String> {
+        match self.ca.as_str() {
+            "letsencrypt" | "letsencrypt-prod" => {
+                Ok("https://acme-v02.api.letsencrypt.org/directory".to_string())
+            }
+            "letsencrypt-staging" => {
+                Ok("https://acme-staging-v02.api.letsencrypt.org/directory".to_string())
+            }
+            other => {
+                if other.starts_with("https://") || other.starts_with("http://") {
+                    Ok(other.to_string())
+                } else {
+                    Err(format!(
+                        "`ca` is `{other}`: expected `letsencrypt`, `letsencrypt-staging`, or an \
+                         ACME directory URL"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Contacts in the form RFC 8555 wants them.
+    pub fn contacts(&self) -> Vec<String> {
+        self.contact
+            .iter()
+            .map(|c| {
+                if c.contains(':') {
+                    c.clone()
+                } else {
+                    format!("mailto:{c}")
+                }
+            })
+            .collect()
     }
 }
 
@@ -229,7 +307,7 @@ pub struct LimitsConfig {
     pub key: LimitKey,
     /// In-flight requests allowed per key at the same time.
     pub concurrent: Option<usize>,
-    /// Status returned when a limit trips (425..=599).
+    /// Status returned when a limit trips (400..=599).
     pub status: Option<u16>,
     /// `Retry-After` value sent with the rejection.
     #[serde(with = "humantime_serde")]
@@ -703,6 +781,8 @@ pub struct SiteConfig {
     pub limits: Option<LimitsConfig>,
     /// Request body cap for the whole site, e.g. `10m`; `0` means no cap.
     pub max_body_size: Option<String>,
+    /// Ask `server.auto_tls` for a certificate covering this site's names, renew it forever.
+    pub auto_tls: bool,
 }
 
 impl SiteConfig {
@@ -1229,11 +1309,90 @@ impl Config {
     }
 }
 
+/// What a site asking for an automatic certificate has to be able to deliver.
+///
+/// HTTP-01 is the only challenge orbweb answers, and it has two hard requirements the operator's
+/// own configuration can silently defeat: a plain HTTP listener for the CA to reach, and names an
+/// ACME CA can issue for. DNS-01 — the only way to get a wildcard — needs provider credentials and
+/// is a later milestone, so a wildcard-only site is refused here rather than failing an order
+/// minutes later in a log line nobody is watching.
+fn validate_auto_tls(
+    cfg: &Config,
+    site: &SiteConfig,
+    plain: &HashMap<&str, bool>,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let at = format!("site `{}`", or_unknown(&site.name));
+    if cfg.server.auto_tls.is_none() {
+        errors.push(format!(
+            "{at}: `auto_tls: true` needs a `server.auto_tls` section (CA, contact, dir)"
+        ));
+        return;
+    }
+    let issuable = site
+        .server_names
+        .iter()
+        .any(|n| !n.starts_with("*.") && !n.starts_with('~'));
+    if !issuable {
+        errors.push(format!(
+            "{at}: `auto_tls` needs at least one plain host name in `server_names`: `*.example.com` \
+             can only be issued with DNS-01 and a `~` regex names a set, not a certificate"
+        ));
+    }
+    if !site
+        .listen
+        .iter()
+        .any(|id| *plain.get(id.as_str()).unwrap_or(&false))
+    {
+        errors.push(format!(
+            "{at}: `auto_tls` needs one plain (non-TLS) listener for the HTTP-01 validation, and \
+             every listener it names terminates TLS"
+        ));
+    }
+    // The CA dials port 80 of the public address. A validation listener on another port only works
+    // behind something that forwards, which is worth saying before the first order fails.
+    for id in &site.listen {
+        let Some(l) = cfg.listen.iter().find(|l| &l.id == id) else {
+            continue;
+        };
+        if l.tls.is_some() {
+            continue;
+        }
+        let port = l
+            .addr
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok());
+        if port != Some(80) {
+            warnings.push(format!(
+                "{at}: listener `{}` answers HTTP-01 on {}, but the CA connects to port 80; it \
+                 needs a plain listener on :80 or something in front that forwards",
+                l.id,
+                port.map(|p| p.to_string())
+                    .unwrap_or_else(|| l.addr.clone())
+            ));
+        }
+    }
+}
+
 /// Checks for the request-handling features: body caps, ACLs, basic auth, limits, static
 /// file serving, rewrites and `next_upstream`.
 fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
+    // Which listeners can answer an HTTP-01 validation: plain TCP, because the CA connects to port
+    // 80 and expects to negotiate no TLS at all.
+    let plain: HashMap<&str, bool> = cfg
+        .listen
+        .iter()
+        .map(|l| (l.id.as_str(), l.tls.is_none()))
+        .collect();
+    let mut auto_tls_sites = 0;
     for site in &cfg.sites {
         let at = format!("site `{}`", or_unknown(&site.name));
+        if site.auto_tls {
+            validate_auto_tls(cfg, site, &plain, errors, warnings);
+            auto_tls_sites += 1;
+        }
         if let Some(size) = &site.max_body_size
             && let Err(e) = parse_byte_size(size)
         {
@@ -1373,6 +1532,50 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             }
         }
     }
+    if let Some(auto) = &cfg.server.auto_tls {
+        if auto_tls_sites == 0 {
+            warnings.push(
+                "server.auto_tls is configured, but no site sets `auto_tls: true`: nothing will be \
+                 issued and no renewal will run"
+                    .to_string(),
+            );
+        }
+        if let Err(e) = auto.directory_url() {
+            errors.push(format!("server.auto_tls: {e}"));
+        }
+        if auto.dir.as_os_str().is_empty() {
+            errors.push("server.auto_tls: `dir` must name a directory".to_string());
+        }
+        if auto.renew_before.is_zero() {
+            errors.push("server.auto_tls: `renew_before` must be greater than 0".to_string());
+        } else if auto.renew_before > Duration::from_secs(45 * 86_400) {
+            // Longer than the whole lifetime of a Let's Encrypt certificate: every sweep would
+            // find every certificate "due", and the CA's rate limit would be the next thing to
+            // complain.
+            errors.push(format!(
+                "server.auto_tls: `renew_before` {}s renews certificates that are newer than the \
+                 lifetime the CA issues (90 days); use less than 45d",
+                auto.renew_before.as_secs()
+            ));
+        }
+        for c in &auto.contact {
+            if !c.contains('@') {
+                errors.push(format!(
+                    "server.auto_tls: contact `{c}` is not an address (the `mailto:` prefix is \
+                     added for you)"
+                ));
+            }
+        }
+        if let Some(root) = &auto.ca_root
+            && let Err(e) = std::fs::read(root)
+        {
+            errors.push(format!(
+                "server.auto_tls: `ca_root` {}: {e}",
+                root.display()
+            ));
+        }
+    }
+
     if let Err(e) = parse_byte_size(&cfg.server.cache.max_bytes) {
         errors.push(format!("server.cache: `max_bytes` {e}"));
     }

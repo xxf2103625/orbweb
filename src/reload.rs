@@ -92,6 +92,10 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
             )
         ),
     )];
+    // Named separately, so a reload that moves the CA says `server.auto_tls` rather than burying
+    // it in a tuple of `server:` settings: the account, contact and state directory are resolved
+    // when the `acme` service is built, and a reload cannot move them.
+    parts.push(("server.auto_tls".to_string(), format!("{:?}", s.auto_tls)));
     for l in &cfg.listen {
         parts.push((
             format!("listen `{}`", l.id),
@@ -569,6 +573,9 @@ impl Applier {
                 history.pop_front();
             }
         }
+        // The renewal plan follows the tables, so `auto_tls: true` on a new site starts issuing on
+        // the next sweep instead of waiting for a restart.
+        crate::acme::publish_plan(&cfg);
         for table in &self.tables {
             log::info!(
                 "listener {}: configuration {} applied, {} site(s)",
