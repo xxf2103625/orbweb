@@ -121,12 +121,12 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `id` | 字符串 | 必填(缺省空串 → error) | 非空;全局唯一;改 id = 删一个再加一个 | `--upgrade` |
 | `addr` | `IP:port` | 必填 | 必须能解析成 `SocketAddr`:**数字 IP + 端口**,不接受域名、不接受省略端口、不接受 `unix:`;同一 `addr` 只能有一个 listener | `--upgrade` |
 | `tls` | 映射 | 未配 = 明文 | 见下 | `--upgrade` |
-| `tls.cert` | 路径 | 未配 = error | 相对所在文件解析;必须存在;`check` 还会用 `TlsSettings::intermediate` 真解析一次 | `--upgrade` |
+| `tls.cert` | 路径 | 未配 = error | 相对所在文件解析;必须存在;`check` 还会用 `TlsSettings::intermediate` 真解析一次。它只回答**不带 SNI** 的连接和它自己 SAN 里的名字,不再替这个 listener 上任何「名字没有证书」的连接兜底 | `--upgrade` |
 | `tls.key` | 路径 | 未配 = error | 同上 | `--upgrade` |
 | `tls.h2` | bool | `true` | 无 | `--upgrade` |
 | `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。列在这里的对端可以用 `X-Forwarded-For` 替客户端报名;`all` → warn。语义与它影响哪几处判定见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
 
-`tls.cert/key` 是这个 listener 的**默认**证书:同一 `addr` 上任何没能在 SNI 仓库里命中的连接都用它。站点级**没有** TLS 字段;按名字换证由 `CertStore` 完成,里面的条目来自 ACME(`server.auto_tls` + `sites[].auto_tls`),机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
+`tls.cert/key` 回答两类连接:不带 SNI 的(IP 直连、老客户端、扫描器),以及 SNI 正好落在它自己 SAN 里的。除此之外**没有兜底** —— 同一 `addr` 上一个没被仓库覆盖的名字直接握手失败,而不是拿这张证去冒充(它属于另一个站点,浏览器只会报「证书来自别处」)。站点级**没有** TLS 字段;按名字换证由 `CertStore` 完成,里面的条目来自 ACME(`server.auto_tls` + `sites[].auto_tls`)与按目录形态预置的证书,机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
 
 ## `upstreams:`
 

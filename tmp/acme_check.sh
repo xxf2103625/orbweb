@@ -221,9 +221,27 @@ verifies() {
     grep -q "Verify return code: 0"
 }
 
-served_cn acme.test | grep -q fallback.test &&
-  ok "SNI with nothing in the store falls back to the listener's certificate" ||
-  no "SNI with nothing in the store falls back to the listener's certificate"
+# A name with no certificate gets no certificate: the handshake fails and says so, instead of
+# answering with the listener's own and letting the browser report another site's name.
+[ -z "$(served_cn acme.test)" ] &&
+  ok "a name with no certificate yet fails the handshake" ||
+  no "a name with no certificate yet fails the handshake (got $(served_cn acme.test))"
+echo | openssl s_client -connect 127.0.0.1:8443 2>/dev/null |
+  openssl x509 -noout -subject 2>/dev/null | grep -q "fallback.test" &&
+  ok "a client that names nothing gets the listener's own certificate" ||
+  no "a client that names nothing gets the listener's own certificate"
+served_cn fallback.test | grep -q "fallback.test" &&
+  ok "the listener's own name is answered from the store" ||
+  no "the listener's own name is answered from the store (got $(served_cn fallback.test))"
+# The acceptor carries no certificate of its own, so a TLS 1.2 client -- whose cipher choice needs
+# a certificate before the handshake ends -- still has to get one from the callback.
+echo | openssl s_client -connect 127.0.0.1:8443 -servername fallback.test -tls1_2 2>/dev/null |
+  grep -q "Cipher is" &&
+  ok "TLS 1.2 still handshakes against a certificate-free acceptor" ||
+  no "TLS 1.2 still handshakes against a certificate-free acceptor"
+curl -s http://127.0.0.1:8088/certs | jq -e '.sni_unmatched >= 1' >/dev/null &&
+  ok "GET /certs counts the handshakes that asked for a name with no certificate" ||
+  no "GET /certs counts the handshakes that asked for a name with no certificate: $(curl -s http://127.0.0.1:8088/certs | jq -r .sni_unmatched)"
 
 # --- issuance -----------------------------------------------------------------
 # Nothing orders on its own. The site has been up long enough for the sweep to have been over the
@@ -351,6 +369,29 @@ body=$(curl -sk --resolve acme.test:8443:127.0.0.1 https://acme.test:8443/)
 verifies www.acme.test &&
   ok "the second name is served by the same certificate" ||
   no "the second name is served by the same certificate"
+# openssl keeps a certificate per key type and picks among all of them by the client's
+# `signature_algorithms`. The listener's own pair is RSA and pebble issues EC, so an RSA-biased list
+# is the probe that catches a certificate left sitting on the acceptor: it used to answer here with
+# `fallback.test`, which is what a browser saw in production. The names come out of the SANs because
+# a pebble leaf has an empty subject.
+RSA_BIASED="RSA-PSS+SHA256:RSA-PSS+SHA384:RSA-PSS+SHA512:ECDSA+SHA256:ECDSA+SHA384:RSA+SHA256"
+served_san() { # served_san <sni> [extra s_client args...] -> the SAN line, or empty
+  local name=$1
+  shift
+  echo | openssl s_client -connect 127.0.0.1:8443 -servername "$name" "$@" 2>/dev/null |
+    openssl x509 -noout -ext subjectAltName 2>/dev/null
+}
+served_san acme.test -sigalgs "$RSA_BIASED" | grep -q "DNS:acme.test" &&
+  ok "an RSA-biased signature_algorithms list still gets the name's own certificate" ||
+  no "an RSA-biased signature_algorithms list still gets the name's own certificate (got $(
+       served_san acme.test -sigalgs "$RSA_BIASED" | tr -d '\n'))"
+served_san fallback.test -sigalgs "$RSA_BIASED" | grep -q "DNS:fallback.test" &&
+  ok "and the listener's own name still gets its own certificate" ||
+  no "and the listener's own name still gets its own certificate (got $(
+       served_san fallback.test -sigalgs "$RSA_BIASED" | tr -d '\n'))"
+[ -z "$(served_cn nosuch.test)" ] &&
+  ok "a name nobody has a certificate for is refused after issuance too" ||
+  no "a name nobody has a certificate for is refused after issuance too (got $(served_cn nosuch.test))"
 curl -s http://127.0.0.1:8088/certs |
   jq -e '.certificates[] | select(.name == "acme.test") | .seconds_left < 130' >/dev/null &&
   ok "GET /certs reports the pebble certificate and its countdown" ||

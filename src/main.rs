@@ -43,7 +43,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
-use openssl::ssl::SslFiletype;
 use pingora::listeners::tls::TlsSettings;
 use pingora::prelude::{Opt, Server, background_service};
 use pingora::proxy::http_proxy_service;
@@ -378,6 +377,27 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
                 Err(e) => return fail(vec![e]),
             },
         }
+        // On a TLS listener a name with no certificate is a handshake that fails, so say which
+        // names those are before a browser does. `auto_tls` sites are left out: their names are on
+        // their way to being issued, and `GET /certs` already reports what is pending.
+        if listen.tls.is_some() {
+            let bare: Vec<&str> = cfg
+                .sites
+                .iter()
+                .filter(|site| site.enabled && !site.auto_tls)
+                .filter(|site| site.listen.iter().any(|l| l == &listen.id))
+                .flat_map(|site| site.server_names.iter().map(String::as_str))
+                .filter(|name| !name.starts_with('~') && certs.lookup(name).is_none())
+                .collect();
+            if !bare.is_empty() {
+                log::warn!(
+                    "listen {}: no certificate for {} -- a handshake for those names fails until \
+                     one is issued (POST /certs/issue)",
+                    listen.id,
+                    bare.join(", ")
+                );
+            }
+        }
         log::info!(
             "listen {}: {} site(s) on {} ({})",
             listen.id,
@@ -584,31 +604,28 @@ fn preflight(cfg: &Config, bind: bool) -> Result<(), Vec<String>> {
 
 /// A TLS listener that chooses its certificate per connection.
 ///
-/// `TlsSettings::with_callbacks` builds an acceptor that carries no certificate at all — pingora
-/// 0.9.1 gives no setter to merge the two constructors — so the listener's own pair is loaded onto
-/// the builder afterwards. It answers clients that send no SNI and any name the store has nothing
-/// for, which is the behaviour orbweb had before this existed.
+/// `TlsSettings::with_callbacks` builds an acceptor that carries no certificate at all, and orbweb
+/// keeps it that way: the callback installs exactly one pair per handshake, the listener's own pair
+/// when the client names nothing. Putting `tls.cert` on the acceptor as well would give openssl two
+/// certificates to choose from, and it chooses by the client's signature algorithms -- see the note
+/// at the top of [crate::tls].
 ///
-/// The pair is also filed in the store under the names printed on it, so a manually configured
-/// certificate wins for its own names even after ACME starts issuing into the same store.
+/// The listener's own pair is filed in the store under the names printed on it, so a manually
+/// configured certificate answers for its own names even after ACME starts issuing into the same
+/// store.
 fn tls_listener(id: &str, tls: &TlsConfig, store: Arc<CertStore>) -> Result<TlsSettings, String> {
-    let pair =
-        CertPair::from_files(&tls.cert, &tls.key).map_err(|e| format!("listen {id}: tls: {e}"))?;
+    let pair = Arc::new(
+        CertPair::from_files(&tls.cert, &tls.key).map_err(|e| format!("listen {id}: tls: {e}"))?,
+    );
     let mut settings = TlsSettings::with_callbacks(Box::new(SniSelector::new(
         id.to_string(),
         Arc::clone(&store),
+        Arc::clone(&pair),
     )))
     .map_err(|e| format!("listen {id}: tls settings: {e}"))?;
-    settings
-        .set_certificate_chain_file(&tls.cert)
-        .map_err(|e| format!("listen {id}: tls certificate: {e}"))?;
-    settings
-        .set_private_key_file(&tls.key, SslFiletype::PEM)
-        .map_err(|e| format!("listen {id}: tls key: {e}"))?;
     if tls.h2 {
         settings.enable_h2();
     }
-    let pair = Arc::new(pair);
     for name in &pair.names {
         if store.lookup(name).is_some() {
             log::debug!("listen {id}: {name} already has a certificate, keeping the first one");

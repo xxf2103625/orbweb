@@ -19,7 +19,7 @@ cd web && pnpm lint              # oxlint
 ./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端与站点启停:238 项断言,约 45 秒
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/ws_check.sh                # WebSocket 隧道:43 项断言,约 40 秒
-./tmp/acme_check.sh              # ACME 首次签发与续期,要 pebble + challtestsrv:40 项断言,约 100 秒
+./tmp/acme_check.sh              # ACME 首次签发与续期,要 pebble + challtestsrv:47 项断言,约 100 秒
 
 # 只能在 Linux 跑的两条(fd 继承是 Linux 独有的;基准要 nginx + ab)。容器口径:
 #   docker run -d --name owlinux --platform linux/arm64 -v "$PWD":/src:ro \
@@ -55,7 +55,7 @@ cd web && pnpm lint              # oxlint
 | 端到端 | `tmp/upgrade_check.sh`(Linux) | 起真进程 + 打流,断言升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应、期间短请求全 200、旧进程退出、`listen:` 里 reload 拒掉的那一项在新进程上起来、旧进程日志里是 `SIGQUIT received` 而不是 terminate、管理口在交接之后仍应答(它不在 fd 交接名单里,新进程必须等旧进程松手)、冷启动的 `--upgrade` warn 之后自己 bind |
 | 基准 | `tmp/bench_linux.sh`(Linux) | 同一容器里 nginx 与 orbweb 各起两个口(静态 / 反代到同一个 nginx 后端),`ab` 打流,报 RPS 中位、每请求均值毫秒、RSS 与线程数。数字是容器口径,只用来发现回归 |
 | 反代剖析 | `tmp/proxy_profile.sh`(Linux) | 反代专用:同一个后端起 nginx 与 orbweb 两个口,再加第三个 orbweb 口 `proxy_headers: false` 做对照。报三轮中位 RPS(新建连接 / keepalive)、`wrk` 的 P50/P99、`/proc` 的 on-cpu 与 runqueue 毫秒、上下文切换、三个时刻的 RSS(启动、压完、静置 2 秒)、以及两种连接方式下的 syscall 计数。`ORB_THREADS` / `NGINX_WORKERS` 一起改就是扩容测试。它拒绝在容器里还有上一轮残留进程时读数 |
-| 端到端 | `tmp/acme_check.sh` | pebble(本地 CA,配成签 120 秒证)+ challtestsrv,断言首次签发**不自动发生**、`POST /certs/issue` 之后 order → HTTP-01 → 安装 → 握手验证通过、续期窗口打开后自动换证、challenge 路径不被站点限速挡住、CA 不可达时从磁盘恢复 |
+| 端到端 | `tmp/acme_check.sh` | pebble(本地 CA,配成签 120 秒证)+ challtestsrv,断言首次签发**不自动发生**、`POST /certs/issue` 之后 order → HTTP-01 → 安装 → 握手验证通过、续期窗口打开后自动换证、challenge 路径不被站点限速挡住、CA 不可达时从磁盘恢复;证书选择:没有覆盖某名字的证就握手失败、无 SNI 与自有名字拿 `tls.cert`、TLS1.2 在空 acceptor 上也能握手、偏向 RSA 的 `signature_algorithms` 不许把别的站点的证顶上来 |
 
 约定:
 
