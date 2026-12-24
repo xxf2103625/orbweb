@@ -908,6 +908,81 @@ mod tests {
     use pingora::upstreams::peer::Peer as _;
     use std::path::PathBuf;
 
+    /// `least_conn` ranks on the in-flight table, so the ranking is testable without a listener:
+    /// fill the table, ask for an order, read it back.
+    #[test]
+    fn least_conn_prefers_the_backend_carrying_less() {
+        let table = Arc::new(InflightTable::default());
+        let busy = Backend::new_with_weight("127.0.0.1:19001", 1).expect("test backend");
+        let idle = Backend::new_with_weight("127.0.0.1:19002", 1).expect("test backend");
+        let mut set = BTreeSet::new();
+        set.insert(busy.clone());
+        set.insert(idle.clone());
+        let sel = Arc::new(LeastConn::build_with_config(&set, &table));
+
+        let _held: Vec<_> = (0..3).map(|_| table.track("127.0.0.1:19001")).collect();
+        assert_eq!(table.count("127.0.0.1:19001"), 3);
+
+        let mut iter = sel.iter(b"any-key");
+        assert_eq!(
+            iter.next().map(|b| b.addr.to_string()).as_deref(),
+            Some("127.0.0.1:19002"),
+            "the quiet one is first"
+        );
+        assert_eq!(
+            iter.next().map(|b| b.addr.to_string()).as_deref(),
+            Some("127.0.0.1:19001"),
+            "and the busy one is the fallback, not dropped"
+        );
+
+        // The guard is the whole bookkeeping: handing them back is what empties the counter.
+        drop(_held);
+        assert_eq!(table.count("127.0.0.1:19001"), 0);
+    }
+
+    /// Weight is the divisor, not a decoration: an idle backend with three times the weight takes
+    /// three times what the light one may take before it stops being the quieter choice.
+    #[test]
+    fn least_conn_divides_the_count_by_weight() {
+        let table = Arc::new(InflightTable::default());
+        let light = Backend::new_with_weight("127.0.0.1:19001", 1).expect("test backend");
+        let heavy = Backend::new_with_weight("127.0.0.1:19002", 3).expect("test backend");
+        let mut set = BTreeSet::new();
+        set.insert(light.clone());
+        set.insert(heavy.clone());
+        let sel = Arc::new(LeastConn::build_with_config(&set, &table));
+
+        let _held: Vec<_> = (0..2).map(|_| table.track("127.0.0.1:19002")).collect();
+        let mut iter = sel.iter(b"any-key");
+        assert_eq!(
+            iter.next().map(|b| b.addr.to_string()).as_deref(),
+            Some("127.0.0.1:19002"),
+            "2 in flight on weight 3 is quieter than 0 (+this one) on weight 1"
+        );
+    }
+
+    /// Nothing in flight must not mean everything on one backend: the key breaks ties, so an idle
+    /// pool still rotates.
+    #[test]
+    fn least_conn_rotates_when_everything_is_idle() {
+        let table = Arc::new(InflightTable::default());
+        let mut set = BTreeSet::new();
+        for port in [19001u16, 19002, 19003] {
+            set.insert(Backend::new(&format!("127.0.0.1:{port}")).expect("test backend"));
+        }
+        let sel = Arc::new(LeastConn::build_with_config(&set, &table));
+        let picks: std::collections::HashSet<String> = (0..12)
+            .map(|i| {
+                let key = (i as u64).to_le_bytes();
+                sel.iter(&key).next().expect("a backend").addr.to_string()
+            })
+            .collect();
+        assert!(
+            picks.len() > 1,
+            "an idle pool spread over {picks:?}, not pinned to one backend"
+        );
+    }
+
     /// An `upstreams:` entry written the way an operator writes it, so the tests exercise the
     /// same fields the configuration file does.
     fn upstream(text: &str) -> UpstreamConfig {
