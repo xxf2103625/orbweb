@@ -104,7 +104,7 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 
 ## 验证方式
 
-`tmp/acme_check.sh`(需要 pebble 与 pebble-challtestsrv,脚本头部有取法)。它把 pebble 配成「验证端口 8080、签 120 秒证书」,于是续期窗口在签发后约一分钟打开,续期与热替换在同一次运行里可观测。37 项断言全绿:
+`tmp/acme_check.sh`(需要 pebble 与 pebble-challtestsrv,脚本头部有取法)。它把 pebble 配成「验证端口 8080、签 120 秒证书」,于是续期窗口在签发后约一分钟打开,续期与热替换在同一次运行里可观测。40 项断言全绿:
 
 - `check` 接受这份 auto_tls 配置,并 warn 验证 listener 不在 80。
 - 仓库为空时,`acme.test` 的握手拿到 listener 自带的 fallback 证书。
@@ -114,7 +114,9 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 - `openssl s_client -CAfile <pebble 签发根证书>` 对 `acme.test` 与 `www.acme.test` 都是 `Verify return code: 0`,TLS 站点返回预期 body。`/certs` 里能看到这张证与倒计时。
 - 续期在窗口打开后的下一轮扫描落地(约一分钟,日志里那条是 `(inside the renewal window)`),序列号变化,新链同样验证通过 —— 没重启、没断连,也没有人再下单。
 - 连打 30 次 challenge 路径全是 404,一次 429/301/200 都没有;而同一个站点的 `limits.rate: 1` 对普通路径确实会 429。这条断言防的就是「用户配置挡住签发」的回归。
+- 一个名字验证不了整单作废:清空 challtestsrv 的默认地址、只给 `acme.test` 留记录,`POST /certs/issue {"force":true}` → 502,回答里点得出 `www.acme.test`,`GET /certs` 的 pending 里留着同一句话与 `failures`。pebble 把原因挂在 order 上,`poll_ready` 直接报错,所以这条走的是「CA 已经点名、orbweb 只补没点到的」那一半;LE 那一半(`Ok(Invalid)`,名字要从 authorization 里挖)只能对生产 CA 验,见下面两条。
 - 杀掉 pebble 再重启 orbweb:证书从磁盘恢复并继续通过验证,启动日志说明恢复了几张。
-- 真实域名(生产 Let's Encrypt、域名在 Cloudflare 后面)签过一张:`POST /certs/issue {"site":…,"force":true}` 之后 8 秒拿到证,`GET /certs` 与 `openssl s_client -servername` 都对得上新证;同一轮里带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,去掉那个名字之后立刻签成 —— 上面那条「整单作废」就是这么数出来的。自动续期要等到窗口打开,记录在 TODO.md 的 6.3。
+- 真实域名(生产 Let's Encrypt、域名在 Cloudflare 后面)签过一张:`POST /certs/issue {"site":…,"force":true}` 之后 8 秒拿到证,`GET /certs` 与 `openssl s_client -servername` 都对得上新证;同一轮里带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,去掉那个名字之后立刻签成 —— 上面那条「整单作废」就是这么数出来的,只是那时候整句话里没有名字。自动续期要等到窗口打开,记录在 TODO.md 的 6.3。
+- 2026-12-25 在部署机上用 `backrun.cn` 复验点名(生产 LE):把 NXDOMAIN 的 `orbweb-check-7q9k.com` 临时加进 `server_names`,`POST /certs/issue` → 502 `order never became ready (status Invalid): orbweb-check-7q9k.com: API error: DNS problem: NXDOMAIN looking up A … (urn:ietf:params:acme:error:dns)`,`GET /certs` 的 pending 里留着同一句话。摘掉它重签,15 秒拿到 `backrun.cn`+`www.backrun.cn`(notAfter 2027-03-24)。两个坑:`.invalid` 结尾的名字 LE 在下单时就拒(`rejectedIdentifier`),走不到「验证后判 Invalid」;通配 A 记录会把随便编的子域都指到本机,演不出「没有 A 记录」。
 
 真实域名的签发 + 自动续期是 M4 的退出标准(见 [11-roadmap.md](11-roadmap.md)),pebble 只证明协议与热替换正确,不证明速率限制处理正确。

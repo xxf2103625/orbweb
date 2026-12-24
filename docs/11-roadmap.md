@@ -9,7 +9,7 @@
 | M1 | 静态配置多站点反向代理 | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 TODO.md 1.1 验证记录 |
 | M2 | nginx 基础功能补齐 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 TODO.md 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
 | M3 | 动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复、按 URL/前缀 purge 已过 `tmp/m3_check.sh`(214 项)与 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade`,见 [07-admin-api.md](07-admin-api.md) |
-| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项:首次签发要人点一下、续期自动、CA 挂掉后从磁盘恢复);**真实域名签发也已过**(生产 Let's Encrypt,HTTP-01 穿过 Cloudflare,下单到装好 8 秒);自动续期只能等窗口打开(预置进来的那张到期前 30 天),见 TODO.md 6.3 与 [08-tls-acme.md](08-tls-acme.md) |
+| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 40 项:首次签发要人点一下、续期自动、CA 挂掉后从磁盘恢复、整单作废时点名那个名字);**真实域名签发也已过**两次(生产 Let's Encrypt:一次 HTTP-01 穿过 Cloudflare,下单到装好 8 秒;一次 `backrun.cn` 直连,15 秒);自动续期只能等窗口打开(预置进来的那张到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口),见 TODO.md 6.3 与 [08-tls-acme.md](08-tls-acme.md) |
 | M5 | Web UI + 可观测性 | 浏览器完成建站 → 签发 → 看指标全流程 | **已完成**:页面挂在 admin 口的 `/ui/`(内嵌),浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读;`/metrics`、`/healthz`、`/readyz`、运行期日志级别已过 `tmp/metrics_check.sh`(55 项)。日志实时流与指标图后置,见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md) |
 
 M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API 上。M4 与 M5 之间没有硬依赖,但 SNI 逐连接选证是证书页能看到东西的前提,所以顺序上 M4 先。
@@ -31,11 +31,11 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 
 | 层 | 要验什么 | 现状 |
 | --- | --- | --- |
-| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 145 项(见 TODO.md 6.1) |
+| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 148 项(见 TODO.md 6.1) |
 | 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态、日志流的帧解析与续传 | **已过**:`cd web && pnpm test` 83 项(见 [09-web-ui.md](09-web-ui.md)) |
-| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应 | **已过**:`tmp/m2_check.sh` 115 项断言 |
+| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应 | **已过**:`tmp/m2_check.sh` 120 项断言 |
 | 集成 | WebSocket:101 之后字节还能来回、日志在隧道结束时写一条、`limits.concurrent` 什么时候放手 | **已过**:`tmp/ws_check.sh` 43 项断言(裸 socket 自己写帧的编解码)。原先这条记在上一行下面,实际 0 断言 |
-| ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 37 项全绿(pebble 配 8080 验证端口、120 秒证书) |
+| ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 40 项全绿(pebble 配 8080 验证端口、120 秒证书);作废的 order 点名那个名字另在生产 LE 上验过一次,见 [08-tls-acme.md](08-tls-acme.md) |
 | 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | **测了四轮,三条里达成一条**(Linux 容器,arm64,10 核,`ab -n 20000 -c 50` 取三轮中位,`wrk -t4 -c 50 -d 5s` 量百分位,数字见 [TODO.md](../TODO.md) 的 6.2)。静态:新建连接 44.2k 对 nginx 41.1k(反超),keepalive 97.8k 对 170–185k —— 第四轮把这一格从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒),差距从 2.5 倍收窄到 1.8 倍。反代:第二轮的「低 12–25%」查到根因是分配器(on-cpu 早就齐平),换 mimalloc 后 2 worker keepalive 54.7k 对 56.7k、新建连接 40.9k 对 48.5k;同机加到 4 worker 则新建连接 46.1k 对 37.6k(反超)、keepalive 79.3k 对 106.3k。**P99 更低没达成**(1.66ms 对 1.26ms);**内存显著更小没达成**(启动 31.6 MiB 对 13.4 MiB,其中 9.6 MiB 是二进制 text、10 MiB 线程栈、10 MiB mimalloc 缓存),但 nginx 每加一个 worker 是一个进程,8 worker 时两边都是 ~51 MiB |
 | 升级 | fd 继承期间持续打流,断言 0 连接错误 | **已过**(`tmp/upgrade_check.sh` 21 项,连跑三遍):在途请求拿到完整响应、升级期间 0 连接错误、旧进程退出、reload 拒掉的 listener 在新进程上起来。顺带修了一个真 bug:`--upgrade` 原先没人给旧进程发 `SIGQUIT`,两个进程互相等到天黑,见 [05-operations.md](05-operations.md) 的零停机升级 |
 
