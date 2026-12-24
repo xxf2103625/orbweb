@@ -163,7 +163,7 @@ query 的三条规则(`set_path`):
 
 发给上游前,按这个顺序执行(`upstream_request_filter`):
 
-1. `proxy_headers: true`(默认)时追加转发头:`X-Forwarded-For` 把已有的所有头值(可能有多行)用 `, ` 合并后再追加客户端地址;`X-Forwarded-Proto` 按本连接是否 TLS 取 `https`/`http` 并覆盖;`X-Forwarded-Host` 用请求 `Host` 的**原样**(不归一化)覆盖。`proxy_headers: false` 时三个都不发。
+1. `proxy_headers: true`(默认)时追加转发头:`X-Forwarded-For` 把已有的所有头值(可能有多行)用 `, ` 合并后再追加客户端地址(判定见下面的「客户端地址」,配了 `real_ip_from` 时追加的是代理报的那个,不是代理自己);`X-Forwarded-Proto` 按本连接是否 TLS 取 `https`/`http` 并覆盖;`X-Forwarded-Host` 用请求 `Host` 的**原样**(不归一化)覆盖。`proxy_headers: false` 时三个都不发。
 2. `clear_request_headers`:按名字删除。
 3. `request_headers`:按名字**替换**(`insert`)。
 4. `append_request_headers`:按名字**追加**(可以多值)。
@@ -234,7 +234,7 @@ query 的三条规则(`set_path`):
 
 | `limits.key` | 键 | 说明 |
 | --- | --- | --- |
-| `client_ip`(默认) | 客户端地址字符串 | 拿不到地址(unix 监听等)时退化为**站点名** |
+| `client_ip`(默认) | 客户端地址字符串(判定见下面的「客户端地址」:配了 `real_ip_from` 就是代理转发的地址) | 拿不到地址(unix 监听等)时退化为**站点名** |
 | `server_name` | 站点名 | — |
 
 客户端地址是 IPv4-mapped 还原后的地址:`[::]:80` 上 IPv4 客户端以 `::ffff:a.b.c.d` 到达,还原后与直接用 IPv4 进来共用同一个桶。
@@ -256,9 +256,28 @@ query 的三条规则(`set_path`):
 
 `limits` 需要至少给 `rate` 或 `concurrent` 之一,两者配 0 都是配置错误。**只有站点级**:location 级 `limits`、`basic_auth`、`access` 均未实现(未排期)。
 
+## 客户端地址:对端与 `X-Forwarded-For`
+
+默认一切按**套接字对端**判定 —— 客户端在 `X-Forwarded-For` 里写什么都不算数,这正是直接暴露的 listener 想要的。
+
+前面有代理时对端就是代理:每个访客在 `access:` 眼里是同一个地址,`key: client_ip` 把所有人装进同一个令牌桶。`listen[].real_ip_from` 用来点名「哪些对端可以替客户端报名」:
+
+| 对端 | 判定用的地址 |
+| --- | --- |
+| 不在名单里(或字段没配) | 套接字对端,`X-Forwarded-For` 一个字都不信 |
+| 在名单里 | `X-Forwarded-For` 里**最右**一个不在名单里的地址 |
+| 在,且整条链都在名单里 | 最左那个(整条链都是自己人写的,最左就是真客户端) |
+| 在,但没有这个头(或整行都不是地址) | 套接字对端 |
+
+从右往左而不是从左往右:最左那一格是客户端自己写的,谁都能往上填一个白名单里的地址来冒充。名单里写 `all` = 任何对端都能报名(合法配置,`check` 会 warn)。
+
+一次判定,五处共用同一个地址:`sites[].access` 的 `allow`/`deny`、`limits` 的 `key: client_ip` 桶、`ip_hash` 的一致性哈希键、追加给后端的 `X-Forwarded-For`(原链保留,末尾追加这个地址)、访问日志的 `client` 字段。`server.admin.allow` 不看它 —— 控制口的来源白名单管的是连上控制口的那个进程。
+
+写法与 `access:` 完全一致(IP、CIDR、`all`,裸 IP 是 `/32` 或 `/128`);`::ffff:1.2.3.4` 与 `1.2.3.4` 算同一个地址,双栈 listener 上两种拼法都会出现。链里不是地址的条目跳过,`X-Forwarded-For: me, 1.2.3.4` 不会把真那一格挤掉。改这个字段是热加载。
+
 ## 访问控制与 Basic Auth
 
-`access:` 自上而下,**第一条**网络匹配的规则决定结果。没有任何规则匹配 → **允许**(这就是 nginx 需要显式 `deny all` 的原因);`access:` 为空 → 全允许。`all`/`any` 展开成 `0.0.0.0/0` 与 `::/0` 两条规则(保留声明顺序,后面的更具体规则仍可覆盖单一族)。裸 IP 变成 `/32` 或 `/128`。被拒 → **403**。拿不到客户端地址的连接(unix 套接字)跳过 ACL,与 nginx 对 `unix:` 的处理一致。
+比较用的地址见上面的「客户端地址」。`access:` 自上而下,**第一条**网络匹配的规则决定结果。没有任何规则匹配 → **允许**(这就是 nginx 需要显式 `deny all` 的原因);`access:` 为空 → 全允许。`all`/`any` 展开成 `0.0.0.0/0` 与 `::/0` 两条规则(保留声明顺序,后面的更具体规则仍可覆盖单一族)。裸 IP 变成 `/32` 或 `/128`。被拒 → **403**。拿不到客户端地址的连接(unix 套接字)跳过 ACL,与 nginx 对 `unix:` 的处理一致。
 
 `basic_auth` 在被拒时是 **401** + `WWW-Authenticate: Basic realm="..."`(realm 里的 `"` 与 `\` 用反斜杠转义)+ body `authentication required\n`。因为限速在前,401 之前不会先跑 bcrypt。
 

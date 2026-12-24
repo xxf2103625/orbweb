@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use http::{HeaderMap, HeaderName};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 use crate::config::{AccessRule, BasicAuthConfig};
@@ -306,9 +307,108 @@ fn sha1(input: &[u8]) -> [u8; 20] {
     out
 }
 
+/// Which peers are allowed to name the client for us (`listen.real_ip_from`).
+///
+/// Behind a proxy the socket peer is the proxy: every visitor arrives from one address, so an
+/// IP-based `access:` rule admits or refuses the whole fleet at once and `key: client_ip` puts
+/// every visitor in one rate-limit bucket. The address the proxy forwarded is the only way
+/// back — and a client can put anything in `X-Forwarded-For`, so it is believed only when the
+/// socket peer is one we asked to be told.
+#[derive(Debug, Default)]
+pub struct RealIp {
+    trust: Vec<IpNet>,
+}
+
+impl RealIp {
+    /// Compile `real_ip_from` entries. Same spellings as `access:`: `all`/`any`, a bare IP
+    /// (a /32 or /128 host route), or a CIDR block. Returns every unparseable entry, prefixed
+    /// with its 1-based position.
+    pub fn compile(entries: &[String]) -> Result<RealIp, Vec<String>> {
+        let mut trust = Vec::with_capacity(entries.len());
+        let mut errors: Vec<String> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            match parse_networks(entry) {
+                Some(nets) => trust.extend(nets),
+                None => errors.push(format!(
+                    "{}: `real_ip_from` entry `{entry}` is not an IP, a CIDR like 10.0.0.0/8, \
+                     or `all`",
+                    index + 1
+                )),
+            }
+        }
+        if errors.is_empty() {
+            Ok(RealIp { trust })
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// Nothing configured: no peer is told anything, so every request is judged by its socket
+    /// peer, which is what a directly-exposed listener wants.
+    pub fn is_empty(&self) -> bool {
+        self.trust.is_empty()
+    }
+
+    pub fn trusted(&self, ip: IpAddr) -> bool {
+        self.trust.iter().any(|net| net.contains(&normalize(ip)))
+    }
+
+    /// The address to judge this request by.
+    ///
+    /// The socket peer, unless it is one we trust — in which case the **rightmost** address in
+    /// `X-Forwarded-For` that we do not trust: that is the last hop our proxy could not have
+    /// written itself, and anything to its left was chosen by a client or by an intermediate we
+    /// know nothing about. When every hop is trusted the leftmost one is the client (a chain
+    /// written entirely by our own proxies); with no header at all, the peer itself.
+    pub fn resolve(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+        let peer = peer?;
+        if self.is_empty() || !self.trusted(peer) {
+            return Some(peer);
+        }
+        let chain = forwarded_for(headers);
+        Some(
+            chain
+                .iter()
+                .rev()
+                .find(|ip| !self.trusted(**ip))
+                .or_else(|| chain.first())
+                .copied()
+                .unwrap_or(peer),
+        )
+    }
+}
+
+/// `http` has no constant for it, and the name has to be lowercase to be one.
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+
+/// Every address in the request's `X-Forwarded-For` lines, left to right, in the order the
+/// proxies wrote them. An entry that is not an address is dropped rather than poisoning the
+/// chain: a browser sending `X-Forwarded-For: me, 1.2.3.4` must not hide the real hop.
+fn forwarded_for(headers: &HeaderMap) -> Vec<IpAddr> {
+    headers
+        .get_all(&X_FORWARDED_FOR)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|value| value.trim().parse::<IpAddr>().ok())
+        .map(normalize)
+        .collect()
+}
+
+/// A dual-stack listener — `[::]:80` on Linux — hands IPv4 clients to the v6 socket as
+/// `::ffff:a.b.c.d`, and a proxy behind such a listener spells the address it forwards the
+/// same way. Both have to compare as one address, as nginx does in `ngx_cidr_match`.
+pub fn normalize(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::HeaderValue;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -676,5 +776,156 @@ mod tests {
         assert!(!ct_eq(b"digests", b"digest"));
         assert!(!ct_eq(b"digest", b"digesu"));
         assert!(!ct_eq(b"", b"\0"));
+    }
+
+    fn trust(entries: &[&str]) -> RealIp {
+        RealIp::compile(&entries.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .expect("compiles")
+    }
+
+    fn xff(lines: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append(
+                X_FORWARDED_FOR,
+                HeaderValue::from_str(line).expect("header value"),
+            );
+        }
+        headers
+    }
+
+    /// The default is the whole point of the field being opt-in: nothing a client sends about
+    /// its own address is believed, so a directly-exposed listener keeps judging requests by
+    /// the socket peer even with a forged header in front of it.
+    #[test]
+    fn no_trust_means_the_socket_peer() {
+        let real = RealIp::default();
+        assert!(real.is_empty());
+        assert_eq!(
+            real.resolve(ip("203.0.113.7").into(), &xff(&["198.51.100.9"])),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    /// The attack the trust list exists for: a client behind no proxy at all claims to be
+    /// someone the `access:` list admits.
+    #[test]
+    fn an_untrusted_peer_cannot_name_anyone() {
+        let real = trust(&["10.0.0.0/8"]);
+        assert_eq!(
+            real.resolve(ip("203.0.113.7").into(), &xff(&["10.9.9.9"])),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    /// Right to left, not left to right: the leftmost entry is the one the client wrote itself.
+    #[test]
+    fn the_rightmost_untrusted_hop_wins() {
+        let real = trust(&["127.0.0.1", "10.0.0.0/8"]);
+        assert_eq!(
+            real.resolve(
+                ip("127.0.0.1").into(),
+                &xff(&["198.51.100.9, 203.0.113.7, 10.2.2.2"])
+            ),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    /// A chain written entirely by trusted proxies ends at the real client on the left.
+    #[test]
+    fn an_all_trusted_chain_ends_at_the_leftmost() {
+        let real = trust(&["127.0.0.1", "10.0.0.0/8"]);
+        assert_eq!(
+            real.resolve(ip("127.0.0.1").into(), &xff(&["203.0.113.7, 10.2.2.2"])),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn a_trusted_peer_with_no_header_is_its_own_client() {
+        let real = trust(&["127.0.0.1"]);
+        assert_eq!(
+            real.resolve(ip("127.0.0.1").into(), &HeaderMap::new()),
+            Some(ip("127.0.0.1"))
+        );
+        // An empty or junk value must not become "the client is 0.0.0.0" either.
+        assert_eq!(
+            real.resolve(ip("127.0.0.1").into(), &xff(&[""])),
+            Some(ip("127.0.0.1"))
+        );
+        assert_eq!(
+            real.resolve(ip("127.0.0.1").into(), &xff(&["me, myself"])),
+            Some(ip("127.0.0.1"))
+        );
+    }
+
+    /// Several header lines are one chain in the order they arrived (nginx appends to the last,
+    /// but a client can send its own line first), and a junk entry in the middle is skipped
+    /// rather than hiding the hop behind it.
+    #[test]
+    fn header_lines_are_one_chain_and_junk_is_skipped() {
+        let real = trust(&["127.0.0.1"]);
+        assert_eq!(
+            real.resolve(
+                ip("127.0.0.1").into(),
+                &xff(&["198.51.100.9", "junk, 203.0.113.7"])
+            ),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn all_trusts_any_peer() {
+        let real = trust(&["all"]);
+        assert!(!real.is_empty());
+        assert_eq!(
+            real.resolve(ip("198.51.100.9").into(), &xff(&["203.0.113.7"])),
+            Some(ip("203.0.113.7"))
+        );
+        // ...including one that is not a proxy, which is why `check` warns about this.
+        assert!(real.trusted(ip("203.0.113.7")));
+    }
+
+    /// A proxy behind a dual-stack listener forwards IPv4 clients as `::ffff:a.b.c.d`; that has
+    /// to be the same address as the dotted-quad spelling in the trust list.
+    #[test]
+    fn mapped_v6_is_the_same_address() {
+        // The peer: a dual-stack listener hands it over as `::ffff:10.2.2.2`, and the trust list
+        // says `10.0.0.0/8`.
+        let real = trust(&["10.0.0.0/8"]);
+        assert!(real.trusted(ip("::ffff:10.2.2.2")));
+        assert_eq!(
+            real.resolve(ip("::ffff:10.2.2.2").into(), &xff(&["203.0.113.7"])),
+            Some(ip("203.0.113.7"))
+        );
+        // The forwarded address: the address handed back is the dotted spelling, so an IPv4
+        // `access:` rule matches it and the access log prints one form, not two.
+        let real = trust(&["127.0.0.1"]);
+        assert_eq!(
+            real.resolve(ip("127.0.0.1").into(), &xff(&["::ffff:203.0.113.7"])),
+            Some(ip("203.0.113.7"))
+        );
+    }
+
+    #[test]
+    fn unparseable_entries_are_named_with_their_position() {
+        let errors = RealIp::compile(&[
+            "10.0.0.0/8".to_string(),
+            "nope".to_string(),
+            "10/8".to_string(),
+        ])
+        .expect_err("two of three are junk");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].starts_with("2:"), "{errors:?}");
+        assert!(errors[0].contains("`nope`"), "{errors:?}");
+        assert!(errors[1].starts_with("3:"), "{errors:?}");
+    }
+
+    /// No peer, no address: unix listeners. Nothing downstream has to special-case it, and a
+    /// trust list cannot turn "unknown" into an address out of a header.
+    #[test]
+    fn no_peer_at_all() {
+        let real = trust(&["all"]);
+        assert_eq!(real.resolve(None, &xff(&["203.0.113.7"])), None);
     }
 }

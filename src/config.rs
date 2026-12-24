@@ -414,6 +414,10 @@ pub struct ListenConfig {
     pub id: String,
     pub addr: String,
     pub tls: Option<TlsConfig>,
+    /// Peers allowed to name the client in `X-Forwarded-For` (see [`crate::access::RealIp`]).
+    /// Empty, the default, means every request is judged by its socket peer.
+    #[serde(default)]
+    pub real_ip_from: Vec<String>,
 }
 
 /// TLS material for a listener. One certificate per listener in M1: several TLS sites on
@@ -1112,6 +1116,29 @@ impl Config {
                         ));
                     }
                 }
+            }
+            for entry in &l.real_ip_from {
+                if crate::access::parse_networks(entry).is_none() {
+                    err(format!(
+                        "listen `{}`: `real_ip_from` entry `{entry}` is not an IP, a CIDR like \
+                         10.0.0.0/8, or `all`",
+                        or_unknown(&l.id)
+                    ));
+                }
+            }
+            if l.real_ip_from
+                .iter()
+                .any(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "all" | "any"))
+            {
+                // Not an error: a listener behind a mesh that rewrites the header on every hop
+                // can legitimately trust anyone. But it is the one setting that turns a header a
+                // client controls into the input to `access:` and to `key: client_ip`.
+                warnings.push(format!(
+                    "listen `{}`: `real_ip_from` trusts `all`, so any peer can name the client in \
+                     `X-Forwarded-For`; an `access:` rule and a `client_ip` limit are then only as \
+                     honest as that header",
+                    or_unknown(&l.id)
+                ));
             }
         }
 

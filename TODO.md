@@ -94,6 +94,7 @@
 - [x] 静态文件服务:`root`/`alias`、`index`、`autoindex`、`ETag`/`Last-Modified`/`If-None-Match`/`If-Modified-Since`/`If-Range`、`Range`(206/416)、目录先补斜杠 301;location 匹配与文件查找都走解码后的路径;能看不能读的文件回 403
 - [x] 限速:令牌桶 `rate`+`burst`、并发数 `concurrent`,超限状态码与 `Retry-After` 可配;闲置键由后台服务回收
 - [x] 访问控制:IP/CIDR `allow`/`deny`(自上而下首次命中)、Basic Auth(htpasswd,明文 + bcrypt)
+- [x] 客户端地址:`listen[].real_ip_from` 点名「哪些代理可以替客户端报名」,名单里的对端送来的 `X-Forwarded-For` 从右往左取**第一个不在名单里**的地址;默认空 = 只认套接字对端,客户端自己写的头一概不信。判定一次,`access:`、`key: client_ip` 的桶、`ip_hash` 的键、追加给后端的 XFF、访问日志的 `client` 五处共用
 - [x] 响应缓存(内存部分):location 级 `cache`,`pingora-cache` + 自带内存存储(`server.cache.max_bytes` 预算,满了按 LRU 淘汰);准入跟随上游 `Cache-Control`(`s-maxage` 优先、`no-store`/`private`/`Vary`/带 `Authorization` 的请求不存,`no-cache`/`must-revalidate` 存下来但每次回源校验)与 `Expires`(只它一个也按它存,已过期或无法解析则不存),`max_ttl` 封顶,`default_ttl` 兜底,`stale-while-revalidate` 可配(上游 `must-revalidate` 时关闭);请求带 `Cache-Control: no-cache`/`max-age=0` 一律 BYPASS 回源;同键回源由 cache-key 锁合并,等锁上限 1s,过期条目在 stale 窗口内由一个请求后台刷新、其余吃旧 body;`X-Cache: HIT/MISS/STALE/REVALIDATED/BYPASS` 便于排查。未做:磁盘后端、`purge` 接口(需要 Admin API)、`Vary` 变体键
 - [ ] 压缩:gzip/brotli(见「待决策」:首版交给上游应用)
 - [x] `proxy_next_upstream` 语义:`statuses` 列表 + `non_idempotent` 开关,配合 `retries`/`max_retries`
@@ -252,8 +253,8 @@
 
 ### 6.1 M5 可观测性与本轮复审验证(已执行)
 
-- 单元:`cargo test` 128 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染)
-- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
+- 单元:`cargo test` 138 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染、`access::tests` 的 `real_ip_from` 链判定)
+- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 110 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
 - 只能在 Linux 跑的两条(fd 继承与基准)见 6.2
 - `cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 - 本轮复审修掉并复验的四件事,每件都带上了能挡住回归的断言:
@@ -297,8 +298,8 @@
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 76 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态),`pnpm lint` 与 `pnpm build` 干净
-- [x] 单元:`cargo test` 128 项(location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
+- [x] 单元:`cargo test` 138 项(location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果(`tmp/m2_check.sh` 110 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [ ] WebSocket 往返:首版承诺里有它(`docs/01-overview.md`),但 6 套 harness 里 0 条断言,`src/proxy.rs` 也没有 upgrade 处理(全靠 pingora 默认)。要补的是「101 之后字节还能来回、访问日志在流结束时写一条、`limits.concurrent` 什么时候放手」
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
@@ -368,7 +369,7 @@ orbweb/
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh                                 # 97 项断言,约 30s
+./tmp/m2_check.sh                                 # 110 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
 ./tmp/m3_check.sh                                 # Admin API 与站点启停 214 项断言,约 45s

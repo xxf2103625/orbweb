@@ -107,7 +107,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 ## `listen:`
 
-一个监听端点;站点用 `listen: [<id>]` 挂上去。整块在结构指纹里(指纹是 `(addr, tls)` 加上条目本身的增删)。
+一个监听端点;站点用 `listen: [<id>]` 挂上去。结构指纹只含 `(addr, tls)` 加上条目本身的增删 —— 换地址、换证书、增删 listener 要 `--upgrade`,其余字段(如 `real_ip_from`)热加载就生效。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
@@ -117,6 +117,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls.cert` | 路径 | 未配 = error | 相对所在文件解析;必须存在;`check` 还会用 `TlsSettings::intermediate` 真解析一次 | `--upgrade` |
 | `tls.key` | 路径 | 未配 = error | 同上 | `--upgrade` |
 | `tls.h2` | bool | `true` | 无 | `--upgrade` |
+| `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。列在这里的对端可以用 `X-Forwarded-For` 替客户端报名;`all` → warn。语义与它影响哪几处判定见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
 
 `tls.cert/key` 是这个 listener 的**默认**证书:同一 `addr` 上任何没能在 SNI 仓库里命中的连接都用它。站点级**没有** TLS 字段;按名字换证由 `CertStore` 完成,里面的条目来自 ACME(`server.auto_tls` + `sites[].auto_tls`),机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
 
@@ -410,6 +411,7 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | 两个 listener 同一个 `addr` | ``listen `web`: `addr` `0.0.0.0:80` is already used by another listener`` |
 | `tls` 里 `cert`/`key` 为空 | ``listen `web`: tls `cert` is required`` |
 | `tls` 的证书文件不存在 | ``listen `web`: tls cert file not found: /etc/orbweb/certs/example.crt`` |
+| `real_ip_from` 的某一项解析失败 | ``listen `web`: `real_ip_from` entry `10/8` is not an IP, a CIDR like 10.0.0.0/8, or `all` `` |
 | upstream 没有后端 | ``upstream `app`: no servers`` |
 | 同池内后端地址重复 | ``upstream `app`: duplicate server `10.0.0.11:8080` `` |
 | 后端地址不是数字 `IP:port` | ``upstream `app`: server `backend.internal:8080` must be a numeric IP:port`` |
@@ -522,6 +524,7 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `admin.allow` 配在 unix socket 上 | ``server.admin: `allow` checks source addresses and a unix socket has none; the socket's own permissions are the access control`` |
 | 某个 listener 的兜底站点被 `enabled: false` 关掉,且它没有别的兜底 | ``listener `web`: its default site(s) app are `enabled: false`, so hosts that match no name get orbweb's own 404`` |
 | `ui: true` 而这个二进制没有页面(只在 `--no-default-features` 的构建里出现) | ``server.admin: `ui` is on, but this binary was built without the embedded page (cargo build --no-default-features); /ui/ will answer 404`` |
+| `real_ip_from` 里有 `all` | ``listen `web`: `real_ip_from` trusts `all`, so any peer can name the client in `X-Forwarded-For`; an `access:` rule and a `client_ip` limit are then only as honest as that header`` |
 
 另外两条与配置有关但只在**运行时**出现(`server.error_log`、`server.user`/`group` 在前景模式下不生效),原文与原因见 [05-operations.md](05-operations.md) 的前台与 daemon。
 

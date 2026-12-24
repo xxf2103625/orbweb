@@ -358,6 +358,76 @@ after=$(wc -l < tmp/access.log 2>/dev/null | tr -d ' ')
 want "the moved file kept the lines written before it" "$(wc -l < tmp/access.log.moved | tr -d ' ')" "$before"
 sed -i '' 's/^  threads: 3$/  threads: 2/' $CFG
 
+# --- real_ip_from ------------------------------------------------------------
+# Every request in this suite arrives from 127.0.0.1, which is exactly what a listener behind a
+# local proxy sees: one address for every visitor. `real_ip_from` decides whether the address the
+# proxy forwarded is believed -- and only for that listener.
+REAL=http://127.0.0.1:18088
+real() { # real HOST PATH HEADER -> status
+  curl -sS -m 10 -o /tmp/orb_body -w '%{http_code}' -H "Host: $1" -H "$3" "$REAL$2" 2>/dev/null
+}
+real_body() { # real_body HOST PATH HEADER -> body
+  curl -sS -m 10 -H "Host: $1" -H "$3" "$REAL$2" 2>/dev/null
+}
+want "an untrusted peer cannot name itself in" \
+  "$(status real-untrusted.test / 'X-Forwarded-For: 203.0.113.7')" "403"
+want "the same socket is admitted once the listener trusts it" \
+  "$(real real.test / 'X-Forwarded-For: 203.0.113.7')" "200"
+want "a forwarded address the ACL refuses is refused" \
+  "$(real real.test / 'X-Forwarded-For: 198.51.100.9')" "403"
+# Right to left, not left to right: the leftmost entry is the one a client wrote for itself, so
+# an extra hop in front of the proxy cannot promote anyone.
+want "a hop the listener does not trust wins over the leftmost" \
+  "$(real real.test / 'X-Forwarded-For: 203.0.113.7, 198.51.100.9')" "403"
+want "a chain of only trusted hops ends at the leftmost" \
+  "$(real real.test / 'X-Forwarded-For: 203.0.113.7, 127.0.0.1')" "200"
+want "no header leaves the proxy itself as the client" \
+  "$(real real.test / 'X-Forwarded-For:')" "403"
+# The address the backend is told about is the one the rules were applied to.
+has "the backend sees the resolved client appended to the chain" \
+  "$(real_body realxff.test / 'X-Forwarded-For: 203.0.113.7')" '"xff": "203.0.113.7, 203.0.113.7"'
+# The log is buffered; give the maintenance service a beat to hand the lines over.
+sleep 1.3
+grep -q '"client":"203.0.113.7:' tmp/access.log \
+  && ok "the access log names the resolved client" || bad "the access log names the resolved client" "$(grep -o '"client":"[^"]*"' tmp/access.log | tail -1)"
+# One bucket per visitor. `rate: 1, burst: 3`: six rapid requests drain a bucket and leave less
+# than one token behind, so what follows is refused whatever the timing of the loop.
+for _ in 1 2 3 4 5 6; do real realrl.test / 'X-Forwarded-For: 203.0.113.7' >/dev/null; done
+want "a throttled visitor is refused" \
+  "$(real realrl.test / 'X-Forwarded-For: 203.0.113.7')" "429"
+want "a second visitor is not charged for the first" \
+  "$(real realrl.test / 'X-Forwarded-For: 198.51.100.9')" "200"
+# The same limits on a listener with no trust list: both requests really do come from the proxy,
+# so a brand-new address walks into the bucket the first one drained.
+for _ in 1 2 3 4 5 6; do status realrl-plain.test / 'X-Forwarded-For: 203.0.113.7' >/dev/null; done
+want "without a trust list a fresh address shares the proxy's drained bucket" \
+  "$(status realrl-plain.test / 'X-Forwarded-For: 198.51.100.9')" "429"
+# `all` is a legitimate answer for a mesh that rewrites the header on every hop, but it hands a
+# client-controlled header to `access:`, so `check` says so out loud.
+cat > tmp/real-ip-bad.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18099", real_ip_from: ["10/8"]}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /, return: {status: 200, body: "ok\n"}}
+YAML
+has "check rejects a malformed real_ip_from entry" \
+  "$($BIN check -c tmp/real-ip-bad.yaml 2>&1)" "not an IP"
+cat > tmp/real-ip-warn.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18099", real_ip_from: ["all"]}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /, return: {status: 200, body: "ok\n"}}
+YAML
+has "check warns that trusting \`all\` believes any peer" \
+  "$($BIN check -c tmp/real-ip-warn.yaml 2>&1)" "trusts \`all\`"
+rm -f tmp/real-ip-bad.yaml tmp/real-ip-warn.yaml
+
 # --- shutdown drain ----------------------------------------------------------
 # The last requests before the signal are still in the 64 KiB buffer; the maintenance
 # service has to hand them over instead of letting the process exit with them inside.
