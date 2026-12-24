@@ -12,6 +12,7 @@
 | 首次签发 | 已实现,**手动触发** | `POST /certs/issue {"site":"…"}` → `acme::Acme::issue_now`;续期之前没有任何自动下单 |
 | 续期循环与退避 | 已实现 | `acme::AcmeService` 后台服务,60s 一扫,只处理已经签发过的名字 |
 | `GET /certs` | 已实现 | `admin.rs::list_certs`:`sni_unmatched`、每张证的 `not_after`/`seconds_left`,开了 auto_tls 再加 `planned`(含 `awaiting_first_order`/`renewing`)/`pending`/`renew_before_secs` |
+| 接手已有证书(certbot 签过的、自购的) | 已实现,**靠目录形态而不是配置** | 把 `fullchain.pem`+`privkey.pem` 放进 `dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库并按 SAN 回答 SNI;见下面的「预置已有证书」 |
 | TLS-ALPN-01 | 未实现 | 只有 HTTP-01。握手侧的挂载点(`SniSelector`)已经在,缺的是 `acme-tls/1` 一次性自签 |
 | DNS-01 / 通配符 | 未实现 | 要 DNS provider 凭证;只有通配名的 `auto_tls` 站点被 `check` 直接拒绝,而不是等一次失败的 order |
 | OCSP stapling | 未定 | 取决于 openssl 侧能力 |
@@ -41,6 +42,23 @@ pingora 提供 `TlsAccept` trait(`pingora-core/src/listeners/mod.rs`),`certifica
 
 `server.auto_tls` 本身在结构指纹里(单独一项,拒绝时点名 `server.auto_tls`):CA、contact、`dir` 是 `acme` 服务建立时读一次的东西,reload 改不动它们,要 `orbweb run --upgrade`。
 
+## 预置已有证书
+
+仓库的条目只有两个来源(ACME 签的、listener 自带的默认证书),但 `restore()` 只认磁盘目录,不问来路 —— 所以从 nginx/certbot 迁过来时,可以把现成的证**拷进** `dir/certs/<名字>/` 就完成切换,不必等一次签发:
+
+```text
+/var/lib/orbweb/acme/certs/book.example.com/fullchain.pem   # 整条链:leaf + 中间证书
+/var/lib/orbweb/acme/certs/book.example.com/privkey.pem     # 0600,服务账号读得到
+```
+
+三条要注意的:
+
+- **拷副本,不要软链接到 certbot 的 `live/<域名>/`**。`live/` 下面本来就是一层指向 `archive/` 的软链接,而 orbweb 续期是「写 `<name>.pem.tmp` 再 `rename`」—— 一次续期就会把那层软链接换成普通文件,LE 的 `live/archive` 结构被改掉,`certbot certificates` 从此看不清这个域名的链。
+- **`restore()` 只在配了 `server.auto_tls` 时运行**(没有 ACME 服务就没有人装仓库)。所以「只想让 orbweb 按名字发我给的证、续期仍归 certbot」也配 `server.auto_tls`,但**不给任何站点** `auto_tls: true`:仓库照样装满,只是没有站点进续期计划,代价是 `check` 一条 `nothing will be issued` 的 warn。这条路要自己保证磁盘上的文件是新的(certbot 续期之后拷过来并 `orbweb run --upgrade` 或重启,`restore()` 只在启动时读)。
+- **目录名只是文件放哪,能服务哪些名字以 SAN 列表为准**;目录名不在 SAN 里会 warn,并且不会替那个名字挡下单。`restore()` 会把恢复回来的名字算作「我们签过的」,所以配了 `auto_tls: true` 的站点从此只续不重签 —— 交接证书等于把续期责任一起接过来,两边都在签就是每周多烧一份 LE 额度。
+
+## 换 CA 与账户
+
 换 CA 不止是改配置:`instant-acme` 用 `dir/account.json` 里存的 `directory` 重建客户端,不看配置里的 `ca`。所以启动时会比对两者,不一致就直接失败并说明怎么办 —— 把 `ca` 指回原来那个,或者挪走 `account.json` 让 orbweb 在新 CA 重新注册。ACME 账户不能在 CA 之间搬,静默地继续用旧 CA、同时在启动日志里打印新 CA,只会让人多查一天。
 
 ## challenge 不能被站点规则拦住
@@ -64,6 +82,7 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
   - `{"force":true}` 立刻再签一张(换密钥、补 SAN);已经覆盖且没到期的站点不带 `force` 下单会得到 409,回答里写明怎么覆盖。同名 order 正在跑时也是 409,不会有两个进程似地下两单。
 - **扫描**:`AcmeService` 每 60s 看一遍计划,只处理 `need()` 说是我们的活的站点:窗口内(`seconds_left < renew_before`)→ 续期;证书不再覆盖站点当前的全部 `server_names`(站点加了名字)→ 重签;其余跳过。扫的代价是一次内存查表,所以不需要每站一个定时器。
 - **一站一证**:一个 order 里放该站点全部可签发名,拿到的是带多 SAN 的一张证书;仓库里每个名字都指向同一个 `CertPair`。「覆盖了没有」按 SAN 列表判,不按「主名下面有没有东西」—— 后者会让加了 `server_names` 的站点在旧证的剩余寿命里一直把新名字发成证书不匹配。
+- **一个名字验证不了,整单作废**:order 是原子的,站点 `server_names` 里任何一个可签发名验证失败(最常见的是那个名字根本没有 A 记录,或者还指着旧机器),CA 就把整张 order 判 `Invalid`,回答 `order never became ready (status Invalid)`,同单里本来能签的名字也一起签不下来。所以 `auto_tls: true` 的站点里不要放「以后可能用」的名字:先只放真能公网验证的那个,剩下的等 DNS 切过来再加(加了会自动重签,见上条)。失败的回答会点名:验证结果写在各自的 authorization 上,orbweb 在 order 判负之后逐个再问一次,把 CA 认为验证不了的那个名字连它给的原因一起带出来(`order never became ready (status Invalid): www.example.com: API error: …`),`POST /certs/issue` 的 502 与 `GET /certs` 的 `pending` 都是这句话。问不到就只报状态,不因为点不到名而丢掉原因。
 - **落盘顺序**:先用 PEM 构造 `CertPair`(密钥与链必须成对),再写 `privkey.pem`、后写 `fullchain.pem`。写坏一半或写进去一对不匹配,`restore()` 会拒绝整目录,站点退回 listener 自带证书 —— 所以宁可在落盘前失败。临时名带 pid:`--upgrade` 的新旧进程会重叠几秒,共用临时名可能拼出一对来自不同 order 的文件。
 - **短寿命 CA**:如果 CA 签出的证书寿命本来就短于 `renew_before`(pebble、多数私有 CA),签发成功后不会每分钟重下一单:下一次下单排在 `(剩余寿命 - renew_before)`,已经必然在窗口内时排 `renew_before/4`(最少 60s),并 warn 一次说明这个 CA 满足不了那个窗口。
 - **账户**:`dir/account.json` 在就先 `from_credentials`,不在就注册一次并**立刻**落盘(LE 按 IP 统计注册数,注册成功却没存下密钥比重试一次贵得多)。`ca_root` 用来信任 pebble 或私有 ACME 的根。账户相关的错误都带上文件名与 CA 地址,否则「删掉 account.json 重来」这条出路没人知道。
@@ -96,5 +115,6 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 - 续期在窗口打开后的下一轮扫描落地(约一分钟,日志里那条是 `(inside the renewal window)`),序列号变化,新链同样验证通过 —— 没重启、没断连,也没有人再下单。
 - 连打 30 次 challenge 路径全是 404,一次 429/301/200 都没有;而同一个站点的 `limits.rate: 1` 对普通路径确实会 429。这条断言防的就是「用户配置挡住签发」的回归。
 - 杀掉 pebble 再重启 orbweb:证书从磁盘恢复并继续通过验证,启动日志说明恢复了几张。
+- 真实域名(生产 Let's Encrypt、域名在 Cloudflare 后面)签过一张:`POST /certs/issue {"site":…,"force":true}` 之后 8 秒拿到证,`GET /certs` 与 `openssl s_client -servername` 都对得上新证;同一轮里带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,去掉那个名字之后立刻签成 —— 上面那条「整单作废」就是这么数出来的。自动续期要等到窗口打开,记录在 TODO.md 的 6.3。
 
 真实域名的签发 + 自动续期是 M4 的退出标准(见 [11-roadmap.md](11-roadmap.md)),pebble 只证明协议与热替换正确,不证明速率限制处理正确。
