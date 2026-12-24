@@ -21,8 +21,8 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 节 | 内容 | 状态 | 设计文档 |
 | --- | --- | --- | --- |
 | 3 | 配置分层与内存快照、后端池运行时增删、路由表原子替换、配置 watcher、Admin API、审计与回滚、乐观锁 | 已完成:后端集合运行时换(`PUT /upstreams/{name}/servers`)、watcher 走轮询;换成 kqueue/inotify 事件只是省掉周期,列为后续 | [07-admin-api.md](07-admin-api.md) |
-| 4 | ACME 选型定案、账户管理、`auto_tls`、challenge 共存、证书仓库、热替换、续期与退避、SAN/通配符、异常兜底、OCSP | 大部分完成:HTTP-01 签发、账户持久化、challenge 先于站点规则、仓库与热替换、续期与退避、多 SAN 单证、失败兜底、`/certs` 诊断已落地;TLS-ALPN-01 已实现(`challenge: alpn01`)、OCSP stapling 未做;DNS-01 与通配符已实现(`server.auto_tls.challenge: dns01` + `dns_command` 钩子) | [08-tls-acme.md](08-tls-acme.md) |
-| 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证与角色、UI 自身证书 | 页面全部落地:概览、站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(按 id 续传)、四张指标图。还缺两类:浏览器口令登录(session/CSRF/登录限速,现在用长期 token)、UI 自身走 orbweb 的证书体系(内置站点) | [09-web-ui.md](09-web-ui.md) |
+| 4 | ACME 选型定案、账户管理、`auto_tls`、challenge 共存、证书仓库、热替换、续期与退避、SAN/通配符、异常兜底、OCSP | 大部分完成:HTTP-01 签发、账户持久化、challenge 先于站点规则、仓库与热替换、续期与退避、多 SAN 单证、失败兜底、`/certs` 诊断已落地;TLS-ALPN-01 已实现(`challenge: alpn01`)、OCSP stapling 决定不做(LE 已关停 OCSP,签出的证没有 OCSP URL);DNS-01 与通配符已实现(`server.auto_tls.challenge: dns01` + `dns_command` 钩子) | [08-tls-acme.md](08-tls-acme.md) |
+| 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证与角色、UI 自身证书 | 页面全部落地:概览、站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(按 id 续传)、四张指标图;浏览器口令登录也已落地(会话 cookie + CSRF + 登录限速);UI 走 HTTPS 走「自己代理自己」那条路,过口的每一样都有断言,见 [09-web-ui.md](09-web-ui.md) | [09-web-ui.md](09-web-ui.md) |
 | 6 | `/metrics`、`/healthz`、`/readyz`、运行时调日志级别、优雅停机核对 | 已完成 | [10-metrics.md](10-metrics.md) |
 
 第 2 节还剩两项:压缩(见下,决定不做)、缓存的磁盘后端与 `Vary` 变体键(列为后续,不属于任何里程碑)。
@@ -31,11 +31,12 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 
 | 层 | 要验什么 | 现状 |
 | --- | --- | --- |
-| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 150 项(见 TODO.md 6.1) |
-| 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态、日志流的帧解析与续传 | **已过**:`cd web && pnpm test` 83 项(见 [09-web-ui.md](09-web-ui.md)) |
-| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应 | **已过**:`tmp/m2_check.sh` 142 项断言 |
+| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、`acmeIdentifier` 扩展的 DER | **已过**:`cargo test` 181 项(见 TODO.md 6.1) |
+| 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态、日志流的帧解析与续传 | **已过**:`cd web && pnpm test` 117 项(见 [09-web-ui.md](09-web-ui.md)) |
+| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应、两张站点证书按 SNI 各归各 | **已过**:`tmp/m2_check.sh` 190 项断言 |
 | 集成 | WebSocket:101 之后字节还能来回、日志在隧道结束时写一条、`limits.concurrent` 什么时候放手 | **已过**:`tmp/ws_check.sh` 43 项断言(裸 socket 自己写帧的编解码)。原先这条记在上一行下面,实际 0 断言 |
-| ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 40 项全绿(pebble 配 8080 验证端口、120 秒证书);作废的 order 点名那个名字另在生产 LE 上验过一次,见 [08-tls-acme.md](08-tls-acme.md) |
+| 集成 | 控制 API 与页面(登录、乐观锁、启停、文件视图)、日志实时流、四张指标图、响应缓存、配置 watcher | **已过**:`tmp/m3_check.sh` 257 项(含页面挂在自己的 TLS 站点后面的一段)、`tmp/logs_check.sh` 35 项、`tmp/metrics_check.sh` 55 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项 |
+| ACME | 本地 pebble CA 跑通「申请 → 验证 → 安装 → 续期 → 热替换」,三种验证方式各一条:HTTP-01、TLS-ALPN-01(站点只挂 TLS 口)、DNS-01(通配名 + hook) | **已过**:`tmp/acme_check.sh` 58 项 + `tmp/dns01_check.sh` 32 项全绿(pebble 配 8080 验证端口、443 验证端口、120 秒证书);作废的 order 点名那个名字、以及 TLS-ALPN-01 的真签发另在生产 LE 上验过,见 [08-tls-acme.md](08-tls-acme.md) |
 | 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | **测了四轮,三条里达成一条**(Linux 容器,arm64,10 核,`ab -n 20000 -c 50` 取三轮中位,`wrk -t4 -c 50 -d 5s` 量百分位,数字见 [TODO.md](../TODO.md) 的 6.2)。静态:新建连接 44.2k 对 nginx 41.1k(反超),keepalive 97.8k 对 170–185k —— 第四轮把这一格从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒),差距从 2.5 倍收窄到 1.8 倍。反代:第二轮的「低 12–25%」查到根因是分配器(on-cpu 早就齐平),换 mimalloc 后 2 worker keepalive 54.7k 对 56.7k、新建连接 40.9k 对 48.5k;同机加到 4 worker 则新建连接 46.1k 对 37.6k(反超)、keepalive 79.3k 对 106.3k。**P99 更低没达成**(1.66ms 对 1.26ms);**内存显著更小没达成**(启动 31.6 MiB 对 13.4 MiB,其中 9.6 MiB 是二进制 text、10 MiB 线程栈、10 MiB mimalloc 缓存),但 nginx 每加一个 worker 是一个进程,8 worker 时两边都是 ~51 MiB |
 | 升级 | fd 继承期间持续打流,断言 0 连接错误 | **已过**(`tmp/upgrade_check.sh` 23 项,连跑三遍,并在部署机上用真配置跑过):在途请求拿到完整响应、升级期间 0 连接错误、旧进程退出、reload 拒掉的 listener 在新进程上起来、管理口在交接之后仍应答。顺带修过两个真 bug:`--upgrade` 原先没人给旧进程发 `SIGQUIT`(两个进程互相等到天黑),以及管理口不在 fd 交接名单里导致新进程从此没有 API,见 [05-operations.md](05-operations.md) 的零停机升级 |
 

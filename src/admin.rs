@@ -85,6 +85,9 @@ struct AdminState {
     /// Source addresses the API answers to. Empty when the listener has no address to check
     /// (a unix socket), or when `allow` was written empty, which refuses everything.
     allow: Vec<IpNet>,
+    /// `server.admin.real_ip_from`: proxies whose `X-Forwarded-For` may name the client. Only the
+    /// login throttle and the log line follow it; `allow` above is the gate, and it reads the peer.
+    trusted: Vec<IpNet>,
     /// True when the listener is a unix socket: there is no peer address, so `allow` is not
     /// consulted and the socket's own mode is the access control.
     socket: bool,
@@ -149,6 +152,12 @@ impl AdminService {
             .filter_map(|entry| crate::access::parse_networks(entry))
             .flatten()
             .collect();
+        let trusted = cfg
+            .real_ip_from
+            .iter()
+            .filter_map(|entry| crate::access::parse_networks(entry))
+            .flatten()
+            .collect();
         AdminService {
             listen: cfg.listen.clone(),
             bind_wait,
@@ -160,6 +169,7 @@ impl AdminService {
                 limits,
                 creds,
                 allow,
+                trusted,
                 socket: cfg.listen.starts_with("unix:"),
                 ui: cfg.ui,
                 sessions: Arc::new(Sessions::default()),
@@ -818,10 +828,13 @@ async fn authenticate(
     // The same answer, for the one caller that has to know it before it renders anything: the Web
     // UI asks `/whoami` once and hides the write controls for a `viewer` instead of letting someone
     // press a button and read a 403.
+    // The address the API believes the caller has, which with `real_ip_from` set is the browser
+    // behind the front rather than the front -- the same rule the login throttle follows, so
+    // `/whoami` is how an operator sees whether that setting is configured the way they meant.
     let address = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0.ip().to_string());
+        .map(|_| client_address(&req, &state.trusted).to_string());
     req.extensions_mut().insert(Whoami {
         name: who.clone(),
         role: match role {
@@ -924,6 +937,45 @@ fn peer_address(req: &Request) -> std::net::IpAddr {
         .map(|info| info.0.ip())
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }
+/// The address to throttle and to name in the log. The peer unless a proxy the configuration trusts
+/// says otherwise: `X-Forwarded-For` is read from the right, and the first address that is not
+/// itself trusted is the client as that proxy saw it. Everything trusted gets skipped, so a front
+/// that appends to a chain it did not write cannot make an unrelated address look like the client.
+///
+/// Nothing that *authorises* a request goes through here -- `allow` and the tokens read the peer,
+/// which is the one thing a client cannot put in a header.
+fn client_address(req: &Request, trusted: &[IpNet]) -> std::net::IpAddr {
+    let peer = peer_address(req);
+    if trusted.is_empty() || !trusted.iter().any(|net| net.contains(&peer)) {
+        return peer;
+    }
+    let chain = req
+        .headers()
+        .get_all("X-Forwarded-For")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|hop| hop.trim().parse::<std::net::IpAddr>().ok())
+        .collect::<Vec<_>>();
+    forwarded_client(&chain, trusted, peer)
+}
+
+/// The same walk without a request in the way: the chain as it arrived, right to left, first
+/// address the trusted set does not cover. A chain that is nothing but trusted addresses (a front
+/// that appended its own loopback to a header the client forged) says nothing about the client, so
+/// the peer it came from is the honest answer.
+fn forwarded_client(
+    chain: &[std::net::IpAddr],
+    trusted: &[IpNet],
+    peer: std::net::IpAddr,
+) -> std::net::IpAddr {
+    chain
+        .iter()
+        .rev()
+        .find(|ip| !trusted.iter().any(|net| net.contains(*ip)))
+        .copied()
+        .unwrap_or(peer)
+}
 
 /// Compare without a short-circuiting byte loop: a wrong token then leaks only its length.
 fn matches_token(header_value: &str, token: &str) -> bool {
@@ -957,7 +1009,7 @@ struct LoginBody {
 /// keeping the credential in its own storage -- where every script on the origin could read it, and
 /// where it would outlive the tab.
 async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
-    let address = peer_address(&req);
+    let address = client_address(&req, &state.trusted);
     if let Some(wait) = state.sessions.retry_after(address) {
         let secs = wait.as_secs().max(1).to_string();
         return (
@@ -2039,7 +2091,8 @@ async fn rollback(
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_waiting, matches_token};
+    use super::{bind_waiting, forwarded_client, matches_token};
+    use ipnet::IpNet;
     use std::time::Duration;
 
     #[tokio::test]
@@ -2102,5 +2155,50 @@ mod tests {
         assert!(!matches_token("bearer secret", "secret"));
         assert!(!matches_token("secret", "secret"));
         assert!(!matches_token("Basic secret", "secret"));
+    }
+
+    fn nets(entries: &[&str]) -> Vec<IpNet> {
+        entries
+            .iter()
+            .flat_map(|entry| crate::access::parse_networks(entry).unwrap())
+            .collect()
+    }
+
+    fn ips(entries: &[&str]) -> Vec<std::net::IpAddr> {
+        entries.iter().map(|e| e.parse().unwrap()).collect()
+    }
+
+    /// The front's own address is not the client: the browser behind it is, which is the whole
+    /// reason the setting exists -- otherwise one person mistyping a token throttles everyone
+    /// arriving through the same proxy.
+    #[test]
+    fn a_trusted_front_names_the_client() {
+        let trusted = nets(&["127.0.0.0/8"]);
+        let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(
+            forwarded_client(&ips(&["203.0.113.9"]), &trusted, peer),
+            "203.0.113.9".parse::<std::net::IpAddr>().unwrap()
+        );
+        // The rightmost untrusted hop: the front appended itself (or a second proxy did), and
+        // anything to the left of an untrusted address is a claim nobody verified.
+        assert_eq!(
+            forwarded_client(
+                &ips(&["198.51.100.7", "203.0.113.9", "127.0.0.1"]),
+                &trusted,
+                peer
+            ),
+            "203.0.113.9".parse::<std::net::IpAddr>().unwrap()
+        );
+    }
+
+    /// A chain made only of addresses this API already trusts says nothing about who the client
+    /// is, so the answer is the peer it arrived from rather than the leftmost claim.
+    #[test]
+    fn a_chain_of_trusted_hops_names_nobody() {
+        let trusted = nets(&["127.0.0.0/8", "10.0.0.0/8"]);
+        let peer: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        for chain in [Vec::new(), ips(&["10.0.0.9", "127.0.0.1"])] {
+            assert_eq!(forwarded_client(&chain, &trusted, peer), peer);
+        }
     }
 }

@@ -20,7 +20,9 @@ GET  /logs/stream      → SSE(日志页的数据源)
 - **`cargo build --no-default-features`** 编出的二进制不带资源(`ui` 是默认 feature)。这时候 `/ui/` 回答一句人话说明这个二进制里没有页面,而不是一个空目录假装是页面;`check` 也会警告「`ui` 开着但这个二进制没有页面」。
 - **没有 `web/dist` 也能 `cargo build`**:`build.rs` 先把空目录建出来,`include_dir!` 展开时才看得到东西。CI 里只编后端不需要 node。
 
-页面挂在 admin listener 上,所以它跟着 `server.admin.allow` 与 `token` 走,默认只监听 `127.0.0.1:8088`。想让它走自己的 HTTPS,再配一个指向它的站点即可(内置站点 `ui.orbweb.local` 那套还没做);管理页面自己不需要证书也能用,因为默认就是明文回环。
+页面挂在 admin listener 上,所以它跟着 `server.admin.allow` 与 `token` 走,默认只监听 `127.0.0.1:8088`。管理页面自己不需要证书也能用,因为默认就是明文回环。
+
+要让它走 HTTPS,就写一个指回这个端口的站点 —— orbweb 代理自己和代理别人是同一条代码路径,没有什么「内置站点」的特殊形态:一个 TLS listener(证书走 `sites[].tls` 或 `auto_tls: true`),一个 `upstreams` 条目指向 `127.0.0.1:8088`,站点把所有路径转过去。`tmp/m3_check.sh` 最后一段就是这么跑的,过口的每一样都单独断言过:页面本体、带 `immutable` 的资源、h2、`POST /login` 发的两个 cookie、会话 + CSRF 的写请求(少了 CSRF 头照样 403)、Bearer token 的调用、日志实时流的第一帧在三秒内到(代理缓冲响应会让这条变红)。只有一件事要另外配:`server.admin.real_ip_from` 写上这个站点的地址,否则登录失败计数按代理记,十次输错口令全公司一起被锁一分钟 —— `/whoami` 的 `address` 显示的是谁,就是这个设置配对没配对。
 
 响应头:`index.html` 与资源都带 CSP(`script-src 'self'`,样式允许 `unsafe-inline` 因为 vite 把关键 CSS 内联进 HTML)、`X-Content-Type-Options: nosniff`;`/assets/` 下一年的 `immutable`,`index.html` 是 `no-store` —— 缓存错了就等于升级之后还在跑旧页面。
 

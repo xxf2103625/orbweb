@@ -224,6 +224,15 @@ pub struct AdminConfig {
     /// port ends up on the public interface. Ignored on a unix socket, which has no source address
     /// to check; `/healthz` is always reachable so a monitor does not need to be listed.
     pub allow: Option<Vec<String>>,
+    /// Which proxies may name the client in `X-Forwarded-For`. Unset means the peer address *is*
+    /// the client, which is right when nothing stands in front of this port. Put the front's address
+    /// here when the page and API are served through one of orbweb's own sites (or any other proxy):
+    /// `POST /login` then throttles and logs the browser behind the front instead of the front, so
+    /// one person mistyping a token no longer locks out everyone arriving through the same proxy.
+    /// It moves no gate: `allow` and every credential check still read the peer address, the one
+    /// thing a client cannot lie about.
+    #[serde(default)]
+    pub real_ip_from: Vec<String>,
     /// Append-only JSON-lines record of every accepted change.
     pub audit_log: Option<PathBuf>,
     /// Serve the embedded management page at `/ui/` on this listener. On by default -- the page is
@@ -240,6 +249,7 @@ impl Default for AdminConfig {
             token: None,
             tokens: Vec::new(),
             allow: None,
+            real_ip_from: Vec::new(),
             audit_log: None,
             ui: true,
         }
@@ -2132,6 +2142,26 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                         .into(),
                 );
             }
+        }
+        for entry in &admin.real_ip_from {
+            if crate::access::parse_networks(entry).is_none() {
+                errors.push(format!(
+                    "server.admin: `real_ip_from` entry `{entry}` is not an IP, a CIDR like \
+                     10.0.0.0/8, or `all`"
+                ));
+            }
+        }
+        if admin
+            .real_ip_from
+            .iter()
+            .any(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "all" | "any"))
+        {
+            warnings.push(
+                "server.admin: `real_ip_from` trusts `all`, so any client can name itself in \
+                 `X-Forwarded-For`; the login throttle and the log line are then only as honest \
+                 as that header (`allow` still reads the peer address)"
+                    .into(),
+            );
         }
     }
     for (name, u) in &cfg.upstreams {

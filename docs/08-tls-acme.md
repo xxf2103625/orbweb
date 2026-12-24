@@ -15,7 +15,7 @@
 | 接手已有证书(certbot 签过的、自购的) | 已实现,**两条入口** | 配置:`sites[].tls` 指两个文件,按这个站点的 `server_names` 进仓库,热加载跟着换;磁盘:把 `fullchain.pem`+`privkey.pem` 放进 `dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库并按 SAN 回答 SNI。见下面的「站点自己的证书」与「预置已有证书」 |
 | TLS-ALPN-01 | 已实现 | `server.auto_tls.challenge: alpn01`:自签证与 CSR 在 `src/tlsalpn.rs`,握手侧两个回调在 `src/tls.rs`(选证让位给待验证的名字、ALPN 谈 `acme-tls/1`),见「TLS-ALPN-01」 |
 | DNS-01 / 通配符 | 已实现 | `server.auto_tls.challenge: dns01` + `dns_command`,见「DNS-01 与通配符」 |
-| OCSP stapling | 未定 | 取决于 openssl 侧能力 |
+| OCSP stapling | 不做 | LE 的 OCSP 服务 2025-08-06 关停,签出来的证书里连 OCSP URL 都不写了(本机那张的 AIA 只剩 `CA Issuers`),没有可 stapling 的东西,见 TODO.md 的「待决策」 |
 
 ## SNI 逐连接选证
 
