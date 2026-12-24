@@ -8,6 +8,10 @@ server:
   error_log: /Users/xxf/work/orbweb/tmp/watch-error.log
   # The whole point: notice an edit without a signal, and without a second writer racing it.
   watch_config: 1s
+  # One write in the harness comes over the API rather than from an editor, to check that a
+  # refusal there does not come back through the watcher as a phantom change.
+  admin:
+    listen: 127.0.0.1:18099
 
 include: [watch.d]
 

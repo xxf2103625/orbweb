@@ -85,23 +85,61 @@ fn block_end(lines: &[&str], from: usize, block_indent: usize) -> usize {
 /// candidates — a location has no `name`, so anything that looks like one belongs to the site.
 fn item_name(lines: &[&str], item_indent: usize) -> Option<String> {
     for (n, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
         let candidate = if n == 0 {
-            line.trim_start().strip_prefix("- ")
+            // A bare dash carries no name: the entry's keys start on the lines below it.
+            if trimmed == "-" {
+                continue;
+            }
+            trimmed.strip_prefix("- ")
         } else {
             if indent(line) != item_indent + 2 {
                 continue;
             }
-            Some(line.trim_start())
+            Some(trimmed)
         };
-        let value = candidate?
-            .strip_prefix("name:")
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        if let Some(value) = value {
-            return Some(unquote(value));
+        let Some(candidate) = candidate else { continue };
+        // `- {name: one, listen: [web]}`: a flow mapping has to be parsed, not scanned for a
+        // prefix. A flow entry written across several lines is not recognised, and the caller
+        // refuses to edit that entry by name rather than replacing the wrong lines.
+        if candidate.starts_with('{') {
+            if let Ok(serde_yaml_ng::Value::Mapping(entry)) =
+                serde_yaml_ng::from_str::<serde_yaml_ng::Value>(candidate)
+            {
+                if let Some(found) = entry
+                    .get(serde_yaml_ng::Value::String("name".to_string()))
+                    .and_then(|value| value.as_str())
+                {
+                    return Some(found.to_string());
+                }
+            }
+            continue;
+        }
+        let Some(rest) = candidate.strip_prefix("name:") else {
+            continue;
+        };
+        let value = unquote(strip_comment(rest.trim()));
+        if !value.is_empty() {
+            return Some(value);
         }
     }
     None
+}
+
+/// Cut a trailing comment off a scalar. YAML starts one at a `#` that opens the value or follows a
+/// space, and never inside a quoted one, so `- name: one  # keep this note` names `one`.
+fn strip_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let mut quote = 0u8;
+    for (n, byte) in bytes.iter().enumerate() {
+        match (quote, *byte) {
+            (0, b'#') if n == 0 || matches!(bytes[n - 1], b' ' | b'\t') => return value[..n].trim_end(),
+            (0, b'"') | (0, b'\'') => quote = *byte,
+            (open, c) if open == c => quote = 0,
+            _ => {}
+        }
+    }
+    value
 }
 
 /// Drop the quotes a scalar was written with, if it has a matching pair.
@@ -120,18 +158,23 @@ pub fn splice(text: &str, span: &Span, replacement: &str) -> String {
     let lines = text.lines().collect::<Vec<_>>();
     let start = span.start.min(lines.len());
     let end = span.end.clamp(start, lines.len());
+    // A file written with CRLF has to come back with CRLF: `lines()` drops the `\r` from every
+    // line, so emitting a bare `\n` back would rewrite the whole file, and the operator's next
+    // `git diff` of their configuration would show every line touched for the sake of one entry.
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = String::with_capacity(text.len() + replacement.len() + 1);
+    let emit = |out: &mut String, line: &str| {
+        out.push_str(line.strip_suffix('\r').unwrap_or(line));
+        out.push_str(eol);
+    };
     for line in &lines[..start] {
-        out.push_str(line);
-        out.push('\n');
+        emit(&mut out, line);
     }
     for line in replacement.lines() {
-        out.push_str(line);
-        out.push('\n');
+        emit(&mut out, line);
     }
     for line in &lines[end..] {
-        out.push_str(line);
-        out.push('\n');
+        emit(&mut out, line);
     }
     out
 }
@@ -141,6 +184,9 @@ pub fn splice(text: &str, span: &Span, replacement: &str) -> String {
 pub struct SiteSpan {
     pub span: Span,
     pub item_indent: usize,
+    /// The `&anchor` the dash carried, if it had one: the replacement has to keep it, or anything
+    /// in the file that refers to it as `*anchor` breaks.
+    pub anchor: Option<String>,
 }
 
 /// The lines of the `sites:` list whose `name:` is `name`.
@@ -165,12 +211,21 @@ pub fn site_span(text: &str, name: &str) -> Result<SiteSpan, String> {
         if indent(lines[i]) < item_indent {
             break; // the list is over; whatever follows is another top-level key
         }
-        if indent(lines[i]) == item_indent && lines[i].trim_start().starts_with("- ") {
+        let trimmed = lines[i].trim_start();
+        // Either `- name: one` or, as a YAML library writes an anchored entry, a bare `-` with the
+        // keys on the lines below.
+        if indent(lines[i]) == item_indent && (trimmed.starts_with("- ") || trimmed == "-") {
             let end = block_end(&lines, i + 1, item_indent);
             if item_name(&lines[i..end], item_indent).is_some_and(|found| found == name) {
                 return Ok(SiteSpan {
                     span: Span { start: i, end },
                     item_indent,
+                    anchor: trimmed
+                        .strip_prefix("- ")
+                        .map(str::trim)
+                        .filter(|rest| rest.starts_with('&'))
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .map(str::to_string),
                 });
             }
             i = end;
@@ -236,11 +291,30 @@ pub fn servers_span(text: &str, upstream: &str) -> Result<ServersSpan, String> {
                 item_indent: entry_level + 2,
             });
         }
-        let end = block_end(&lines, servers + 1, entry_level);
-        let item_indent = (servers + 1..end)
-            .find(|&i| !skippable(lines[i]))
-            .map(|i| indent(lines[i]))
-            .unwrap_or(entry_level + 2);
+        // Which indentation the list uses decides where it ends: items indented past the key, or
+        // level with the key itself -- the latter is what a YAML library emits, so any file a tool
+        // has rewritten looks like that, and `block_end` would stop at its first item and leave it
+        // in the file under the replacement.
+        let mut end = servers;
+        let mut item_indent = None;
+        let mut i = servers + 1;
+        while i < lines.len() {
+            if skippable(lines[i]) {
+                i += 1;
+                continue;
+            }
+            let at = indent(lines[i]);
+            if at > entry_level
+                || (at == entry_level && lines[i].trim_start().starts_with("- "))
+            {
+                item_indent.get_or_insert(at);
+                end = i + 1;
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        let item_indent = item_indent.unwrap_or(entry_level + 2);
         return Ok(ServersSpan {
             span: Span {
                 start: servers,
@@ -260,16 +334,27 @@ pub fn servers_span(text: &str, upstream: &str) -> Result<ServersSpan, String> {
 /// The document comes back re-serialized: key order and scalars are preserved, but a comment the
 /// caller put in the request body does not survive. Comments already in the file, outside the
 /// entry being replaced, are untouched — only this entry's lines move.
-pub fn site_block(site: &serde_yaml_ng::Value, item_indent: usize) -> String {
+pub fn site_block(
+    site: &serde_yaml_ng::Value,
+    item_indent: usize,
+    anchor: Option<&str>,
+) -> String {
     let pad = " ".repeat(item_indent);
     let rendered = serde_yaml_ng::to_string(site).unwrap_or_default();
     let mut out = String::new();
-    for (n, line) in rendered.lines().enumerate() {
-        if n == 0 {
-            out.push_str(&format!("{pad}- {line}\n"));
-        } else {
-            out.push_str(&format!("{pad}  {line}\n"));
+    let mut lines = rendered.lines();
+    let first = lines.next().unwrap_or_default();
+    match anchor {
+        // The anchor goes back on the dash line, with the entry's keys underneath it -- the shape
+        // it was written in, and unambiguous, where `- &shared name: base` is not.
+        Some(anchor) => {
+            out.push_str(&format!("{pad}- {anchor}\n"));
+            out.push_str(&format!("{pad}  {first}\n"));
         }
+        None => out.push_str(&format!("{pad}- {first}\n")),
+    }
+    for line in lines {
+        out.push_str(&format!("{pad}  {line}\n"));
     }
     out
 }
@@ -434,7 +519,7 @@ sites:
             "name: two\nserver_names: [two.test]\nlisten: [web]\nlocations:\n  - path: /\n    return: {status: 204, body: \"ok\\n\"}\n",
         )
         .expect("a site mapping");
-        let block = site_block(&site, 2);
+        let block = site_block(&site, 2, None);
         assert!(block.starts_with("  - name: two\n"), "{block}");
         let text = "sites:\n  - name: one\n    listen: [web]\n";
         let span = site_span(text, "one").expect("one is there");
@@ -444,5 +529,115 @@ sites:
         assert_eq!(sites.len(), 1, "the replacement is one entry, not two");
         assert_eq!(sites[0]["name"], "two");
         assert_eq!(sites[0]["locations"][0]["return"]["status"], 204);
+    }
+
+    #[test]
+    fn a_servers_list_at_its_keys_own_column_is_replaced_whole() {
+        // The other legal indentation for a block sequence, and the one a YAML library emits, so
+        // any file a tool has rewritten looks like this.
+        let text = "\
+upstreams:
+  app:
+    servers:
+    - \"127.0.0.1:19111\"
+    - addr: \"127.0.0.1:19112\"
+      weight: 3
+    connect_timeout: 3s
+";
+        let span = servers_span(text, "app").expect("app is there");
+        assert_eq!(span.item_indent, 4, "the items sit at the key's own column");
+        let block = servers_block(
+            &[ServerEntry::Plain("127.0.0.1:19200".to_string())],
+            span.key_indent,
+            span.item_indent,
+        );
+        let edited = splice(text, &span.span, &block);
+        assert_eq!(
+            servers_of(&edited, "app"),
+            vec!["127.0.0.1:19200".to_string()],
+            "{edited}"
+        );
+        assert!(edited.contains("connect_timeout: 3s"), "{edited}");
+    }
+
+    #[test]
+    fn an_entry_named_under_a_bare_dash_a_comment_or_a_flow_style_is_rewritten_in_place() {
+        let text = "\
+sites:
+  - {name: flowy, listen: [web]}
+  -
+    name: dashed
+    listen: [web]
+  - name: noted  # keep this note
+    listen: [web]
+";
+        let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).expect("parses");
+        for name in ["flowy", "dashed", "noted"] {
+            let found = site_span(text, name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let entry = doc["sites"]
+                .as_sequence()
+                .expect("a list")
+                .iter()
+                .find(|entry| entry["name"].as_str() == Some(name))
+                .cloned()
+                .unwrap_or_else(|| panic!("{name} is in the file"));
+            let block =
+                site_block(&entry, found.item_indent, found.anchor.as_deref());
+            let edited = splice(text, &found.span, &block);
+            let after: serde_yaml_ng::Value = serde_yaml_ng::from_str(&edited)
+                .unwrap_or_else(|e| panic!("{name}: the rewrite does not parse: {e}\n{edited}"));
+            let names = after["sites"]
+                .as_sequence()
+                .expect("a list")
+                .iter()
+                .map(|entry| entry["name"].as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["flowy", "dashed", "noted"], "{name}: {edited}");
+        }
+        // The comment that was not on the replaced entry survives.
+        let found = site_span(text, "flowy").expect("flowy is there");
+        let entry = serde_yaml_ng::from_str::<serde_yaml_ng::Value>("name: flowy\nlisten: [web]\n")
+            .expect("a site mapping");
+        let edited = splice(
+            text,
+            &found.span,
+            &site_block(&entry, found.item_indent, None),
+        );
+        assert!(
+            edited.contains("# keep this note"),
+            "the third entry's comment is not ours to move: {edited}"
+        );
+    }
+
+    #[test]
+    fn a_crlf_file_comes_back_with_crlf() {
+        let text = "sites:\r\n  - name: one\r\n    listen: [web]\r\n";
+        let span = site_span(text, "one").expect("one is there");
+        let edited = splice(text, &span.span, "  - name: one\n    listen: [web]\n");
+        assert_eq!(edited, text, "one entry rewritten, no line ending changed");
+    }
+
+    #[test]
+    fn an_anchored_entry_keeps_its_anchor() {
+        let text = "\
+sites:
+  - &shared
+    name: base
+    listen: [web]
+  - name: other
+    listen: [web]
+";
+        let found = site_span(text, "base").expect("base is there");
+        assert_eq!(found.anchor.as_deref(), Some("&shared"));
+        let entry = serde_yaml_ng::from_str::<serde_yaml_ng::Value>("name: base\nlisten: [web]\n")
+            .expect("a site mapping");
+        let edited = splice(
+            text,
+            &found.span,
+            &site_block(&entry, found.item_indent, found.anchor.as_deref()),
+        );
+        assert!(edited.contains("  - &shared\n"), "{edited}");
+        let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&edited).expect("parses");
+        assert_eq!(doc["sites"].as_sequence().expect("a list").len(), 2);
     }
 }

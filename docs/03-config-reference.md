@@ -307,7 +307,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 ## `server.admin`
 
-控制 API。整块不写 = 一个监听口都不开。`listen`/`token`/`audit_log` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),而 `server.admin` **不在**结构指纹里 —— 改了它 reload 不会拒绝,但也确实不生效,只有 `orbweb run --upgrade` 或重启才换。语义与端点见 [07-admin-api.md](07-admin-api.md)。
+控制 API。整块不写 = 一个监听口都不开。`listen`/`token`/`audit_log` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),所以 `server.admin` 在结构指纹里:改它 reload 会 `409` 并点名 `server.admin`,而不是回一个 `200` 却继续用旧 token —— 要换得 `orbweb run --upgrade` 或重启。语义与端点见 [07-admin-api.md](07-admin-api.md)。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |

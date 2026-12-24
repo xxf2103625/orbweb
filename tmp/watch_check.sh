@@ -90,6 +90,23 @@ want "the next edit is picked up after a refusal" "$(served)" "third"
 want "the watcher applied exactly the changes on disk" \
   "$(logs | grep -c 'configuration changed on disk, applied version')" "2"
 
+# --- a refused API write must not come back as a phantom version --------------
+# `PUT /sites/{name}` writes the fragment, gets refused, and writes the old text back. The watcher
+# has to be left baselined on the text that is actually there, or it applies that rollback a second
+# later as a change nobody made: a new version, a fresh ETag for every client, an audit line and a
+# rollback slot spent on nothing.
+ver=$(curl -sS -m 5 "http://127.0.0.1:18099/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+code=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X PUT \
+  -H "If-Match: \"$ver\"" -H 'Content-Type: application/json' \
+  -d '{"name":"one","server_names":["watch.test"],"listen":["nosuch"],"locations":[{"path":"/","return":{"status":200,"body":"no\n"}}]}' \
+  "http://127.0.0.1:18099/sites/one")
+want "an API write the configuration refuses is refused" "$code" "422"
+want "and the refused text is not left in the file" "$(grep -c 'nosuch' "$FRAG")" "0"
+want "the site still serves what it did" "$(served)" "third"
+settled
+want "the rollback is not applied as a change nobody made" \
+  "$(logs | grep -c 'configuration changed on disk, applied version')" "2"
+
 # --- an entry-file edit works the same way ----------------------------------
 python3 - <<'PY'
 s = open('tmp/watch.yaml').read()
