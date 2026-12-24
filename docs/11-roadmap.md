@@ -21,7 +21,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 节 | 内容 | 状态 | 设计文档 |
 | --- | --- | --- | --- |
 | 3 | 配置分层与内存快照、后端池运行时增删、路由表原子替换、配置 watcher、Admin API、审计与回滚、乐观锁 | 已完成:后端集合运行时换(`PUT /upstreams/{name}/servers`)、watcher 走轮询;换成 kqueue/inotify 事件只是省掉周期,列为后续 | [07-admin-api.md](07-admin-api.md) |
-| 4 | ACME 选型定案、账户管理、`auto_tls`、challenge 共存、证书仓库、热替换、续期与退避、SAN/通配符、异常兜底、OCSP | 大部分完成:HTTP-01 签发、账户持久化、challenge 先于站点规则、仓库与热替换、续期与退避、多 SAN 单证、失败兜底、`/certs` 诊断已落地;TLS-ALPN-01、DNS-01/通配符、OCSP stapling 未做 | [08-tls-acme.md](08-tls-acme.md) |
+| 4 | ACME 选型定案、账户管理、`auto_tls`、challenge 共存、证书仓库、热替换、续期与退避、SAN/通配符、异常兜底、OCSP | 大部分完成:HTTP-01 签发、账户持久化、challenge 先于站点规则、仓库与热替换、续期与退避、多 SAN 单证、失败兜底、`/certs` 诊断已落地;TLS-ALPN-01、OCSP stapling 未做;DNS-01 与通配符已实现(`server.auto_tls.challenge: dns01` + `dns_command` 钩子) | [08-tls-acme.md](08-tls-acme.md) |
 | 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证与角色、UI 自身证书 | 页面全部落地:概览、站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(按 id 续传)、四张指标图。还缺两类:浏览器口令登录(session/CSRF/登录限速,现在用长期 token)、UI 自身走 orbweb 的证书体系(内置站点) | [09-web-ui.md](09-web-ui.md) |
 | 6 | `/metrics`、`/healthz`、`/readyz`、运行时调日志级别、优雅停机核对 | 已完成 | [10-metrics.md](10-metrics.md) |
 
@@ -56,7 +56,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 限制 | 说明与绕过 |
 | --- | --- |
 | 零停机升级只在 Linux | pingora 的 fd 继承只在 Linux 实现;非 Linux 上 `orbweb run --upgrade` 在启动前就报错退出,不会拖到 bootstrap 里冒 `ECONNREFUSED` |
-| 不走 ACME 的域名没有放证入口 | SNI 逐连接选证与 ACME 签发已实现,但**配置里**没有「按名字给一张证」的字段,自购证书只能当 listener 默认证书。绕过:把证拷进 `server.auto_tls.dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库(续期责任随之过来),见 [08-tls-acme.md](08-tls-acme.md) 的预置已有证书;通配符要 DNS-01 |
+| 不走 ACME 的域名没有放证入口 | SNI 逐连接选证与 ACME 签发已实现,但**配置里**没有「按名字给一张证」的字段,自购证书只能当 listener 默认证书。绕过:把证拷进 `server.auto_tls.dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库(续期责任随之过来),见 [08-tls-acme.md](08-tls-acme.md) 的预置已有证书;通配符走 DNS-01 |
 | 配置目录必须对服务用户可写 | 热加载校验要在入口文件旁边写 probe,Admin API 要写回文件;systemd 下 `ReadWritePaths` 少了这个目录就是每一次 reload 都被拒(退出码仍是 0),见 [05-operations.md](05-operations.md) |
 | `try_files` 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件,顺序 `index` → `autoindex` → `fallback`。没有「按列表逐级试多个候选」,而缺掉的文件也会拿到外壳(与 nginx 同一条代价,资源想 404 就单独给一条没有 `fallback` 的 location),见 [04-features.md](04-features.md) |
 | scheme 条件只有整站那一格 | 站点级 `redirect_https: true`:明文连接先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`,一个站点挂两个 listener 就够(以前必须拆成明文/TLS 两套、`server_names` 写两遍、`auto_tls` 只能挂明文那半)。按路径挑跳转仍要拆站点,见 [04-features.md](04-features.md) |

@@ -47,6 +47,16 @@ pub struct SitePlan {
     pub names: Vec<String>,
 }
 
+/// A DNS-01 answer that is sitting in a zone: the identifier it answers for (with the `*.` a
+/// wildcard order asks for), the TXT record's name, and its value. Kept so the records can be
+/// retracted once the order resolves, and so the hook sees the same triple it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Presented {
+    asked: String,
+    domain: String,
+    value: String,
+}
+
 /// The plan the renewal sweep works from, published by the same reload path that swaps the route
 /// tables. A process-global like the cache store, because `Applier` builds it from a `Config` it
 /// owns and the service outlives every reload.
@@ -131,6 +141,11 @@ pub fn publish_plan(cfg: &Config) {
 
 /// The sites that asked for certificates, with the names they can actually be issued for.
 fn build_plan(cfg: &Config) -> Vec<SitePlan> {
+    let dns01 = cfg
+        .server
+        .auto_tls
+        .as_ref()
+        .is_some_and(|auto| auto.dns01());
     let mut out = Vec::new();
     for site in &cfg.sites {
         if !site.auto_tls {
@@ -140,7 +155,10 @@ fn build_plan(cfg: &Config) -> Vec<SitePlan> {
             .server_names
             .iter()
             .map(|n| crate::router::normalize_host(n))
-            .filter(|n| !n.starts_with("*.") && !n.starts_with('~'))
+            // A `~` regex names a set of hosts, not a subjectAltName, so it is never issued for. A
+            // wildcard is a real name a certificate can carry -- it just cannot be proven over port
+            // 80, so it only enters an order under DNS-01.
+            .filter(|n| !n.starts_with('~') && (!n.starts_with("*.") || dns01))
             .collect();
         names.sort();
         names.dedup();
@@ -245,6 +263,11 @@ pub struct Acme {
     /// How long a certificate may be short of before it is renewed.
     renew_before: Duration,
 }
+
+/// How long a DNS-01 hook may take. A provider CLI that authenticates interactively, or one that
+/// polls its own API until the record is live, legitimately takes minutes; one that has wedged must
+/// not hold the renewal sweep forever.
+const DNS_HOOK_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The first wait after a failed order, and the longest the backoff ever grows to.
 const RETRY_FLOOR: Duration = Duration::from_secs(60);
@@ -422,7 +445,7 @@ impl Acme {
         for dir in [&cfg.dir, &certs] {
             fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        Ok(Acme {
+        let acme = Acme {
             renew_before: cfg.renew_before,
             cfg,
             store,
@@ -431,7 +454,13 @@ impl Acme {
             attempts: Mutex::new(BTreeMap::new()),
             in_flight: Mutex::new(BTreeSet::new()),
             waiting_logged: Mutex::new(BTreeSet::new()),
-        })
+        };
+        // Restored here rather than in the service's `start`, because the store is read before any
+        // service runs: the TLS callbacks already answer from it, and `main` warns about the names
+        // it does not cover. A store filled in later would make that warn about names whose
+        // certificates have been sitting in the state directory for months.
+        acme.restore();
+        Ok(acme)
     }
 
     fn credentials_path(&self) -> PathBuf {
@@ -513,12 +542,39 @@ impl Acme {
         }
     }
 
-    /// One order, start to finish: authorize every name, finalize, install.
+    /// One order, start to finish, plus the tidy-up that must happen whatever the outcome.
+    ///
+    /// Under `challenge: dns01` the TXT records come back out of the zone here: the CA has either
+    /// validated them or the order is dead, and a record nobody removes is a record nobody notices
+    /// for a year.
+    pub async fn issue(&self, names: &[String]) -> Result<(), String> {
+        let mut presented: Vec<Presented> = Vec::new();
+        let outcome = self.order_once(names, &mut presented).await;
+        if self.cfg.dns01() && self.cfg.dns_cleanup {
+            for record in &presented {
+                if let Err(e) = self
+                    .run_dns_hook("cleanup", &record.asked, &record.domain, &record.value)
+                    .await
+                {
+                    // The order's own outcome is the one worth reporting; a leftover record is for
+                    // whoever reads the zone, and `GET /certs` still shows the certificate.
+                    log::warn!("auto_tls: cleanup of {} failed: {e}", record.domain);
+                }
+            }
+        }
+        outcome
+    }
+
+    /// One order: authorize every name, finalize, install.
     ///
     /// Sequential by construction — the caller runs one order at a time — because two concurrent
     /// orders for overlapping names would publish challenges for the same host and the CA would
     /// validate whichever answer it liked.
-    pub async fn issue(&self, names: &[String]) -> Result<(), String> {
+    async fn order_once(
+        &self,
+        names: &[String],
+        presented: &mut Vec<Presented>,
+    ) -> Result<(), String> {
         let account = self.account().await?;
         let identifiers: Vec<Identifier> =
             names.iter().map(|n| Identifier::Dns(n.clone())).collect();
@@ -527,6 +583,7 @@ impl Acme {
             .await
             .map_err(|e| format!("new order for {}: {e}", names.join(", ")))?;
 
+        let dns01 = self.cfg.dns01();
         let mut published = Published {
             challenges: &self.challenges,
             tokens: Vec::new(),
@@ -543,13 +600,37 @@ impl Acme {
                     // reuse it, which is why a renewal is usually faster than the first order.
                     continue;
                 }
-                let Some(mut challenge) = authz.challenge(ChallengeType::Http01) else {
+                let wanted = if dns01 {
+                    ChallengeType::Dns01
+                } else {
+                    ChallengeType::Http01
+                };
+                let Some(mut challenge) = authz.challenge(wanted) else {
                     return Err(format!(
-                        "the CA offered no HTTP-01 challenge for {} ({} offered)",
+                        "the CA offered no {} challenge for {} ({} offered)",
+                        if dns01 { "DNS-01" } else { "HTTP-01" },
                         names.join(", "),
                         url
                     ));
                 };
+                if dns01 {
+                    // The wildcard's authorization is for the name without the `*.`, and so is its
+                    // record: one TXT at `_acme-challenge.example.com` answers for every label.
+                    let asked = challenge.identifier().to_string();
+                    let domain = format!(
+                        "_acme-challenge.{}",
+                        asked.strip_prefix("*.").unwrap_or(&asked)
+                    );
+                    let value = challenge.key_authorization().dns_value();
+                    self.run_dns_hook("present", &asked, &domain, &value)
+                        .await?;
+                    presented.push(Presented {
+                        asked,
+                        domain,
+                        value,
+                    });
+                    continue;
+                }
                 let key_authorization = challenge.key_authorization();
                 // The token is the part the CA asks for in the URL path; the thumbprint after the
                 // dot is what the response body must contain.
@@ -563,6 +644,35 @@ impl Acme {
                 // a request that arrives before the answer is in the map is a 404 and a failed
                 // order.
                 self.challenges.publish(&token, key_authorization.as_str());
+                challenge
+                    .set_ready()
+                    .await
+                    .map_err(|e| format!("challenge ready: {e}"))?;
+            }
+        }
+
+        if !presented.is_empty() {
+            // One propagation wait for the whole order rather than one per name: propagation is a
+            // property of the zone, and the CA validates the names of one order in parallel anyway.
+            // The second pass over the authorizations costs no network round trip -- the states are
+            // cached -- it only gets hold of the challenge handles again.
+            if !self.cfg.dns_propagate.is_zero() {
+                log::info!(
+                    "auto_tls: waiting {}s for {} TXT record(s) to propagate",
+                    self.cfg.dns_propagate.as_secs(),
+                    presented.len()
+                );
+                tokio::time::sleep(self.cfg.dns_propagate).await;
+            }
+            let mut authorizations = order.authorizations();
+            while let Some(result) = authorizations.next().await {
+                let mut authz = result.map_err(|e| format!("authorization: {e}"))?;
+                if !matches!(authz.status, AuthorizationStatus::Pending) {
+                    continue;
+                }
+                let Some(mut challenge) = authz.challenge(ChallengeType::Dns01) else {
+                    continue;
+                };
                 challenge
                     .set_ready()
                     .await
@@ -606,6 +716,80 @@ impl Acme {
             .map_err(|e| format!("certificate: {e}"))?;
         drop(published);
         self.install(names, &chain_pem, &key_pem)
+    }
+
+    /// Run the DNS-01 hook. The contract is the environment block below; the provider, its
+    /// credentials and any waiting for the record's own propagation belong to the script.
+    ///
+    /// A `present` that fails fails the order, which is what the operator wants to read: the CA
+    /// would only report "DNS problem: NXDOMAIN". A `cleanup` that fails is the caller's warning.
+    async fn run_dns_hook(
+        &self,
+        action: &str,
+        asked: &str,
+        domain: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        let Some(cmd) = &self.cfg.dns_command else {
+            return Err("`challenge: dns01` needs `dns_command`".to_string());
+        };
+        let started = Instant::now();
+        let child = tokio::process::Command::new(cmd)
+            .env("ORBWEB_ACME_ACTION", action)
+            .env("ORBWEB_ACME_NAME", asked)
+            .env("ORBWEB_ACME_DOMAIN", domain)
+            .env("ORBWEB_ACME_VALUE", value)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("{} {action} {domain}: {e}", cmd.display()))?;
+        let output = tokio::time::timeout(DNS_HOOK_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| {
+                format!(
+                    "{} {action} {domain}: still running after {}s",
+                    cmd.display(),
+                    DNS_HOOK_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|e| format!("{} {action} {domain}: {e}", cmd.display()))?;
+        if !output.status.success() {
+            // The last line of whatever it printed: a provider CLI puts the real reason at the end,
+            // and a full API error dump would push the order's message past whatever reads it.
+            let raw = String::from_utf8_lossy(&output.stderr);
+            let detail = if raw.trim().is_empty() {
+                String::from_utf8_lossy(&output.stdout)
+            } else {
+                raw
+            };
+            let last = detail
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim();
+            return Err(format!(
+                "{} {action} {domain}: exit {}{}",
+                cmd.display(),
+                output
+                    .status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "on signal".to_string()),
+                if last.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {last}")
+                }
+            ));
+        }
+        log::debug!(
+            "auto_tls: dns hook {action} {domain} ok in {:?}",
+            started.elapsed()
+        );
+        Ok(())
     }
 
     /// Write the pair under `dir/certs/<primary>/` and put it in the store.
@@ -958,7 +1142,7 @@ impl AcmeService {
 #[async_trait]
 impl BackgroundService for AcmeService {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        self.acme.restore();
+        // The certificates were read back by `Acme::open`, before the listeners were built.
         log::info!(
             "auto_tls: CA {}, renewing {} before expiry, state in {}",
             self.acme.cfg.ca,
@@ -1220,5 +1404,222 @@ mod tests {
             waiting_logged: Mutex::new(BTreeSet::new()),
             renew_before: Duration::from_secs(30 * 86_400),
         })
+    }
+
+    /// A configuration asking for a certificate for `names`, with `server.auto_tls` written by the
+    /// caller. `dir` is filled in so the state directory lands in the test's own tree. The
+    /// validation errors come back rather than being unwrapped: half these tests are about them.
+    fn write_config(dir: &Path, extra: &str, names: &[&str]) -> Result<Config, Vec<String>> {
+        let yaml = format!(
+            "listen:\n  - id: web\n    addr: 127.0.0.1:0\n\nserver:\n  auto_tls:\n    dir: {}/acme\n{extra}\nsites:\n  - name: wild\n    listen: [web]\n    auto_tls: true\n    server_names: [{}]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: \"x\\n\"\n",
+            dir.display(),
+            names
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let path = dir.join("orbweb.yaml");
+        fs::write(&path, yaml).expect("write the configuration");
+        Config::load(&path)
+    }
+
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("orbweb-acme-test-{name}"));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("temp dir");
+            Tmp(path)
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_wildcard_enters_an_order_only_when_dns01_answers() {
+        let tmp = Tmp::new("plan");
+        // HTTP-01 cannot answer for `*.wild.test`: the CA fetches a URL from a host, and a wildcard
+        // is not a host. The name is left out of the order rather than failing the whole order.
+        let http = write_config(
+            &tmp.0,
+            "    challenge: http01\n",
+            &["*.wild.test", "wild.test"],
+        )
+        .expect("http01 needs no hook");
+        assert_eq!(
+            build_plan(&http)[0].names,
+            vec!["wild.test".to_string()],
+            "the wildcard is dropped, the plain name is kept"
+        );
+
+        let dns = write_config(
+            &tmp.0,
+            "    challenge: dns01\n    dns_command: /bin/sh\n",
+            &["*.wild.test", "wild.test"],
+        )
+        .expect("a hook that exists is enough to parse");
+        assert_eq!(
+            build_plan(&dns)[0].names,
+            vec!["*.wild.test".to_string(), "wild.test".to_string()],
+            "under DNS-01 the wildcard is a name like any other"
+        );
+
+        // A site whose only name is a wildcard is a configuration error under HTTP-01 and a
+        // perfectly ordinary one under DNS-01 -- and the error says which switch fixes it.
+        let errors = write_config(&tmp.0, "", &["*.wild.test"])
+            .expect_err("a wildcard-only site is not issuable over port 80");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("*.example.com") && e.contains("dns01")),
+            "the error names the switch to flip: {errors:?}"
+        );
+        let only_wild_dns = write_config(
+            &tmp.0,
+            "    challenge: dns01\n    dns_command: /bin/sh\n",
+            &["*.wild.test"],
+        )
+        .expect("DNS-01 makes the wildcard issuable");
+        assert!(
+            only_wild_dns
+                .validate()
+                .errors
+                .iter()
+                .all(|e| !e.contains("issuable name")),
+            "{:?}",
+            only_wild_dns.validate().errors
+        );
+    }
+
+    #[test]
+    fn dns01_demands_a_hook_it_can_actually_run() {
+        let tmp = Tmp::new("hook-config");
+        let report = write_config(&tmp.0, "    challenge: dns01\n", &["wild.test"])
+            .expect_err("dns01 without a hook is refused");
+        assert!(
+            report
+                .iter()
+                .any(|e| e.contains("`challenge: dns01` needs `dns_command`")),
+            "{report:?}"
+        );
+
+        let report = write_config(
+            &tmp.0,
+            "    challenge: dns01\n    dns_command: hooks/dns01.sh\n",
+            &["wild.test"],
+        )
+        .expect_err("a relative hook path is refused");
+        assert!(
+            report
+                .iter()
+                .any(|e| e.contains("must be an absolute path")),
+            "{report:?}"
+        );
+
+        // A hook that exists but cannot be executed is a warning, not an error: `check` runs on a
+        // box where the hook may legitimately be installed later, and the order will say plainly
+        // what went wrong.
+        let hook = tmp.0.join("hook.sh");
+        fs::write(&hook, "#!/bin/sh\nexit 0\n").expect("write the hook");
+        let cfg = write_config(
+            &tmp.0,
+            &format!(
+                "    challenge: dns01\n    dns_command: {}\n",
+                hook.display()
+            ),
+            &["wild.test"],
+        )
+        .expect("an existing hook is enough, even one that cannot be executed");
+        let report = cfg.validate();
+        assert!(
+            report.warnings.iter().any(|w| w.contains("no execute bit")),
+            "{:?}",
+            report.warnings
+        );
+
+        fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+        let report = write_config(
+            &tmp.0,
+            &format!(
+                "    challenge: dns01\n    dns_command: {}\n",
+                hook.display()
+            ),
+            &["wild.test"],
+        )
+        .expect("an executable hook is accepted")
+        .validate();
+        assert!(
+            report.warnings.iter().all(|w| !w.contains("execute bit")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dns_hook_sees_the_record_it_was_asked_to_write() {
+        let tmp = Tmp::new("hook");
+        let log = tmp.0.join("hook.log");
+        let hook = tmp.0.join("hook.sh");
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nprintf '%s %s %s %s\\n' \"$ORBWEB_ACME_ACTION\" \"$ORBWEB_ACME_NAME\" \"$ORBWEB_ACME_DOMAIN\" \"$ORBWEB_ACME_VALUE\" >> {}\n",
+                log.display()
+            ),
+        )
+        .expect("write the hook");
+        fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+
+        let mut acme = test_acme();
+        Arc::get_mut(&mut acme)
+            .expect("nobody else holds it")
+            .cfg
+            .dns_command = Some(hook.clone());
+        acme.run_dns_hook(
+            "present",
+            "*.wild.test",
+            "_acme-challenge.wild.test",
+            "tok3n",
+        )
+        .await
+        .expect("a hook that exits 0 is accepted");
+        let written = fs::read_to_string(&log).expect("the hook logged");
+        assert_eq!(
+            written.trim(),
+            "present *.wild.test _acme-challenge.wild.test tok3n",
+            "the environment block is the whole contract"
+        );
+
+        // A failing hook's own last line is what the operator needs to read: the provider CLI puts
+        // the reason for the refusal there, and `order never became ready` would not have said it.
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho 'trying to authenticate' >&2\necho 'rate limit exceeded' >&2\nexit 3\n",
+        )
+        .expect("write the failing hook");
+        let err = acme
+            .run_dns_hook("present", "wild.test", "_acme-challenge.wild.test", "tok3n")
+            .await
+            .expect_err("a non-zero exit fails the order");
+        assert!(err.contains("exit 3"), "{err}");
+        assert!(err.contains("rate limit exceeded"), "{err}");
+        assert!(!err.contains("trying to authenticate"), "{err}");
+
+        // No `dns_command` at all means `check` already refused the configuration; the order says
+        // so rather than panicking on an unwrap.
+        let bare = test_acme();
+        let err = bare
+            .run_dns_hook("cleanup", "wild.test", "_acme-challenge.wild.test", "v")
+            .await
+            .expect_err("there is nothing to run");
+        assert!(err.contains("dns_command"), "{err}");
     }
 }

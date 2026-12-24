@@ -52,9 +52,14 @@ server:
   # answers the CA's validation itself (ahead of every site rule, so a rate limit or a redirect
   # cannot break issuance), and renews in the background from then on.
   #
-  # The CA must be able to reach a *plain* listener of that site on port 80 — `check` warns when
-  # the listener it would use is somewhere else. Wildcards need DNS-01, which orbweb does not do
-  # yet, so a site whose only names are `*.example.com` is refused by `check`.
+  # `challenge: http01` (the default) means the CA must be able to reach a *plain* listener of that
+  # site on port 80 — `check` warns when the listener it would use is somewhere else.
+  #
+  # `challenge: dns01` proves the name with a TXT record instead: orbweb runs one program you own
+  # (`dns_command`, absolute path) with the record and its value in the environment, waits
+  # `dns_propagate` for the zone to catch up, then tells the CA to look. That is how you get
+  # `*.example.com`, and it needs no reachable port at all — a site on 443 only is fine. The
+  # contract, and the trap about two authorizations sharing one record name, are in docs/08.
   #
   # `dir` holds the ACME account key and everything issued: `account.json`,
   # `certs/<domain>/{fullchain,privkey}.pem` (0600). Read at start-up: moving the CA or the
@@ -65,6 +70,10 @@ server:
   #   dir: /var/lib/orbweb/acme
   #   renew_before: 30d          # Let's Encrypt issues for 90 days; 30d matches certbot
   #   # ca_root: certs/pebble-root.pem   # extra root to trust: pebble or a private ACME server
+  #   # challenge: dns01         # TXT record instead of a port-80 fetch; needed for wildcards
+  #   # dns_command: /usr/local/bin/acme-dns01.sh   # ORBWEB_ACME_ACTION/NAME/DOMAIN/VALUE
+  #   # dns_propagate: 30s       # 0s when the hook waits for its own record
+  #   # dns_cleanup: true        # retract the record when the order is over
 
   # One line per finished request. `format: text` is the nginx `combined`-style line,
   # `format: json` one JSON object. `file` writes to that path instead of the log target

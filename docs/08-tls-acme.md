@@ -14,7 +14,7 @@
 | `GET /certs` | 已实现 | `admin.rs::list_certs`:`sni_unmatched`、每张证的 `not_after`/`seconds_left`,开了 auto_tls 再加 `planned`(含 `awaiting_first_order`/`renewing`)/`pending`/`renew_before_secs` |
 | 接手已有证书(certbot 签过的、自购的) | 已实现,**靠目录形态而不是配置** | 把 `fullchain.pem`+`privkey.pem` 放进 `dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库并按 SAN 回答 SNI;见下面的「预置已有证书」 |
 | TLS-ALPN-01 | 未实现 | 只有 HTTP-01。握手侧的挂载点(`SniSelector`)已经在,缺的是 `acme-tls/1` 一次性自签 |
-| DNS-01 / 通配符 | 未实现 | 要 DNS provider 凭证;只有通配名的 `auto_tls` 站点被 `check` 直接拒绝,而不是等一次失败的 order |
+| DNS-01 / 通配符 | 已实现 | `server.auto_tls.challenge: dns01` + `dns_command`,见「DNS-01 与通配符」 |
 | OCSP stapling | 未定 | 取决于 openssl 侧能力 |
 
 ## SNI 逐连接选证
@@ -103,7 +103,30 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 | `acme-lib 0.9.1` | 退路:功能更全但抽象重 |
 | `rustls-acme 0.15.4` | 不可用:绑定 rustls,而本项目 TLS 走 openssl(见 TODO.md 待决策) |
 
-通配符证书需要 DNS-01,依赖 DNS provider 插件,列为后续;多实例共享同一账户需要外部锁,也列为后续。
+多实例共享同一账户需要外部锁,列为后续。
+
+## DNS-01 与通配符
+
+`server.auto_tls.challenge: dns01` 把证明方式从「CA 来连你」换成「你在 DNS 里放一条 TXT」。它买到的东西有两样:`*.example.com` 这种通配证(HTTP-01 永远签不出来,因为 CA 要抓的是一个 URL,而通配不是一个主机),以及一个**不需要被 CA 连上**的部署 —— 站点可以只挂在 443 上,可以在防火墙后面,可以压根还没有 A 记录。
+
+orbweb 不认识任何 DNS provider。它只跑一个程序,契约全在环境变量里:
+
+| 变量 | 内容 |
+| --- | --- |
+| `ORBWEB_ACME_ACTION` | `present`(下单前放记录)或 `cleanup`(order 结束后撤记录) |
+| `ORBWEB_ACME_NAME` | 这个 order 问 CA 要的那个标识符,通配就是 `*.example.com` |
+| `ORBWEB_ACME_DOMAIN` | 要写的 TXT 记录名。通配的授权在去掉 `*.` 的名字上,所以记录也是 `_acme-challenge.example.com` —— 一条记录管这一层下所有子域 |
+| `ORBWEB_ACME_VALUE` | 记录内容,`base64url(sha256(keyAuthorization))`,instant-acme 算好的 |
+
+退出码非 0 就是失败,order 直接作废,orbweb 把 hook **stderr 的最后一行**写进失败消息与 `GET /certs` 的 `pending.error` —— provider CLI 的真实原因就在最后一行,前面都是进度噪音。没有超时以外的宽容:`present` 卡住 10 分钟(600s)就被杀掉并记一次失败。
+
+三条容易踩的:
+
+- **同一个记录名会有多个值**。一张同时含 `example.com` 与 `*.example.com` 的证有两个 authorization,两个不同的 token,都写 `_acme-challenge.example.com`。DNS 允许一个名字多条 TXT,CA 只看有没有自己要的那条,所以 `present` 必须**追加**而不是覆盖,`cleanup` 只删自己那条值。用「set 记录」语义的 provider 接口(以及 pebble 的 challtestsrv)会覆盖掉前一条,把第一个 authorization 验死。
+- **`present` 返回不等于记录可查**。权威服务器通常几秒内就有,CA 的递归解析器未必。`dns_propagate`(默认 30s)是 order 级别的**一次**等待,不是每个名字等一次;如果 hook 自己会轮询到记录生效,就把它设成 `0s`。
+- **撤记录要真的撤**。`dns_cleanup` 默认开,失败的 order 也撤(它已经 present 成功的那些)。留在区里的一条 TXT 不会让谁报错,只会让人半年后对着一堆 `_acme-challenge` 猜哪条还有用。
+
+通配证落地之后,SNI 那条规则没有特例:`*.example.com` 是一张普通的证,按 SAN 进仓库(`dir/certs/*.example.com/`,目录名里那个星号在 shell 里要引号),`a.example.com` 命中它,`deep.a.example.com` 不命中(通配只吃一层),于是那个握手失败 —— 与「名字压根没有证」是同一条路径,见「SNI 逐连接选证」。
 
 ## 验证方式
 
@@ -121,6 +144,7 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 - 一个名字验证不了整单作废:清空 challtestsrv 的默认地址、只给 `acme.test` 留记录,`POST /certs/issue {"force":true}` → 502,回答里点得出 `www.acme.test`,`GET /certs` 的 pending 里留着同一句话与 `failures`。pebble 把原因挂在 order 上,`poll_ready` 直接报错,所以这条走的是「CA 已经点名、orbweb 只补没点到的」那一半;LE 那一半(`Ok(Invalid)`,名字要从 authorization 里挖)只能对生产 CA 验,见下面两条。
 - 杀掉 pebble 再重启 orbweb:证书从磁盘恢复并继续通过验证,启动日志说明恢复了几张。
 - 真实域名(生产 Let's Encrypt、域名在 Cloudflare 后面)签过一张:`POST /certs/issue {"site":…,"force":true}` 之后 8 秒拿到证,`GET /certs` 与 `openssl s_client -servername` 都对得上新证;同一轮里带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,去掉那个名字之后立刻签成 —— 上面那条「整单作废」就是这么数出来的,只是那时候整句话里没有名字。自动续期要等到窗口打开,记录在 TODO.md 的 6.3。
+- `tmp/dns01_check.sh`(32 项,同样要 pebble + challtestsrv):`challenge: dns01` 的配置在**没有任何明文 listener** 的情况下被 `check` 接受、也不再 warn 80 端口;缺 `dns_command` / 相对路径 / 没有可执行位各报各的;只有通配名的站点在 http01 下被拒、在 dns01 下进计划;hook 被要求写 `_acme-challenge.dns01.test`,一个 order 只写一条、只等一次传播窗口;签出来的证 SAN 是 `*.dns01.test`,`a.dns01.test` 拿它、`deep.a.dns01.test` 握手失败,精确名的站点拿自己的证而不是通配那张;两个 order 都撤了记录;hook 非 0 退出时 order 带着它最后一行失败,`GET /certs` 的 pending 里留着同一句话。
 - 2026-12-25 在部署机上用 `backrun.cn` 复验点名(生产 LE):把 NXDOMAIN 的 `orbweb-check-7q9k.com` 临时加进 `server_names`,`POST /certs/issue` → 502 `order never became ready (status Invalid): orbweb-check-7q9k.com: API error: DNS problem: NXDOMAIN looking up A … (urn:ietf:params:acme:error:dns)`,`GET /certs` 的 pending 里留着同一句话。摘掉它重签,15 秒拿到 `backrun.cn`+`www.backrun.cn`(notAfter 2027-03-24)。两个坑:`.invalid` 结尾的名字 LE 在下单时就拒(`rejectedIdentifier`),走不到「验证后判 Invalid」;通配 A 记录会把随便编的子域都指到本机,演不出「没有 A 记录」。
 
 真实域名的签发 + 自动续期是 M4 的退出标准(见 [11-roadmap.md](11-roadmap.md)),pebble 只证明协议与热替换正确,不证明速率限制处理正确。
