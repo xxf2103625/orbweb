@@ -15,7 +15,7 @@
 | 失败重试语义 | 已实现 | `next_upstream.statuses` + `non_idempotent`,受 `max_retries` 约束 |
 | TLS 监听 + HTTP/2 | 已实现 | 每个 listener 一张证书;ALPN 协商 h2 |
 | 同端口多证书(SNI 选证) | 未实现 | 与 ACME 一起做,见 [08-tls-acme.md](08-tls-acme.md) |
-| `return` / `rewrite` / 静态文件 | 已实现 | 条件请求、Range、`If-Range`、autoindex、目录补斜杠 |
+| `return` / `rewrite` / 静态文件 | 已实现 | 条件请求(含 `If-Match`/`If-Unmodified-Since` 的 412)、Range(含多区间 `multipart/byteranges`)、`If-Range`、autoindex、目录补斜杠 |
 | 限速与并发上限 | 已实现 | 令牌桶 `rate`+`burst`、并发槽位,`Retry-After` 可配 |
 | `allow`/`deny`、Basic Auth | 已实现 | htpasswd 明文 + bcrypt |
 | 访问日志 | 已实现 | text / JSON、按站点分文件、慢请求阈值、1s flush |

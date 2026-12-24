@@ -208,16 +208,25 @@ pub struct Range {
 }
 
 /// What to do with the request's `Range` header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangeOutcome {
     /// No `Range` header, or one we do not act on: send the whole file as `200`.
     Full,
     /// Inclusive byte range to send as `206` with `Content-Range: bytes start-end/len`.
     Partial(Range),
+    /// Two or more ranges the file can satisfy: a `206` whose body is `multipart/byteranges`,
+    /// parts in the order the client asked for them (RFC 9110 14.2.1 leaves the order to the
+    /// client, and a resuming client is the one that knows what it still needs).
+    Multiple(Vec<Range>),
     /// A syntactically valid `Range` that no byte of the file can satisfy: answer `416` with
     /// `Content-Range: bytes */len`.
     Unsatisfiable,
 }
+
+/// Boundary for a `multipart/byteranges` body. One response's parts are the only thing it has to
+/// not collide with, and a fixed string is what nginx sends too -- a file that happens to contain
+/// it is an edge case both servers share.
+pub const MULTIPART_BOUNDARY: &str = "orbweb6b6a416f42c";
 
 /// What to do with a request for a `root`/`alias` location.
 #[derive(Debug)]
@@ -527,6 +536,16 @@ pub fn response_header(
         }
     };
     let etag = t.etag.as_str();
+    // RFC 9110 9.3.12/9.3.13: `If-Match` and `If-Unmodified-Since` ask "is this still the
+    // representation I meant?" before anything gets done to it. A failed precondition is `412`,
+    // ahead of both freshness answers -- which bytes to send, or whether the client may keep its
+    // copy, is moot once the answer is "not this one".
+    if precondition_fails(etag, meta, req) {
+        let mut header = new_header(StatusCode::PRECONDITION_FAILED, 2);
+        header.append_header("ETag", etag).ok();
+        header.append_header("Content-Length", "0").ok();
+        return header;
+    }
     if not_modified(etag, meta, req) {
         let mut header = new_header(StatusCode::NOT_MODIFIED, 2);
         header.append_header("ETag", etag).ok();
@@ -558,6 +577,41 @@ fn not_modified(etag: &str, meta: &FileMeta, req: &RequestInfo) -> bool {
         Some(since) => since >= epoch_seconds(meta.mtime),
         None => false,
     }
+}
+
+/// `true` when a precondition the client set rules this file out. `If-Match` is in charge
+/// whenever it is present; `If-Unmodified-Since` only answers when no `If-Match` came along, and
+/// fails when the file was modified after its date (nginx answers `412` for any method, so this
+/// does too -- a browser resending a stale `Last-Modified` on a plain `GET` is the case to
+/// expect, and it is the one that would otherwise get a `200` it did not ask for).
+fn precondition_fails(etag: &str, meta: &FileMeta, req: &RequestInfo) -> bool {
+    if let Some(given) = condition(req, "if-match") {
+        return !etag_matches_strongly(given, etag);
+    }
+    match condition(req, "if-unmodified-since").and_then(parse_http_date) {
+        Some(at) => at < epoch_seconds(meta.mtime),
+        None => false,
+    }
+}
+
+/// `If-Match` uses the strong comparison function: a weak tag (`W/"…"`) never matches, because
+/// the client is asking whether it may *act on* this representation, not merely display it.
+/// `*` asks only that something be there, and by the time this runs the file is open.
+fn etag_matches_strongly(given: &str, etag: &str) -> bool {
+    // A weak tag on either side fails the strong comparison, however alike the two look after
+    // the prefix comes off: `W/"x"` and `"x"` are deliberately different validators.
+    if weak(etag) {
+        return false;
+    }
+    given
+        .split(',')
+        .map(str::trim)
+        .any(|tag| tag == "*" || (tag == etag && !weak(tag)))
+}
+
+/// A weak validator (`W/"…"`), which is the one spelling the strong comparison rejects.
+fn weak(tag: &str) -> bool {
+    tag.len() > 2 && tag[..2].eq_ignore_ascii_case("w/")
 }
 
 /// Header value for a precondition, dropped when it is absent, opaque, or empty.
@@ -666,28 +720,57 @@ pub fn range_for(meta: &FileMeta, req: &RequestInfo) -> RangeOutcome {
     {
         return RangeOutcome::Full;
     }
-    let Some((unit, item)) = spec.split_once('=') else {
+    let Some((unit, items)) = spec.split_once('=') else {
         return RangeOutcome::Full;
     };
     let unit = unit.trim();
-    let item = item.trim();
-    if !unit.eq_ignore_ascii_case("bytes") || item.is_empty() || item.contains(',') {
+    if !unit.eq_ignore_ascii_case("bytes") || items.trim().is_empty() {
         return RangeOutcome::Full;
     }
+    // A list is a list: every item has to parse or the whole header is meaningless (RFC 9110
+    // 14.2), but an item that parses and simply lies past the end is dropped, and only a list
+    // with nothing satisfiable left in it is a 416.
+    let mut ranges = Vec::new();
+    let mut unsatisfiable = false;
+    for item in items.split(',') {
+        match parse_range_item(item.trim(), meta.len) {
+            Item::Malformed => return RangeOutcome::Full,
+            Item::Unsatisfiable => unsatisfiable = true,
+            Item::Range(range) => ranges.push(range),
+        }
+    }
+    match ranges.len() {
+        0 if unsatisfiable => RangeOutcome::Unsatisfiable,
+        0 => RangeOutcome::Full,
+        1 => RangeOutcome::Partial(ranges.remove(0)),
+        _ => RangeOutcome::Multiple(ranges),
+    }
+}
+
+/// One `bytes=` item, parsed against a file of `len` bytes.
+enum Item {
+    /// Not a range at all (a garbage byte position, an end before a start): the whole header is
+    /// to be ignored, which is the safe answer -- a `206` of the wrong bytes is worse than a `200`.
+    Malformed,
+    /// A well-formed range the file cannot satisfy.
+    Unsatisfiable,
+    Range(Range),
+}
+
+fn parse_range_item(item: &str, len: u64) -> Item {
     let Some((first, last)) = item.split_once('-') else {
-        return RangeOutcome::Full;
+        return Item::Malformed;
     };
-    let len = meta.len;
     let (start, end) = if first.is_empty() {
         // `bytes=-n`: the last n bytes. A suffix of zero bytes matches nothing.
         match last.trim().parse::<u64>() {
             Ok(n) if n > 0 => (len.saturating_sub(n), len.saturating_sub(1)),
-            Ok(_) => return RangeOutcome::Unsatisfiable,
-            Err(_) => return RangeOutcome::Full,
+            Ok(_) => return Item::Unsatisfiable,
+            Err(_) => return Item::Malformed,
         }
     } else {
         let Ok(start) = first.trim().parse::<u64>() else {
-            return RangeOutcome::Full;
+            return Item::Malformed;
         };
         // An open-ended range runs to the end of the file; an explicit end that falls before the
         // first byte is malformed, not empty, and so is ignored.
@@ -695,10 +778,10 @@ pub fn range_for(meta: &FileMeta, req: &RequestInfo) -> RangeOutcome {
             len.saturating_sub(1)
         } else {
             let Ok(end) = last.trim().parse::<u64>() else {
-                return RangeOutcome::Full;
+                return Item::Malformed;
             };
             if end < start {
-                return RangeOutcome::Full;
+                return Item::Malformed;
             }
             end
         };
@@ -706,9 +789,9 @@ pub fn range_for(meta: &FileMeta, req: &RequestInfo) -> RangeOutcome {
     };
     // First byte at or past the end: nothing to send, whatever the last byte claimed.
     if start >= len {
-        return RangeOutcome::Unsatisfiable;
+        return Item::Unsatisfiable;
     }
-    RangeOutcome::Partial(Range {
+    Item::Range(Range {
         start,
         end: end.min(len - 1),
     })
@@ -1422,6 +1505,86 @@ mod tests {
         assert!(resp.headers.get("Content-Range").is_none());
     }
 
+    /// `If-Match` and `If-Unmodified-Since` are the preconditions that decide whether a request
+    /// may be acted on at all: a failed one is `412` with no body, and it is answered ahead of the
+    /// freshness questions, which are about a request that got to run.
+    #[test]
+    fn a_failed_precondition_is_412() {
+        let sandbox = Sandbox::new("precondition");
+        let html = sandbox.write("page.html", "hello");
+        let meta = meta_of(&html);
+        let ours = etag(&meta);
+        let ask = |pairs: &[(&str, &str)]| {
+            response_header(&html, &meta, &request("/page.html", &headers(pairs)), None)
+        };
+
+        assert_eq!(
+            ask(&[("if-match", &ours)]).status,
+            StatusCode::OK,
+            "the tag a client holds matches its own file"
+        );
+        assert_eq!(
+            ask(&[("if-match", "*")]).status,
+            StatusCode::OK,
+            "`*` asks only that something be here, and the file is"
+        );
+
+        let gone = ask(&[("if-match", "\"999-0\"")]);
+        assert_eq!(gone.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            header_of(&gone, "Content-Length"),
+            Some("0"),
+            "a 412 has no body to argue with"
+        );
+        assert_eq!(
+            header_of(&gone, "ETag"),
+            Some(ours.as_str()),
+            "and it says what is actually here"
+        );
+
+        // The strong comparison function: a weak tag does not satisfy `If-Match` however alike
+        // the two look once the prefix comes off.
+        let weak = format!("W/{ours}");
+        assert_eq!(
+            ask(&[("if-match", &weak)]).status,
+            StatusCode::PRECONDITION_FAILED
+        );
+
+        // Ahead of freshness, not after it: the client that would have been told 304 still
+        // learns its precondition failed.
+        assert_eq!(
+            ask(&[("if-match", "\"999-0\""), ("if-none-match", &ours)]).status,
+            StatusCode::PRECONDITION_FAILED
+        );
+
+        let since = {
+            let whole = response_header(&html, &meta, &request("/page.html", &headers(&[])), None);
+            header_of(&whole, "Last-Modified")
+                .expect("the whole-file answer carries Last-Modified")
+                .to_string()
+        };
+        assert_eq!(
+            ask(&[("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT")]).status,
+            StatusCode::PRECONDITION_FAILED,
+            "the file has been modified since 1970"
+        );
+        assert_eq!(
+            ask(&[("if-unmodified-since", &since)]).status,
+            StatusCode::OK,
+            "its own `Last-Modified` is not 'modified since'"
+        );
+        // `If-Match` is in charge when both are sent, so a failing `If-Unmodified-Since` under a
+        // matching `If-Match` does not fail anything.
+        assert_eq!(
+            ask(&[
+                ("if-match", &ours),
+                ("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT")
+            ])
+            .status,
+            StatusCode::OK
+        );
+    }
+
     #[test]
     fn an_obsolete_two_digit_year_date_still_decides() {
         // A client holding a `Last-Modified` from before 2000 has to get its `304`; if the
@@ -1589,11 +1752,32 @@ mod tests {
         assert_eq!(outcome("bytes=1000-"), RangeOutcome::Unsatisfiable);
         assert_eq!(outcome("bytes=2000-3000"), RangeOutcome::Unsatisfiable);
         assert_eq!(outcome("bytes=-0"), RangeOutcome::Unsatisfiable);
+        // Several satisfiable ranges are one multipart body, in the order the client listed them.
+        assert_eq!(
+            outcome("bytes=0-1,4-5"),
+            RangeOutcome::Multiple(vec![Range { start: 0, end: 1 }, Range { start: 4, end: 5 },])
+        );
+        // Overlaps are the client's business, not ours to second-guess.
+        assert_eq!(
+            outcome("bytes=0-9,5-14"),
+            RangeOutcome::Multiple(vec![
+                Range { start: 0, end: 9 },
+                Range { start: 5, end: 14 },
+            ])
+        );
+        // An item past the end is dropped and the rest still goes out; a list where nothing is
+        // left is the 416.
+        assert_eq!(outcome("bytes=0-1,2000-3000"), partial(0, 1));
+        assert_eq!(
+            outcome("bytes=2000-3000,4000-5000"),
+            RangeOutcome::Unsatisfiable
+        );
+        // One item that is not a range at all makes the whole header meaningless.
+        assert_eq!(outcome("bytes=0-1,abc"), RangeOutcome::Full);
         // Ignored forms: the whole file goes out as 200.
         for spec in [
             "items=0-9",
             "bytes=5-2",
-            "bytes=0-1,4-5",
             "bytes=abc",
             "bytes=",
             "bytes=-",

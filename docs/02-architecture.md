@@ -38,7 +38,7 @@ flowchart TD
   G1 --> F
   G -- 跳转 --> G2[301/302 + Location]
   G -- 无 --> H{location 动作}
-  H -- root/alias --> H1[静态文件:条件请求 304 / Range 206 / 416 / 403 / 405]
+  H -- root/alias --> H1[静态文件:前置条件 412 / 条件请求 304 / Range 206 含 multipart / 416 / 403 / 405]
   H -- return --> H2[本地响应]
   H -- upstream --> C0{location 开了 cache<br/>且请求可用缓存?}
   C0 -- 命中且新鲜 --> C1[发存量响应<br/>X-Cache: HIT/STALE/REVALIDATED]

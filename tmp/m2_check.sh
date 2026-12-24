@@ -390,7 +390,58 @@ want "if-none-match -> 304" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H '
 want "range -> 206" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'Range: bytes=0-9' "$BASE/data.txt")" "206"
 has "content-range" "$(curl -sS -m 5 -D - -o /dev/null -H 'Host: static.test' -H 'Range: bytes=0-9' "$BASE/data.txt" | tr -d '\r')" 'Content-Range: bytes 0-9/100'
 want "unsatisfiable range -> 416" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'Range: bytes=200-300' "$BASE/data.txt")" "416"
+# 前置条件:先问"还是那份吗",再谈新鲜度。
+want "If-Match with the file's own tag -> 200" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-Match: $etag" "$BASE/data.txt")" "200"
+want "If-Match: * -> 200" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'If-Match: *' "$BASE/data.txt")" "200"
+want "If-Match with another file's tag -> 412" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'If-Match: "1-1"' "$BASE/data.txt")" "412"
+want "a 412 sends no body" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{size_download}' -H 'Host: static.test' -H 'If-Match: "1-1"' "$BASE/data.txt")" "0"
+has "a 412 says what is actually there" "$(hdrs static.test /data.txt 'If-Match: "1-1"')" "etag: $etag"
+want "a weak tag does not satisfy If-Match" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-Match: W/$etag" "$BASE/data.txt")" "412"
+want "If-Match outranks the 304 the same request would get" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'If-Match: "1-1"' -H "If-None-Match: $etag" "$BASE/data.txt")" "412"
+lm=$(printf '%s' "$h" | tr -d '\r' | grep -i '^last-modified:' | sed 's/^[Ll]ast-[Mm]odified: //')
+want "If-Unmodified-Since before the file -> 412" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'If-Unmodified-Since: Thu, 01 Jan 1970 00:00:00 GMT' "$BASE/data.txt")" "412"
+want "If-Unmodified-Since at the file's own date -> 200" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-Unmodified-Since: $lm" "$BASE/data.txt")" "200"
+# 多区间:一个 206,里面按客户端给的顺序一段一段。
+curl -sS -m 5 -D /tmp/orb_mr.h -o /tmp/orb_mr.body -H 'Host: static.test' -H 'Range: bytes=0-1,4-5' "$BASE/data.txt"
+want "multi-range -> 206" "$(head -1 /tmp/orb_mr.h | tr -d '\r' | awk '{print $2}')" "206"
+has "multi-range names the multipart envelope" \
+  "$(tr -d '\r' < /tmp/orb_mr.h | tr '[:upper:]' '[:lower:]')" 'content-type: multipart/byteranges; boundary='
+want "the envelope's Content-Length is the body's real size" \
+  "$(tr -d '\r' < /tmp/orb_mr.h | tr '[:upper:]' '[:lower:]' | sed -n 's/^content-length: //p' | tr -d '[:space:]')" \
+  "$(wc -c < /tmp/orb_mr.body | tr -d ' ')"
 md5_of() { python3 -c "import hashlib,sys;print(hashlib.md5(sys.stdin.buffer.read()).hexdigest())"; }
+multipart_md5() { # 按头里的 boundary 重算一份应有的 body,和实际收到的比
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+import re, hashlib, sys
+head = open(sys.argv[1], 'rb').read().decode('latin1')
+boundary = re.search(r'boundary=(\S+)', head).group(1)
+path, parts = sys.argv[2], [tuple(map(int, p.split('-'))) for p in sys.argv[3].split(',')]
+data = open(path, 'rb').read()
+out = b''
+for s, e in parts:
+    out += ('--%s\r\nContent-Type: %s\r\nContent-Range: bytes %d-%d/%d\r\n\r\n'
+            % (boundary, sys.argv[4], s, e, len(data))).encode() + data[s:e + 1] + b'\r\n'
+out += ('--%s--\r\n' % boundary).encode()
+print(hashlib.md5(out).hexdigest())
+PY
+}
+want "the multipart body is the framing and bytes the parts asked for" \
+  "$(md5_of < /tmp/orb_mr.body)" "$(multipart_md5 /tmp/orb_mr.h tmp/web/data.txt 0-1,4-5 text/plain)"
+want "a part dropped for being past the end leaves a single-range 206" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H 'Range: bytes=0-1,200-300' "$BASE/data.txt")" "206 2"
+curl -sS -m 10 -D /tmp/orb_mrb.h -o /tmp/orb_mrb.body -H 'Host: static.test' -H 'Range: bytes=100-101,150000-150049' "$BASE/big.txt"
+want "parts of a file bigger than one read chunk are the right bytes" \
+  "$(md5_of < /tmp/orb_mrb.body)" "$(multipart_md5 /tmp/orb_mrb.h tmp/web/big.txt 100-101,150000-150049 text/plain)"
+want "HEAD of a multi-range says the size and sends nothing" \
+  "$(curl -sS -m 10 -I -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H 'Range: bytes=0-1,4-5' "$BASE/data.txt")" "206 0"
 slice_md5() { python3 -c "import hashlib,sys;print(hashlib.md5(open(sys.argv[1],'rb').read()[int(sys.argv[2]):int(sys.argv[3])+1]).hexdigest())" "$1" "$2" "$3"; }
 want "a file larger than one read chunk arrives whole" \
   "$(curl -sS -m 10 -H 'Host: static.test' "$BASE/big.txt" | md5_of)" "$(md5_of < tmp/web/big.txt)"

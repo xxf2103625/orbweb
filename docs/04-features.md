@@ -281,7 +281,17 @@ locations:
 
 文件:先 `open`,再从**同一个 fd** 取 metadata,所以大小、校验码与实际字节来自同一个文件。`open` 的 `NotFound` → 404,`PermissionDenied` → **403**(能看目录名不能读文件是禁止,不是坏了),其它 IO 错误 → 500。
 
-条件请求,优先级从高到低:
+前置条件,先问"还是我要动的那一份吗"。它排在新鲜度之前:答案是"不是这份"时,是哪几个字节、客户端那份还能不能用,都不必再谈。
+
+| 客户端发了 | 判定 |
+| --- | --- |
+| `If-Match`(非空) | **只看它**,强比较:值为 `*` 通过(走到这一步文件已经打开了);否则逗号列表里必须有一项与当前 `ETag` 逐字节相等**且不带 `W/`** —— 弱标签永不满足 `If-Match` |
+| 只有 `If-Unmodified-Since` | 能解析成 HTTP 日期且 `< mtime`(秒)→ 失败;解析不了当作没发 |
+| 都没有,或通过 | 进下面的新鲜度判定 |
+
+失败回 **412**,带 `ETag`(告诉他现在这里实际是哪一份)与 `Content-Length: 0`,无 body。`If-Match` 与 `If-Unmodified-Since` 同时出现时只听 `If-Match`(RFC 9110 9.3.13)。
+
+新鲜度,优先级从高到低:
 
 | 客户端发了 | 判定 |
 | --- | --- |
@@ -298,10 +308,11 @@ locations:
 - 先看 `If-Range`:存在且**不匹配**当前文件 → 忽略 `Range`,回整包 200。匹配规则是强比较:以 `"` 开头必须与当前 `ETag` 完全相等(弱标签 `W/"…"` 因此永不匹配);否则按 HTTP 日期解析且必须与 mtime **秒级相等**;解析不了算不匹配。发整包永远安全,把新文件的字节接到旧文件后面不安全。
 - 认的写法:`bytes=a-b`(`b` 越界钳到最后一个字节)、`bytes=a-`(到文件末尾)、`bytes=-n`(最后 n 个字节)。
 - **416**:`a >= 文件大小`,或 `bytes=-0`。响应带 `Content-Range: bytes */<大小>` 与 `Content-Length: 0`。
-- 忽略(回 200 整包):单位不是 `bytes`、多个区间(不实现 `multipart/byteranges`)、`b < a`、语法解析不了。
 - **206** 带 `Content-Range: bytes <起>-<止>/<大小>` 与正确的 `Content-Length`。
+- **多个区间**(`bytes=0-1,4-5`)也是 **206**,body 换成 `multipart/byteranges`:每段自带 `Content-Type`(文件那一份,不是信封的)与自己的 `Content-Range`,**按客户端列出的顺序**出,重叠不合并 —— 拼接是客户端的事。顶层 `Content-Length` 是整个信封的大小。列表里越界的项丢掉,全都越界才是 416;任何一项语法就不对,整个头按无效忽略,回 200 整包。boundary 是固定串(`orbweb6b6a416f42c`,nginx 同样发固定串:文件里正好含这一串是两种服务器共有的边角)。段是一段一段流出去的,不在内存里攒整个信封。
+- 忽略(回 200 整包):单位不是 `bytes`、`b < a`、语法解析不了。
 
-发送:不超过一块(64 KiB)的文件在 worker 上一次读完再写响应 —— `open`、从描述符取 `metadata`、`read` 三个系统调用,不进 tokio 的阻塞线程池;更大的文件仍然 64 KiB 一块从阻塞池流出去,慢设备不会为了一个下载把 worker 按住。这条界线是量出来的:小文件走阻塞池的往返比它调度的活更贵,数字见 [11-roadmap.md](11-roadmap.md) 的基准。`Range` 落在小文件里就是切内存里那一份,落在大文件里就 `seek` 过去读。空文件只写头;发送途中文件被截断(读到的比预期少)就立刻结束响应,不等不会来的字节。`HEAD` 只写头,状态码与 `GET` 一致(200/206/304/416)。
+发送:不超过一块(64 KiB)的文件在 worker 上一次读完再写响应 —— `open`、从描述符取 `metadata`、`read` 三个系统调用,不进 tokio 的阻塞线程池;更大的文件仍然 64 KiB 一块从阻塞池流出去,慢设备不会为了一个下载把 worker 按住。这条界线是量出来的:小文件走阻塞池的往返比它调度的活更贵,数字见 [11-roadmap.md](11-roadmap.md) 的基准。`Range` 落在小文件里就是切内存里那一份,落在大文件里就 `seek` 过去读 —— 多区间的每一段各自如此。空文件只写头;发送途中文件被截断(读到的比预期少)就立刻结束响应,不等不会来的字节。`HEAD` 只写头,状态码与 `GET` 一致(200/206/304/412/416),多区间的 `HEAD` 也给出整个信封的 `Content-Length`。
 
 基目录的 canonical 形式在第一个需要它的请求上解析一次就留下 —— 包含性检查每次都要拿它比,而 `canonicalize` 是逐段 `readlinkat`,一棵没有软链接的树每请求要为此吃七八次空转的系统调用。被它拒掉的查找会拿**重新解析**的结果再试一次才判 404,所以 `current -> release-2` 这类部署软链接换向不需要 reload。
 
@@ -499,6 +510,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 静态文件能 stat 不能读;autoindex 目录不可读 | 403 | |
 | 静态 location 收到非 GET/HEAD | 405 | |
 | `Content-Length` 超过 `max_body_size` | 413 | chunked 不拦 |
+| 静态文件前置条件失败(`If-Match` 不匹配、`If-Unmodified-Since` 早于 mtime) | 412 | 带当前 `ETag` 与 `Content-Length: 0` |
 | `Range` 无解 | 416 | 带 `Content-Range: bytes */<大小>` |
 | 上游连接超时、TLS 握手超时、上游读/写超时 | 504 | |
 | 其它上游侧失败(连接被拒、TLS 错误、非法上游响应、`next_upstream.statuses` 重试用尽) | 502 | |
@@ -594,8 +606,8 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | --- | --- | --- |
 | location 级 `limits` / `basic_auth` / `access` | 已实现 | 写了就是替换站点的那一份(`access:` 是整份名单替换),没写就用站点的;自己的 `limits` 用自己的桶。见「限速与并发」 |
 | gzip / brotli 压缩 | 未排期 | TODO 里倾向首版交给上游应用 |
-| 多区间 `Range` | 未排期 | 不生成 `multipart/byteranges`,多区间回整包 200 |
-| `If-Match` / `If-Unmodified-Since` | 未排期 | 只实现 `If-None-Match` / `If-Modified-Since` / `If-Range` |
+| 多区间 `Range` | 已实现 | `206` + `multipart/byteranges`,见「静态文件」 |
+| `If-Match` / `If-Unmodified-Since` | 已实现 | 前置条件失败回 412,排在 304 判定之前,见「静态文件」 |
 | 缓存磁盘后端、`Vary` 变体键 | 未排期 | 重启即空;带 `Vary` 的响应不存(变体键要做成用户/压缩等维度的键空间才行)。立即失效已可用:`POST /cache/purge` |
 | 按站点配证书路径 | 已实现 | `sites[].tls: {cert, key}` 把一个站点自己的证按 `server_names` 装进 SNI 仓库,热加载跟着换、撤掉就收回;`listen.tls.cert/key` 退回它该有的角色(这个地址的默认那一份)。已有证书也可以按 `server.auto_tls.dir` 的目录形态预置,区别是续期归谁,见 [08-tls-acme.md](08-tls-acme.md) |
 | `try_files` | 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件(顺序 `index` → `autoindex` → `fallback`)。不是完整的 `try_files` —— 没有「按列表逐级试多个候选」,见静态文件一节 |
