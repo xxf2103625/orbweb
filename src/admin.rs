@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::extract::connect_info::ConnectInfo;
@@ -101,6 +101,9 @@ struct AdminState {
 pub struct AdminService {
     listen: String,
     state: Arc<AdminState>,
+    /// How long [`bind_waiting`] may wait for `listen` to come free -- the drain window of the
+    /// process a binary upgrade is retiring, plus a margin.
+    bind_wait: Duration,
 }
 
 impl AdminService {
@@ -111,6 +114,7 @@ impl AdminService {
         certs: Arc<CertStore>,
         acme: Option<Arc<Acme>>,
         limits: Arc<Limiters>,
+        bind_wait: Duration,
     ) -> Self {
         let mut creds: Vec<Credential> = cfg
             .tokens
@@ -147,6 +151,7 @@ impl AdminService {
             .collect();
         AdminService {
             listen: cfg.listen.clone(),
+            bind_wait,
             state: Arc::new(AdminState {
                 applier,
                 pools,
@@ -218,13 +223,9 @@ impl BackgroundService for AdminService {
 
 impl AdminService {
     async fn serve_tcp(&self, mut shutdown: ShutdownWatch) {
-        let listener = match TcpListener::bind(&self.listen).await {
-            Ok(listener) => listener,
-            // A management port we cannot bind must not take the proxy down with it.
-            Err(e) => {
-                log::error!("admin: cannot bind {}: {e}", self.listen);
-                return;
-            }
+        let Some(listener) = bind_waiting(&self.listen, self.bind_wait, &mut shutdown).await else {
+            // Logged by `bind_waiting`. A proxy that works beats an API that arrived late.
+            return;
         };
         log::info!(
             "admin api on http://{} ({}; sources: {}; {})",
@@ -681,6 +682,48 @@ async fn logs_stream(headers: HeaderMap, Query(query): Query<LogQuery>) -> Respo
 /// `{"error": "..."}` with a status.
 fn err(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
+}
+
+/// Bind the management port, waiting out the process a binary upgrade is retiring.
+///
+/// The fd handover moves pingora's own listener sockets; this one belongs to axum, so during an
+/// upgrade the old process still holds it while it drains. Failing once and returning would leave a
+/// process that proxies for weeks with no management API at all, noticed only the day someone reaches
+/// for `/ui/` -- so wait for the port, and only then give up.
+async fn bind_waiting(
+    listen: &str,
+    wait: Duration,
+    shutdown: &mut ShutdownWatch,
+) -> Option<TcpListener> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut waiting = false;
+    loop {
+        match TcpListener::bind(listen).await {
+            Ok(listener) => return Some(listener),
+            Err(e) => {
+                if tokio::time::Instant::now() >= deadline {
+                    // A management port we cannot bind must not take the proxy down with it.
+                    log::error!("admin: cannot bind {listen}: {e}");
+                    return None;
+                }
+                if !waiting {
+                    // Once, not every 500ms: the wait is expected during an upgrade.
+                    log::warn!(
+                        "admin: {listen} is still held ({}); waiting up to {}s for the process \
+                         being upgraded to let go",
+                        e,
+                        wait.as_secs()
+                    );
+                    waiting = true;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    // Stopped before the port came free: there is nothing to serve.
+                    _ = shutdown.changed() => return None,
+                }
+            }
+        }
+    }
 }
 
 /// The `ETag` for a configuration version, quoted as the spec wants.
@@ -1991,7 +2034,59 @@ async fn rollback(
 
 #[cfg(test)]
 mod tests {
-    use super::matches_token;
+    use super::{bind_waiting, matches_token};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_port_held_by_the_retired_process_is_taken_when_it_lets_go() {
+        // The shape of a binary upgrade: the old process still holds the management port while it
+        // drains, and lets go a moment later.
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let listen = holder.local_addr().expect("addr").to_string();
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let releasing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(holder);
+        });
+        let bound = bind_waiting(&listen, Duration::from_secs(5), &mut rx)
+            .await
+            .expect("the port comes free while we wait");
+        assert!(
+            bound.local_addr().is_ok(),
+            "the wait should end in a listener"
+        );
+        releasing.await.expect("the holder let go");
+    }
+
+    #[tokio::test]
+    async fn a_port_nobody_frees_is_given_up_on() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let listen = holder.local_addr().expect("addr").to_string();
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        assert!(
+            bind_waiting(&listen, Duration::from_millis(200), &mut rx)
+                .await
+                .is_none(),
+            "something that is not going anywhere must not hold the service forever"
+        );
+    }
+
+    #[tokio::test]
+    async fn being_stopped_while_waiting_ends_the_wait() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let listen = holder.local_addr().expect("addr").to_string();
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(true);
+        });
+        assert!(
+            bind_waiting(&listen, Duration::from_secs(30), &mut rx)
+                .await
+                .is_none(),
+            "a shutdown is not a reason to keep waiting for a port"
+        );
+    }
 
     #[test]
     fn bearer_token_must_match_exactly() {

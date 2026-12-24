@@ -29,7 +29,7 @@ cd web && pnpm lint              # oxlint
 #   docker exec owlinux bash -c 'cd /src && cargo build --locked'          # 基准用 --release
 #   docker exec owlinux bash -c 'mkdir -p /work/tmp && cp /src/tmp/*.sh /src/tmp/echo.py /work/tmp/ && \
 #     cd /work && BIN=/target-linux/debug/orbweb RUN=/work/upgrade ./tmp/upgrade_check.sh'
-./tmp/upgrade_check.sh           # 零停机升级:21 项断言,约 45 秒(要 Linux)
+./tmp/upgrade_check.sh           # 零停机升级:23 项断言,约 45 秒(要 Linux)
 ./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存,约 1 分钟(要 Linux + nginx + ab)
 ./tmp/proxy_profile.sh           # 反代剖析:吞吐 + wrk 百分位 + /proc 计时 + RSS 三时刻 + syscall,约 1 分钟(要 Linux + nginx + ab + wrk + strace)
 ```
@@ -52,7 +52,7 @@ cd web && pnpm lint              # oxlint
 | 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API(另有 `allow: []` 与 `unix:` 两个小实例),断言鉴权、`ETag`/`If-Match`(含「磁盘上有一次没应用的编辑」那道闸)、先验后写、API 与 `SIGHUP` 共用一条应用路径、回滚、审计行、状态视图、行级视图与启停(`GET /sites` 的 `live`/`file`、`PUT /sites/{name}/enabled` 的只改一行与 `unchanged`、`POST /check/site` 拼回运行配置校验、`GET /whoami` 的角色与地址)、条目级写入(只改那一个条目,注释与邻居不动;换行写的 flow 序列也认;站点定义在 `tmp/m3-live.d/10-site.yaml` 这个 fragment 里时也走一遍,含被拒编辑的还原、以及 fragment 写入与 `SIGHUP` 并发六轮)、写入穿过符号链接且不洗掉 `0600`、`ui: false` 的实例上页面路由不存在而 API 照答、兜底站点被关掉时 `check` 的 warn;配置写在 `tmp/m3-live.yaml` 与 `tmp/m3-live.d/`(每次从 `tmp/m3.yaml` 与 `tmp/m3.d/` 复制,API 只改副本) |
 | 端到端 | `tmp/ws_check.sh` | 起真进程 + 一个自己写的 RFC 6455 echo 后端(`tmp/ws_echo.py`)与裸 socket 客户端(`tmp/ws_client.py`),断言 101 握手与它转发的头、切换之后双向字节(小帧、66000 字节这种一帧装不下的、分片的、ping/pong、close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 的位置不缓存 101、热加载不断已有隧道、`read_timeout` 会掐掉空闲隧道、TLS 上 h1 隧道而 h2 不隧道。帧的编解码自己写,所以「过了代理」是真的过了代理 |
 | 端到端 | `tmp/metrics_check.sh` | 起真进程 + 可计数后端,断言一次抓取与真实流量自洽(请求计数 = 发出的请求数、直方图 `_count` 同数、缓存命中记成 HIT、限速拒绝记成拒绝、后端全挂时 `/readyz` 下去而 `/healthz` 不动)、`cert_expiry_days`、`PUT /log/level` 之后 debug 行真的出现 |
-| 端到端 | `tmp/upgrade_check.sh`(Linux) | 起真进程 + 打流,断言升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应、期间短请求全 200、旧进程退出、`listen:` 里 reload 拒掉的那一项在新进程上起来、旧进程日志里是 `SIGQUIT received` 而不是 terminate、冷启动的 `--upgrade` warn 之后自己 bind |
+| 端到端 | `tmp/upgrade_check.sh`(Linux) | 起真进程 + 打流,断言升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应、期间短请求全 200、旧进程退出、`listen:` 里 reload 拒掉的那一项在新进程上起来、旧进程日志里是 `SIGQUIT received` 而不是 terminate、管理口在交接之后仍应答(它不在 fd 交接名单里,新进程必须等旧进程松手)、冷启动的 `--upgrade` warn 之后自己 bind |
 | 基准 | `tmp/bench_linux.sh`(Linux) | 同一容器里 nginx 与 orbweb 各起两个口(静态 / 反代到同一个 nginx 后端),`ab` 打流,报 RPS 中位、每请求均值毫秒、RSS 与线程数。数字是容器口径,只用来发现回归 |
 | 反代剖析 | `tmp/proxy_profile.sh`(Linux) | 反代专用:同一个后端起 nginx 与 orbweb 两个口,再加第三个 orbweb 口 `proxy_headers: false` 做对照。报三轮中位 RPS(新建连接 / keepalive)、`wrk` 的 P50/P99、`/proc` 的 on-cpu 与 runqueue 毫秒、上下文切换、三个时刻的 RSS(启动、压完、静置 2 秒)、以及两种连接方式下的 syscall 计数。`ORB_THREADS` / `NGINX_WORKERS` 一起改就是扩容测试。它拒绝在容器里还有上一轮残留进程时读数 |
 | 端到端 | `tmp/acme_check.sh` | pebble(本地 CA,配成签 120 秒证)+ challtestsrv,断言首次签发**不自动发生**、`POST /certs/issue` 之后 order → HTTP-01 → 安装 → 握手验证通过、续期窗口打开后自动换证、challenge 路径不被站点限速挡住、CA 不可达时从磁盘恢复 |

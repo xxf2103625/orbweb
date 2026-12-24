@@ -22,6 +22,7 @@ BIN=${BIN:-target/debug/orbweb}
 RUN=${RUN:-tmp/upgrade}
 BASE=http://127.0.0.1:18180
 EXTRA=http://127.0.0.1:18181
+ADMIN=http://127.0.0.1:18189
 pass=0
 fails=()
 
@@ -68,6 +69,11 @@ server:
   pid_file: $RUN/a.pid
   upgrade_sock: $RUN/up.sock
   grace_period: 5s
+  # The management port is not one of pingora's listeners, so it is not handed over: the new
+  # process has to wait for the old one to let go. This is that port.
+  admin:
+    listen: 127.0.0.1:18189
+    token: up
 listen:
   - id: web
     addr: 127.0.0.1:18180
@@ -128,6 +134,7 @@ traffic() { # traffic -> one line per request: "<status> <curl exit>", until kil
 "$BIN" run -c "$CFG" > "$LOGA" 2>&1 & A=$!
 wait_up "$BASE/" || { printf 'upgrade_check: the first process never came up\n'; tail -20 "$LOGA"; exit 2; }
 want "the first process serves" "$(code_of -H 'Host: one.test' "$BASE/")" "200"
+want "and its management port answers" "$(code_of "$ADMIN/healthz")" "200"
 want "and the listener the upgrade is supposed to add is not listening yet" \
   "$(code_of -H 'Host: extra.test' "$EXTRA/")" "000"
 
@@ -169,6 +176,9 @@ want "every request during the handover got a response" "$(grep -c '^200 0$' "$O
 want "and none of them failed to connect" "$(grep -vc '^200 0$' "$OUT")" "0"
 want "the new process is the one serving" "$(code_of -H 'Host: one.test' "$BASE/")" "200"
 want "the pid file names the new process" "$(cat "$RUN/a.pid")" "$B"
+# The management port is the listener the fd handover cannot bring across: the old process still
+# holds it while it drains, so the new one has to wait for it instead of starting without an API.
+want "the management port came over with it" "$(code_of "$ADMIN/healthz")" "200"
 want "and the listener the reload could not add is listening now" "$(code_of -H 'Host: extra.test' "$EXTRA/")" "200"
 has "the new process says who it took the listeners from" "$(cat "$LOGB")" "upgrading from pid"
 has "and the old process was told to upgrade, not to terminate" "$(cat "$LOGA")" "SIGQUIT received"

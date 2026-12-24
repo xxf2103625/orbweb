@@ -282,7 +282,7 @@
 
 容器口径:`rust:1-bookworm` 镜像,`linux/arm64`,10 核,Docker Desktop on macOS。仓库只读挂在 `/src`,`CARGO_TARGET_DIR=/target-linux`,跑的时候脚本与 fixture 复制到容器自己的 `/work`(免得以 root 在仓库里留文件)。两条都要 `nginx`、`apache2-utils`、`python3`。
 
-- **零停机升级**(`tmp/upgrade_check.sh`,21 项,连跑三遍全绿):升级期间一条请求都不掉 —— 在途那条(后端睡 2.5s)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那个新 listener 在新进程上开始监听,冷启动的 `--upgrade` warn 之后自己 bind。
+- **零停机升级**(`tmp/upgrade_check.sh`,23 项,连跑三遍全绿,另在部署机上用真配置跑过一遍):升级期间一条请求都不掉 —— 在途那条(后端睡 2.5s)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那个新 listener 在新进程上开始监听,冷启动的 `--upgrade` warn 之后自己 bind。
 - 跑它的时候撞到一个真 bug,而且是「文档写着一条命令、实际什么都不会发生」那种:pingora 的交接是**旧进程推**fd,而推的条件是收到 `SIGQUIT`(`SIGTERM` 是普通优雅停机,不发 fd)。orbweb 没人发这一枪,于是新进程在 `bootstrap()` 里等几秒拿不到 fd 就退出 1,旧进程压根不知道有人在等 —— 两边各等各的,配置改了、新二进制起了、流量一步没挪。修法:`Server::new` 之后、`bootstrap()` 之前起一个线程,对 `pid_file` 里那个 pid 发 `SIGQUIT`(`src/main.rs:spawn_upgrade_signal`)。四个边界一起处理:
   - pid 是从**我们自己覆盖 pid 文件之前**读的,否则新进程会给自己发 `SIGQUIT`
   - 那个 pid 必须还活着且 `/proc/<pid>/exe` 的名字对得上:pid 会被回收,对着一个复用了同一数字的数据库发 `SIGQUIT` 是拿别人的服务换自己一次重启(单测两条)
@@ -365,6 +365,7 @@
 | 站点同时挂明文与 TLS listener 时,`rewrite` 到 `https://$host$request_uri` 在 443 上自己跳自己 | 80 一套跳转站点、443 一套内容站点,`auto_tls` 挂在明文那套(它要求领证站点必须有明文 listener) | 80 上 301、443 上 200,同一 URL 不循环 |
 | `systemctl stop nginx` 不等于 disable:nginx 单元还是 `enabled`,一重启就回来抢 80/443 | `systemctl disable nginx` | `systemctl is-enabled nginx` → `disabled` |
 | WebSocket 隧道在真机上拿不到 101:后端 `/api/room/join/<token>` 恒 401,直连后端 9080 也一样,nginx 历史 access.log 里这条路径从来没有一条 101 | 不是代理的问题,记为「未能在真机验」;隧道行为仍由 `tmp/ws_check.sh`(43 项)覆盖 | orbweb 侧与直连后端的响应逐字一致,日志 `location=/api/room/ upstream=rust-ws-room backend=127.0.0.1:9080` |
+| 第一次在生产上做 fd 交接(01:25,`orbweb run --upgrade`):80/443 平滑接走、公网四个域名不断,但新进程 `admin: cannot bind 127.0.0.1:8088: Address already in use` 之后一声不响 —— 管理口是 axum 绑的,不在 pingora 的 fd 交接名单里,而旧进程要排空到 `grace_period` 结束才松手,新进程一次 bind 失败就放弃了整个进程寿命 | `admin::bind_waiting`:等 `server.grace_period` + 5s(先打一行 warn 说明在等谁),等不到才 error 放弃。`tmp/upgrade_check.sh` 加两条断言(交接前管理口应答、交接之后仍应答),fixture 里补 `server.admin`。另外记下收尾的坑:手工 `--upgrade` 起来的进程不归 unit 管,要再走一次带 `--upgrade` 的临时 drop-in 交接才能把主进程收回 systemd,见 [05-operations.md](docs/05-operations.md) | xg 上 `upgrade_check` 23/23 全绿,同一脚本拿交接前那个二进制跑正好红在「管理口 came over」(`want 200, got 000`) |
 
 与 nginx 的口径差(能力差,不是 bug,已逐条写进文档):`try_files` 只有 SPA 那一格(`fallback: /index.html`,缺掉的文件也拿外壳;资源想 404 就单独给一条不带 `fallback` 的 location)、scheme 条件只有整站那一格(`redirect_https: true`)、超时只有 upstream 级、不压缩、请求体上限默认不限(nginx 默认 1m)、`.`/`..` 段直接 404、Cloudflare 这类前置代理后面要配 `real_ip_from` 才有真实客户端地址。
 
@@ -379,14 +380,14 @@
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
-- [x] 单元:`cargo test` 158 项(会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
+- [x] 单元:`cargo test` 161 项(管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
 - [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 142 项 + `tmp/m3_check.sh` 238 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] 浏览器登录:页面里填 token → `POST /login` → 顶栏出现身份与「退出登录」→ 写一次配置(带 `X-CSRF-Token`)→ 登出后同一 cookie 立刻 `401`;`document.cookie` 里只有 `orbweb_csrf`,凭据那条读不到
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,40 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
-- [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 21 项,Linux 容器),见 6.2
+- [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 23 项,Linux 容器 + 部署机各一遍),见 6.2 与 6.3
 - [~] 基准:与 nginx 同容器对比跑过四轮(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 当时仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。第四轮把静态 keepalive 从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒,`strace` 数出来的系统调用与 nginx 齐平),`hey` 仍未用,真机 Linux 上的数字待补
 
 ## 待决策(需拍板)
@@ -407,8 +408,8 @@
 | 里程碑 | 内容 | 退出标准 | 状态 |
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
-| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级已在 Linux 容器里打流验证(`tmp/upgrade_check.sh` 21 项,见 6.2) |
-| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(214 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
+| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级已在 Linux 容器与部署机上打流验证(`tmp/upgrade_check.sh` 23 项,见 6.2 与 6.3) |
+| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(238 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 40 项,首次签发手动触发);**真实域名签发已过**两次(生产 LE,一次穿过 Cloudflare、一次 `backrun.cn` 直连,见 6.3);自动续期待窗口打开(预置进来的证到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口) |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流已做(`tmp/logs_check.sh` 35 项),指标图已做(浏览器里对着 127/s 的流量验过四张图与窗口/筛选/暂停),签发本身仍要人点第一次 |
 
