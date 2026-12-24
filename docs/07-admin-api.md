@@ -84,7 +84,7 @@ server:
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
 | GET | `/config/history` | — | `200 {"current":N,"available":[…]}` |
 | POST | `/config/rollback` | `{"version":N}` | 把那一版内容当作一次新的应用 |
-| GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left"}]}`,开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued","awaiting_first_order","renewing"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
+| GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left","source"}]}`(`source` = `acme` / `config` / `listener`:谁供的这张证,也就决定谁会换掉它 —— `acme` 归续期扫描,`config` 归 reload,`listener` 要 `--upgrade`),开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued","awaiting_first_order","renewing"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
 | POST | `/certs/issue` | `{"site":"site-a"}`,可选 `"force":true` | `200` 那张证书的 names 与倒计时(与 `/certs` 里 `certificates` 的元素同形状);站点不存在或没开 `auto_tls` → `404`,名字没解析到本机 listener → `422`,已经有一张证且没给 `force` → `409`,同一个名字正有一单在跑 → `409` | **首次签发只能从这里下单**,续期由后台自动做,见 [08-tls-acme.md](08-tls-acme.md) |
 | GET | `/log/level` | — | `200 {"level":"info","targets":{"access":"warn"}}` —— `targets` 是当前生效的按 target 覆盖,来源可能是启动时的 `RUST_LOG`,也可能是之前某次 `PUT` 带过 `target` |
 | PUT | `/log/level` | `{"level":"debug"}`,可选 `"target":"access"` | `200` 与 `GET` 同形状(改完立刻读到的就是这个),不需要 `If-Match`(不改配置),非法级别 `422` |

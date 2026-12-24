@@ -134,6 +134,26 @@ function Issued({
           },
           { title: "签发者", dataIndex: "issuer", ellipsis: true },
           {
+            title: "来源",
+            dataIndex: "source",
+            width: 110,
+            render: (source: Certificate["source"]) => (
+              <Hint
+                title={
+                  source === "acme"
+                    ? "server.auto_tls 签发,到期前自动续"
+                    : source === "config"
+                      ? "sites[].tls 指的文件,热加载跟着配置换"
+                      : "listen[].tls 那份,没有名字的握手才用它"
+                }
+              >
+                <Tag color={source === "acme" ? "green" : source === "config" ? "blue" : undefined}>
+                  {source === "acme" ? "ACME" : source === "config" ? "配置" : "监听口"}
+                </Tag>
+              </Hint>
+            ),
+          },
+          {
             title: "到期",
             dataIndex: "not_after",
             width: 150,
@@ -159,6 +179,21 @@ function Issued({
             render: (_, row) => {
               const site = siteOfHost.get(row.name.toLowerCase());
               if (!writable) return null;
+              if (row.source !== "acme") {
+                // 不是 ACME 签的就没有「重签」这回事:`config` 那张是站点指的文件,换文件之后 reload
+                // 就换证;`listener` 那张要 `--upgrade`。按钮放在这儿只会点出一个 404。
+                return (
+                  <Hint
+                    title={
+                      row.source === "config"
+                        ? "sites[].tls 指的文件:orbweb 不续它,换掉文件再 reload 就是换证"
+                        : "listen[].tls 那份:换它要 orbweb run --upgrade"
+                    }
+                  >
+                    <Typography.Text type="secondary">手工</Typography.Text>
+                  </Hint>
+                );
+              }
               if (!site) {
                 return (
                   <Hint title="这个名字不在任何站点的 server_names 里:证书是手工配的,续签不走 ACME">

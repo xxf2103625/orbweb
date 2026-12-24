@@ -59,7 +59,7 @@ use crate::reload::{
     Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload, upgrade_source,
 };
 use crate::router::SiteTable;
-use crate::tls::{CertPair, CertStore, SniSelector};
+use crate::tls::{CertPair, CertStore, Origin, SniSelector, install_site_certs};
 
 const DEFAULT_CONFIG: &str = "conf/orbweb.yaml";
 
@@ -352,6 +352,12 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     };
     acme::publish_plan(&cfg);
     let challenge_answers = acme.as_ref().map(|_| Arc::clone(&challenges));
+    // `sites[].tls`: certificates someone else issued, filed under the site's own names. Before the
+    // listeners are built, so the first handshake already resolves them, and before the "no
+    // certificate for ..." warning below, which asks this store what is missing.
+    if let Err(errors) = install_site_certs(&cfg, &certs) {
+        return fail(errors);
+    }
     // Names on their way to being issued. `auto_tls` sits on whichever half of a split site answers
     // the CA -- often the plaintext one -- so judging by the site that owns *this* listener would
     // warn about names whose certificate is being ordered right now.
@@ -450,6 +456,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         cfg.path.clone(),
         reloadable,
         pools.clone(),
+        Arc::clone(&certs),
         &cfg,
         cfg.server
             .admin
@@ -595,11 +602,16 @@ impl BackgroundService for Maintenance {
 /// parse, and with `--test` also a port somebody else already holds.
 fn preflight(cfg: &Config, bind: bool) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
+    // The same load for `sites[].tls`, against a store nobody will read: `check` should not call a
+    // configuration valid when the certificate it points at does not parse or has expired.
+    if let Err(site_errors) = install_site_certs(cfg, &CertStore::empty()) {
+        errors.extend(site_errors);
+    }
     for l in &cfg.listen {
         if let Some(tls) = &l.tls {
             // The same load the listener does, so `check` reports an unparseable bundle, a key
             // from another certificate, and a certificate that has already expired.
-            if let Err(e) = CertPair::from_files(&tls.cert, &tls.key) {
+            if let Err(e) = CertPair::from_files(&tls.cert, &tls.key, Origin::Listener) {
                 errors.push(format!("listen {}: tls: {e}", l.id));
             }
         }
@@ -634,7 +646,8 @@ fn preflight(cfg: &Config, bind: bool) -> Result<(), Vec<String>> {
 /// store.
 fn tls_listener(id: &str, tls: &TlsConfig, store: Arc<CertStore>) -> Result<TlsSettings, String> {
     let pair = Arc::new(
-        CertPair::from_files(&tls.cert, &tls.key).map_err(|e| format!("listen {id}: tls: {e}"))?,
+        CertPair::from_files(&tls.cert, &tls.key, Origin::Listener)
+            .map_err(|e| format!("listen {id}: tls: {e}"))?,
     );
     let mut settings = TlsSettings::with_callbacks(Box::new(SniSelector::new(
         id.to_string(),

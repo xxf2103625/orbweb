@@ -37,7 +37,7 @@ use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 
 use crate::config::{AutoTlsConfig, Config};
-use crate::tls::{CertPair, CertStore};
+use crate::tls::{CertPair, CertStore, Origin};
 
 /// One site's request: the names a single certificate should cover, sorted and deduplicated so two
 /// reloads of the same configuration produce the same order.
@@ -808,7 +808,7 @@ impl Acme {
         // Build the pair before a byte lands: a key and chain the process would refuse to load on
         // the way back up must never be the pair left on disk, because `restore` would then drop
         // the name and the site would fall back to the listener's own certificate.
-        let pair = CertPair::from_pem(chain_pem.as_bytes(), key_pem.as_bytes())?;
+        let pair = CertPair::from_pem(chain_pem.as_bytes(), key_pem.as_bytes(), Origin::Acme)?;
         self.write_private(&key_path, key_pem)?;
         self.write_private(&chain_path, chain_pem)?;
         let not_after = pair.not_after_unix();
@@ -983,7 +983,7 @@ impl Acme {
             let name = entry.file_name().to_string_lossy().to_string();
             let chain = dir.join("fullchain.pem");
             let key = dir.join("privkey.pem");
-            match CertPair::from_files(&chain, &key) {
+            match CertPair::from_files(&chain, &key, Origin::Acme) {
                 Ok(pair) => {
                     let pair = Arc::new(pair);
                     // A directory named after a name the pair does not carry — a hand-copied
@@ -1172,8 +1172,12 @@ mod tests {
         params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(days as i64);
         let key = rcgen::KeyPair::generate().expect("key");
         let cert = params.self_signed(&key).expect("self-signed");
-        CertPair::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes())
-            .expect("a self-signed pair parses")
+        CertPair::from_pem(
+            cert.pem().as_bytes(),
+            key.serialize_pem().as_bytes(),
+            Origin::Acme,
+        )
+        .expect("a self-signed pair parses")
     }
 
     #[test]

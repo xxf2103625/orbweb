@@ -32,7 +32,7 @@ GET  /logs/stream      → SSE(日志页的数据源)
 | 站点列表 | 每行一个 `sites:` 条目:Host、监听口、路由数、后端、证书剩余、定义它的文件、启停开关 | `GET /sites`、`PUT /sites/{name}/enabled` | 已实现 |
 | 站点编辑器 | 该条目在文件里的那几行,YAML 直接编辑;校验、diff 预览、写回;412 给两条出路 | `GET/PUT /sites/{name}`、`POST /check/site` | 已实现 |
 | 后端视图 | 每个后端的可用性、被动摘除的剩余冷却、失败计数;整组替换 `servers:`(摘除与恢复) | `GET /status`、`PUT /upstreams/{name}/servers` | 已实现 |
-| 证书页 | 已签发(到期、剩余、强制续签)、`planned`(首次签发按钮)、`pending`(失败原因与下次重试) | `GET /certs`、`POST /certs/issue` | 已实现 |
+| 证书页 | 已签发(到期、剩余、来源、强制续签)、`planned`(首次签发按钮)、`pending`(失败原因与下次重试) | `GET /certs`、`POST /certs/issue` | 已实现 |
 | 配置页 | 入口文件原文编辑 + 校验 + diff 写回、应用磁盘上的改动、历史与回滚、日志级别、清响应缓存 | `GET/PUT /config`、`POST /reload`、`/config/history`、`/config/rollback`、`GET/PUT /log/level`、`POST /cache/purge` | 已实现 |
 | 日志页 | 访问/错误两种日志的实时流:种类切换、按站点筛、跟随开关、重连、清空,断线补不上时说明丢了几行 | `GET /logs/stream` | 已实现 |
 | 指标页 | QPS、P50/P99、错误率、缓存命中率四张图,加活跃请求/后端健康/缓存占用/限速拒绝四个当前值;窗口 5 分钟·15 分钟·1 小时、按站点筛、暂停采样 | 读 `/metrics` 快照([10-metrics.md](10-metrics.md)) | 已实现 |

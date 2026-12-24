@@ -19,7 +19,7 @@
 //! site's certificate while `openssl s_client` with its own defaults saw the right one: the wrong
 //! answer depended on the client's signature algorithms, not on the name it asked for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -40,7 +40,31 @@ use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::TlsRef;
 use pingora::tls::ext::{ssl_add_chain_cert, ssl_use_certificate, ssl_use_private_key};
 
+use crate::config::{Config, SiteConfig};
 use crate::router::normalize_host;
+
+/// Who put a certificate in the store, which is the only thing that says who may take it away
+/// again. A reload replaces the sites it read `tls:` for and must not touch what ACME issued; the
+/// renewal sweep renews what it issued and must not touch what a configuration file points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// `listen[].tls` -- the listener's default, filed under the names printed on it.
+    Listener,
+    /// Issued by the ACME CA (`server.auto_tls`), renewed by the sweep.
+    Acme,
+    /// `sites[].tls` -- a certificate someone else issued, pointed at from the configuration.
+    Config,
+}
+
+impl Origin {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Origin::Listener => "listener",
+            Origin::Acme => "acme",
+            Origin::Config => "config",
+        }
+    }
+}
 
 /// One certificate and the key it was issued with, parsed once so a handshake does no file I/O
 /// and no PEM decoding.
@@ -65,6 +89,8 @@ pub struct CertPair {
     /// Subject alternative names, as stored on the certificate — the ground truth that the
     /// configured `server_names` should agree with.
     pub names: Vec<String>,
+    /// Who owns this entry; see [`Origin`].
+    pub origin: Origin,
 }
 
 impl CertPair {
@@ -84,6 +110,10 @@ impl CertPair {
     pub fn serial(&self) -> &str {
         &self.serial
     }
+
+    pub fn origin(&self) -> Origin {
+        self.origin
+    }
 }
 
 /// Names, issuer, serial and expiry — never the key or the DER, so a certificate that ends up in
@@ -96,6 +126,7 @@ impl std::fmt::Debug for CertPair {
             .field("serial", &self.serial)
             .field("not_after", &self.not_after)
             .field("intermediates", &self.chain.len())
+            .field("origin", &self.origin)
             .finish()
     }
 }
@@ -128,7 +159,10 @@ fn to_unix(when: &Asn1TimeRef) -> Result<i64, String> {
 
 impl CertPair {
     /// Parse a PEM bundle (leaf first, then intermediates) and its key.
-    pub fn from_pem(chain_pem: &[u8], key_pem: &[u8]) -> Result<CertPair, String> {
+    ///
+    /// `origin` says who is handing these bytes over: nothing in a PEM bundle says whether the CA
+    /// wrote the file or a human pointed at it, and that is exactly what decides who may replace it.
+    pub fn from_pem(chain_pem: &[u8], key_pem: &[u8], origin: Origin) -> Result<CertPair, String> {
         let certs = X509::stack_from_pem(chain_pem).map_err(|e| format!("certificate: {e}"))?;
         let mut certs = certs.into_iter();
         let leaf = certs
@@ -136,7 +170,7 @@ impl CertPair {
             .ok_or("certificate file holds no certificate")?;
         let chain = certs.collect();
         let key = PKey::private_key_from_pem(key_pem).map_err(|e| format!("private key: {e}"))?;
-        let pair = CertPair::assemble(leaf, chain, key)?;
+        let pair = CertPair::assemble(leaf, chain, key, origin)?;
         // Checked here rather than only in [`CertPair::from_files`], because both paths lead into
         // the store: a certificate the ACME CA handed back that is already expired — a clock that
         // drifted, a CA configured wrong — must not replace the one that still works.
@@ -146,12 +180,16 @@ impl CertPair {
 
     /// Read the pair from disk. Files are read in full, so a renewal that writes a temporary file
     /// and renames it is always read whole.
-    pub fn from_files(cert_path: &Path, key_path: &Path) -> Result<CertPair, String> {
+    pub fn from_files(
+        cert_path: &Path,
+        key_path: &Path,
+        origin: Origin,
+    ) -> Result<CertPair, String> {
         let chain = fs::read(cert_path).map_err(|e| format!("{}: {e}", cert_path.display()))?;
         let key = fs::read(key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
         // `from_pem` already refuses a key that is not this certificate's, so the only thing left
         // to say here is which two files were mismatched.
-        let pair = CertPair::from_pem(&chain, &key).map_err(|e| {
+        let pair = CertPair::from_pem(&chain, &key, origin).map_err(|e| {
             if e.contains("not a pair") {
                 format!(
                     "{} does not match {}",
@@ -165,7 +203,12 @@ impl CertPair {
         Ok(pair)
     }
 
-    fn assemble(leaf: X509, chain: Vec<X509>, key: PKey<Private>) -> Result<CertPair, String> {
+    fn assemble(
+        leaf: X509,
+        chain: Vec<X509>,
+        key: PKey<Private>,
+        origin: Origin,
+    ) -> Result<CertPair, String> {
         if !key_matches(&leaf, &key) {
             return Err("the certificate and the private key are not a pair".to_string());
         }
@@ -196,6 +239,7 @@ impl CertPair {
             issuer,
             serial,
             names,
+            origin,
         })
     }
 
@@ -264,6 +308,28 @@ impl CertStore {
         self.by_name.store(Arc::new(map));
     }
 
+    /// Drop every entry `owner` filed under a name `keep` does not name, and say which went.
+    ///
+    /// A reload replaces what the configuration file points at: a site that lost its `tls:`, or a
+    /// name that left `server_names`, must stop answering with the certificate it no longer claims.
+    /// Filtering by `owner` is what keeps that from also deleting the certificate ACME issued for
+    /// the same name on another site.
+    pub fn retain_owned(&self, owner: Origin, keep: &BTreeSet<String>) -> Vec<String> {
+        let mut map = (**self.by_name.load()).clone();
+        let gone: Vec<String> = map
+            .iter()
+            .filter(|(name, pair)| pair.origin == owner && !keep.contains(name.as_str()))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in &gone {
+            map.remove(name);
+        }
+        if !gone.is_empty() {
+            self.by_name.store(Arc::new(map));
+        }
+        gone
+    }
+
     /// Exact name, then the wildcard that covers it — the same precedence as `server_names`.
     pub fn lookup(&self, host: &str) -> Option<Arc<CertPair>> {
         let map = self.by_name.load();
@@ -298,6 +364,98 @@ impl CertStore {
     pub fn snapshot(&self) -> Arc<BTreeMap<String, Arc<CertPair>>> {
         self.by_name.load_full()
     }
+}
+
+/// Whether `pair` carries `name`, the way a handshake would use it: the name itself, or the
+/// wildcard that covers it.
+///
+/// [`crate::acme::covers`] compares names exactly, because an ACME order is filed with exactly the
+/// identifiers it asks for. Here the question is different: a site listing `a.example.com` with a
+/// `*.example.com` certificate is served correctly, and saying "not on the certificate" about it
+/// would be a warning nobody should have to read.
+fn covers_name(pair: &CertPair, name: &str) -> bool {
+    if pair.names.iter().any(|san| san.eq_ignore_ascii_case(name)) {
+        return true;
+    }
+    match name.split_once('.') {
+        Some((_, suffix)) => pair
+            .names
+            .iter()
+            .any(|san| san.eq_ignore_ascii_case(&format!("*.{suffix}"))),
+        None => false,
+    }
+}
+
+/// File every `sites[].tls` certificate in `store` under its site's names, and report which names
+/// that covers now.
+///
+/// Run at start-up, before the listeners are built so the first handshake already has the pair, and
+/// on every reload. That second call is what makes these certificates reloadable while
+/// `listen[].tls` is structural: the store is a table a handshake reads, not material baked into an
+/// acceptor.
+///
+/// Two situations are warned about rather than refused, because both leave a server that works and
+/// answers less than intended: a site name the certificate does not carry (that name keeps whatever
+/// else the store holds, usually nothing, so its handshake fails), and a site switched off, whose
+/// files are not read at all.
+pub fn install_site_certs(cfg: &Config, store: &CertStore) -> Result<(), Vec<String>> {
+    // Read every pair before touching the store: a configuration with one unreadable certificate
+    // should leave the store as it was, not half-swapped, because the caller rejects the whole
+    // change and keeps serving the old one.
+    let mut loaded: Vec<(&SiteConfig, Arc<CertPair>)> = Vec::new();
+    let mut errors = Vec::new();
+    for site in &cfg.sites {
+        let Some(tls) = site.tls.as_ref().filter(|_| site.enabled) else {
+            continue;
+        };
+        match CertPair::from_files(&tls.cert, &tls.key, Origin::Config) {
+            Ok(pair) => loaded.push((site, Arc::new(pair))),
+            Err(e) => errors.push(format!("site `{}`: tls: {e}", site.name)),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let mut filed = BTreeSet::new();
+    for (site, pair) in loaded {
+        let cert_path = site
+            .tls
+            .as_ref()
+            .map(|t| t.cert.clone())
+            .unwrap_or_default();
+        for name in &site.server_names {
+            // `validate` refuses regex names outright and warns about the catch-all; skipping both
+            // here keeps a half-written site from filing a certificate under a name no Host can be.
+            if name.starts_with('~') || name == "*" {
+                continue;
+            }
+            if !covers_name(&pair, name) {
+                log::warn!(
+                    "site {}: `{name}` is not on the certificate at {} -- a handshake for that name \
+                     gets whatever else the store holds",
+                    site.name,
+                    cert_path.display()
+                );
+            }
+            let key = normalize_host(name);
+            filed.insert(key.clone());
+            store.insert(&key, Arc::clone(&pair));
+        }
+        log::debug!(
+            "site {}: tls {} filed for {} ({} name(s) on the certificate)",
+            site.name,
+            cert_path.display(),
+            site.server_names.join(", "),
+            pair.names.len()
+        );
+    }
+    // Whatever the previous configuration pointed at and this one does not is withdrawn: a site
+    // that dropped its `tls:`, or a name that left `server_names`, must stop answering with the
+    // certificate it no longer claims.
+    for name in store.retain_owned(Origin::Config, &filed) {
+        log::info!("certificate for {name} withdrawn: no enabled site points at it any more");
+    }
+    Ok(())
 }
 
 /// What a handshake's SNI resolves to. Separate from the callback so the rule can be tested without
@@ -406,9 +564,15 @@ fn summarize(e: &ErrorStack) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
-    /// A throwaway self-signed pair, generated once per test process.
+    /// A throwaway self-signed pair, as ACME would have filed it.
     fn pair(cn: &str, days: u32) -> CertPair {
+        owned(cn, days, Origin::Acme)
+    }
+
+    /// A throwaway self-signed pair filed by a particular owner.
+    fn owned(cn: &str, days: u32, origin: Origin) -> CertPair {
         let mut params = rcgen::CertificateParams::new(vec![cn.to_string()]).expect("params");
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
@@ -417,8 +581,12 @@ mod tests {
         params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(days as i64);
         let key = rcgen::KeyPair::generate().expect("key");
         let cert = params.self_signed(&key).expect("self-signed");
-        CertPair::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes())
-            .expect("a self-signed pair parses")
+        CertPair::from_pem(
+            cert.pem().as_bytes(),
+            key.serialize_pem().as_bytes(),
+            origin,
+        )
+        .expect("a self-signed pair parses")
     }
 
     #[test]
@@ -442,8 +610,12 @@ mod tests {
         params.not_after = time::OffsetDateTime::now_utc() - time::Duration::days(1);
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&key).unwrap();
-        let err = CertPair::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes())
-            .expect_err("expired is refused");
+        let err = CertPair::from_pem(
+            cert.pem().as_bytes(),
+            key.serialize_pem().as_bytes(),
+            Origin::Acme,
+        )
+        .expect_err("expired is refused");
         assert!(err.contains("expired"), "{err}");
     }
 
@@ -456,9 +628,276 @@ mod tests {
         let cert = cert
             .self_signed(&rcgen::KeyPair::generate().unwrap())
             .unwrap();
-        let err = CertPair::from_pem(cert.pem().as_bytes(), other.serialize_pem().as_bytes())
-            .expect_err("a foreign key is refused");
+        let err = CertPair::from_pem(
+            cert.pem().as_bytes(),
+            other.serialize_pem().as_bytes(),
+            Origin::Config,
+        )
+        .expect_err("a foreign key is refused");
         assert!(err.contains("not a pair"), "{err}");
+    }
+
+    /// A reload replaces the certificates a configuration file points at and nothing else: the
+    /// certificate ACME issued for another name must survive the sweep of `sites[].tls`.
+    #[test]
+    fn a_reload_replaces_only_what_the_configuration_owns() {
+        let store = CertStore::empty();
+        store.insert(
+            "kept.test",
+            Arc::new(owned("kept.test", 30, Origin::Config)),
+        );
+        store.insert(
+            "dropped.test",
+            Arc::new(owned("dropped.test", 30, Origin::Config)),
+        );
+        store.insert(
+            "issued.test",
+            Arc::new(owned("issued.test", 30, Origin::Acme)),
+        );
+        store.insert(
+            "default.test",
+            Arc::new(owned("default.test", 30, Origin::Listener)),
+        );
+
+        let keep = ["kept.test".to_string()].into_iter().collect();
+        let gone = store.retain_owned(Origin::Config, &keep);
+
+        assert_eq!(gone, vec!["dropped.test".to_string()]);
+        assert!(store.lookup("kept.test").is_some());
+        assert!(store.lookup("issued.test").is_some(), "ACME's own");
+        assert!(store.lookup("default.test").is_some(), "the listener's own");
+        assert!(
+            store.lookup("dropped.test").is_none(),
+            "a name whose site dropped its `tls:` stops answering with that certificate"
+        );
+    }
+
+    /// A configuration file and self-signed pairs in a temporary directory: these tests start from
+    /// YAML, because the point of the feature is that two paths in a site entry decide which
+    /// certificate a name resolves to.
+    struct Tree {
+        dir: PathBuf,
+        /// A `server:` block to write above `listen:`, for the configurations that name an
+        /// `auto_tls` site and so have to say which CA issued it.
+        server: String,
+    }
+
+    impl Tree {
+        fn new(tag: &str) -> Tree {
+            let dir =
+                std::env::temp_dir().join(format!("orbweb-sitetls-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("temp dir");
+            Tree {
+                server: String::new(),
+                dir,
+            }
+        }
+
+        /// Turn on `server.auto_tls`, so an `auto_tls: true` site is a legal thing to write.
+        fn with_auto_tls(&mut self) {
+            self.server = format!(
+                "server:\n  auto_tls:\n    dir: {}/acme\n",
+                self.dir.display()
+            );
+        }
+
+        /// Write a self-signed pair for `cn`; returns the two paths to point `tls:` at.
+        fn cert(&self, cn: &str) -> (PathBuf, PathBuf) {
+            let mut params = rcgen::CertificateParams::new(vec![cn.to_string()]).expect("params");
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, cn);
+            params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(30);
+            let key = rcgen::KeyPair::generate().expect("key");
+            let cert = params.self_signed(&key).expect("self-signed");
+            let cert_path = self.dir.join(format!("{cn}-fullchain.pem"));
+            let key_path = self.dir.join(format!("{cn}-privkey.pem"));
+            fs::write(&cert_path, cert.pem()).expect("write certificate");
+            fs::write(&key_path, key.serialize_pem()).expect("write key");
+            (cert_path, key_path)
+        }
+
+        /// Write `body` as the `sites:` block of an entry file, and return the file's path.
+        fn config(&self, body: &str) -> PathBuf {
+            let path = self.dir.join("orbweb.yaml");
+            fs::write(
+                &path,
+                format!(
+                    "{}listen:\n  - id: web\n    addr: 127.0.0.1:0\n\nsites:\n{body}\n",
+                    self.server
+                ),
+            )
+            .expect("write configuration");
+            path
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Every site needs a location to be valid; the tests are about certificates.
+    const LOCATIONS: &str =
+        "    locations:\n      - path: /\n        return:\n          status: 200";
+
+    /// YAML lines, joined with a newline and closed with one. Written as a list because a string
+    /// continuation eats the indentation that YAML is made of.
+    fn lines(items: &[&str]) -> String {
+        format!("{}\n", items.join("\n"))
+    }
+
+    /// One site entry: its names, the two files that hold its certificate, and anything else the
+    /// test wants on it (`extra`, one `    key: value` line).
+    fn site_yaml(name: &str, names: &[&str], cert: &Path, key: &Path, extra: &str) -> String {
+        // Single quotes: a regex name carries a backslash, and a double-quoted YAML scalar would
+        // read it as an escape.
+        let listed = names
+            .iter()
+            .map(|n| format!("'{n}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut entry = format!(
+            "  - name: {name}\n    listen: [web]\n    server_names: [{listed}]\n    tls:\n      \
+             cert: {}\n      key: {}\n",
+            cert.display(),
+            key.display()
+        );
+        if !extra.is_empty() {
+            entry.push_str(extra);
+            entry.push('\n');
+        }
+        entry.push_str(LOCATIONS);
+        entry.push('\n');
+        entry
+    }
+
+    /// Two sites on one address, each with its own certificate: this is the whole reason the field
+    /// exists, because `listen[].tls` could only ever give the address one pair.
+    #[test]
+    fn a_site_certificate_answers_for_its_own_names() {
+        let tree = Tree::new("install");
+        let (a_cert, a_key) = tree.cert("a.test");
+        let (b_cert, b_key) = tree.cert("b.test");
+        let path = tree.config(&format!(
+            "{}\n{}",
+            site_yaml("a", &["a.test"], &a_cert, &a_key, ""),
+            site_yaml("b", &["b.test"], &b_cert, &b_key, "")
+        ));
+        let cfg = Config::load(&path).expect("two sites with certificates");
+        let store = CertStore::empty();
+        install_site_certs(&cfg, &store).expect("both pairs load");
+
+        let a = store.lookup("a.test").expect("a.test is answered");
+        let b = store.lookup("b.test").expect("b.test is answered");
+        assert_eq!(a.names, vec!["a.test".to_string()]);
+        assert_eq!(b.names, vec!["b.test".to_string()]);
+        assert_ne!(a.serial, b.serial, "two different certificates");
+        assert_eq!(a.origin(), Origin::Config);
+    }
+
+    /// A reload replaces what the configuration points at: drop a site's `tls:` and its name stops
+    /// answering with that certificate, while the other site keeps its own.
+    #[test]
+    fn a_reloaded_configuration_withdraws_the_certificates_it_dropped() {
+        let tree = Tree::new("withdraw");
+        let (a_cert, a_key) = tree.cert("keep.test");
+        let (b_cert, b_key) = tree.cert("gone.test");
+        let both = tree.config(&format!(
+            "{}\n{}",
+            site_yaml("a", &["keep.test"], &a_cert, &a_key, ""),
+            site_yaml("b", &["gone.test"], &b_cert, &b_key, "")
+        ));
+        let store = CertStore::empty();
+        install_site_certs(&Config::load(&both).expect("both sites"), &store).expect("installed");
+        // Something ACME issued for a different name must survive the sweep.
+        store.insert(
+            "issued.test",
+            Arc::new(owned("issued.test", 30, Origin::Acme)),
+        );
+
+        let body = format!(
+            "{}\n{}",
+            site_yaml("a", &["keep.test"], &a_cert, &a_key, ""),
+            // The second site is still routed, it just no longer owns a certificate.
+            lines(&[
+                "  - name: b",
+                "    listen: [web]",
+                "    server_names: [\"gone.test\"]",
+                LOCATIONS,
+            ])
+        );
+        let path = tree.config(&body);
+        install_site_certs(&Config::load(&path).expect("one certificate"), &store)
+            .expect("reinstalled");
+
+        assert!(store.lookup("keep.test").is_some());
+        assert!(
+            store.lookup("gone.test").is_none(),
+            "the certificate the dropped `tls:` pointed at is withdrawn"
+        );
+        assert!(
+            store.lookup("issued.test").is_some(),
+            "and the sweep leaves ACME's own alone"
+        );
+    }
+
+    /// The refusals: two owners for one name, one owner written twice on the same site, and a
+    /// pattern where a certificate needs a name.
+    #[test]
+    fn a_site_certificate_refuses_a_name_someone_else_already_owns() {
+        let mut tree = Tree::new("refuse");
+        tree.with_auto_tls();
+        let (cert, key) = tree.cert("shared.test");
+        let mine = site_yaml("mine", &["shared.test"], &cert, &key, "");
+        let theirs = lines(&[
+            "  - name: theirs",
+            "    listen: [web]",
+            "    server_names: [\"shared.test\"]",
+            "    auto_tls: true",
+            LOCATIONS,
+        ]);
+        let path = tree.config(&format!("{mine}\n{theirs}"));
+        let errors = Config::load(&path).expect_err("two owners for one name");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("mine") && e.contains("theirs") && e.contains("shared.test")),
+            "the error names both sites and the name: {errors:?}"
+        );
+
+        let path = tree.config(&site_yaml(
+            "both",
+            &["shared.test"],
+            &cert,
+            &key,
+            "    auto_tls: true",
+        ));
+        let errors = Config::load(&path).expect_err("one site cannot have two owners");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("both") && e.contains("mutually exclusive")),
+            "{errors:?}"
+        );
+
+        let path = tree.config(&site_yaml("regex", &["~^api\\."], &cert, &key, ""));
+        let errors = Config::load(&path).expect_err("a regex name carries no certificate");
+        assert!(
+            errors.iter().any(|e| e.contains("regex name")),
+            "{errors:?}"
+        );
+
+        // A switched-off site loads nothing, so it owns nothing: its name is free for an
+        // `auto_tls` site to take over.
+        let path = tree.config(&format!(
+            "{}\n{theirs}",
+            site_yaml("off", &["shared.test"], &cert, &key, "    enabled: false")
+        ));
+        Config::load(&path).expect("a switched-off site does not hold the name hostage");
     }
 
     #[test]

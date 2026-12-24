@@ -863,6 +863,29 @@ pub fn parse_byte_size(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("`{text}` is too large"))
 }
 
+/// A certificate for one site, pointed at by the site instead of by a listener.
+///
+/// `listen[].tls` is one pair per address, so without this a certificate from a corporate CA, a
+/// purchased wildcard, or a CA orbweb does not talk to at all could only ever be the listener's
+/// default -- and would then answer for every name on that address. The two paths are filed in the
+/// same SNI store ACME writes into (see [`crate::tls::install_site_certs`]), so the site's own name
+/// resolves to this pair while the rest of the address keeps whatever else the store holds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SiteTls {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+impl Default for SiteTls {
+    fn default() -> Self {
+        SiteTls {
+            cert: PathBuf::new(),
+            key: PathBuf::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SiteConfig {
@@ -887,6 +910,9 @@ pub struct SiteConfig {
     pub max_body_size: Option<String>,
     /// Ask `server.auto_tls` for a certificate covering this site's names, renew it forever.
     pub auto_tls: bool,
+    /// A certificate someone else issued for these names. Mutually exclusive with `auto_tls`: the
+    /// renewal sweep and the configuration file cannot both own the store entry for one name.
+    pub tls: Option<SiteTls>,
     /// Answer every plaintext request to this site with `301 https://$host$request_uri`, before
     /// `basic_auth`, `access` and location matching. This is what makes one site serve both
     /// schemes: it hangs on the plain listener and the TLS one, redirects on the first, does its
@@ -913,6 +939,7 @@ impl Default for SiteConfig {
             limits: None,
             max_body_size: None,
             auto_tls: false,
+            tls: None,
             redirect_https: false,
         }
     }
@@ -1339,6 +1366,9 @@ impl Config {
         let mut site_names: HashSet<&str> = HashSet::new();
         let mut defaults: HashMap<&str, Vec<String>> = HashMap::new();
         let mut switched_off: HashMap<&str, Vec<String>> = HashMap::new();
+        // Who owns the certificate for a name: `sites[].tls` or `server.auto_tls`.
+        let mut tls_owner: HashMap<&str, &str> = HashMap::new();
+        let mut acme_owner: HashMap<&str, &str> = HashMap::new();
         for s in &self.sites {
             if s.name.is_empty() {
                 err("a `sites` entry needs a `name`".into());
@@ -1389,6 +1419,47 @@ impl Config {
                             s.name
                         ));
                     }
+                }
+            }
+            if let Some(tls) = &s.tls {
+                let at = format!("site `{}`", s.name);
+                if s.auto_tls {
+                    err(format!(
+                        "{at}: `tls` and `auto_tls` are mutually exclusive -- the ACME sweep and \
+                         this file would both own the certificate for these names"
+                    ));
+                }
+                if tls.cert.as_os_str().is_empty() || tls.key.as_os_str().is_empty() {
+                    err(format!("{at}: `tls` needs both `cert` and `key`"));
+                }
+                if s.server_names.is_empty() {
+                    err(format!(
+                        "{at}: `tls` needs `server_names` -- the certificate is filed under those \
+                         names, and a nameless `default_site` gives a handshake nothing to match"
+                    ));
+                }
+                if let Some(pat) = s.server_names.iter().find(|n| n.starts_with('~')) {
+                    err(format!(
+                        "{at}: `tls` cannot serve the regex name `{pat}` -- a certificate carries \
+                         the names it covers, not a pattern"
+                    ));
+                }
+                if s.server_names.iter().any(|n| n == "*") {
+                    warnings.push(format!(
+                        "{at}: `tls` cannot answer for the catch-all name `*`, only for the literal \
+                         names in `server_names`"
+                    ));
+                }
+                // A switched-off site loads nothing, so it owns nothing: otherwise turning a site
+                // off would collide with the `auto_tls` site that took its names over.
+                if s.enabled {
+                    for n in &s.server_names {
+                        tls_owner.insert(n.as_str(), s.name.as_str());
+                    }
+                }
+            } else if s.enabled && s.auto_tls {
+                for n in &s.server_names {
+                    acme_owner.insert(n.as_str(), s.name.as_str());
                 }
             }
             if s.locations.is_empty() {
@@ -1475,6 +1546,17 @@ impl Config {
                 errors.push(format!(
                     "listener `{id}` has more than one default site: {}",
                     names.join(", ")
+                ));
+            }
+        }
+        // Two owners for one name is a coin toss about which certificate the handshake gets, and the
+        // loser is silent: the sweep would keep re-issuing a name the operator pointed at a file on
+        // disk. Names are compared as written, because that is how both sides store them.
+        for (name, site) in &tls_owner {
+            if let Some(other) = acme_owner.get(*name) {
+                errors.push(format!(
+                    "site `{site}`: `tls` claims `{name}`, which site `{other}` also names with \
+                     `auto_tls: true` -- one of the two has to stop owning this certificate"
                 ));
             }
         }
