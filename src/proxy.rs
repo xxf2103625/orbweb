@@ -30,7 +30,7 @@ use crate::limits::{Limiters, Permit, limit_key};
 use crate::live;
 use crate::logging::{self, AccessFields};
 use crate::metrics::{self, ActiveGuard, RejectKind, StatusClass};
-use crate::pool::{Pools, UpstreamGroup};
+use crate::pool::{InflightGuard, Pools, UpstreamGroup};
 use crate::reload::ReloadableTable;
 use crate::router::{Location, Site, match_location, normalize_host};
 use crate::staticfile::{self, Decision, FileMeta, RangeOutcome, RequestInfo, StaticSite};
@@ -147,6 +147,10 @@ pub struct Ctx {
     client_ip: Option<IpAddr>,
     /// Concurrency slot for the site; dropped when the request finishes.
     permit: Option<Permit>,
+    /// The count this request holds against its backend: what `least_conn` ranks on and what
+    /// `GET /status` reports. Replaced on every attempt, so a retry stops counting against the
+    /// backend that just failed; dropped when the request finishes.
+    inflight: Option<InflightGuard>,
     /// `path?query` as the client sent it, kept only once a `rewrite` has replaced the
     /// request URI: the access log has to report what was asked for, not the internal target
     /// it turned into (nginx logs `$request`, taken before any rewrite).
@@ -172,6 +176,7 @@ impl Default for Ctx {
             user: None,
             client_ip: None,
             permit: None,
+            inflight: None,
             orig_target: None,
             _active: None,
         }
@@ -529,6 +534,10 @@ impl ProxyHttp for Orbweb {
 
         ctx.attempts += 1;
         ctx.fallback = fallback;
+        // Counted before the connection is even attempted: a backend that takes 500ms to answer
+        // is exactly the one `least_conn` is meant to steer around, and counting only after the
+        // response would never see it busy.
+        ctx.inflight = Some(group.track(&backend));
         ctx.upstream_start = Some(Instant::now());
         ctx.backend = Some(backend.clone());
         let mut peer = group.peer(&backend);

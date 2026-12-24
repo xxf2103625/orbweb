@@ -54,15 +54,18 @@ Host 取值顺序:`Host` 请求头 → 请求 URI 的 authority(H2 的 `:authori
 
 ## 负载均衡
 
-`upstreams.<name>.algorithm` 只有三个取值:
+`upstreams.<name>.algorithm` 有四个取值:
 
 | 取值 | 实现 | 权重 |
 | --- | --- | --- |
 | `round_robin`(默认) | pingora `RoundRobin`(内部是加权实现) | 生效 |
 | `random` | pingora `Random`(同样加权) | 生效 |
 | `ip_hash` | pingora `Consistent`(ketama 环) | 按 ketama 的虚拟点分布 |
+| `least_conn` | 本仓库自己实现(pingora 0.9 的 selection 模块里它还是个 `// TODO`) | 作为除数 |
 
-**没有 `weighted` 这个取值**:权重来自 `servers` 里的 `{addr, weight}`(`weight` 默认 1,合法范围 1..=1000),`round_robin` 与 `random` 都按它分配。`least_conn` 未实现(pingora 0.9 没有,先用加权 `random` 近似)。
+**没有 `weighted` 这个取值**:权重来自 `servers` 里的 `{addr, weight}`(`weight` 默认 1,合法范围 1..=1000),`round_robin` 与 `random` 都按它分配。
+
+`least_conn` 排的是**在途请求数 ÷ 权重**:一条请求在后端被选中的那一刻计入(连接还没建就计,一个要 500ms 才答应的后端正是该绕开的那个),请求结束(含重试换后端)由 guard 的 `Drop` 归还。计数表每个 upstream 一份,挂在 pool 上而不是挂在 balancer 上 —— reload 会重建 balancer,一张清零的负载图会把整批请求指向新轮换恰好起手的那条后端。并列时按选择键轮转,所以全空闲的池子也不会钉死在一条上。`GET /status` 的每个后端带 `inflight`,配置页面同一列显示,所以「它为什么这么挑」是能对着看出来的。
 
 选择键(`select_key`):
 
@@ -589,7 +592,6 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
-| `least_conn` | 未排期 | pingora 0.9 无,先用加权 `random` |
 | location 级 `limits` / `basic_auth` / `access` | 已实现 | 写了就是替换站点的那一份(`access:` 是整份名单替换),没写就用站点的;自己的 `limits` 用自己的桶。见「限速与并发」 |
 | gzip / brotli 压缩 | 未排期 | TODO 里倾向首版交给上游应用 |
 | 多区间 `Range` | 未排期 | 不生成 `multipart/byteranges`,多区间回整包 200 |

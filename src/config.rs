@@ -480,7 +480,8 @@ impl Default for TlsConfig {
 }
 
 /// Backend selection. `round_robin` and `random` both honour `weight`; `ip_hash` hashes the
-/// client address onto a ketama ring.
+/// client address onto a ketama ring; `least_conn` sends each request to the backend carrying the
+/// fewest requests in flight per unit of weight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LbAlgorithm {
@@ -488,6 +489,7 @@ pub enum LbAlgorithm {
     RoundRobin,
     Random,
     IpHash,
+    LeastConn,
 }
 
 #[derive(Debug, Clone, Deserialize)]

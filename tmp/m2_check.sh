@@ -232,7 +232,7 @@ $BIN check -c $CFG 2>&1 | grep -q 'nothing to redirect' \
 
 rm -f tmp/bad.yaml tmp/bad2.yaml tmp/bad3.yaml tmp/bad4.yaml tmp/bad5.yaml tmp/bad6.yaml \
       tmp/bad7.yaml tmp/bad8.yaml tmp/bad9.yaml tmp/good9.yaml tmp/bad10.yaml tmp/good10.yaml \
-      tmp/bad11.yaml tmp/dup.yaml tmp/htpasswd-bad tmp/htpasswd-ok
+      tmp/bad11.yaml tmp/dup.yaml tmp/htpasswd-bad tmp/htpasswd-ok tmp/lc_slow_* tmp/lc_fast_*
 
 # --- servers ----------------------------------------------------------------
 want "run --test preflights and exits" "$($BIN run -c $CFG --test >/dev/null 2>&1; echo $?)" "0"
@@ -293,6 +293,40 @@ has "challenge names the realm" "$(hdrs auth.test /)" 'www-authenticate: basic r
 want "wrong password -> 401" "$(status auth.test / 'Authorization: Basic YWxpY2U6YmFk')" "401"
 want "plain entry -> 200" "$(status auth.test / 'Authorization: Basic YWxpY2U6c2VjcmV0')" "200"
 want "bcrypt entry -> 200" "$(status auth.test / 'Authorization: Basic Ym9iOmh1bnRlcjI=')" "200"
+
+# --- least_conn ---------------------------------------------------------------
+# 三条 500ms 的请求先占住两条后端(一人至少一条),150ms 后再放三条「立刻返回」的:
+# least_conn 看谁在忙,快的三条全该落到当时在途少的那条上。round_robin 只会把它们平分,
+# 跟谁在忙没关系 —— 这条断言就是用来区分这两种挑法的。
+rm -f tmp/lc_slow_* tmp/lc_fast_*
+slow_pids=""
+for i in 1 2 3; do
+  curl -sS -m 5 -H 'Host: lc.test' "$BASE/slow?ms=500" > "tmp/lc_slow_$i" & slow_pids="$slow_pids $!"
+done
+sleep 0.15
+# 快的三条一条接一条发:并发发的话它们会互相把对方算成「在途」,并列之后按 key 轮转就说不清
+# 该落谁了;串行才问得出「此刻谁最闲」这一个事实。
+for i in 1 2 3; do
+  curl -sS -m 5 -H 'Host: lc.test' "$BASE/slow?ms=1" > "tmp/lc_fast_$i"
+done
+wait $slow_pids
+# 后端名是 body 的第一格:`a1 slow`
+fast_names=$(cat tmp/lc_fast_* | awk '{print $1}' | sort -u)
+want "快的三条落在同一条后端上" "$(printf '%s\n' "$fast_names" | wc -l | tr -d ' ')" "1"
+slow_majority=$(cat tmp/lc_slow_* | awk '{print $1}' | sort | uniq -c | sort -rn | awk 'NR==1 {print $2}')
+if [ -n "$fast_names" ] && [ "$fast_names" != "$slow_majority" ]; then
+  ok "落点正是当时在途少的那条(慢的那条占了 $slow_majority)"
+else
+  bad "落点正是当时在途少的那条" "fast=$fast_names slow-majority=$slow_majority"
+fi
+# 上一批的计数还得干净:再放三条慢的还能摊到两条后端上。没归还的话那条「一直在忙」的后端
+# 再也不会被选中,三条会全挤到另一条上。
+for i in 1 2 3; do
+  curl -sS -m 5 -H 'Host: lc.test' "$BASE/slow?ms=200" > "tmp/lc_slow_$i" & slow_pids="$slow_pids $!"
+done
+wait $slow_pids
+want "上一批的计数还得干净" "$(cat tmp/lc_slow_* | awk '{print $1}' | sort -u | wc -l | tr -d ' ')" "2"
+rm -f tmp/lc_slow_* tmp/lc_fast_*
 
 # --- 门禁写在 location 上 -----------------------------------------------------
 CAROL=$(printf 'carol:loc' | base64 | tr -d '\n')
