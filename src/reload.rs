@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -269,6 +269,9 @@ pub struct Applier {
     /// applied. The watcher compares against this, which is also what stops a change the Admin API
     /// wrote itself from triggering a second reload.
     watch: Mutex<WatchState>,
+    /// Whether the last attempt to apply a configuration succeeded, for `/metrics`: a scrape that
+    /// only sees the version number cannot tell "nothing changed" from "everything is failing".
+    last_apply_ok: AtomicBool,
     /// One `apply` at a time. `SIGHUP`, the watcher and the Admin API each get their own runtime,
     /// and an apply that read the file just before another one wrote it would otherwise swap its
     /// older tables in *after* the newer ones: the file ahead of the tables, the version advanced
@@ -306,6 +309,9 @@ impl Applier {
                 key,
             }),
             apply_lock: Mutex::new(()),
+            // The configuration that is running applied successfully, or the process would not
+            // have started.
+            last_apply_ok: AtomicBool::new(true),
         })
     }
 
@@ -351,6 +357,16 @@ impl Applier {
     /// The `ETag` value of the configuration now live.
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
+    }
+
+    /// Whether the last apply attempt succeeded.
+    pub fn last_apply_ok(&self) -> bool {
+        self.last_apply_ok.load(Ordering::Relaxed)
+    }
+
+    /// The live tables, one per listener, for the metrics scrape.
+    pub fn tables(&self) -> &[Arc<ReloadableTable>] {
+        &self.tables
     }
 
     pub fn path(&self) -> &Path {
@@ -515,6 +531,12 @@ impl Applier {
 
     /// Apply a change. Nothing is touched until the new configuration is known to be good.
     pub fn apply(&self, source: Source<'_>, actor: &str) -> Result<Applied, Reject> {
+        let outcome = self.apply_inner(source, actor);
+        self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
+        outcome
+    }
+
+    fn apply_inner(&self, source: Source<'_>, actor: &str) -> Result<Applied, Reject> {
         // Reopen the log files first, before anything can bail out: logrotate's `postrotate`
         // step only sends `orbweb reload`, and the moved-away file keeps the old fd until this
         // runs. A refused change or a broken configuration must not stop the rotation.
@@ -528,7 +550,9 @@ impl Applier {
         let mut text = match source {
             // An `ApiEdit` already put its text in the file, so from here it is a file read like
             // any other; what it is stored in the audit log as differs, not what gets applied.
-            Source::File | Source::ApiEdit => self.file_text().map_err(|e| Reject::Invalid(vec![e]))?,
+            Source::File | Source::ApiEdit => {
+                self.file_text().map_err(|e| Reject::Invalid(vec![e]))?
+            }
             Source::Text(text) => text.to_string(),
         };
         let cfg = match self.parse_text(&text) {
@@ -664,23 +688,78 @@ impl Applier {
     }
 }
 
-/// Write `text` to `path` through a temporary file in the same directory, so a reader either
-/// sees the old file or the new one.
+/// Write `text` to `path` through a temporary file in the same directory, so a reader either sees
+/// the old file or the new one, and both the bytes and the new directory entry are on the disk
+/// before this returns.
+///
+/// The file being replaced decides the mode and the ownership of the replacement, and a symlink is
+/// followed rather than replaced: this writes the operator's configuration file, which may be
+/// 0600 because it holds the admin token, and may be a link into a configuration manager's tree.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt as _};
+
     // A name per call: two writes in flight (an Admin API write while the watcher reloads) would
     // otherwise share one temporary file, and the loser's `rename` would move the winner's text
     // into place under the other's name.
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let tmp = path.with_extension(format!(
+    // Write through a symlink to the file it points at. An entry file that is a link into a
+    // Salt/Puppet/nix tree is written by that tree; renaming a new file over the link would detach
+    // orbweb's copy from it, and from then on the manager's changes would stop taking effect with
+    // nothing said anywhere.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = target.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
+    // The mode and ownership of what is being replaced. A configuration that carries the admin
+    // token is often 0600, and a file created by `fs::write` comes out at 0666 & ~umask -- 0644
+    // under a normal umask, so the first API write would make a secret world-readable. Ownership
+    // matters the other way round: a root-run process rewriting a file the config manager owns
+    // must not leave it owned by root.
+    let meta = std::fs::metadata(&target).ok();
+    let mode = meta
+        .as_ref()
+        .map(|meta| meta.permissions().mode() & 0o7777)
+        .unwrap_or(0o644);
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+    {
+        Ok(file) => file,
+        Err(e) => return Err(format!("{}: {e}", tmp.display())),
+    };
+    if let Some(meta) = &meta {
+        // Best effort: `chown` needs the right privileges, and a non-root process could not change
+        // them anyway.
+        let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
+    }
+    if let Err(e) = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", tmp.display()));
+    }
+    drop(file);
+    std::fs::rename(&tmp, &target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("{}: {e}", path.display())
-    })
+    })?;
+    // The directory entry has to reach the disk too. Without it the rename can be journalled
+    // before the data is, and after a power cut the file comes back empty -- worse than the old
+    // text surviving, because an empty entry file is one the process refuses to start on. Best
+    // effort: not every filesystem allows a directory to be opened for this.
+    if let Some(dir) = target.parent()
+        && let Ok(handle) = std::fs::File::open(dir)
+    {
+        let _ = handle.sync_all();
+    }
+    Ok(())
 }
 
 /// Append a line, creating the file if it is not there yet.
@@ -912,7 +991,9 @@ sites:
                 "{changed:?} should name server.admin"
             ),
             Err(other) => panic!("expected a structural refusal, got {other:?}"),
-            Ok(applied) => panic!("a token the running service cannot adopt applied anyway: {applied:?}"),
+            Ok(applied) => {
+                panic!("a token the running service cannot adopt applied anyway: {applied:?}")
+            }
         }
     }
 

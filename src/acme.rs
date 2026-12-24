@@ -5,6 +5,12 @@
 //! choice in it lives here: which names go in one order, where the challenge answer is kept, where
 //! the key and chain live on disk, when to renew, and what to do when the CA says no.
 //!
+//! The policy that reads oddly at first: a site's *first* certificate is ordered by the operator
+//! (`POST /certs/issue`), never by the sweep. A CA will not validate a name that does not point at
+//! this machine yet, and an ACME CA counts orders per week, so guessing costs both. Everything after
+//! that first one — renewing inside the window, re-issuing when the site gains a `server_name` — is
+//! automatic.
+//!
 //! Two shapes matter:
 //!
 //! - [`Challenges`] is read on the request path. A validation request has to be answered before
@@ -14,7 +20,7 @@
 //! - [`Acme`] holds what a renewal needs to survive a restart — the account, the issued
 //!   certificates on disk, and the backoff state so a CA that is down is not retried every minute.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -50,6 +56,59 @@ static PLAN: OnceLock<Arc<ArcSwap<Vec<SitePlan>>>> = OnceLock::new();
 /// `server.auto_tls` is configured.
 pub fn plan() -> Arc<ArcSwap<Vec<SitePlan>>> {
     Arc::clone(PLAN.get_or_init(|| Arc::new(ArcSwap::from_pointee(Vec::new()))))
+}
+
+/// The primary names orbweb has issued a certificate for — the directories under `dir/certs/`, plus
+/// whatever `restore` loaded from them at start-up.
+///
+/// This is what tells "we hold a certificate for this name and can renew it" apart from "the
+/// listener's own `tls.cert` happens to answer for it", which is not ours to renew and does not
+/// make a site's first certificate any less outstanding.
+static ISSUED: OnceLock<Arc<ArcSwap<BTreeSet<String>>>> = OnceLock::new();
+
+fn issued() -> Arc<ArcSwap<BTreeSet<String>>> {
+    Arc::clone(ISSUED.get_or_init(|| Arc::new(ArcSwap::from_pointee(BTreeSet::new()))))
+}
+
+/// Why `issue_now` did not order.
+#[derive(Debug)]
+pub enum IssueError {
+    /// No site of that name is asking for a certificate.
+    NotPlanned(String),
+    /// Its certificate covers every name and is not due; `force` orders it anyway.
+    NotDue(String),
+    /// Another order for the same name is running right now.
+    Running(String),
+    /// The CA, or the way to it, said no.
+    Failed(String),
+}
+
+impl std::fmt::Display for IssueError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IssueError::NotPlanned(m) | IssueError::NotDue(m) | IssueError::Running(m) => {
+                f.write_str(m)
+            }
+            IssueError::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
+/// What a site still needs from the ACME side, and whose job it is.
+///
+/// The first certificate for a name is deliberately not something the sweep can decide: the name
+/// has to point at this machine before any CA will validate it. What happens after the operator
+/// asks for that first one — renewing inside the window, re-issuing when the site gains a
+/// `server_name` — is ours to do without being asked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Need {
+    /// A certificate we issued covers every name and is outside the renewal window.
+    Satisfied,
+    /// Ours, and it has to be ordered again; the string is the reason, for the log line.
+    Renew(&'static str),
+    /// Nothing we issued covers it. The first certificate is the operator's decision — a CA will
+    /// not validate a name that does not point here yet — so `POST /certs/issue` starts it.
+    AwaitingFirstOrder,
 }
 
 /// Recompute the plan from a configuration. Called at start-up and after every accepted reload, so
@@ -141,6 +200,22 @@ impl Drop for Published<'_> {
     }
 }
 
+/// Holds the right to order one name for as long as the order runs.
+struct OrderGuard<'a> {
+    acme: &'a Acme,
+    primary: String,
+}
+
+impl Drop for OrderGuard<'_> {
+    fn drop(&mut self) {
+        self.acme
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.primary);
+    }
+}
+
 /// Why the last attempt failed and when the next one may run.
 struct Attempt {
     /// Consecutive failures. Three is when the log level changes, so an operator sees a pattern
@@ -160,13 +235,179 @@ pub struct Acme {
     challenges: Arc<Challenges>,
     plan: Arc<ArcSwap<Vec<SitePlan>>>,
     attempts: Mutex<BTreeMap<String, Attempt>>,
+    /// Names with an order running right now. The sweep and `POST /certs/issue` are two paths into
+    /// the same CA, and two orders for one name cost twice the weekly allowance and leave two pairs
+    /// of files in the certificate directory.
+    in_flight: Mutex<BTreeSet<String>>,
+    /// The waiting-for-a-first-order set the log line last described, so the sweep does not repeat
+    /// it every minute.
+    waiting_logged: Mutex<BTreeSet<String>>,
     /// How long a certificate may be short of before it is renewed.
     renew_before: Duration,
 }
 
-/// The CA endpoint names the configuration may use instead of a URL.
+/// The first wait after a failed order, and the longest the backoff ever grows to.
 const RETRY_FLOOR: Duration = Duration::from_secs(60);
 const RETRY_CEILING: Duration = Duration::from_secs(6 * 3600);
+
+impl Acme {
+    /// What `site` still needs, and who has to act.
+    pub fn need(&self, site: &SitePlan) -> Need {
+        let Some(primary) = site.names.first() else {
+            return Need::Satisfied;
+        };
+        if !self.is_issued(primary) {
+            // Either nothing yet, or the listener's own certificate answering for the name.
+            return Need::AwaitingFirstOrder;
+        }
+        match self.store.lookup(primary) {
+            Some(pair) if !covers(&pair, &site.names) => {
+                Need::Renew("does not cover every name of the site")
+            }
+            Some(pair) if pair.seconds_left() < self.renew_before_secs() as i64 => {
+                Need::Renew("inside the renewal window")
+            }
+            Some(_) => Need::Satisfied,
+            // `mark_issued` runs only once the store holds the pair, so this is out of reach; if it
+            // ever were not, the honest answer is that we have nothing to renew.
+            None => Need::AwaitingFirstOrder,
+        }
+    }
+
+    fn is_issued(&self, primary: &str) -> bool {
+        issued().load().contains(primary)
+    }
+
+    fn mark_issued(&self, primary: &str) {
+        let names = issued();
+        let mut set = (**names.load()).clone();
+        if set.insert(primary.to_string()) {
+            names.store(Arc::new(set));
+        }
+    }
+
+    /// Take the right to order `primary`, or `None` when somebody already is.
+    fn begin(&self, primary: &str) -> Option<OrderGuard<'_>> {
+        let mut running = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !running.insert(primary.to_string()) {
+            return None;
+        }
+        Some(OrderGuard {
+            acme: self,
+            primary: primary.to_string(),
+        })
+    }
+
+    /// Order a certificate now, because the operator asked. This is how every certificate starts;
+    /// the sweep only ever renews what this has already put in place.
+    ///
+    /// `force` orders a certificate that is not due yet — a new key, or a name added to the SAN
+    /// list by hand on the CA's side.
+    pub async fn issue_now(
+        &self,
+        site: &str,
+        force: bool,
+    ) -> Result<serde_json::Value, IssueError> {
+        let plan = self.plan.load_full();
+        let entry = plan.iter().find(|p| p.site == site).ok_or_else(|| {
+            IssueError::NotPlanned(format!(
+                "no site `{site}` is asking for a certificate (`auto_tls: true` on the site)"
+            ))
+        })?;
+        let Some(primary) = entry.names.first() else {
+            return Err(IssueError::NotPlanned(format!(
+                "site `{site}` has no name a certificate can be issued for"
+            )));
+        };
+        let need = self.need(entry);
+        if !force && need == Need::Satisfied {
+            return Err(IssueError::NotDue(format!(
+                "the certificate for `{site}` already covers {} and is not due; send `force` to \
+                 order it again",
+                entry.names.join(", ")
+            )));
+        }
+        let reason = match (&need, force) {
+            (_, true) => "forced",
+            (Need::Renew(why), _) => why,
+            // The order the operator starts by hand; the name is theirs to point here first.
+            _ => "first certificate, requested over the API",
+        };
+        log::info!(
+            "auto_tls: ordering {} for site `{site}` ({reason})",
+            entry.names.join(", ")
+        );
+        let _order = self.begin(primary).ok_or_else(|| {
+            IssueError::Running(format!("an order for {primary} is already running"))
+        })?;
+        match self.issue(&entry.names).await {
+            Ok(()) => {
+                let pair = self.store.lookup(primary).ok_or_else(|| {
+                    IssueError::Failed(format!(
+                        "the order finished but left no certificate for {primary}"
+                    ))
+                })?;
+                let left = pair.seconds_left();
+                self.succeeded(primary, left);
+                Ok(serde_json::json!({
+                    "site": site,
+                    "names": pair.names,
+                    "not_after": pair.not_after_unix(),
+                    "seconds_left": left,
+                }))
+            }
+            Err(e) => {
+                let (failures, report) = self.failed(primary, &e);
+                if report {
+                    log::error!(
+                        "auto_tls: {failures} consecutive failures for {primary}: {e}; retrying \
+                         less often, the certificate in service is unchanged"
+                    );
+                } else {
+                    log::warn!("auto_tls: order for {primary} failed ({failures}): {e}");
+                }
+                Err(IssueError::Failed(e))
+            }
+        }
+    }
+
+    /// Say what is waiting for its first certificate, once per change to that set. Those orders are
+    /// the operator's to start, and a line every minute would teach them to ignore it.
+    fn report_waiting(&self, waiting: &BTreeSet<String>) {
+        let Ok(mut last) = self.waiting_logged.lock() else {
+            return;
+        };
+        if &*last == waiting {
+            return;
+        }
+        *last = waiting.clone();
+        drop(last);
+        if waiting.is_empty() {
+            return;
+        }
+        let names: Vec<&str> = waiting.iter().map(String::as_str).collect();
+        log::info!(
+            "auto_tls: {} site(s) have no certificate of their own yet ({}); renewals become \
+             automatic once one exists — POST /certs/issue {{\"site\":\"{}\"}} orders the first",
+            waiting.len(),
+            names.join(", "),
+            names[0]
+        );
+    }
+}
+
+/// Whether `pair` can serve every name in `names`.
+///
+/// A certificate is only good for the names on it, so this — not "is there something under the
+/// primary name" — is what decides whether a site still needs an order.
+pub fn covers(pair: &CertPair, names: &[String]) -> bool {
+    names
+        .iter()
+        .all(|name| pair.names.iter().any(|san| san == name))
+}
 
 impl Acme {
     /// Prepare the state directory. Called at start-up, so a `dir` that cannot be written fails
@@ -188,6 +429,8 @@ impl Acme {
             challenges,
             plan,
             attempts: Mutex::new(BTreeMap::new()),
+            in_flight: Mutex::new(BTreeSet::new()),
+            waiting_logged: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -208,11 +451,32 @@ impl Acme {
             Ok(text) => {
                 let credentials: AccountCredentials = serde_json::from_str(&text)
                     .map_err(|e| format!("{}: not a stored account ({e})", path.display()))?;
+                // The client is rebuilt from the directory stored in the file, not from `ca`, so an
+                // account registered against one CA keeps using it after the configuration moves to
+                // another. Refusing is the honest half of that: silently talking to the old CA while
+                // the start-up log names the new one is how an operator loses a week to a CA that is
+                // no longer there.
+                let stored = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("directory")
+                            .and_then(|d| d.as_str())
+                            .map(str::to_string)
+                    });
+                if let Some(stored) = stored.filter(|stored| *stored != url) {
+                    return Err(format!(
+                        "{}: the stored account belongs to {stored}, but `server.auto_tls.ca` is \
+                         {url}; an ACME account cannot be moved between CAs — point `ca` back at \
+                         {stored}, or move that file aside and let orbweb register a new account",
+                        path.display()
+                    ));
+                }
                 let builder = self.builder()?;
                 builder
                     .from_credentials(credentials)
                     .await
-                    .map_err(|e| format!("ACME account: {e}"))
+                    .map_err(|e| format!("ACME account ({} @ {url}): {e}", path.display()))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let contact: Vec<&str> = contacts.iter().map(String::as_str).collect();
@@ -224,11 +488,11 @@ impl Acme {
                             terms_of_service_agreed: true,
                             only_return_existing: false,
                         },
-                        url,
+                        url.clone(),
                         None,
                     )
                     .await
-                    .map_err(|e| format!("ACME registration: {e}"))?;
+                    .map_err(|e| format!("ACME registration ({url}): {e}"))?;
                 self.write_private(
                     &path,
                     &serde_json::to_string(&credentials).unwrap_or_default(),
@@ -340,15 +604,20 @@ impl Acme {
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let chain_path = dir.join("fullchain.pem");
         let key_path = dir.join("privkey.pem");
-        self.write_private(&chain_path, chain_pem)?;
-        self.write_private(&key_path, key_pem)?;
-
+        // Build the pair before a byte lands: a key and chain the process would refuse to load on
+        // the way back up must never be the pair left on disk, because `restore` would then drop
+        // the name and the site would fall back to the listener's own certificate.
         let pair = CertPair::from_pem(chain_pem.as_bytes(), key_pem.as_bytes())?;
+        self.write_private(&key_path, key_pem)?;
+        self.write_private(&chain_path, chain_pem)?;
         let not_after = pair.not_after_unix();
         let pair = Arc::new(pair);
         for name in names {
             self.store.insert(name, Arc::clone(&pair));
         }
+        // From now on the sweep owns this name: renewals are automatic, which is exactly what they
+        // are not before the first certificate exists.
+        self.mark_issued(primary);
         log::info!(
             "issued {} for {} (expires {}), stored in {}",
             primary,
@@ -362,7 +631,10 @@ impl Acme {
     /// Write with 0600 through a temporary name, then rename: a reader — this process on reload,
     /// or `certbot`-style tooling — never sees half a private key.
     fn write_private(&self, path: &Path, text: &str) -> Result<(), String> {
-        let tmp = path.with_extension("pem.tmp");
+        // A name per process: during a graceful upgrade the old and the new process overlap for
+        // seconds, and two of them sharing one temporary path can interleave into a key and a chain
+        // that belong to different orders.
+        let tmp = path.with_extension(format!("pem.{}.tmp", std::process::id()));
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -419,9 +691,41 @@ impl Acme {
         (attempt.failures, report)
     }
 
-    fn succeeded(&self, primary: &str) {
+    /// An order came through. The name is not due again until its certificate is inside the renewal
+    /// window — and never sooner than one sweep apart.
+    ///
+    /// Clearing the state instead would make a CA that issues certificates shorter than
+    /// `renew_before` (pebble, most private CAs) order once a minute forever, and an ACME CA counts
+    /// orders per week.
+    fn succeeded(&self, primary: &str, seconds_left: i64) {
+        let renew_before = self.renew_before_secs() as i64;
+        let delay = match seconds_left.checked_sub(renew_before) {
+            Some(left) if left > 0 => Duration::from_secs(left as u64),
+            // The certificate just issued is already inside the window, and its whole life will be:
+            // this CA cannot satisfy `renew_before`, so re-ordering on every sweep buys nothing.
+            // Say so, then wait a fraction of the window.
+            _ => {
+                let wait = (self.renew_before / 4).max(RETRY_FLOOR);
+                log::warn!(
+                    "auto_tls: {primary} has a certificate good for {}s, which never gets outside \
+                     `renew_before` ({}s): this CA cannot satisfy that window, ordering again in {}",
+                    seconds_left.max(0),
+                    renew_before,
+                    human_duration(wait)
+                );
+                wait
+            }
+        };
         if let Ok(mut state) = self.attempts.lock() {
-            state.remove(primary);
+            state.insert(
+                primary.to_string(),
+                Attempt {
+                    failures: 0,
+                    last_error: String::new(),
+                    next: Instant::now() + delay,
+                    reported: false,
+                },
+            );
         }
     }
 
@@ -434,6 +738,9 @@ impl Acme {
         serde_json::Value::Object(
             state
                 .iter()
+                // An entry with no failures is a re-check scheduled by a success, not a problem:
+                // `pending` is where an operator looks for what is going wrong.
+                .filter(|(_, attempt)| attempt.failures > 0)
                 .map(|(name, attempt)| {
                     let left = attempt.next.saturating_duration_since(now).as_secs();
                     (
@@ -461,6 +768,7 @@ impl Acme {
 
     /// Load every certificate already on disk, so a restart does not wait for the first sweep and
     /// a CA that is unreachable still serves the certificate it issued last month.
+    /// The directory name is only where the files live; the SAN list decides what is served.
     pub fn restore(&self) {
         let Ok(entries) = fs::read_dir(self.cfg.dir.join("certs")) else {
             return;
@@ -476,16 +784,24 @@ impl Acme {
             let key = dir.join("privkey.pem");
             match CertPair::from_files(&chain, &key) {
                 Ok(pair) => {
-                    // The directory is named after one of the names on the certificate; the SAN
-                    // list is authoritative for everything else it covers.
-                    let mut names: Vec<String> = pair.names.clone();
-                    if !names.iter().any(|n| n == &name) {
-                        names.push(name.clone());
-                    }
                     let pair = Arc::new(pair);
-                    for n in names {
-                        self.store.insert(&n, Arc::clone(&pair));
+                    // A directory named after a name the pair does not carry — a hand-copied
+                    // certificate, a renamed directory — would otherwise claim a name it cannot
+                    // serve, and the sweep would never order one for it.
+                    if !pair.names.iter().any(|san| san == &name) {
+                        log::warn!(
+                            "{}: the certificate does not carry {}, which is what the directory is \
+                             named after; serving it for {} only",
+                            dir.display(),
+                            name,
+                            pair.names.join(", ")
+                        );
                     }
+                    for san in pair.names.iter() {
+                        self.store.insert(san, Arc::clone(&pair));
+                    }
+                    // Issued by us in an earlier run, so its renewals are ours again.
+                    self.mark_issued(&name);
                     loaded += 1;
                 }
                 Err(e) => log::warn!("{}: not loaded: {e}", dir.display()),
@@ -556,44 +872,41 @@ impl AcmeService {
         }
     }
 
-    async fn sweep(&self) {
+    /// One pass over the plan. This loop renews; it never orders a site's first certificate, which
+    /// is the operator's to ask for over the Admin API.
+    async fn sweep(&self, shutdown: &ShutdownWatch) {
         let plan = self.acme.plan.load_full();
-        let renew_before = self.acme.renew_before_secs() as i64;
+        let mut waiting: BTreeSet<String> = BTreeSet::new();
         for site in plan.iter() {
-            let Some(primary) = site.names.first() else {
-                continue;
-            };
-            let reason = match self.acme.store.lookup(primary) {
-                None => "no certificate yet",
-                Some(pair) if pair.seconds_left() < renew_before => "inside the renewal window",
+            // A `--upgrade` hands over while a sweep may be mid-flight, and the old process lives
+            // for the grace period after that. Stopping between sites keeps the two processes from
+            // both ordering the same name in the window where they overlap.
+            if *shutdown.borrow() {
+                return;
+            }
+            match self.acme.need(site) {
                 // Healthy. The next sweep looks again in a minute; the arithmetic is cheap and the
                 // alternative is a timer per site.
-                Some(_) => continue,
+                Need::Satisfied => continue,
+                Need::AwaitingFirstOrder => {
+                    waiting.insert(site.site.clone());
+                    continue;
+                }
+                // Ours, and due: inside the window, or no longer carrying every name the site has
+                // now. Serving a name that is not on the certificate is what an operator would call
+                // a broken certificate, so that one is worth ordering without being asked.
+                Need::Renew(_) => {}
+            }
+            let Some(primary) = site.names.first() else {
+                continue;
             };
             if !self.acme.ready(primary) {
                 continue;
             }
-            log::info!(
-                "auto_tls: ordering {} for site `{}` ({reason})",
-                site.names.join(", "),
-                site.site
-            );
-            match self.acme.issue(&site.names).await {
-                Ok(()) => self.acme.succeeded(primary),
-                Err(e) => {
-                    let (failures, report) = self.acme.failed(primary, &e);
-                    if report {
-                        log::error!(
-                            "auto_tls: {} consecutive failures for {primary}: {e}; retrying less \
-                             often, the certificate in service is unchanged",
-                            failures
-                        );
-                    } else {
-                        log::warn!("auto_tls: order for {primary} failed ({failures}): {e}");
-                    }
-                }
-            }
+            // The attempt, the outcome and the wait until the next one are all logged in there.
+            let _ = self.acme.issue_now(&site.site, false).await;
         }
+        self.acme.report_waiting(&waiting);
     }
 }
 
@@ -613,7 +926,7 @@ impl BackgroundService for AcmeService {
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
-                _ = tick.tick() => self.sweep().await,
+                _ = tick.tick() => self.sweep(&shutdown).await,
             }
         }
     }
@@ -622,6 +935,99 @@ impl BackgroundService for AcmeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A throwaway self-signed certificate carrying `names` and good for `days` more days.
+    fn pair(names: &[&str], days: u32) -> CertPair {
+        let sans = names.iter().map(|n| n.to_string()).collect::<Vec<String>>();
+        let mut params = rcgen::CertificateParams::new(sans).expect("params");
+        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(days as i64);
+        let key = rcgen::KeyPair::generate().expect("key");
+        let cert = params.self_signed(&key).expect("self-signed");
+        CertPair::from_pem(cert.pem().as_bytes(), key.serialize_pem().as_bytes())
+            .expect("a self-signed pair parses")
+    }
+
+    #[test]
+    fn the_first_certificate_is_the_operators_to_ask_for() {
+        let acme = test_acme();
+        let site = SitePlan {
+            site: "first.test".to_string(),
+            names: vec!["first.test".to_string()],
+        };
+        assert_eq!(
+            acme.need(&site),
+            Need::AwaitingFirstOrder,
+            "nothing has been issued, so the sweep waits to be asked"
+        );
+        // The listener's own `tls.cert` is in the store under its SAN names too. Answering for a
+        // name is not the same as holding that site's certificate, so it must not switch the site
+        // over to automatic renewal.
+        acme.store
+            .insert("first.test", Arc::new(pair(&["first.test"], 60)));
+        assert_eq!(
+            acme.need(&site),
+            Need::AwaitingFirstOrder,
+            "a certificate we did not issue is not ours to renew"
+        );
+        // Ours now: outside the window it sleeps, inside it renews on its own.
+        acme.mark_issued("first.test");
+        assert_eq!(
+            acme.need(&site),
+            Need::Satisfied,
+            "60 days left, a 30-day window"
+        );
+        acme.store
+            .insert("first.test", Arc::new(pair(&["first.test"], 2)));
+        assert_eq!(
+            acme.need(&site),
+            Need::Renew("inside the renewal window"),
+            "the renewal needs nobody to ask"
+        );
+        // A name the site gained after the order is the other thing worth re-ordering unprompted:
+        // serving it from a certificate that does not carry it is a broken certificate.
+        let grown = SitePlan {
+            site: "first.test".to_string(),
+            names: vec!["first.test".to_string(), "more.first.test".to_string()],
+        };
+        assert_eq!(
+            acme.need(&grown),
+            Need::Renew("does not cover every name of the site")
+        );
+    }
+
+    #[test]
+    fn a_certificate_covers_only_the_names_on_it() {
+        let issued = pair(&["acme.test", "www.acme.test"], 30);
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert!(covers(&issued, &names(&["acme.test"])));
+        assert!(covers(&issued, &names(&["acme.test", "www.acme.test"])));
+        // The name a site gains after the order is what the sweep has to notice; a name that was
+        // never on the certificate is what the listener's own pair must not answer for.
+        assert!(!covers(&issued, &names(&["acme.test", "other.test"])));
+        assert!(!covers(&issued, &names(&["other.test"])));
+    }
+
+    #[test]
+    fn a_success_is_not_due_again_until_the_window_opens() {
+        let acme = test_acme();
+        // Sixty days left against a thirty-day window: still outside it, so the name sleeps for the
+        // difference rather than being due on the next sweep.
+        acme.succeeded("long.test", 60 * 86_400);
+        assert!(
+            !acme.ready("long.test"),
+            "a healthy certificate must not re-order"
+        );
+        // A certificate that never leaves the window (a CA with a short lifetime) costs one order
+        // per fraction of the window, not one per sweep.
+        acme.succeeded("short.test", 10);
+        assert!(!acme.ready("short.test"));
+        // And a scheduled re-check is not a failure: `pending` stays about what went wrong.
+        let pending = acme.status();
+        assert!(
+            pending.get("long.test").is_none() && pending.get("short.test").is_none(),
+            "{pending}"
+        );
+    }
 
     #[test]
     fn the_calendar_matches_the_dates_the_ca_prints() {
@@ -700,8 +1106,12 @@ mod tests {
             (4, false),
             "and the same problem is not repeated every hour"
         );
-        acme.succeeded(primary);
-        assert!(acme.ready(primary), "a success clears the streak");
+        // A success clears the streak: the next failure is a warning again and the backoff starts
+        // over from a minute. (The name itself is not due for another sweep; that is what
+        // `succeeded` schedules, and `a_success_is_not_due_again_until_the_window_opens` covers it.)
+        acme.succeeded(primary, 60 * 86_400);
+        let (n, report) = acme.failed(primary, "connection refused");
+        assert_eq!((n, report), (1, false), "the streak starts over");
     }
 
     /// The cap is what keeps a week-long DNS problem from becoming 10 000 log lines.
@@ -761,6 +1171,8 @@ mod tests {
             challenges: Arc::new(Challenges::default()),
             plan: Arc::new(ArcSwap::from_pointee(Vec::new())),
             attempts: Mutex::new(BTreeMap::new()),
+            in_flight: Mutex::new(BTreeSet::new()),
+            waiting_logged: Mutex::new(BTreeSet::new()),
             renew_before: Duration::from_secs(30 * 86_400),
         })
     }

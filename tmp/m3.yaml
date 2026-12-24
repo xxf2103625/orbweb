@@ -17,11 +17,22 @@ listen:
   - id: web
     addr: 127.0.0.1:18081
 
+# The harness copies `tmp/m3.d` to `tmp/m3-live.d` before starting. One site lives in that fragment,
+# so `PUT /sites/{name}` has a file other than the entry file to write.
+include: [m3-live.d]
+
 upstreams:
   app-a:
     servers: ["127.0.0.1:19101"]
   app-b:
     servers: ["127.0.0.1:19102"]
+  # Written the way an editor wraps a list once it gets long: a flow sequence over four lines.
+  # Nothing routes to it; it exists so the entry-level endpoint has that shape to edit.
+  flowed:
+    servers: [
+      "127.0.0.1:19101",
+      "127.0.0.1:19102"
+    ]
   # Nothing listens here: one connect failure marks it down, which is what `GET /status`
   # is expected to report.
   dead:

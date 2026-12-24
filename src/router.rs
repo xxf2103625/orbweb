@@ -75,6 +75,10 @@ pub struct Site {
     pub limits: Option<Arc<LimitsConfig>>,
     /// Parsed site-wide request body cap; `Some(0)` means no cap.
     pub max_body_size: Option<u64>,
+    /// Counters for this site on this listener. Taken from a process-wide registry, so a reload
+    /// that rebuilds the table carries on counting instead of starting from zero -- a counter that
+    /// resets on every `SIGHUP` is useless to `rate()`.
+    pub metrics: Arc<crate::metrics::SiteMetrics>,
 }
 
 /// Routing table for a single listener.
@@ -123,7 +127,7 @@ impl SiteTable {
             .iter()
             .filter(|s| s.listen.iter().any(|l| l == listen_id))
         {
-            match build_site(sc, &cfg.server.access_log) {
+            match build_site(sc, &cfg.server.access_log, listen_id) {
                 Ok(site) => {
                     let site = Arc::new(site);
                     for p in &site.patterns {
@@ -192,6 +196,27 @@ impl SiteTable {
         self.default.clone()
     }
 
+    /// Every site this listener serves, for the metrics scrape. The same site can be reachable
+    /// both by name and as the listener's default, so each distinct one is reported once.
+    pub fn sites(&self) -> Vec<Arc<Site>> {
+        let mut seen: Vec<*const Site> = Vec::new();
+        let mut out: Vec<Arc<Site>> = Vec::new();
+        for site in self
+            .exact
+            .values()
+            .chain(self.wildcard.iter().map(|(_, site)| site))
+            .chain(self.default.iter())
+        {
+            let key = Arc::as_ptr(site);
+            if !seen.contains(&key) {
+                seen.push(key);
+                out.push(Arc::clone(site));
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
     pub fn site_count(&self) -> usize {
         let mut names: Vec<&str> = Vec::new();
         for site in self.exact.values() {
@@ -212,7 +237,7 @@ impl SiteTable {
     }
 }
 
-fn build_site(sc: &SiteConfig, defaults: &AccessLog) -> Result<Site, String> {
+fn build_site(sc: &SiteConfig, defaults: &AccessLog, listen_id: &str) -> Result<Site, String> {
     let mut patterns = Vec::with_capacity(sc.server_names.len());
     for name in &sc.server_names {
         if let Some(pat) = name.strip_prefix('~') {
@@ -264,6 +289,7 @@ fn build_site(sc: &SiteConfig, defaults: &AccessLog) -> Result<Site, String> {
         basic_auth,
         limits: sc.limits.clone().map(Arc::new),
         max_body_size,
+        metrics: crate::metrics::site(listen_id, &sc.name),
     })
 }
 
@@ -439,7 +465,7 @@ mod tests {
             listen: vec!["web".into()],
             ..Default::default()
         };
-        let site = build_site(&sc, &AccessLog::default()).expect("the site builds");
+        let site = build_site(&sc, &AccessLog::default(), "web").expect("the site builds");
         let NamePattern::Regex(pattern) = &site.patterns[0] else {
             panic!("a `~` server name compiles to a regex pattern");
         };

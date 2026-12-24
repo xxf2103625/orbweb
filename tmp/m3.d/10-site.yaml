@@ -1,0 +1,13 @@
+# A site that lives in an included fragment. `PUT /sites/frag` therefore has to write *this* file
+# instead of the entry file -- the path where a write has to agree with a `SIGHUP` that may be
+# reading the same file at the same moment.
+
+sites:
+  - name: frag
+    server_names: [frag.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "from the fragment\n"

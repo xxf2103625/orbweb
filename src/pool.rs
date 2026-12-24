@@ -133,6 +133,8 @@ pub struct UpstreamGroup {
     balancer: Balancer,
     passive: Passive,
     opts: ArcSwap<UpstreamOptions>,
+    /// Upstream timing and attempt counts; see [`crate::metrics`].
+    pub metrics: Arc<crate::metrics::UpstreamMetrics>,
 }
 
 /// pingora 0.9 selection backends: `RoundRobin` and `Random` are both weight aware
@@ -173,6 +175,16 @@ impl Balancer {
             Balancer::RoundRobin(lb) => lb.backends().get_backend(),
             Balancer::Random(lb) => lb.backends().get_backend(),
             Balancer::IpHash(lb) => lb.backends().get_backend(),
+        }
+    }
+
+    /// The active health check's own verdict for one backend: the same answer selection consults,
+    /// and `true` when the pool has no active check configured.
+    fn ready(&self, backend: &Backend) -> bool {
+        match self {
+            Balancer::RoundRobin(lb) => lb.backends().ready(backend),
+            Balancer::Random(lb) => lb.backends().ready(backend),
+            Balancer::IpHash(lb) => lb.backends().ready(backend),
         }
     }
 
@@ -286,6 +298,10 @@ pub struct BackendStatus {
     pub weight: usize,
     /// Passively marked down (connect failures) at the moment of the snapshot.
     pub marked_down: bool,
+    /// The active health check's verdict, `true` when the pool has no active check configured.
+    /// Kept apart from `marked_down` because the two have different fixes: one is the backend
+    /// failing its check, the other is our own bookkeeping after live requests failed.
+    pub healthy: bool,
 }
 
 /// One `upstreams:` entry as the Admin API reports it.
@@ -403,6 +419,7 @@ impl Pools {
                         addr: backend.addr.to_string(),
                         weight: backend.weight,
                         marked_down: !group.passive_available(backend),
+                        healthy: group.balancer.ready(backend),
                     })
                     .collect(),
             })
@@ -457,6 +474,7 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
             name: name.clone(),
             backends,
             balancer,
+            metrics: crate::metrics::upstream(name),
             // Counters only: the thresholds are read from the options snapshot on every call, so
             // `passive:` can be changed by a reload too.
             passive: Passive::default(),
@@ -727,6 +745,7 @@ mod tests {
                     balancer: Balancer::RoundRobin(lb),
                     passive: Passive::default(),
                     opts: ArcSwap::from_pointee(UpstreamOptions::new(u)),
+                    metrics: crate::metrics::upstream(name),
                 }),
             );
         }
@@ -782,12 +801,7 @@ mod tests {
             )]))
             .expect("the pool moves");
         assert!(
-            group
-                .passive
-                .state
-                .lock()
-                .expect("unpoisoned")
-                .is_empty(),
+            group.passive.state.lock().expect("unpoisoned").is_empty(),
             "the counter leaves with the backend it was about"
         );
     }

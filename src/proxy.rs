@@ -28,6 +28,7 @@ use crate::cache::{self, MemoryCache};
 use crate::config::{AccessLog, ReturnRule};
 use crate::limits::{Limiters, Permit, limit_key};
 use crate::logging::{self, AccessFields};
+use crate::metrics::{self, ActiveGuard, RejectKind, StatusClass};
 use crate::pool::{Pools, UpstreamGroup};
 use crate::reload::ReloadableTable;
 use crate::router::{Location, Site, match_location, normalize_host};
@@ -82,9 +83,14 @@ pub struct Orbweb {
     default_log: AccessLog,
     /// Response store, `None` when `server.cache.max_bytes` is `0`.
     cache: Option<&'static MemoryCache>,
-    /// Published HTTP-01 answers, `None` when `server.auto_tls` is off — in which case the path
+    /// Published HTTP-01 answers, `None` when `server.auto_tls` is off -- in which case the path
     /// `/.well-known/acme-challenge/*` belongs to the site and is proxied like any other.
     challenges: Option<Arc<Challenges>>,
+    /// In-flight requests on this listener.
+    active: Arc<metrics::ListenerMetrics>,
+    /// Where requests that matched no site are counted, under the site name `-` that the access
+    /// log uses for them too.
+    unmatched: Arc<metrics::SiteMetrics>,
 }
 
 impl Orbweb {
@@ -97,6 +103,8 @@ impl Orbweb {
         cache: Option<&'static MemoryCache>,
         challenges: Option<Arc<Challenges>>,
     ) -> Self {
+        let active = metrics::listener(&listen_id);
+        let unmatched = metrics::site(&listen_id, "-");
         Orbweb {
             listen_id,
             table,
@@ -105,6 +113,8 @@ impl Orbweb {
             default_log,
             cache,
             challenges,
+            active,
+            unmatched,
         }
     }
 
@@ -135,6 +145,9 @@ pub struct Ctx {
     /// request URI: the access log has to report what was asked for, not the internal target
     /// it turned into (nginx logs `$request`, taken before any rewrite).
     orig_target: Option<Box<str>>,
+    /// The listener's in-flight slot. Never read: the guard's `Drop` is the whole point, and it
+    /// runs when this request's state is dropped, wherever that happens.
+    _active: Option<ActiveGuard>,
 }
 
 impl Default for Ctx {
@@ -153,6 +166,7 @@ impl Default for Ctx {
             user: None,
             permit: None,
             orig_target: None,
+            _active: None,
         }
     }
 }
@@ -162,7 +176,10 @@ impl ProxyHttp for Orbweb {
     type CTX = Ctx;
 
     fn new_ctx(&self) -> Self::CTX {
-        Ctx::default()
+        Ctx {
+            _active: Some(self.active.enter()),
+            ..Ctx::default()
+        }
     }
 
     /// Everything that can answer without an upstream: admission checks, rewrites, static
@@ -229,6 +246,7 @@ impl ProxyHttp for Orbweb {
                         .as_secs()
                         .max(1);
                     ctx.status = status;
+                    site.metrics.rejected(RejectKind::Rate);
                     respond_with(
                         session,
                         status,
@@ -245,6 +263,7 @@ impl ProxyHttp for Orbweb {
                     Some(permit) => ctx.permit = Some(permit),
                     None => {
                         ctx.status = status;
+                        site.metrics.rejected(RejectKind::Concurrent);
                         respond_with(
                             session,
                             status,
@@ -548,6 +567,7 @@ impl ProxyHttp for Orbweb {
                 } else {
                     "BYPASS"
                 };
+                metrics::cache_verdict(verdict);
                 upstream_response
                     .insert_header("X-Cache", HeaderValue::from_static(verdict))
                     .ok();
@@ -753,6 +773,23 @@ impl ProxyHttp for Orbweb {
             .filter(|h| !h.status.is_informational())
             .map(|h| h.status.as_u16())
             .unwrap_or(ctx.status);
+        // Counted whether or not the access log is on: a site that does not want log lines still
+        // wants to be graphable, and a scrape that disagrees with the access log is worse than one
+        // that does not exist.
+        let seconds = ctx.start.elapsed().as_secs_f64();
+        let class = StatusClass::of(status, error.is_some());
+        match &ctx.site {
+            Some(site) => site.metrics.record(class, seconds),
+            None => self.unmatched.record(class, seconds),
+        }
+        if let Some(group) = &ctx.group {
+            group.metrics.record(
+                ctx.upstream_us.unwrap_or(0) as f64 / 1_000_000.0,
+                // Tries, not retries: `attempts / requests` is the retry rate, and a request that
+                // never reached an upstream is not counted here at all.
+                ctx.attempts.max(1) as u64,
+            );
+        }
         // Requests rejected before a site matched still get logged, with the server default.
         let settings = ctx
             .site

@@ -1139,9 +1139,19 @@ mod tests {
         // 26 AD, calls that a match, and the client re-pulls the body forever.
         let at = parse_http_date("Wed, 23 Dec 2026 22:21:51 GMT").expect("imf-fixdate");
         assert_eq!(parse_http_date("Wed, 23 Dec 26 22:21:51 GMT"), Some(at));
-        assert_eq!(parse_http_date("Wednesday, 23-Dec-26 22:21:51 GMT"), Some(at));
-        assert_eq!(parse_http_date("Wednesday, 23-Dec-2026 22:21:51 GMT"), Some(at));
-        assert_eq!(parse_http_date("Wed, 23 Dec 2026 22:21:51"), None, "no zone");
+        assert_eq!(
+            parse_http_date("Wednesday, 23-Dec-26 22:21:51 GMT"),
+            Some(at)
+        );
+        assert_eq!(
+            parse_http_date("Wednesday, 23-Dec-2026 22:21:51 GMT"),
+            Some(at)
+        );
+        assert_eq!(
+            parse_http_date("Wed, 23 Dec 2026 22:21:51"),
+            None,
+            "no zone"
+        );
     }
 
     #[test]
