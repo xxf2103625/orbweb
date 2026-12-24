@@ -51,6 +51,7 @@ p = 'tmp/m2.yaml'
 s = open(p).read()
 open(p, 'w').write(re.sub(r'\n  - name: late\n(?:.*\n)*?\n(?=  - name: )', '\n', s))
 PY
+cp tmp/m2.yaml tmp/m2.yaml.start
 
 # The htpasswd `auth.test` points at is part of the fixture, not something to remember to keep:
 # written before the first `check`, which validates that the file exists and parses. `alice` is
@@ -476,6 +477,37 @@ want "all backends down -> 502" "$(status app.test /)" "502"
 
 # --- upstream that never answers ---------------------------------------------
 want "hanging upstream -> 504" "$(status hang.test /hang)" "504"
+# 同一个 upstream 上两套时钟:location 的 `read_timeout` 盖过 upstream 的那一份,没写的照旧。
+quick=$(curl -sS -m 5 -o /dev/null -H 'Host: hang.test' -w '%{http_code} %{time_total}' "$BASE/hang/quick")
+slow=$(curl -sS -m 5 -o /dev/null -H 'Host: hang.test' -w '%{http_code} %{time_total}' "$BASE/hang")
+want "短钟那条也是 504" "${quick%% *}" "504"
+want "长钟那条也是 504" "${slow%% *}" "504"
+awk -v r="$quick" 'BEGIN { split(r, a, " "); exit (a[2] + 0 < 0.9) ? 0 : 1 }' \
+  && ok "location 的 300ms 盖过 upstream 的 1s" || bad "location 的 300ms 盖过 upstream 的 1s" "took ${quick##* }s"
+awk -v r="$slow" 'BEGIN { split(r, a, " "); exit (a[2] + 0 >= 0.9) ? 0 : 1 }' \
+  && ok "没写超时的 location 仍用 upstream 的那一份" || bad "没写超时的 location 仍用 upstream 的那一份" "took ${slow##* }s"
+cat > tmp/loc-timeout.yaml <<'YAML'
+listen:
+  - id: web
+    addr: 127.0.0.1:18097
+sites:
+  - name: a
+    server_names: [a.test]
+    listen: [web]
+    locations:
+      - path: /zero
+        upstream: x
+        read_timeout: 0s
+      - path: /
+        return: {status: 200, body: "ok\n"}
+        connect_timeout: 5s
+upstreams:
+  x:
+    servers: ["127.0.0.1:19999"]
+YAML
+has "0s 的 location 超时被拒" "$($BIN check -c tmp/loc-timeout.yaml 2>&1)" "must be longer than 0"
+has "不接后端的 location 写超时会警告" "$($BIN check -c tmp/loc-timeout.yaml 2>&1)" "never spent"
+rm -f tmp/loc-timeout.yaml
 sleep 1.2
 awk '/"site":"hang"/ {split($0, a, "\"upstream_ms\":"); split(a[2], b, ","); if (b[1] + 0 >= 900) hit = 1} END {exit !hit}' \
   tmp/access.log \
@@ -637,14 +669,6 @@ PY
 $BIN reload -c $CFG >/dev/null 2>&1
 sleep 1
 want "站点撤走之后一切照旧" "$(curl -ksS -m 5 --resolve tls.test:18443:127.0.0.1 https://tls.test:18443/)" "tls ok"
-# 段落自己写的东西自己收干净:上一段留下的改动会让下一段(以及下一次运行)看见一个没人写的配置,
-# 而失败信息里看不到它的名字。
-if git diff --quiet tmp/m2.yaml 2>/dev/null; then
-  ok "配置文件回到运行前的样子"
-else
-  bad "配置文件回到运行前的样子" "$(git diff --stat tmp/m2.yaml | tail -1)"
-fi
-
 # 谁都能要这个名字的证,但只能有一个主人。
 cat > tmp/site-cert.yaml <<YAML
 listen:
@@ -731,6 +755,23 @@ kill "$ORB"
 wait "$ORB" 2>/dev/null
 grep -q '"path":"/healthz?marker=drain"' tmp/access.log \
   && ok "buffered lines are flushed on shutdown" || bad "buffered lines are flushed on shutdown" "marker line missing"
+
+# 段落自己写的东西自己收干净:上一段留下的改动会让下一段(以及下一次运行)看见一个没人写的配置,
+# 而失败信息里看不到它的名字。
+# `late` 是热加载那一段故意加进去的(下一次运行开头又会摘掉),`own-cert` 同理,所以比之前先把它们摘掉。
+python3 - <<'PY'
+import re
+s = open('tmp/m2.yaml').read()
+for name in ('late', 'own-cert'):
+    s = re.sub(rf'\n  - name: {name}\n(?:.*\n)*?\n(?=  - name: )', '\n', s)
+open('tmp/m2.yaml.now', 'w').write(s)
+PY
+if cmp -s tmp/m2.yaml.now tmp/m2.yaml.start; then
+  ok "配置文件回到运行前的样子"
+else
+  bad "配置文件回到运行前的样子" "$(diff tmp/m2.yaml.start tmp/m2.yaml.now | head -6 | tr '\n' ' ')"
+fi
+rm -f tmp/m2.yaml.now tmp/m2.yaml.start
 
 printf '\n%d checks passed, %d failed\n' "$pass" "${#fails[@]}"
 [ "${#fails[@]}" = 0 ] || printf ' - %s\n' "${fails[@]}"

@@ -391,7 +391,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 握手之后:
 
 - **日志与指标**:隧道没有响应体,`101` 就是这次会话的全部 HTTP,所以访问日志的 `status` 是 101,指标落在 `status_class="upgrade"` 而不是 `err`(见 [10-metrics.md](10-metrics.md))。`sent`/`recv` 是隧道字节数,`total_ms` 是整条隧道的长度 —— 这一行在隧道结束时才写,不是握手时。
-- **空闲会被 `read_timeout` 掐断**:后端方向的空闲就是一次不来的读,所以 `upstreams.*.read_timeout`(默认 30s)对隧道生效。WebSocket 站点的这个值必须大于客户端的 ping 间隔,否则一条安静的连接会在 30 秒被拆掉。
+- **空闲会被 `read_timeout` 掐断**:后端方向的空闲就是一次不来的读,所以 `upstreams.*.read_timeout`(默认 30s)对隧道生效。WebSocket 站点的这个值必须大于客户端的 ping 间隔,否则一条安静的连接会在 30 秒被拆掉。同一批后端上隧道与 API 想要两个值时,给隧道那条 location 写 `read_timeout` 就行(它盖过 upstream 的那一份),不必再挂一个指向同一批后端的 upstream 名字。
 - **热加载不断已有隧道**:站点改动 reload 之后,旧隧道继续搬字节,新请求用新表(实测,`tmp/ws_check.sh`)。零停机升级时隧道跟着旧进程走完 `grace_period`。
 - `cache:` 的位置照常隧道:1xx 不可缓存,握手不会被当成一个可以复用的响应。
 
@@ -579,9 +579,9 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 多区间 `Range` | 未排期 | 不生成 `multipart/byteranges`,多区间回整包 200 |
 | `If-Match` / `If-Unmodified-Since` | 未排期 | 只实现 `If-None-Match` / `If-Modified-Since` / `If-Range` |
 | 缓存磁盘后端、`Vary` 变体键 | 未排期 | 重启即空;带 `Vary` 的响应不存(变体键要做成用户/压缩等维度的键空间才行)。立即失效已可用:`POST /cache/purge` |
-| 按站点配证书路径 | M4 | 逐连接选证已实现(`tls.rs`),但站点级没有 TLS 字段:仓库的条目只来自 ACME,`listen.tls.cert/key` 是整个 listener 一张。已有证书(自购、certbot 签过的)只能按 `server.auto_tls.dir` 的目录形态预置,见 [08-tls-acme.md](08-tls-acme.md) |
+| 按站点配证书路径 | 已实现 | `sites[].tls: {cert, key}` 把一个站点自己的证按 `server_names` 装进 SNI 仓库,热加载跟着换、撤掉就收回;`listen.tls.cert/key` 退回它该有的角色(这个地址的默认那一份)。已有证书也可以按 `server.auto_tls.dir` 的目录形态预置,区别是续期归谁,见 [08-tls-acme.md](08-tls-acme.md) |
 | `try_files` | 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件(顺序 `index` → `autoindex` → `fallback`)。不是完整的 `try_files` —— 没有「按列表逐级试多个候选」,见静态文件一节 |
-| location 级超时 | 未排期 | `connect/read/write_timeout` 只有 upstream 级。要给同一后端的某个前缀单独放宽(典型是 WebSocket 隧道要大于 ping 间隔的 `read_timeout`),只能再挂一个指向同一批后端的 upstream |
+| location 级超时 | 已实现 | `connect_timeout`/`read_timeout`/`write_timeout` 写在 location 上就盖过 upstream 的那一份,没写的仍用 upstream 的;`0s` 被 `check` 拒,写在 `return`/静态 location 上 warn(不会被花掉)。见 [03-config-reference.md](03-config-reference.md) 的 location 表 |
 | scheme / 协议条件 | 只有整站那一格 | 站点级 `redirect_https: true` 顶掉「明文/TLS 两个站点各写一遍」;location 上仍没有「仅明文连接」这种条件,按路径挑跳转还是要拆站点,见 rewrite 一节 |
 | OCSP stapling | M4 | 取决于 TLS 后端能力 |
 | HTTP/3 | 未开始 | |

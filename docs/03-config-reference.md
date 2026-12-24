@@ -283,6 +283,9 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `fallback` | 路径 | 未配 | 静态 location 的 `try_files`:请求没有落上任何文件时改发这个入口文件(深链 `/deep/route` 拿到 SPA 外壳)。必须以 `/` 开头、相对 `root`/`alias`、不含 `.`/`..` 或空段(否则 error);没有 `root`/`alias` → error;根在而入口文件不在 → warn。顺序 `index` → `autoindex` → `fallback`,只试一次,不递归 | 热加载 |
 | `rewrite` | 字符串 或 映射 | 未配 | 字符串 = 内部重写;映射 = `{to, status}` 跳转。目标非空且 `/` 开头或含 `://`;内部重写含 `://` → error;`status` 只能 301/302/303/307/308;相对目标 → warn | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 用站点值 | `parse_byte_size`;`0` = 解除站点上限 | 热加载 |
+| `connect_timeout` | 时长 | 未配 = 用 upstream 值 | `humantime_serde`(`300ms`、`5s`);`0s` → error;本条 location 不接后端(是 `return`/静态)→ warn(写了也不会被花掉) | 热加载 |
+| `read_timeout` | 时长 | 未配 = 用 upstream 值 | 同上。等后端下一个字节 —— WebSocket 隧道上「空闲」就是一次不来的读,所以这一项对隧道要大于 ping 间隔 | 热加载 |
+| `write_timeout` | 时长 | 未配 = 用 upstream 值 | 同上。等把请求交给后端 | 热加载 |
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
 
 头名的合法定义(`valid_header_name`):非空、长度 < 200、只含字母数字与 `-` `_` `.` `!`、不以 `:` 开头。头值在**建表时**解析成 `HeaderValue`,非法值是 `check`/启动错误而不是运行期丢头。

@@ -98,6 +98,7 @@
 - [x] 访问控制:IP/CIDR `allow`/`deny`(自上而下首次命中)、Basic Auth(htpasswd,明文 + bcrypt)
 - [x] 客户端地址:`listen[].real_ip_from` 点名「哪些代理可以替客户端报名」,名单里的对端送来的 `X-Forwarded-For` 从右往左取**第一个不在名单里**的地址;默认空 = 只认套接字对端,客户端自己写的头一概不信。判定一次,`access:`、`key: client_ip` 的桶、`ip_hash` 的键、追加给后端的 XFF、访问日志的 `client` 五处共用
 - [x] 响应缓存(内存部分):location 级 `cache`,`pingora-cache` + 自带内存存储(`server.cache.max_bytes` 预算,满了按 LRU 淘汰);准入跟随上游 `Cache-Control`(`s-maxage` 优先、`no-store`/`private`/`Vary`/带 `Authorization` 的请求不存,`no-cache`/`must-revalidate` 存下来但每次回源校验)与 `Expires`(只它一个也按它存,已过期或无法解析则不存),`max_ttl` 封顶,`default_ttl` 兜底,`stale-while-revalidate` 可配(上游 `must-revalidate` 时关闭);请求带 `Cache-Control: no-cache`/`max-age=0` 一律 BYPASS 回源;同键回源由 cache-key 锁合并,等锁上限 1s,过期条目在 stale 窗口内由一个请求后台刷新、其余吃旧 body;`X-Cache: HIT/MISS/STALE/REVALIDATED/BYPASS` 便于排查。未做:磁盘后端、`purge` 接口(需要 Admin API)、`Vary` 变体键
+- [x] location 级超时 `connect_timeout`/`read_timeout`/`write_timeout`:写了就盖过 `upstreams.*` 的那一份(在 `upstream_peer` 里覆到 peer 的 `PeerOptions` 上),没写的照旧用 upstream 的。存在的理由是一批后端常同时挂着 WebSocket 隧道与 API —— 隧道的 `read_timeout` 必须大于应用的 ping 间隔,API 想一秒就失败,以前只能再挂一个指向同一批后端的 upstream 名字。`0s` → error;写在 `return`/静态这类不接后端的 location 上 → warn(那个值永远不会被花掉)
 - [ ] 压缩:gzip/brotli(见「待决策」:首版交给上游应用)
 - [x] `proxy_next_upstream` 语义:`statuses` 列表 + `non_idempotent` 开关,配合 `retries`/`max_retries`
 - [x] 热加载:配置校验通过后原子替换路由表(`ArcSwap`),存量连接不断;`SIGHUP` 或 `orbweb reload` 触发

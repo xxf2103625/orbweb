@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
@@ -45,6 +46,11 @@ pub struct Location {
     pub rewrite: Option<Rewrite>,
     /// Parsed `max_body_size`; `None` falls back to the site value, `Some(0)` means no cap.
     pub max_body_size: Option<u64>,
+    /// Per-location overrides of the upstream's timeouts; `None` each means "use the upstream's".
+    /// They are copied onto the peer for every request that reaches this location.
+    pub connect_timeout: Option<Duration>,
+    pub read_timeout: Option<Duration>,
+    pub write_timeout: Option<Duration>,
     /// Response cache limits; `None` for locations that store nothing (`return`, static files).
     pub cache: Option<CachePolicy>,
     /// Parsed once so a bad header name or value is a configuration error, not a runtime one.
@@ -352,6 +358,9 @@ fn build_location(lc: &LocationConfig) -> Result<Location, String> {
             .map(parse_byte_size)
             .transpose()
             .map_err(|e| format!("location `{}`: `max_body_size` {e}", lc.path))?,
+        connect_timeout: lc.connect_timeout,
+        read_timeout: lc.read_timeout,
+        write_timeout: lc.write_timeout,
         // Only proxied responses reach the cache, so a policy on any other kind of location is
         // dropped here after `validate_features` has already warned about it.
         cache: lc

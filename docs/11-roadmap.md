@@ -60,7 +60,6 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 配置目录必须对服务用户可写 | 热加载校验要在入口文件旁边写 probe,Admin API 要写回文件;systemd 下 `ReadWritePaths` 少了这个目录就是每一次 reload 都被拒(退出码仍是 0),见 [05-operations.md](05-operations.md) |
 | `try_files` 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件,顺序 `index` → `autoindex` → `fallback`。没有「按列表逐级试多个候选」,而缺掉的文件也会拿到外壳(与 nginx 同一条代价,资源想 404 就单独给一条没有 `fallback` 的 location),见 [04-features.md](04-features.md) |
 | scheme 条件只有整站那一格 | 站点级 `redirect_https: true`:明文连接先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`,一个站点挂两个 listener 就够(以前必须拆成明文/TLS 两套、`server_names` 写两遍、`auto_tls` 只能挂明文那半)。按路径挑跳转仍要拆站点,见 [04-features.md](04-features.md) |
-| 超时只有 upstream 级 | 同一批后端要两套超时(典型:WebSocket 隧道要大于 ping 间隔的 `read_timeout`)只能再挂一个 upstream 名字,见 [04-features.md](04-features.md) |
 | 一个名字验证不了,整张 order 作废 | `auto_tls` 站点里放一个没有 A 记录(或还指着旧机器)的名字,同单里其他名字也签不下来,见 [08-tls-acme.md](08-tls-acme.md) |
 | 结构性变更必须换进程 | 线程数、listener 地址/增删、TLS 材料、upstream 拓扑、`server.cache` 由 `reload.rs::structural_parts` 判定,`reload` 会整次拒绝并点名是哪几项,要 `orbweb run --upgrade` |
 | `least_conn` 缺失 | pingora 0.9 未提供,先用加权 `random` 近似;要精确得自实现 `BackendSelection` |
