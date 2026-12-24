@@ -286,7 +286,7 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 
 | 字段 | 默认 | 影响什么 | 生效方式 |
 | --- | --- | --- | --- |
-| `server.threads` | `4`(`DEFAULT_THREADS`) | pingora 的工作线程数,**所有 listener 共享**,不是每 listener 一份。写 `0` 不报错,运行期按 `max(1)` 当 1 用。CPU 密集(大量 TLS)时按核数加。 | `--upgrade` |
+| `server.threads` | `4`(`DEFAULT_THREADS`) | pingora 的工作线程数,**所有 listener 共享**,不是每 listener 一份。写 `0` 不报错,运行期按 `max(1)` 当 1 用。CPU 密集(大量 TLS)时按核数加。反代新建连接的量也按它加:2 线程 40.9k RPS、4 线程 46.0k、8 线程 42.0k(同机 nginx 2 worker 48.5k,但加到 4 worker 反而掉到 37.6k),所以按核数给,别照抄 nginx 的 `worker_processes`;每个线程约 1–2 MiB 常驻,见 [11-roadmap.md](11-roadmap.md) 的基准 | `--upgrade` |
 | `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | `--upgrade` |
 | `server.max_retries` | `3` | **总尝试次数(含第一次)**,pingora 的循环是 `while retries < max_retries`;`0` 被 `check` 拒(会导致空回复)。upstream 的 `retries` 超过它时会被全局上限压住并告警。 | `--upgrade` |
 | `server.watch_config` | 未设 = 关 | 配置文件轮询周期。开了就不用记得发 `SIGHUP`,代价是每秒/每几秒 `stat` 一遍配置文件的开销(可忽略)与「两个写入者」的风险。 | `--upgrade` |
