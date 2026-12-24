@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -287,6 +288,11 @@ const DNS_HOOK_TIMEOUT: Duration = Duration::from_secs(600);
 /// The first wait after a failed order, and the longest the backoff ever grows to.
 const RETRY_FLOOR: Duration = Duration::from_secs(60);
 const RETRY_CEILING: Duration = Duration::from_secs(6 * 3600);
+/// How long an order waits for whoever holds `<dir>/acme.lock` before giving up on this pass: long
+/// enough to sit behind a real order (seconds, tens of them), short enough that a wedged neighbour
+/// does not turn every sweep into a stall.
+const PEER_LOCK_WAIT: Duration = Duration::from_secs(15);
+const PEER_LOCK_POLL: Duration = Duration::from_millis(200);
 
 impl Acme {
     /// What `site` still needs, and who has to act.
@@ -339,6 +345,86 @@ impl Acme {
         })
     }
 
+    /// `<dir>/acme.lock`: the cross-process half of `in_flight`.
+    fn lock_path(&self) -> PathBuf {
+        self.cfg.dir.join("acme.lock")
+    }
+
+    /// Take the state directory's lock, or `None` when whoever holds it has not finished within
+    /// [`PEER_LOCK_WAIT`].
+    ///
+    /// A shared `auto_tls.dir` is a supported shape: two instances behind one load balancer over a
+    /// shared filesystem, and the old and the new process of a `--upgrade`, which overlap for the
+    /// grace period holding the same directory and the same account. `in_flight` only knows about
+    /// this process, so without this both would register an account, both would order the same
+    /// name, and Let's Encrypt counts orders per registered name per week.
+    ///
+    /// The handle *is* the lock: an advisory lock belongs to the open file description, so it is
+    /// held while the returned `File` lives and a crash releases it as surely as a clean exit. It is
+    /// `flock(2)` through `libc` -- `std`'s `File::lock` is the same syscall but stable only since
+    /// 1.89, and this crate promises 1.85. Polling with `LOCK_NB` rather than blocking because the
+    /// wait must not park a worker thread, and because it keeps the wait bounded: a neighbour that
+    /// has wedged costs one skipped pass, not a stalled sweep.
+    async fn take_state_lock(&self) -> Result<Option<fs::File>, String> {
+        let path = self.lock_path();
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut waited = Duration::ZERO;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Some(file));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+                // `ENOLCK`/`EINVAL` come from a filesystem that answers no advisory locks -- over
+                // such a mount two instances would each order anyway, so the complaint belongs
+                // where the path can be read.
+                return Err(format!(
+                    "{}: cannot take the ACME lock ({err}); a shared `auto_tls.dir` needs a \
+                     filesystem that answers advisory locks (NFS needs `lockd` running)",
+                    path.display()
+                ));
+            }
+            if waited >= PEER_LOCK_WAIT {
+                return Ok(None);
+            }
+            tokio::time::sleep(PEER_LOCK_POLL).await;
+            waited += PEER_LOCK_POLL;
+        }
+    }
+
+    /// Read these names' certificate back off the disk and serve it, when the disk has something
+    /// fresher than this process holds in memory.
+    ///
+    /// Only a shared `auto_tls.dir` gets here: the neighbour renewed the name and wrote the pair,
+    /// while this process still serves what it restored at start-up. Its own arithmetic therefore
+    /// calls a certificate that is not due "due", and ordering again would spend the weekly
+    /// allowance on a certificate that already exists.
+    fn adopt_from_disk(&self, names: &[String]) -> Option<Arc<CertPair>> {
+        let primary = names.first()?;
+        let dir = self.cfg.dir.join("certs").join(primary);
+        let pair = CertPair::from_files(
+            &dir.join("fullchain.pem"),
+            &dir.join("privkey.pem"),
+            Origin::Acme,
+        )
+        .ok()?;
+        if !covers(&pair, names) || pair.seconds_left() < self.renew_before_secs() as i64 {
+            return None;
+        }
+        let pair = Arc::new(pair);
+        for san in pair.names.iter() {
+            self.store.insert(san, Arc::clone(&pair));
+        }
+        self.mark_issued(primary);
+        Some(pair)
+    }
+
     /// Order a certificate now, because the operator asked. This is how every certificate starts;
     /// the sweep only ever renews what this has already put in place.
     ///
@@ -381,6 +467,35 @@ impl Acme {
         let _order = self.begin(primary).ok_or_else(|| {
             IssueError::Running(format!("an order for {primary} is already running"))
         })?;
+        // A neighbour over the same directory may be ordering this very name right now; sitting
+        // behind its lock is cheaper than sending the CA a second order for the same week. The
+        // handle is what holds it, so it stays until this function leaves.
+        let _peer = match self.take_state_lock().await {
+            Ok(Some(file)) => Some(file),
+            Ok(None) => {
+                return Err(IssueError::Running(format!(
+                    "{} is held by another orbweb sharing {}",
+                    self.lock_path().display(),
+                    self.cfg.dir.display()
+                )));
+            }
+            Err(e) => return Err(IssueError::Failed(e)),
+        };
+        // Waiting was the point: whoever held the lock may have just renewed this name and written
+        // the pair. `force` says "order it again whatever is there", so it does not look.
+        if !force {
+            if let Some(pair) = self.adopt_from_disk(&entry.names) {
+                log::info!(
+                    "auto_tls: {} was renewed by whoever shares {} (expires {}); no order sent",
+                    entry.names.join(", "),
+                    self.cfg.dir.display(),
+                    format_unix(pair.not_after_unix())
+                );
+                let left = pair.seconds_left();
+                self.succeeded(primary, left);
+                return Ok(issue_report(site, &pair));
+            }
+        }
         match self.issue(&entry.names).await {
             Ok(()) => {
                 let pair = self.store.lookup(primary).ok_or_else(|| {
@@ -390,12 +505,7 @@ impl Acme {
                 })?;
                 let left = pair.seconds_left();
                 self.succeeded(primary, left);
-                Ok(serde_json::json!({
-                    "site": site,
-                    "names": pair.names,
-                    "not_after": pair.not_after_unix(),
-                    "seconds_left": left,
-                }))
+                Ok(issue_report(site, &pair))
             }
             Err(e) => {
                 let (failures, report) = self.failed(primary, &e);
@@ -447,6 +557,17 @@ pub fn covers(pair: &CertPair, names: &[String]) -> bool {
         .all(|name| pair.names.iter().any(|san| san == name))
 }
 
+/// What an order answers with -- and what a renewal that turned out to be unnecessary answers with,
+/// since the caller cannot tell the two apart and the certificate is the same either way.
+fn issue_report(site: &str, pair: &CertPair) -> serde_json::Value {
+    serde_json::json!({
+        "site": site,
+        "names": pair.names,
+        "not_after": pair.not_after_unix(),
+        "seconds_left": pair.seconds_left(),
+    })
+}
+
 impl Acme {
     /// Prepare the state directory. Called at start-up, so a `dir` that cannot be written fails
     /// then, with the path in the message, rather than at the first renewal two months later.
@@ -472,6 +593,16 @@ impl Acme {
             in_flight: Mutex::new(BTreeSet::new()),
             waiting_logged: Mutex::new(BTreeSet::new()),
         };
+        // The lock file too, so a directory that cannot be locked -- read-only, or a filesystem with
+        // no advisory locks -- says so at start-up with the path in the message, not at the first
+        // renewal two months later.
+        let lock = acme.lock_path();
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock)
+            .map_err(|e| format!("{}: {e}", lock.display()))?;
         // Restored here rather than in the service's `start`, because the store is read before any
         // service runs: the TLS callbacks already answer from it, and `main` warns about the names
         // it does not cover. A store filled in later would make that warn about names whose

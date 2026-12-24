@@ -435,6 +435,82 @@ verifies acme.test &&
   ok "the renewed chain verifies too, and is served without a restart" ||
   no "the renewed chain verifies too, and is served without a restart"
 
+# --- one state directory, two orbwebs -----------------------------------------
+# `flock` is the lock a second instance takes, so holding it from a shell is the cheapest honest
+# stand-in for a neighbour: an order has to sit behind it, and give up rather than queue forever.
+(
+  exec 9>"$STATE/acme.lock"
+  flock -x 9
+  sleep 25
+) &
+hold=$!
+code=$(issue '{"site":"acme","force":true}')
+[ "$code" = "409" ] &&
+  ok "an order waits for whoever holds the state directory, then refuses" ||
+  no "an order waits for whoever holds the state directory, then refuses (got $code: $(cat "$D/issue"))"
+grep -qi "acme.lock" "$D/issue" &&
+  ok "and the refusal names the lock it could not take" ||
+  no "and the refusal names the lock it could not take: $(cat "$D/issue")"
+kill "$hold" 2>/dev/null
+sleep 1
+code=$(issue '{"site":"acme","force":true}')
+[ "$code" = "200" ] &&
+  ok "let go of the lock and that same order goes through" ||
+  no "let go of the lock and that same order goes through (got $code: $(cat "$D/issue"))"
+
+# The same directory under a second process: it restored a pair of its own, the first process keeps
+# renewing it, and only the file the first wrote can stop the second from paying for the same order
+# twice -- Let's Encrypt counts orders per registered name per week.
+sed -e 's/127\.0\.0\.1:8080/127.0.0.1:8090/' -e 's/\[::1\]:8080/[::1]:8090/' \
+  -e 's/127\.0\.0\.1:8443/127.0.0.1:8453/' -e 's/127\.0\.0\.1:8088/127.0.0.1:8089/' \
+  -e 's#orbweb\.pid#orbweb-b.pid#' -e 's#orbweb\.sock#orbweb-b.sock#' \
+  "$CFG" >"$D/orbweb-b.yaml"
+# `start` leaves the pid in `$last_pid`, and the sections below kill that one to hand the state
+# directory to the next instance: keep the first instance's pid so they still kill the right thing.
+main_pid=$last_pid
+start "$D/orbweb-b.log" "$BIN" run -c "$D/orbweb-b.yaml"
+b_pid=$last_pid
+last_pid=$main_pid
+waitfor "the second instance is up on its own admin port" 25 \
+  bash -c "curl -sf http://127.0.0.1:8089/healthz >/dev/null" || tail -20 "$D/orbweb-b.log"
+
+issue_b() { # issue_b <json> -> status code; the body lands in $D/issue-b
+  curl -s -o "$D/issue-b" -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' -d "$1" http://127.0.0.1:8089/certs/issue
+}
+
+serial_of() { # serial_of <port> <name>
+  curl -s "http://127.0.0.1:$1/certs" |
+    jq -r --arg n "$2" '.certificates[] | select(.name == $n) | .serial' 2>/dev/null
+}
+
+# The first renews; the second is then asked for the same name. Its own arithmetic says "due" -- it
+# is holding the older pair -- while the disk says the order has already been done.
+issue '{"site":"acme","force":true}' >/dev/null
+fresh=$(jq -r .not_after "$D/issue")
+code=
+for _ in $(seq 8); do
+  code=$(issue_b '{"site":"acme"}')
+  [ "$code" = "200" ] && break
+  sleep 2
+done
+[ "$code" = "200" ] &&
+  ok "the second instance takes the neighbour's certificate instead of ordering" ||
+  no "the second instance takes the neighbour's certificate instead of ordering (got $code: $(cat "$D/issue-b"))"
+[ "$(jq -r .not_after "$D/issue-b" 2>/dev/null)" = "$fresh" ] &&
+  ok "and answers with the certificate the other process wrote" ||
+  no "and answers with the certificate the other process wrote: $(cat "$D/issue-b")"
+grep -q "no order sent" "$D/orbweb-b.log" &&
+  ok "the log says the order was unnecessary" ||
+  no "the log says the order was unnecessary: $(grep -i "acme.test" "$D/orbweb-b.log" | tail -3)"
+[ -n "$(serial_of 8089 acme.test)" ] && [ "$(serial_of 8089 acme.test)" = "$(serial_of 8088 acme.test)" ] &&
+  ok "and it is that pair the second instance now serves, not the one it restored" ||
+  no "and it is that pair the second instance now serves ($(serial_of 8089 acme.test) vs $(serial_of 8088 acme.test))"
+kill "$b_pid" 2>/dev/null
+for _ in $(seq 20); do
+  curl -s -o /dev/null -m 1 http://127.0.0.1:8089/healthz && sleep 0.5 || break
+done
+
 # --- the CA must not be blockable by a site rule ------------------------------
 codes=$(
   for _ in $(seq 30); do

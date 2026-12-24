@@ -19,7 +19,7 @@ cd web && pnpm lint              # oxlint
 ./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点启停、页面挂在自己的站点后面:257 项断言,约 60 秒
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/ws_check.sh                # WebSocket 隧道:43 项断言,约 40 秒
-./tmp/acme_check.sh              # ACME 首次签发与续期,要 pebble + challtestsrv:47 项断言,约 100 秒
+./tmp/acme_check.sh              # ACME 首次签发、续期与两个实例共用状态目录,要 pebble + challtestsrv:66 项断言,约 130 秒
 ./tmp/dns01_check.sh             # ACME DNS-01 与通配符(hook 写 TXT),要 pebble + challtestsrv:32 项断言,约 30 秒
 
 # 只能在 Linux 跑的两条(fd 继承是 Linux 独有的;基准要 nginx + ab)。容器口径:
