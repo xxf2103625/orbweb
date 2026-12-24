@@ -378,8 +378,10 @@ impl RealIp {
     }
 }
 
-/// `http` has no constant for it, and the name has to be lowercase to be one.
-const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+/// `http` has no constant for it, and the name has to be lowercase to be one. Read by the access
+/// rules and by the proxy's own `X-Forwarded-For`, so it is one constant rather than two parses
+/// per request.
+pub(crate) const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
 /// Every address in the request's `X-Forwarded-For` lines, left to right, in the order the
 /// proxies wrote them. An entry that is not an address is dropped rather than poisoning the
