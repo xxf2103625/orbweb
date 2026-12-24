@@ -75,10 +75,13 @@ GET  /logs/stream      → SSE(日志页的数据源)
 
 ## 认证与角色
 
-- 首版只有长期 token(`Authorization: Bearer`),浏览器里存在 sessionStorage:管理端口上借来的 token 不该在关掉标签之后还留在这台机器上。填 token 就是「登录」:填完问一次 `GET /whoami`,它答这把凭据的 `name`、`role`、来源地址(unix socket 没有地址)。
-- 两个角色:`viewer` 只能 `GET`/`HEAD`,`admin` 可写。判定在服务端(写请求 403),页面按 `/whoami` 的 `role` 把写按钮收起来,免得让人点一下才读到 403;顶栏同时挂出「只读凭据」那条说明。
-- session cookie 那一路还没做。要做的时候三条都在:口令存 `state/ui/credentials.json`(bcrypt,复用 `access.rs` 的 htpasswd 校验路径)、登录接口套 `limits.rs` 的按 IP 令牌桶、cookie `SameSite=Lax` 且写接口额外校验 `Origin`。
-- 没配任何凭据时 API 匿名可读,`/whoami` 也匿名过 —— 页面据此直接开始读,不会先要一个不存在的 token。
+- 两条路进同一套凭据(语义见 [07-admin-api.md](07-admin-api.md) 的「会话与 CSRF」):**登录** —— 顶栏填 `server.admin` 里的一个 token,`POST /login` 换成本进程的会话 cookie,页面从此不留凭据(`orbweb_session` 是 `HttpOnly` 的,脚本读不到);**手填 token** —— 存 sessionStorage,每次带 `Authorization: Bearer`,给 curl 那种用法留的门,也是页面想绕过会话直接用一个指定凭据时的路。两个都在时以 header 为准(服务端同序)。
+- 打开页面先问一次 `GET /whoami`:`role` 决定写按钮给不给(viewer 收起写控件、顶栏挂「只读凭据」,不让人点一下才读到 403),`name` 就是审计里会出现的名字,`via` 说这次是 cookie 还是 header 说服的中间件 —— `session` 才有「退出登录」可点。`401` 就摆出登录框;`409`(服务端压根没配凭据)直接开始读,不先要一个不存在的 token。
+- 写请求的 `X-CSRF-Token` 由 `api/http.ts` 的请求拦截统一补(值取自可读的 `orbweb_csrf` cookie),所以没有哪个组件需要知道 CSRF 存在;带 `Authorization` 的调用不补,那条路不受 CSRF 管辖。
+- 顶栏的「退出登录」走 `POST /logout`:关标签不等于登出 —— 别人在这台机器上还能拿那个 cookie 用到 24 小时到期,撤销才是明确的动作。
+- 会话只活在这个进程里:重启(含 `--upgrade`)之后页面会重新要一次 token。这是凭据不落盘的直接后果,不是 bug。
+- 两个角色:`viewer` 只能 `GET`/`HEAD`,`admin` 可写,判定在服务端。
+- 页面自己的账号(`state/ui/credentials.json` 里的 bcrypt 口令,复用 `access.rs` 的 htpasswd 校验路径)还没做:现在能登录的人 == 拿着 `server.admin` token 的人,审计里还是分不清「谁」。
 
 ## 静态资源内嵌的取舍
 

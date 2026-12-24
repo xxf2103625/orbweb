@@ -43,10 +43,19 @@ use crate::live;
 use crate::metrics;
 use crate::pool::Pools;
 use crate::reload::{Applier, EditError, Reject, Source};
+use crate::session::Sessions;
 use crate::tls::CertStore;
 
 /// Who changed the configuration, from `X-Orbweb-Actor`; the audit log is near useless without it.
 const ACTOR_HEADER: &str = "x-orbweb-actor";
+
+/// The cookie `POST /login` sets: `HttpOnly`, so a script that got injected into the page cannot
+/// read out the value that *is* the credential.
+const SESSION_COOKIE: &str = "orbweb_session";
+/// Its companion, deliberately readable: every mutation has to send this value back in a header,
+/// which a request a third-party page managed to make cannot do.
+const CSRF_COOKIE: &str = "orbweb_csrf";
+const CSRF_HEADER: &str = "x-csrf-token";
 
 /// What `server.admin.allow` means when it is not written: the API answers to this machine only.
 /// A management port bound to `0.0.0.0` with nothing said about who may connect is a port on every
@@ -81,6 +90,10 @@ struct AdminState {
     socket: bool,
     /// `server.admin.ui`: serve the embedded page under `/ui/`.
     ui: bool,
+    /// Browser sessions issued by `POST /login`, and the login-attempt counters behind it. Both live
+    /// in this process: a restart logs every browser out, which is cheaper than a signing key that
+    /// itself needs a file, a mode, and a rotation plan.
+    sessions: Arc<Sessions>,
     started: Instant,
 }
 
@@ -144,6 +157,7 @@ impl AdminService {
                 allow,
                 socket: cfg.listen.starts_with("unix:"),
                 ui: cfg.ui,
+                sessions: Arc::new(Sessions::default()),
                 started: Instant::now(),
             }),
         }
@@ -314,10 +328,16 @@ fn router(state: Arc<AdminState>) -> Router {
         // A scrape is a monitor too, but one that reads which sites and backends exist, so it is
         // not open the way `/healthz` is: metrics should not face the public internet.
         .route("/metrics", get(scrape))
+        // Ending a session is a read of nothing and a write to the table, and it has to be reachable
+        // with the session it is ending, so it lives inside the authenticated group.
+        .route("/logout", post(logout))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             authenticate,
         ));
+    // `/login` is the one endpoint that answers before there is a credential to check -- it is how
+    // you get one. It is still behind the address list, and behind the attempt counter inside it.
+    let login = Router::new().route("/login", post(login));
     // The page and its bundle are outside the API's authentication on purpose: an HTML shell and a
     // script carry no configuration, and the token is asked for by the page's first `fetch`, not by
     // the file that asks for it. `ui: false` leaves the routes unregistered, so the box answers 404
@@ -330,11 +350,16 @@ fn router(state: Arc<AdminState>) -> Router {
     } else {
         Router::new()
     };
-    // Liveness stays open so a monitor does not need the token.
+    // The address list goes over both of those and nothing else: `/healthz` and `/readyz` stay
+    // open so a monitor needs neither a token nor a place in `allow`, and the page carries no
+    // configuration to protect.
+    let gated = api
+        .merge(login)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), gate));
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(readyz))
-        .merge(api)
+        .merge(gated)
         .merge(page)
         .with_state(state)
 }
@@ -663,16 +688,13 @@ fn etag(version: u64) -> String {
     format!("\"{version}\"")
 }
 
-/// Source address, then credential, then whether that credential may write.
+/// Source address, and nothing else.
 ///
-/// In that order on purpose: an address that is not in `server.admin.allow` gets the same flat
-/// refusal whether or not a token is configured, so a scan from an unlisted host does not learn that
-/// there is an API behind the port, let alone which token fits.
-async fn authenticate(
-    State(state): State<Arc<AdminState>>,
-    mut req: Request,
-    next: Next,
-) -> Response {
+/// An address that is not in `server.admin.allow` gets the same flat refusal whether or not a token
+/// is configured, so a scan from an unlisted host does not learn that there is an API behind the
+/// port, let alone which token fits. This is the whole gate for `/login`, which is the one endpoint
+/// that answers before there is a credential to check.
+async fn gate(State(state): State<Arc<AdminState>>, req: Request, next: Next) -> Response {
     if !state.socket {
         match req.extensions().get::<ConnectInfo<SocketAddr>>() {
             Some(info) if state.allow.iter().any(|net| net.contains(&info.0.ip())) => {}
@@ -692,34 +714,56 @@ async fn authenticate(
             }
         }
     }
-    let (who, role) = if state.creds.is_empty() {
-        // No credentials configured: the port itself is the access control, as documented.
-        ("anonymous".to_string(), AdminRole::Admin)
-    } else {
-        let given = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("");
-        match state
-            .creds
-            .iter()
-            .find(|cred| matches_token(given, &cred.token))
-        {
-            Some(cred) => (cred.name.clone(), cred.role),
-            None => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-                    "missing or wrong bearer token\n",
-                )
-                    .into_response();
-            }
-        }
+    next.run(req).await
+}
+
+/// How a request arrived: what the caller proved, whether it may write, and -- for a browser with a
+/// session cookie -- the CSRF value a mutation has to carry back.
+struct Caller {
+    name: String,
+    role: AdminRole,
+    /// `token`, `session`, or `anonymous`: reported by `/whoami` so the page knows whether it has a
+    /// session of its own to end.
+    via: &'static str,
+    csrf: Option<String>,
+}
+
+/// Credential, then whether that credential may write, then -- for a cookie -- whether the request
+/// proved it came from the page.
+async fn authenticate(
+    State(state): State<Arc<AdminState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let caller = match who_calls(&state, &req) {
+        Ok(caller) => caller,
+        Err(refusal) => return refusal,
     };
+    let who = caller.name.clone();
+    let role = caller.role;
+    // A cookie leaves the browser on its own, so a page under someone else's origin can get the
+    // browser to send it along with a write. The header is the part that page cannot set, which is
+    // why a mutation has to carry the session's CSRF value in it. Reads change nothing, so they do
+    // not need it.
+    if let Some(csrf) = &caller.csrf
+        && !reads_only(req.method())
+        && !secret_matches(
+            req.headers()
+                .get(CSRF_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or(""),
+            csrf,
+        )
+    {
+        return err(
+            StatusCode::FORBIDDEN,
+            "the session's CSRF token is missing or wrong: a request that changes something has to \
+             send `X-CSRF-Token` with the value in the `orbweb_csrf` cookie",
+        );
+    }
     // A read-only credential is authenticated, so the answer is 403 and not 401: what it lacks is
     // permission, not proof.
-    if role == AdminRole::Viewer && !matches!(req.method(), &Method::GET | &Method::HEAD) {
+    if role == AdminRole::Viewer && !reads_only(req.method()) {
         return err(
             StatusCode::FORBIDDEN,
             &format!(
@@ -741,6 +785,7 @@ async fn authenticate(
             AdminRole::Admin => "admin",
             AdminRole::Viewer => "viewer",
         },
+        via: caller.via,
         address,
     });
     // What the audit log records when the caller does not say who it is: the credential's configured
@@ -753,12 +798,101 @@ async fn authenticate(
     next.run(req).await
 }
 
+/// Who this request says it is: a bearer header the caller put there, a session cookie the browser
+/// sent, or -- when no credentials are configured at all -- the anonymous admin that the port itself
+/// is the access control for.
+///
+/// The header wins when both are present: someone who pasted a token into the page means that token
+/// to be the credential, and a wrong one should say so rather than quietly fall back to a cookie.
+fn who_calls(state: &AdminState, req: &Request) -> Result<Caller, Response> {
+    if state.creds.is_empty() {
+        return Ok(Caller {
+            name: "anonymous".to_string(),
+            role: AdminRole::Admin,
+            via: "anonymous",
+            csrf: None,
+        });
+    }
+    let given = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    if let Some(given) = given.filter(|value| value.starts_with("Bearer ")) {
+        return match state
+            .creds
+            .iter()
+            .find(|cred| matches_token(given, &cred.token))
+        {
+            Some(cred) => Ok(Caller {
+                name: cred.name.clone(),
+                role: cred.role,
+                via: "token",
+                csrf: None,
+            }),
+            None => Err(unauthorized()),
+        };
+    }
+    match cookie_value(req, SESSION_COOKIE).and_then(|id| state.sessions.resolve(&id)) {
+        Some(session) => Ok(Caller {
+            name: session.cred,
+            role: session.role,
+            via: "session",
+            csrf: Some(session.csrf),
+        }),
+        // No header and no live cookie: the same 401 a missing token gets, so the page's one
+        // reaction -- clear what it thinks it knows and show the form -- covers both.
+        None => Err(unauthorized()),
+    }
+}
+
+/// The 401 every refused caller gets. `WWW-Authenticate: Bearer` is a lie to a browser whose cookie
+/// just expired, but it is the same lie the API has always told, and nothing keys off it.
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+        "missing or wrong bearer token\n",
+    )
+        .into_response()
+}
+
+/// The methods that cannot change anything, and so need no CSRF proof.
+fn reads_only(method: &Method) -> bool {
+    matches!(method, &Method::GET | &Method::HEAD)
+}
+
+/// One cookie's value from this request, if it sent one.
+fn cookie_value(req: &Request, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    req.headers()
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .map(str::trim)
+        .find_map(|pair| pair.strip_prefix(prefix.as_str()).map(str::to_string))
+}
+
+/// The peer address for the login counters. A unix socket has none, and there the socket's own mode
+/// is the access control, so all of its logins share one counter.
+fn peer_address(req: &Request) -> std::net::IpAddr {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+}
+
 /// Compare without a short-circuiting byte loop: a wrong token then leaks only its length.
 fn matches_token(header_value: &str, token: &str) -> bool {
-    let Some(given) = header_value.strip_prefix("Bearer ").map(str::as_bytes) else {
+    let Some(given) = header_value.strip_prefix("Bearer ") else {
         return false;
     };
-    let want = token.as_bytes();
+    secret_matches(given, token)
+}
+
+/// The constant-time comparison behind both the bearer token and the CSRF header.
+fn secret_matches(given: &str, want: &str) -> bool {
+    let (given, want) = (given.as_bytes(), want.as_bytes());
     if given.len() != want.len() {
         return false;
     }
@@ -767,6 +901,142 @@ fn matches_token(header_value: &str, token: &str) -> bool {
         .zip(want)
         .fold(0u8, |acc, (a, b)| acc | (a ^ b))
         == 0
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    /// Verbatim from `server.admin.token` or one `tokens[].token`. There is no username: the
+    /// credential's configured `name` says who this is, and its `role` comes with it.
+    token: String,
+}
+
+/// `POST /login`: trade a token for a session cookie, so a browser can hold the page open without
+/// keeping the credential in its own storage -- where every script on the origin could read it, and
+/// where it would outlive the tab.
+async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
+    let address = peer_address(&req);
+    if let Some(wait) = state.sessions.retry_after(address) {
+        let secs = wait.as_secs().max(1).to_string();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, secs.clone())],
+            Json(json!({
+                "error": format!(
+                    "{address} has failed too many logins in the last minute; try again in {secs}s"
+                ),
+                "retry_after": secs,
+            })),
+        )
+            .into_response();
+    }
+    if state.creds.is_empty() {
+        return err(
+            StatusCode::CONFLICT,
+            "no credentials are configured (`server.admin.token` and `tokens` are both absent): the \
+             port itself is the access control, so there is nothing to log in with",
+        );
+    }
+    // Read the body by hand rather than through an extractor: the counter is checked first, so a
+    // wall of garbage cannot make this endpoint do more work than a comparison.
+    let bytes = match axum::body::to_bytes(req.into_body(), 8 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "the request body could not be read",
+            );
+        }
+    };
+    let Ok(body) = serde_json::from_slice::<LoginBody>(&bytes) else {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected `{\"token\":\"<one of server.admin's tokens>\"}`",
+        );
+    };
+    let Some(cred) = state
+        .creds
+        .iter()
+        .find(|cred| secret_matches(&body.token, &cred.token))
+    else {
+        state.sessions.failure(address);
+        log::warn!("admin: login refused for {address}");
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "that is not one of the tokens in `server.admin`",
+        );
+    };
+    state.sessions.success(address);
+    let Some(issued) = state.sessions.issue(&cred.name, cred.role) else {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no randomness for a session id",
+        );
+    };
+    let max_age = issued.max_age_in.as_secs();
+    // `Lax`, not `Strict`: a link to the page from a chat message should still be the page you are
+    // logged into, and a cross-site *sub*request (the CSRF case) is what Lax already refuses.
+    let session_cookie = format!(
+        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+        issued.id
+    );
+    let csrf_cookie = format!(
+        "{CSRF_COOKIE}={}; Path=/; SameSite=Lax; Max-Age={max_age}",
+        issued.csrf
+    );
+    log::info!(
+        "admin: `{}` logged in from {address} (role {}, session for {}s)",
+        cred.name,
+        cred.role.name(),
+        max_age
+    );
+    (
+        StatusCode::OK,
+        // `AppendHeaders`, not a plain tuple: two cookies share one header name, and the tuple form
+        // would let the second replace the first.
+        axum::response::AppendHeaders([
+            (header::SET_COOKIE, session_cookie),
+            (header::SET_COOKIE, csrf_cookie),
+        ]),
+        Json(json!({
+            "ok": true,
+            "name": cred.name,
+            "role": match cred.role {
+                AdminRole::Admin => "admin",
+                AdminRole::Viewer => "viewer",
+            },
+            "via": "session",
+            // Also in the body: the page can read the cookie too, but this way it does not have to
+            // parse `document.cookie` to send the header on its first write.
+            "csrf": issued.csrf,
+            "expires_in": max_age,
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /logout`: forget this session and expire both cookies. A bearer-token caller revokes
+/// nothing of course -- it is told as much -- but it leaves with the same two expired cookies, so a
+/// browser that logged in and then also pasted a token is not left carrying a live session.
+async fn logout(State(state): State<Arc<AdminState>>, req: Request) -> Response {
+    let revoked = match cookie_value(&req, SESSION_COOKIE) {
+        Some(id) => state.sessions.revoke(&id),
+        None => false,
+    };
+    (
+        StatusCode::OK,
+        axum::response::AppendHeaders([
+            (
+                header::SET_COOKIE,
+                format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+            ),
+            (
+                header::SET_COOKIE,
+                format!("{CSRF_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0"),
+            ),
+        ]),
+        Json(json!({ "ok": true, "revoked": revoked })),
+    )
+        .into_response()
 }
 
 /// `{"ok": true, "version": …}` for an accepted change, plus what it did.
@@ -1136,6 +1406,9 @@ fn one_site_yaml(body: &str) -> Result<Yaml, Response> {
 struct Whoami {
     name: String,
     role: &'static str,
+    /// How this caller authenticated: `token`, `session`, or `anonymous`. The page shows a 退出
+    /// button for the first of those only when it is `session` -- there is nothing to end otherwise.
+    via: &'static str,
     address: Option<String>,
 }
 
@@ -1145,6 +1418,7 @@ async fn whoami(Extension(who): Extension<Whoami>) -> Response {
     Json(json!({
         "name": who.name,
         "role": who.role,
+        "via": who.via,
         "address": who.address,
     }))
     .into_response()

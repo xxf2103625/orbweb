@@ -31,14 +31,37 @@ server:
 鉴权三道,顺序固定:**来源地址 → 凭据 → 角色**。
 
 - **地址**:TCP 上每个连接先看来源在不在 `allow` 里(写法与 `access:` 同源:IP、CIDR 或 `all`)。不在就是 `403`,回答里点名那个地址。这一步排在查 token 之前,所以一台没被列出的机器既问不出这里有没有 API,也试不出 token。`/healthz` 不吃这道闸,监控不必被列进来。`allow: []` 就是「端口开着,但只有健康检查回答」。
-- **凭据**:除 `/healthz` 外每个请求都要 `Authorization: Bearer <token>`;比对不做提前退出,错的 token 只泄露长度;没带或不对 → `401`。
+- **凭据**:除 `/healthz` 外每个请求都要 `Authorization: Bearer <token>`;比对不做提前退出,错的 token 只泄露长度;没带或不对 → `401`。浏览器带不动这个头(它要的是「输一次口令,之后自动带上」),所以它先 `POST /login` 换一对 cookie,见下面「会话与 CSRF」。两条凭据同时在场时 header 说话:把 token 粘进页面的人要的就是那个 token,它错了就该报错,不该悄悄退回一个还能用的 cookie。
 - **角色**:`viewer` 只认 `GET`/`HEAD`,别的动词一律 `403` 并说明「这是只读凭据,要写得用 `role: admin` 的 token」—— 它已经证明了身份,缺的是权限,所以不是 `401`。
 
 `listen` 与某个 `listen.addr` 撞口、`allow` 里一项不像地址、同一个 token 配了两遍(那会让角色变成掷硬币)、`role` 写了不存在的值,都在 `check` 阶段拒绝。监听失败只记 `error`,不把代理带下水。
 
 `unix:/path` 没有端口也没有来源地址:`allow` 用不上(`check` 会警告),访问控制是 socket 文件自己的权限 —— orbweb 建完就 `chmod 0600`。启动时如果那个名字上还有人在听,新进程**不抢**,记一行 error 走开:抢过来会让旧进程在一个已被 `unlink` 的 inode 上继续服务,而路径上换成了新进程,两台机器一台 API。文件在、没人应答(崩溃留下的)就删掉重建,下次启动不必有人登录来 `rm`。
 
-操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权;没带这个头时,审计记的是**这次用的凭据的 `name`**(`tokens[].name`;没起名就是 `tokens#2` 这样的位置;`token:` 简写记 `token`;完全没配凭据记 `anonymous`)。一个 CI 舰队共用同一个 token 时,这是审计还能分清「哪次是谁」的唯一办法。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。浏览器用的 session cookie 登录与 CSRF 还没做,见 [09-web-ui.md](09-web-ui.md)。
+操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权;没带这个头时,审计记的是**这次用的凭据的 `name`**(`tokens[].name`;没起名就是 `tokens#2` 这样的位置;`token:` 简写记 `token`;完全没配凭据记 `anonymous`)。一个 CI 舰队共用同一个 token 时,这是审计还能分清「哪次是谁」的唯一办法。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。cookie 登录的审计记的是**这把凭据的 `name`**(`tokens[].name`),不是「某个浏览器」—— session 只是凭据的另一种携带方式,审计里不该出现两种身份。
+
+## 会话与 CSRF
+
+`Authorization` 是脚本之间的凭据。页面里存长期 token 只有两个去处:`localStorage`(关掉标签还在,这台机器上任何人都能读走)或 `sessionStorage`(关标签就得重填),而且它永不过期 —— 泄露了就是能改配置的那把钥匙本身。所以浏览器走另一条:拿 token 换一次会话,之后带上的是这个进程发的、会过期的 cookie。
+
+`POST /login`(body `{"token":"…"}`)成功发两个 cookie:
+
+- `orbweb_session` —— 凭据本身:`Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`。`HttpOnly` 让页面脚本读不到它,XSS 于是拿不走凭据;值是 32 字节系统随机数的 hex。
+- `orbweb_csrf` —— 少了 `HttpOnly`,因为页面要把它读出来放回 `X-CSRF-Token` 头。它不是秘密,作用是「必须同时出现在 cookie 和头里」:跨站的页面能让浏览器带上 cookie(那是 `SameSite=Lax` 已经挡住的 GET 之外的情况),却造不出一个匹配的头。
+
+判定与有效期:
+
+- 空闲 8 小时过期(每个用上它的请求都往后推,所以开着页面用不会把自己用超时),但无论多活跃,24 小时一到就作废 —— 滑动使用不该造出一把永生的 cookie。`Max-Age` 只写绝对那一条,空闲窗口是服务端记的。
+- 带着 cookie 的写请求(`GET`/`HEAD` 之外)必须有 `X-CSRF-Token`,值等于 `orbweb_csrf`;缺了或不对 → `403`,回答点名那个头。带 `Authorization` 的请求不吃这条:头不会被跨站请求自动带上,这道闸本来就不适用。
+- cookie 不认识或已过期 → 与「没带 token」同一个 `401`,页面那一套反应(清掉本地状态、重新要 token)覆盖两种情况。
+- 会话表上限 1024 条(大约一个开着的标签一条),超了先请最早到期的那条让位,所以一个脚本登录一万次也撑不爆它。
+- 会话只活在这个进程里:重启(包括 `--upgrade` 的 exec)之后所有 cookie 失效,页面会重新要一次 token。这是不做落盘的代价,也是不用回答「那把签名密钥存在哪、谁有权读、怎么轮换」的代价 —— 换成跨重启的会话要先把凭据写进文件,那是 `credentials.json` 那一档事,见 [09-web-ui.md](09-web-ui.md)。
+
+`/login` 自己两件事先于比对:
+
+- 它在来源地址闸后面(`allow` 不含你 → `403`),所以一个锁住的 API 不能被拿来试 token。
+- 后面紧跟一层按来源地址的失败计数:一分钟内失败满 10 次,之后的**任何**登录先吃 `429`(带 `Retry-After` 头与 `retry_after` 字段),连对的 token 也一样 —— 限速要省的是比对这件事本身,而一次成功清零,所以早上输对一次的人永远不会被要求等。unix socket 没有来源地址,那里所有登录共用一个计数器(socket 自己的权限才是闸)。
+- `token` 与 `tokens` 都没配时答 `409`:端口本身就是闸,匿名可读已经开着,页面不该先要一个不存在的 token。
 
 ## 接口
 
@@ -53,7 +76,9 @@ server:
 | GET | `/sites` | — | `200 {"sites":[{"name","server_names","listen","default_site","enabled","live","locations","upstreams","auto_tls","max_body_size","file"}]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件 |
 | PUT | `/sites/{name}/enabled` | `{"enabled":true}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"enabled":true,"file":…}`;文件里本来就是这个值 → 同一个 `200` 但 `"unchanged":true`、版本不动 | 只把那一行的 `enabled:` 键指过去,注释与其余字段原样(`edit::set_enabled`);写成单行 flow 的条目(`- {name: …}`)没有那一行可改 → `422` |
 | POST | `/check/site` | `{"name":"…","text":"<一个站点的 YAML>"}` | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` | 把这块拼回**运行中的那份配置**再校验,所以 `upstream:` 指不存在的后端、`listen:` 写了没有的监听口都会被抓住;正文里的 `name` 与路径不一致 → `422` |
-| GET | `/whoami` | — | `200 {"name","role","address"}` —— 这把凭据在审计里叫什么、能不能写;`unix:` 监听没有来源地址,`address` 是 `null` | 页面据此决定写按钮给不给。它答的是鉴权中间件已经做出的判断,不是对 token 的猜测 |
+| GET | `/whoami` | — | `200 {"name","role","address","via"}`,`via` 是 `token`/`session`/`anonymous` —— 这把凭据在审计里叫什么、能不能写、以及这次是 header 还是 cookie 说服的中间件;`unix:` 监听没有来源地址,`address` 是 `null` | 页面据此决定写按钮给不给,以及顶栏挂不挂「退出登录」。它答的是鉴权中间件已经做出的判断,不是对 token 的猜测 |
+| POST | `/login` | `{"token":"…"}`(≤8 KiB) | `200 {"ok":true,"name","role","via":"session","csrf","expires_in":86400}` + 两个 `Set-Cookie`;body 不是那个形状 → `422`;口令不对 → `401`(并计入这个地址的失败数);没配凭据 → `409`;一分钟内失败满 10 次 → `429` 带 `Retry-After` | 见「会话与 CSRF」 |
+| POST | `/logout` | — | `200 {"ok":true,"revoked":true\|false}`,两个 cookie 都被清掉(`Max-Age=0`) | `revoked:false` 只是「这次带来的 cookie 本来就不认识」(过期,或进程换过),对正要关标签的浏览器不必争论 |
 | POST | `/check` | 候选 YAML 全文 | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` |
 | PUT | `/config` | 候选 YAML 全文,`If-Match` 必填 | `200 {"ok":true,"version":N,"sites_before":…,"sites_after":…}` |
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
@@ -196,17 +221,19 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | 能力 | 状态 | 缺什么 |
 | --- | --- | --- |
 | 新增 upstream | 未实现 | 改**已有** upstream 的后端集合是 `PUT /upstreams/{name}/servers`,已实现;加一个新 upstream 是结构性变更(`Backends` 池与健康检查服务在建表时创建),`reload` 会 409,要 `orbweb run --upgrade`。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里对应 `LoadBalancer::update()` 回调 |
-| 浏览器登录:session cookie、口令、CSRF | 未实现 | 凭据与角色已经有了,缺的是「浏览器用户」这一类凭据:`state/ui/credentials.json` 的 bcrypt 口令、登录接口套限速、`SameSite=Lax` 加 `Origin` 校验,见 [09-web-ui.md](09-web-ui.md) |
+| 页面自己的账号(`credentials.json`) | 未实现 | 登录、cookie、CSRF、限速都有了,但凭据仍是 `server.admin` 里的 token —— 也就是说能登录的人 == 能改配置的人,分不清「谁」。要的是 `state/ui/credentials.json` 里的 bcrypt 口令(access.rs 已有校验路径)、登录时把口令换成 token 再走现在这条路,见 [09-web-ui.md](09-web-ui.md) |
 | unix socket 的对端身份 | 未实现 | 现在靠文件权限(`0600`)。要区分「哪个用户」得读 `LOCAL_PEERCRED`(macOS)/ `SO_PEERCRED`(Linux)再决定放行,并回答「同一个 uid 里的哪个进程」这种没人问的问题 |
 | 文件事件驱动的 watcher | 未实现 | `server.watch_config` 是轮询 size+mtime(见 [05-operations.md](05-operations.md));换成 kqueue/inotify 事件只是省掉周期,行为不变 |
 | diff 预览 | 前端已实现 | `POST /check` 只回错误;「改了哪几行」由页面自己按原文算(`web/src/components/diff.ts`,行级 LCS + 上下文折叠),后端不需要知道。要后端给 diff 的话得在这里加,目前没有调用方 |
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,214 项断言):
+已验的(`tmp/m3_check.sh`,238 项断言):
 
 - 没有 `server.admin` 就没有端口。
 - 缺 token / 错 token / 少了 `Bearer ` 前缀都 401;`/healthz` 不要 token。
+- `POST /login` 换到两个 cookie:session 那条 `HttpOnly`、CSRF 那条读得到,两条都 `SameSite=Lax`;cookie 能读、`/whoami` 报 `via:session`;写请求少了 `X-CSRF-Token` → `403` 且点名该头,补上就 `200`;错的 CSRF 值等同没带;viewer 的 session 能读不能写;`/logout` 之后同一个 cookie 变 `401`;bearer token 全程不受影响。
+- 一分钟内第 11 次失败登录 `429`,`Retry-After` 在 1–60 之间,窗口没走完之前**对的** token 也等着;`allow: []` 时 `/login` 与其余 API 一样 `403`,而 `/healthz` 照旧 `200`。
 - `GET /config` 带 `ETag`;`PUT` 不带 `If-Match` 或版本旧 → 412;版本对 → 200,新站点立刻可访问,文件已落盘,`ETag` 推进。
 - `POST /check` 通过与否都不动文件、不动运行状态;坏站点被点名。
 - 结构性改动 → 409 且点名 `server`,文件保持原样,版本不动。
@@ -233,4 +260,4 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - 页面路由:`ui: false` 的实例上 `/ui/` 与它下面的任何路径都是 `404` 而 `/status` 仍 `200`,启动日志写「page off (server.admin.ui: false)」;`ui` 开着的实例上 `/ui/` 要么给 HTML(带 `script-src 'self'`),要么给一句「这个二进制没带页面」的 404 —— 取决于构建,两种都算对。
 - `check`:某个 listener 唯一的兜底站点被 `enabled: false` 关掉 → warn 并点名那些站点,退出码仍是 0;被关掉的是普通站点则不 warn。
 
-未验的:跨重启的配置历史(内存里 8 版,重启后 `available` 只剩 1)、unix socket 上按对端 uid 放行(功能未做)。
+未验的:跨重启的配置历史(内存里 8 版,重启后 `available` 只剩 1)、unix socket 上按对端 uid 放行(功能未做)、重启之后旧 cookie 全部失效(会话在进程内存里,端到端跑的是同一个进程)。

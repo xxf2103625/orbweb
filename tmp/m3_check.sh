@@ -396,6 +396,79 @@ want "no token is 401, which is a different question" \
 # The sections below write with the version they read from the one before, so hand it on current.
 ver=$(api GET /status '' | field .version)
 
+# --- POST /login: a token in, a session cookie out ---------------------------
+# A browser cannot be asked to keep a bearer token out of its own storage, so the page trades the
+# token for this process's cookie. The cookie is the credential, which is exactly why a write also
+# has to send the CSRF value back in a header a third-party page cannot set.
+login_h=/tmp/m3_login_h
+login_b=/tmp/m3_login
+login_jar=/tmp/m3_jar
+rm -f "$login_h" "$login_b" "$login_jar"
+code=$(curl -sS -m 5 -o "$login_b" -D "$login_h" -c "$login_jar" -w '%{http_code}' \
+  -X POST -H 'Content-Type: application/json' -d '{"token":"m3token"}' "$ADMIN/login" 2>/dev/null)
+want "POST /login with a good token is 200" "$code" "200"
+want "the login body says who and for how long" \
+  "$(jq -r '.name + "/" + .role + "/" + .via' "$login_b")" "token/admin/session"
+has "the session cookie is HttpOnly" "$(tr -d '\r' <"$login_h" | tr '[:upper:]' '[:lower:]')" \
+  'orbweb_session='
+want "and it is the only HttpOnly one, so the page can still read its CSRF value" \
+  "$(tr -d '\r' <"$login_h" | tr '[:upper:]' '[:lower:]' | awk '/^set-cookie: orbweb_session/{s=$0} /^set-cookie: orbweb_csrf/{c=$0} END{printf "%s/%s", (s ~ /httponly/ ? "httponly" : "readable"), (c ~ /httponly/ ? "httponly" : "readable")}')" \
+  "httponly/readable"
+want "both cookies are SameSite=Lax, so a cross-site subrequest brings no session" \
+  "$(tr -d '\r' <"$login_h" | tr '[:upper:]' '[:lower:]' | grep -c '^set-cookie: orbweb_.*samesite=lax')" "2"
+csrf=$(jq -r .csrf "$login_b")
+
+want "the cookie authenticates a read" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b "$login_jar" "$ADMIN/status" 2>/dev/null)" "200"
+want "/whoami says this caller came in through a session" \
+  "$(curl -sS -m 5 -b "$login_jar" "$ADMIN/whoami" 2>/dev/null | jq -r '.via + "/" + .role')" "session/admin"
+want "a write without the CSRF header is refused" \
+  "$(curl -sS -m 5 -o /tmp/m3_csrf -w '%{http_code}' -b "$login_jar" -X POST "$ADMIN/reload" 2>/dev/null)" "403"
+has "and the refusal names the header it wanted" "$(jq -r .error /tmp/m3_csrf)" "X-CSRF-Token"
+want "the same write with the CSRF header goes through" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b "$login_jar" -H "X-CSRF-Token: $csrf" -X POST "$ADMIN/reload" 2>/dev/null)" "200"
+want "a wrong CSRF value is as bad as none" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b "$login_jar" -H 'X-CSRF-Token: 00000000000000000000000000000000' -X POST "$ADMIN/reload" 2>/dev/null)" "403"
+want "a cookie this process never issued is 401, not a free pass" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Cookie: orbweb_session=0000000000000000000000000000000000000000000000000000000000000000' "$ADMIN/status" 2>/dev/null)" "401"
+want "a bearer token still outranks a live cookie" \
+  "$(curl -sS -m 5 -H "$AUTH" -b "$login_jar" "$ADMIN/whoami" 2>/dev/null | jq -r .via)" "token"
+
+# A viewer's session reads the same and writes the same: the role came with the token, not with the
+# way it was presented.
+curl -sS -m 5 -o /tmp/m3_vlogin -c /tmp/m3_vjar -X POST -H 'Content-Type: application/json' \
+  -d '{"token":"m3viewer"}' "$ADMIN/login" >/dev/null 2>&1
+vc=$(jq -r .csrf /tmp/m3_vlogin)
+want "a viewer session reads" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b /tmp/m3_vjar "$ADMIN/status" 2>/dev/null)" "200"
+want "and cannot write, CSRF and all" \
+  "$(curl -sS -m 5 -o /tmp/m3_vwrite -w '%{http_code}' -b /tmp/m3_vjar -H "X-CSRF-Token: $vc" -X POST "$ADMIN/reload" 2>/dev/null)" "403"
+has "with the read-only sentence, not the CSRF one" "$(jq -r .error /tmp/m3_vwrite)" "read-only credential"
+
+want "POST /logout ends the session" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b "$login_jar" -H "X-CSRF-Token: $csrf" -X POST "$ADMIN/logout" 2>/dev/null)" "200"
+want "and the cookie it expired no longer authenticates" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b "$login_jar" "$ADMIN/status" 2>/dev/null)" "401"
+want "a body that is not the expected shape is 422, not a crash" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d 'm3token' "$ADMIN/login" 2>/dev/null)" "422"
+# Last, because it locks 127.0.0.1 for the rest of the window and nothing below logs in again:
+# eleven wrong passwords get the eleventh refused before it is compared at all.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  curl -sS -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"token":"wrong"}' "$ADMIN/login" 2>/dev/null
+done
+want "the eleventh wrong password in a minute is 429" \
+  "$(curl -sS -m 5 -o /tmp/m3_rl -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"token":"wrong"}' "$ADMIN/login" 2>/dev/null)" "429"
+want "the wait is between one second and the window" \
+  "$(jq -r '(.retry_after | tonumber) as $s | if $s > 0 and $s <= 60 then "in-range" else "out:" + (.retry_after | tostring) end' /tmp/m3_rl)" "in-range"
+want "and it is announced in Retry-After too" \
+  "$(curl -sS -m 5 -D - -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"token":"wrong"}' "$ADMIN/login" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | awk -F': *' '/^retry-after/{print ($2 > 0 && $2 <= 60) ? "in-range" : "out:" $2}')" "in-range"
+want "while the window lasts even the right token waits" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"token":"m3token"}' "$ADMIN/login" 2>/dev/null)" "429"
+rm -f "$login_h" "$login_b" "$login_jar" /tmp/m3_vlogin /tmp/m3_vjar /tmp/m3_csrf /tmp/m3_vwrite /tmp/m3_rl
+# The `POST /reload` calls above applied the configuration again, and an application is a version
+# like any other: the sections below write with the version they read, so hand it on current again.
+ver=$(api GET /status '' | field .version)
+
 # The page and its bundle sit outside the API's authentication: an HTML shell carries no
 # configuration. Whether this binary carries one at all is a build-time thing
 # (`--no-default-features`, or a checkout that never ran `pnpm build`), so the build-independent
@@ -686,6 +759,8 @@ has "and says which setting refused" \
   "$(curl -sS -m 10 -H "$AUTH" http://127.0.0.1:18098/status)" "is not in"
 want "liveness still answers, which is the reason the setting is usable" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:18098/healthz)" "200"
+want "and the same gate covers /login, so a locked API cannot be probed for tokens" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"token":"m3token"}' http://127.0.0.1:18098/login)" "403"
 grep -q 'no source address is allowed' tmp/m3-allow-run.log \
   && ok "start-up says the API is answering nobody" \
   || bad "start-up says the API is answering nobody" "$(grep 'admin api' tmp/m3-allow-run.log)"

@@ -45,7 +45,7 @@ const http = axios.create({ timeout: 15000 });
 /** 网络层错误的中文口径,页面级兜底(components/QueryState)与全局 toast 共用这一份 */
 export function transportErrorText(status?: number): string {
   if (!status) return "网络异常,orbweb 没有应答";
-  if (status === 401) return "token 不对或没带:orbweb 只认 server.admin 里配的那几个凭据";
+  if (status === 401) return "没登录,或者会话已经过期:用 `server.admin` 里的 token 重新登录一次";
   if (status === 403) return "这个凭据是只读的(role: viewer),写不动配置";
   return `请求失败(HTTP ${status})`;
 }
@@ -56,11 +56,37 @@ export type ReqOpts = AxiosRequestConfig & { silent?: boolean };
 const silentOf = (config: unknown): boolean =>
   Boolean((config as ReqOpts | undefined)?.silent);
 
-// 请求拦截:注入 Authorization Bearer
+/**
+ * `orbweb_csrf` 是登录时发的**可读** cookie。写请求要把它原样放进 `X-CSRF-Token`:cookie 会自己
+ * 跟着请求走,所以第三方页面能让浏览器带着它发一个 PUT;这个头它设不了(docs/07-admin-api.md 的
+ * 「会话与 CSRF」)。
+ */
+export function csrfFromCookie(): string | null {
+  const pair = document.cookie
+    .split(";")
+    .map((entry) => entry.trim())
+    .find((entry) => entry.startsWith("orbweb_csrf="));
+  if (!pair) return null;
+  const value = pair.slice("orbweb_csrf=".length);
+  return value ? decodeURIComponent(value) : null;
+}
+
+/** 改不了任何东西的方法;服务端也不向它们要 CSRF 证明 */
+const READ_ONLY: Record<string, true> = { get: true, head: true };
+
+/**
+ * 请求拦截:手填的 token 走 `Authorization`,会话 cookie 由浏览器自己带,这里只补 CSRF 头。
+ * 两个都在时以 token 为准(服务端同序),所以带了 token 就不必再证明 CSRF。
+ */
 http.interceptors.request.use((config) => {
   const token = tokenGetter();
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
+    return config;
+  }
+  if (!READ_ONLY[(config.method ?? "get").toLowerCase()]) {
+    const csrf = csrfFromCookie();
+    if (csrf) config.headers["X-CSRF-Token"] = csrf;
   }
   return config;
 });
@@ -75,8 +101,8 @@ function errorSentence(body: unknown, status?: number): string {
 }
 
 /**
- * 401 只清 token,不跳登录页 —— orbweb 现在没有登录接口,凭据就是 server.admin 里配的
- * token,清掉之后顶栏那个输入框会重新出现(见 router/BasicLayout)。
+ * 401 只清会话,不跳登录页:清掉之后顶栏的登录框会重新出现(见 router/BasicLayout)。会话过期、
+ * 服务重启、手填的 token 打错,在这里都是同一件事 —— 服务端说了算。
  */
 http.interceptors.response.use(
   (resp) => resp,

@@ -197,7 +197,7 @@
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);214 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);238 项端到端断言在 `tmp/m3_check.sh`。
 
 ### 3.1 后端池运行时更新验证(已执行)
 
@@ -237,7 +237,7 @@
 - [x] 证书页:已签发列表(到期与剩余)、`planned` 的首次签发按钮、`pending` 的失败原因与下次重试;强制续签走 `force`
 - [x] 日志页:access/error log 尾部实时流 —— `GET /logs`(一次性尾巴)与 `GET /logs/stream`(SSE,`Last-Event-ID` 续传、`gap` 事件说明丢了几行),读的是进程内的环形缓冲(`live.rs`),所以没配 `file` 的访问行与错误日志也在;页面用 `fetch` 读流而不是 `EventSource`(它带不了 `Authorization`)。见 [docs/07-admin-api.md](docs/07-admin-api.md)
 - [x] 指标页:QPS、P50/P99 延迟、错误率、缓存命中率的图 —— 数据只有 `GET /metrics` 一份文本,曲线是页面自己每 5 秒抓一次、拿相邻两次快照差分出来的(`web/src/api/metrics.ts` 解析 exposition 文本,`web/src/chart.ts` 只做坐标几何,都带单测),所以 orbweb 不存时间序列:刷新页面就重新开始,长期历史与告警交给 Prometheus 抓同一份文本。P99 落进 `+Inf` 桶时那条线断开而不是报一个假数字
-- [x] 认证:token + 只读/管理员两角色(UI 按 `/whoami` 收起写控件)。**session 登录、登录限速、CSRF 未做**:浏览器里用的是长期 token,存 sessionStorage
+- [x] 认证:token + 只读/管理员两角色(UI 按 `/whoami` 收起写控件);浏览器另有 `POST /login` 换会话 cookie(`orbweb_session` HttpOnly + 两条都 `SameSite=Lax`,空闲 8h 滑动 / 绝对 24h,表上限 1024)、写请求双提交 `X-CSRF-Token`(值在可读的 `orbweb_csrf` 里)、按来源地址 10 次/分钟失败限速(`429` + `Retry-After`,成功清零)、`POST /logout` 撤销;`/whoami` 多一个 `via`(`token`/`session`/`anonymous`)让页面知道有没有「退出登录」可点。会话只在进程内存里,重启即全员登出。见 docs/07「会话与 CSRF」
 - [ ] UI 自身可走 orbweb 的证书体系(内置站点 `ui.orbweb.local` 之类)
 - [x] 首版范围收敛:监控只读 + 站点/upstream 编辑 + 证书管理;日志与指标可后置
 
@@ -260,7 +260,7 @@
 ### 6.1 M5 可观测性与本轮复审验证(已执行)
 
 - 单元:`cargo test` 150 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染、`access::tests` 的 `real_ip_from` 链判定)
-- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 40 项、`tmp/m2_check.sh` 134 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
+- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 238 项、`tmp/acme_check.sh` 40 项、`tmp/m2_check.sh` 134 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
 - 端到端:`tmp/ws_check.sh` 43 项全绿。补这条的时候撞到两处「WebSocket 会话在可观测性上是个洞」:
   - 隧道没有响应体,`logging` 里那句「取已写出的非 1xx 响应头」拿不到东西,退回 `ctx.status` = 0 —— 日志写 `status: 0`,而 `StatusClass::of(0)` 是 `err`,于是一条跑了一小时干净关闭的连接在 `/metrics` 上是一次失败请求。改成:没有最终响应但这次会话完成了协议切换(`was_upgraded()`),状态就是 101,并新增 `status_class="upgrade"`(101 既不是 2xx 也不是错误)
   - 加第六个类的时候 `SiteMetrics::requests` 还是 `[AtomicU64; 5]`,`StatusClass::index()` 又用 `unwrap_or(4)` 兜底,于是 `upgrade` 那次 `fetch_add` 越界 —— 单元测试没碰它(没有测试往新类上记数),`metrics_check` 也没碰(它不产生 101),是 `ws_check` 抓到的:`/metrics` 抓取直接 panic,admin 服务整个下线。数组改成按 `CLASSES.len()` 定长,并补了「每个类都有槽位且标签如声明」的断言
@@ -378,11 +378,12 @@
 
 ## 7. 验证方案
 
-- [x] 前端:`cd web && pnpm test` 114 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染),`pnpm lint` 与 `pnpm build` 干净
-- [x] 单元:`cargo test` 150 项(静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 142 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
+- [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
+- [x] 单元:`cargo test` 158 项(会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 142 项 + `tmp/m3_check.sh` 238 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
+- [x] 浏览器登录:页面里填 token → `POST /login` → 顶栏出现身份与「退出登录」→ 写一次配置(带 `X-CSRF-Token`)→ 登出后同一 cookie 立刻 `401`;`document.cookie` 里只有 `orbweb_csrf`,凭据那条读不到
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,40 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
 - [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 21 项,Linux 容器),见 6.2
@@ -453,7 +454,7 @@ orbweb/
 ./tmp/m2_check.sh                                 # 134 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
-./tmp/m3_check.sh                                 # Admin API 与站点启停 214 项断言,约 45s
+./tmp/m3_check.sh                                 # Admin API、浏览器登录与站点启停 238 项断言,约 45s
 ./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 55 项断言,约 10s
 ./tmp/acme_check.sh                               # ACME 40 项断言,约 100s(要 pebble + challtestsrv)
 ```

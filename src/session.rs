@@ -1,0 +1,381 @@
+//! Browser sessions for the admin API.
+//!
+//! A bearer token is what a script uses; a browser cannot be told to keep one out of its own
+//! storage, so `POST /login` trades a token for a cookie instead. What that cookie is worth, which
+//! requests have to prove they came from the page that got it, and how many wrong passwords one
+//! address may try all live here — the HTTP shape stays in `admin.rs`.
+//!
+//! Sessions live in this process and nowhere else. A restart logs every browser out, which is the
+//! honest price of not storing a secret key that itself needs a place to live and a rotation plan.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use crate::config::AdminRole;
+
+/// A session goes idle this long after the last request that used it. Long enough to survive a
+/// lunch break and a restart-free deploy, short enough that a left-open tab on a shared machine is
+/// not a permanent door.
+pub const IDLE: Duration = Duration::from_secs(8 * 3600);
+/// ...and it dies at this age whatever it has been doing, so sliding use cannot make a cookie
+/// immortal.
+pub const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+/// One address may fail this many logins per [`WINDOW`] before it is told to wait.
+pub const MAX_FAILURES: u32 = 10;
+pub const WINDOW: Duration = Duration::from_secs(60);
+/// Roughly one entry per open tab: past this the session that expires soonest makes room, so a
+/// script that logs in a thousand times cannot grow the table without bound.
+const CAP: usize = 1024;
+
+/// What `POST /login` hands back: the cookie value, the value its companion (readable) cookie has
+/// to carry back in a header, and the `Max-Age` for both. The idle window is not a cookie attribute
+/// -- every request that uses the session pushes it out again -- so it is not offered here.
+pub struct Issued {
+    pub id: String,
+    pub csrf: String,
+    pub max_age_in: Duration,
+}
+
+/// Who a presented cookie belongs to.
+pub struct Resolved {
+    pub cred: String,
+    pub role: AdminRole,
+    pub csrf: String,
+}
+
+struct Entry {
+    cred: String,
+    role: AdminRole,
+    csrf: String,
+    idle: Instant,
+    expires: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct Attempts {
+    window: Instant,
+    failures: u32,
+}
+
+/// The table plus the login-attempt counters. Both are keyed by what the request itself carries, so
+/// neither needs a background task: entries are dropped when they are looked at, or when the table
+/// is next written to.
+#[derive(Default)]
+pub struct Sessions {
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    by_id: HashMap<String, Entry>,
+    attempts: HashMap<IpAddr, Attempts>,
+}
+
+impl Sessions {
+    /// Mint a session for the credential the password matched. `None` only if the system's
+    /// randomness failed, which the caller turns into a 500 rather than a silent 401.
+    pub fn issue(&self, cred: &str, role: AdminRole) -> Option<Issued> {
+        self.issue_at(cred, role, Instant::now())
+    }
+
+    fn issue_at(&self, cred: &str, role: AdminRole, now: Instant) -> Option<Issued> {
+        let id = random_hex(32)?;
+        let csrf = random_hex(16)?;
+        let mut inner = self.inner.lock().ok()?;
+        inner.by_id.retain(|_, entry| entry.expires > now);
+        while inner.by_id.len() >= CAP {
+            // Deterministic eviction so the test can rely on it: the one that would go idle first.
+            let soonest = inner
+                .by_id
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
+                .map(|(id, _)| id.clone());
+            match soonest {
+                Some(id) => {
+                    inner.by_id.remove(&id);
+                }
+                None => break,
+            }
+        }
+        inner.by_id.insert(
+            id.clone(),
+            Entry {
+                cred: cred.to_string(),
+                role,
+                csrf: csrf.clone(),
+                idle: now + IDLE,
+                expires: now + MAX_AGE,
+            },
+        );
+        Some(Issued {
+            id,
+            csrf,
+            max_age_in: MAX_AGE,
+        })
+    }
+
+    /// Accept a presented cookie: expired or unknown is `None`, a live one has its idle timer moved
+    /// forward, which is what keeps an open page from timing out under itself.
+    pub fn resolve(&self, id: &str) -> Option<Resolved> {
+        self.resolve_at(id, Instant::now())
+    }
+
+    fn resolve_at(&self, id: &str, now: Instant) -> Option<Resolved> {
+        let mut inner = self.inner.lock().ok()?;
+        let entry = inner.by_id.get_mut(id)?;
+        if entry.expires <= now || entry.idle <= now {
+            inner.by_id.remove(id);
+            return None;
+        }
+        entry.idle = now + IDLE;
+        Some(Resolved {
+            cred: entry.cred.clone(),
+            role: entry.role,
+            csrf: entry.csrf.clone(),
+        })
+    }
+
+    /// `POST /logout`: forget the session. `false` when it was already gone, which is not an error
+    /// worth arguing about with a browser that is closing anyway.
+    pub fn revoke(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .map(|mut inner| inner.by_id.remove(id).is_some())
+            .unwrap_or(false)
+    }
+
+    /// How long this address still has to wait, if it has to wait at all.
+    pub fn retry_after(&self, addr: IpAddr) -> Option<Duration> {
+        self.retry_after_at(addr, Instant::now())
+    }
+
+    fn retry_after_at(&self, addr: IpAddr, now: Instant) -> Option<Duration> {
+        let inner = self.inner.lock().ok()?;
+        let attempts = inner.attempts.get(&addr)?;
+        if attempts.failures < MAX_FAILURES {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(attempts.window);
+        if elapsed >= WINDOW {
+            return None;
+        }
+        Some(WINDOW - elapsed)
+    }
+
+    /// One wrong password from this address. Only failures are counted: a box whose operator types a
+    /// correct password every morning should never be asked to wait.
+    pub fn failure(&self, addr: IpAddr) {
+        self.failure_at(addr, Instant::now());
+    }
+
+    fn failure_at(&self, addr: IpAddr, now: Instant) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let attempts = inner.attempts.entry(addr).or_insert(Attempts {
+            window: now,
+            failures: 0,
+        });
+        if now.saturating_duration_since(attempts.window) >= WINDOW {
+            attempts.window = now;
+            attempts.failures = 0;
+        }
+        attempts.failures += 1;
+        // The counter map is one entry per address that has failed recently; an address that stops
+        // failing is dropped on the next sweep rather than kept forever.
+        if inner.attempts.len() > 4096 {
+            inner
+                .attempts
+                .retain(|_, attempts| now.saturating_duration_since(attempts.window) < WINDOW);
+        }
+    }
+
+    /// A successful login clears the address's count, so one typo in a fresh window costs nothing.
+    pub fn success(&self, addr: IpAddr) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.attempts.remove(&addr);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|inner| inner.by_id.len())
+            .unwrap_or(0)
+    }
+}
+
+/// System randomness, hex-encoded -- two characters per byte, so a session id (32 bytes) is 64
+/// characters and a CSRF value (16 bytes) is 32. Either one guessable is a session you can hand to
+/// someone else.
+fn random_hex(bytes: usize) -> Option<String> {
+    let mut buf = vec![0u8; bytes];
+    openssl::rand::rand_bytes(&mut buf).ok()?;
+    let mut out = String::with_capacity(bytes * 2);
+    for byte in buf {
+        out.push(char::from_digit((byte >> 4) as u32, 16).expect("nibble"));
+        out.push(char::from_digit((byte & 0xf) as u32, 16).expect("nibble"));
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn issue(sessions: &Sessions, now: Instant) -> Issued {
+        sessions
+            .issue_at("ci", AdminRole::Admin, now)
+            .expect("randomness")
+    }
+
+    #[test]
+    fn a_session_resolves_and_is_the_right_credential() {
+        let sessions = Sessions::default();
+        let issued = issue(&sessions, Instant::now());
+        let resolved = sessions.resolve(&issued.id).expect("just issued");
+        assert_eq!(resolved.cred, "ci");
+        assert_eq!(resolved.role, AdminRole::Admin);
+        assert_eq!(resolved.csrf, issued.csrf);
+        // The id is what the cookie carries; the CSRF value is a separate secret.
+        assert_ne!(resolved.csrf, issued.id);
+        assert!(sessions.resolve("not-a-session").is_none());
+    }
+
+    #[test]
+    fn an_idle_session_is_dropped_and_cannot_be_revived() {
+        let now = Instant::now();
+        let sessions = Sessions::default();
+        let issued = issue(&sessions, now);
+        // One request short of the idle window still works...
+        assert!(
+            sessions
+                .resolve_at(&issued.id, now + IDLE - Duration::from_secs(1))
+                .is_some()
+        );
+        // ...and that request bought another full window, so the same id is still alive an hour
+        // later than the original deadline would have allowed.
+        assert!(
+            sessions
+                .resolve_at(&issued.id, now + IDLE + Duration::from_secs(1))
+                .is_some()
+        );
+        // A session that is never used dies at its own deadline and does not come back.
+        let idle = issue(&sessions, now);
+        assert!(
+            sessions
+                .resolve_at(&idle.id, now + IDLE + Duration::from_secs(1))
+                .is_none()
+        );
+        assert!(sessions.resolve(&idle.id).is_none(), "gone is gone");
+    }
+
+    #[test]
+    fn use_moves_the_idle_timer_but_not_the_absolute_deadline() {
+        let now = Instant::now();
+        let sessions = Sessions::default();
+        let issued = issue(&sessions, now);
+        // Halfway through the idle window: using it pushes idle out another full IDLE...
+        assert!(sessions.resolve_at(&issued.id, now + IDLE / 2).is_some());
+        assert!(
+            sessions
+                .resolve_at(&issued.id, now + IDLE + Duration::from_secs(1))
+                .is_some(),
+            "the request above should have extended the idle timer"
+        );
+        // ...but `MAX_AGE` from the moment it was issued still kills it.
+        assert!(
+            sessions
+                .resolve_at(&issued.id, now + MAX_AGE + Duration::from_secs(1))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn logout_revokes_once() {
+        let sessions = Sessions::default();
+        let issued = issue(&sessions, Instant::now());
+        assert!(sessions.revoke(&issued.id));
+        assert!(!sessions.revoke(&issued.id));
+        assert!(sessions.resolve(&issued.id).is_none());
+    }
+
+    #[test]
+    fn ten_wrong_passwords_in_a_minute_lock_the_address_and_the_window_runs_out() {
+        let now = Instant::now();
+        let sessions = Sessions::default();
+        let addr = "10.0.0.7".parse::<IpAddr>().expect("addr");
+        // Ten wrong passwords are still answered with a 401, which is what an honest typo needs.
+        for i in 1..MAX_FAILURES {
+            sessions.failure_at(addr, now);
+            assert!(
+                sessions.retry_after_at(addr, now).is_none(),
+                "failure {i} should still leave the address free to try"
+            );
+        }
+        sessions.failure_at(addr, now);
+        let wait = sessions
+            .retry_after_at(addr, now)
+            .expect("the limit is reached");
+        assert!(wait <= WINDOW && wait > WINDOW - Duration::from_secs(2));
+        assert!(
+            sessions
+                .retry_after_at("10.0.0.8".parse().expect("addr"), now)
+                .is_none()
+        );
+        assert!(
+            sessions
+                .retry_after_at(addr, now + WINDOW + Duration::from_secs(1))
+                .is_none(),
+            "the window has passed"
+        );
+    }
+
+    #[test]
+    fn a_success_clears_the_count_and_a_new_window_starts_at_zero() {
+        let now = Instant::now();
+        let sessions = Sessions::default();
+        let addr = "10.0.0.7".parse::<IpAddr>().expect("addr");
+        for _ in 0..MAX_FAILURES {
+            sessions.failure_at(addr, now);
+        }
+        sessions.success(addr);
+        assert!(sessions.retry_after_at(addr, now).is_none());
+        // A fresh failure after the window starts a fresh count, not a continuation of the old one.
+        sessions.failure_at(addr, now + WINDOW + Duration::from_secs(1));
+        assert!(
+            sessions
+                .retry_after_at(addr, now + WINDOW + Duration::from_secs(1))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_table_makes_room_instead_of_growing() {
+        let now = Instant::now();
+        let sessions = Sessions::default();
+        let first = issue(&sessions, now);
+        for _ in 0..CAP {
+            // Every one of these expires after `first`, so `first` is always the one to evict.
+            issue(&sessions, now + Duration::from_secs(1));
+        }
+        assert_eq!(sessions.len(), CAP);
+        assert!(
+            sessions.resolve(&first.id).is_none(),
+            "the oldest went first"
+        );
+    }
+
+    #[test]
+    fn ids_are_long_and_not_repeated() {
+        let sessions = Sessions::default();
+        let a = issue(&sessions, Instant::now());
+        let b = issue(&sessions, Instant::now());
+        assert_eq!(a.id.len(), 64);
+        assert_eq!(a.csrf.len(), 32);
+        assert_ne!(a.id, b.id);
+    }
+}

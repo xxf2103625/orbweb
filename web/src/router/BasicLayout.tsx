@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Alert,
+  App,
   Breadcrumb,
   Button,
   Input,
@@ -23,6 +24,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useLocation, useNavigate } from "react-router";
 import { canWrite, useSession } from "../store/session";
+import { ApiError } from "../api/http";
 import { useResolvedTheme } from "../store/theme";
 import useHiddenTab from "../hooks/useHiddenTab";
 import { useStatus } from "../hooks/useStatus";
@@ -49,43 +51,94 @@ const MENU: MenuProps["items"] = [
 ];
 
 /**
- * 顶栏的 token 输入框。orbweb 没有登录接口,凭据就是 `server.admin` 里配的 token,
- * 所以「登录」= 把 token 填进来并问一次 `/whoami`(角色决定这一页给不给写按钮)。
+ * 顶栏的登录框与身份区(docs/07-admin-api.md 的「认证」)。默认走 `POST /login`:token 只在这一次
+ * 请求里出现,之后靠 HttpOnly 的会话 cookie,浏览器存储里不留凭据。「用 token」是留给 curl 那套的
+ * 门 —— 手填的凭据存 sessionStorage,每次请求带 `Authorization`,也是服务端没配凭据时唯一的路。
  */
-function TokenBar() {
-  const { setToken, probe } = useSession();
+function AuthBar() {
+  const { who, login, logout, setToken, clear, probe } = useSession();
+  const { message } = App.useApp();
   const client = useQueryClient();
   const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [tokenMode, setTokenMode] = useState(false);
 
-  // 打开页面先问一次 `/whoami`:sessionStorage 里可能有上次填的 token,而服务端也可能压根没配
-  // 凭据(匿名可读)。问出来的身份决定写按钮,也决定各页面的查询要不要开始跑。
+  // 打开页面先问一次 `/whoami`:会话 cookie 可能还活着,sessionStorage 里可能有上次填的 token,
+  // 而服务端也可能压根没配凭据(匿名可读)。问出来的身份决定写按钮,也决定各页面的查询要不要开始
+  // 跑(见 store/session.ts 的 useApiReady)。
   useEffect(() => {
     void probe();
   }, [probe]);
 
   const submit = async () => {
-    setToken(draft);
-    const who = await probe();
-    if (who) {
-      // 之前被 `enabled: false` 挡住的查询现在该动了(见 store/session.ts 的 useApiReady)
+    const value = draft.trim();
+    if (!value) return;
+    setBusy(true);
+    try {
+      if (tokenMode) {
+        setToken(value);
+        // 401 由拦截器清掉并提示,这里只要问出身份就放行查询
+        if (!(await probe())) return;
+      } else {
+        await login(value);
+      }
+      setDraft("");
       await client.invalidateQueries();
+    } catch (e) {
+      // 「不是这里的 token」「一分钟内错太多次,还要等 N 秒」这些句子来自服务端,原样给人看
+      message.error(e instanceof ApiError ? e.message : "登录失败");
+    } finally {
+      setBusy(false);
     }
   };
 
+  const leave = async () => {
+    setBusy(true);
+    try {
+      await logout();
+      await client.invalidateQueries();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (who?.via === "session") {
+    return (
+      <Button size="small" loading={busy} onClick={() => void leave()}>
+        退出
+      </Button>
+    );
+  }
+  if (who?.via === "token") {
+    return (
+      <Button
+        size="small"
+        onClick={() => {
+          clear();
+          void client.invalidateQueries();
+        }}
+      >
+        清除 token
+      </Button>
+    );
+  }
   return (
     <Space.Compact>
       <Input
         size="small"
-        style={{ width: 190 }}
-        type="password"
-        placeholder="admin token"
+        style={{ width: 170 }}
+        type={tokenMode ? "text" : "password"}
+        placeholder={tokenMode ? "admin token" : "token,登录一次"}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onPressEnter={() => void submit()}
         aria-label="admin token"
       />
-      <Button size="small" onClick={() => void submit()}>
-        用这个
+      <Button size="small" type="primary" loading={busy} onClick={() => void submit()}>
+        {tokenMode ? "用这个" : "登录"}
+      </Button>
+      <Button size="small" type="link" onClick={() => setTokenMode(!tokenMode)}>
+        {tokenMode ? "改成登录" : "用 token"}
       </Button>
     </Space.Compact>
   );
@@ -159,21 +212,22 @@ export default function BasicLayout() {
             ) : (
               <Tag>未识别</Tag>
             )}
-            <TokenBar />
+            <AuthBar />
             <ThemeToggle />
           </Space>
         </Header>
         <Content style={{ padding: 16 }}>
-          {!token && (
+          {!token && !who && (
             <Alert
               type="info"
               showIcon
               style={{ marginBottom: 16 }}
-              message="还没有 token"
+              message="还没有登录"
               description={
                 <>
-                  在上方填一个 <Typography.Text code>server.admin</Typography.Text> 里的凭据。
-                  <Typography.Text code>{HOME_PATH}</Typography.Text> 之外的每个接口都要它;
+                  在上方填一个 <Typography.Text code>server.admin</Typography.Text> 里的 token
+                  登录一次;会话在本机进程里,重启服务就要重新登录。
+                  <Typography.Text code>{HOME_PATH}</Typography.Text> 之外的每个接口都要凭据;
                   <Typography.Text code>role: viewer</Typography.Text> 的 token 只能读。
                 </>
               }
