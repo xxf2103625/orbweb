@@ -293,6 +293,16 @@ impl ProxyHttp for Orbweb {
             }
         }
 
+        // The whole-site `return 301 https://$host$request_uri`, and like nginx's `return` it runs
+        // ahead of the access phase: a plaintext request to a site that wants TLS has no business
+        // authenticating over http. The ACME challenge is answered before site lookup, so this
+        // never stands in front of a validation request.
+        if site.redirect_https && !is_tls(session) {
+            let target = expand_vars("https://$host$request_uri", session);
+            ctx.status = 301;
+            respond_with(session, 301, &[("location", target)], "redirecting\n", None).await?;
+            return Ok(true);
+        }
         if let Some(auth) = &site.basic_auth {
             let header = session
                 .req_header()

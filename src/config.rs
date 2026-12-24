@@ -848,6 +848,12 @@ pub struct SiteConfig {
     pub max_body_size: Option<String>,
     /// Ask `server.auto_tls` for a certificate covering this site's names, renew it forever.
     pub auto_tls: bool,
+    /// Answer every plaintext request to this site with `301 https://$host$request_uri`, before
+    /// `basic_auth`, `access` and location matching. This is what makes one site serve both
+    /// schemes: it hangs on the plain listener and the TLS one, redirects on the first, does its
+    /// normal `locations` on the second -- instead of the two-site shape that writes
+    /// `server_names` twice and puts `auto_tls` on the plaintext half.
+    pub redirect_https: bool,
 }
 
 /// A site that says nothing is routed: `enabled` is the one field whose absent value is `true`,
@@ -868,6 +874,7 @@ impl Default for SiteConfig {
             limits: None,
             max_body_size: None,
             auto_tls: false,
+            redirect_https: false,
         }
     }
 }
@@ -1529,6 +1536,17 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
         if site.auto_tls {
             validate_auto_tls(cfg, site, &plain, errors, warnings);
             auto_tls_sites += 1;
+        }
+        if site.redirect_https
+            && !site
+                .listen
+                .iter()
+                .any(|id| *plain.get(id.as_str()).unwrap_or(&false))
+        {
+            warnings.push(format!(
+                "{at}: `redirect_https` has nothing to redirect: every listener it names \
+                 terminates TLS, so no plaintext request ever reaches this site"
+            ));
         }
         if let Some(size) = &site.max_body_size
             && let Err(e) = parse_byte_size(size)
