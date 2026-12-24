@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -24,6 +24,127 @@ use crate::config::{
 use pingora::http::RequestHeader;
 
 static PICK_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Requests in flight per backend, the picture `least_conn` ranks on.
+///
+/// A request takes one count when its backend is chosen ([`InflightTable::track`]) and gives it
+/// back when the request ends, which is the guard's `Drop`. The table outlives every selector
+/// built over it: a reload rebuilds the balancer, and a load picture that reset to zero at that
+/// moment would point a whole burst at whichever backend the new rotation happened to start on.
+#[derive(Default)]
+pub struct InflightTable {
+    slots: RwLock<HashMap<String, Arc<AtomicU64>>>,
+}
+
+/// Hands one count back when the request that took it is over.
+pub struct InflightGuard {
+    slot: Arc<AtomicU64>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.slot.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl InflightTable {
+    /// Outstanding requests on one backend; zero for a backend nobody is using.
+    pub fn count(&self, addr: &str) -> u64 {
+        self.slots
+            .read()
+            .ok()
+            .and_then(|m| m.get(addr).map(|c| c.load(Ordering::Relaxed)))
+            .unwrap_or(0)
+    }
+
+    /// Count one request against this backend until the returned guard is dropped.
+    pub fn track(&self, addr: &str) -> InflightGuard {
+        // The common case is a backend that already has a slot, which a read lock answers; only
+        // a first sight of an address pays for the write lock.
+        if let Some(slot) = self.slots.read().ok().and_then(|m| m.get(addr).cloned()) {
+            slot.fetch_add(1, Ordering::Relaxed);
+            return InflightGuard { slot };
+        }
+        let mut slots = match self.slots.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let slot = slots
+            .entry(addr.to_owned())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        // Discovery can rotate a whole fleet through a long-lived process; empty slots are the
+        // only garbage it leaves behind, and dropping them here keeps the map near pool size.
+        if slots.len() > 64 {
+            slots.retain(|_, c| c.load(Ordering::Relaxed) > 0);
+        }
+        slot.fetch_add(1, Ordering::Relaxed);
+        InflightGuard { slot }
+    }
+}
+
+/// `least_conn`: the backend with the fewest requests in flight per unit of weight.
+///
+/// pingora 0.9 ships round robin, weighted random and ketama hashing and leaves this one as a
+/// `// TODO` in its own selection module, so the ranking lives here, over [`InflightTable`] --
+/// pingora's `BackendSelection` sees a key and a backend set, never who is busy.
+pub struct LeastConn {
+    backends: Vec<Backend>,
+    table: Arc<InflightTable>,
+}
+
+/// The ranked candidates, best first; [`BackendIter`] hands out references into this `Vec`.
+pub struct LeastConnIter {
+    seq: Vec<Backend>,
+    idx: usize,
+}
+
+impl BackendIter for LeastConnIter {
+    fn next(&mut self) -> Option<&Backend> {
+        let idx = self.idx;
+        self.idx += 1;
+        self.seq.get(idx)
+    }
+}
+
+impl BackendSelection for LeastConn {
+    type Iter = LeastConnIter;
+    type Config = Arc<InflightTable>;
+
+    fn build(backends: &BTreeSet<Backend>) -> Self {
+        Self::build_with_config(backends, &Arc::default())
+    }
+
+    fn build_with_config(backends: &BTreeSet<Backend>, config: &Self::Config) -> Self {
+        Self {
+            backends: backends.iter().cloned().collect(),
+            table: config.clone(),
+        }
+    }
+
+    fn iter(self: &Arc<Self>, key: &[u8]) -> Self::Iter {
+        // Ties are broken by the key, so a pool of idle backends still rotates between them
+        // instead of pinning every request to the first one in the set.
+        let mut seq = self.backends.clone();
+        if !seq.is_empty() {
+            // A caller may hand a shorter key than the `[u8; 16]` `select_key` builds; padding
+            // beats panicking over a byte count on the request path.
+            let mut seed = [0u8; 8];
+            for (dst, src) in seed.iter_mut().zip(key) {
+                *dst = *src;
+            }
+            let n = seq.len();
+            seq.rotate_left((u64::from_le_bytes(seed) as usize) % n);
+            // The `+ 1` is the request being placed, which is what nginx's `least_conn` divides:
+            // without it two idle backends of different weight tie, and the heavier one earns
+            // nothing for being heavier.
+            seq.sort_by_key(|b| {
+                let inflight = self.table.count(&b.addr.to_string()) + 1;
+                inflight * 1000 / b.weight.max(1) as u64
+            });
+        }
+        LeastConnIter { seq, idx: 0 }
+    }
+}
 
 /// The backend set of one pool, replaceable while the process runs.
 ///
@@ -133,16 +254,21 @@ pub struct UpstreamGroup {
     balancer: Balancer,
     passive: Passive,
     opts: ArcSwap<UpstreamOptions>,
+    /// Requests in flight per backend: what `least_conn` ranks on, and what `GET /status`
+    /// reports for every pool whether or not that algorithm is configured.
+    inflight: Arc<InflightTable>,
     /// Upstream timing and attempt counts; see [`crate::metrics`].
     pub metrics: Arc<crate::metrics::UpstreamMetrics>,
 }
 
-/// pingora 0.9 selection backends: `RoundRobin` and `Random` are both weight aware
+/// The selection backends pingora 0.9 ships: `RoundRobin` and `Random` are both weight aware
 /// (`Weighted<…>` under the hood), `Consistent` is ketama hashing over the selection key.
+/// `LeastConn` is this crate's own ([`LeastConn`]), ranking on [`InflightTable`].
 enum Balancer {
     RoundRobin(Arc<LoadBalancer<RoundRobin>>),
     Random(Arc<LoadBalancer<Random>>),
     IpHash(Arc<LoadBalancer<Consistent>>),
+    LeastConn(Arc<LoadBalancer<LeastConn>>),
 }
 
 impl Balancer {
@@ -156,6 +282,7 @@ impl Balancer {
             Balancer::RoundRobin(lb) => lb.select_with(key, max_iterations, accept),
             Balancer::Random(lb) => lb.select_with(key, max_iterations, accept),
             Balancer::IpHash(lb) => lb.select_with(key, max_iterations, accept),
+            Balancer::LeastConn(lb) => lb.select_with(key, max_iterations, accept),
         }
     }
 
@@ -166,6 +293,7 @@ impl Balancer {
             Balancer::RoundRobin(lb) => lb.backends().get_backend().len(),
             Balancer::Random(lb) => lb.backends().get_backend().len(),
             Balancer::IpHash(lb) => lb.backends().get_backend().len(),
+            Balancer::LeastConn(lb) => lb.backends().get_backend().len(),
         }
     }
 
@@ -175,6 +303,7 @@ impl Balancer {
             Balancer::RoundRobin(lb) => lb.backends().get_backend(),
             Balancer::Random(lb) => lb.backends().get_backend(),
             Balancer::IpHash(lb) => lb.backends().get_backend(),
+            Balancer::LeastConn(lb) => lb.backends().get_backend(),
         }
     }
 
@@ -185,6 +314,7 @@ impl Balancer {
             Balancer::RoundRobin(lb) => lb.backends().ready(backend),
             Balancer::Random(lb) => lb.backends().ready(backend),
             Balancer::IpHash(lb) => lb.backends().ready(backend),
+            Balancer::LeastConn(lb) => lb.backends().ready(backend),
         }
     }
 
@@ -194,6 +324,7 @@ impl Balancer {
             Balancer::RoundRobin(lb) => lb.update().await,
             Balancer::Random(lb) => lb.update().await,
             Balancer::IpHash(lb) => lb.update().await,
+            Balancer::LeastConn(lb) => lb.update().await,
         };
         if let Err(e) = result {
             log::warn!("upstream `{name}`: backend refresh failed: {e}");
@@ -226,6 +357,17 @@ impl UpstreamGroup {
     pub fn select_any(&self, key: &[u8]) -> Option<Backend> {
         let max_iterations = self.balancer.pool_size().saturating_mul(4).max(8);
         self.balancer.pick(key, max_iterations, |_, _| true)
+    }
+
+    /// Count this request against its backend until the returned guard is dropped. Every
+    /// algorithm is counted, so the status view can show what each backend is carrying.
+    pub fn track(&self, backend: &Backend) -> InflightGuard {
+        self.inflight.track(&backend.addr.to_string())
+    }
+
+    /// Requests in flight on one backend, for the status view.
+    pub fn inflight(&self, backend: &Backend) -> u64 {
+        self.inflight.count(&backend.addr.to_string())
     }
 
     /// What the passive counters say about one backend, for the status view.
@@ -313,6 +455,8 @@ pub struct BackendStatus {
     /// Seconds left before a passively marked backend is tried again; `None` when it is in
     /// rotation. The status page counts this down rather than guessing at `fail_timeout`.
     pub passive_down_secs_left: Option<u64>,
+    /// Requests this backend is carrying right now.
+    pub inflight: u64,
 }
 
 /// One `upstreams:` entry as the Admin API reports it.
@@ -421,6 +565,7 @@ impl Pools {
                     LbAlgorithm::RoundRobin => "round_robin",
                     LbAlgorithm::Random => "random",
                     LbAlgorithm::IpHash => "ip_hash",
+                    LbAlgorithm::LeastConn => "least_conn",
                 },
                 backends: group
                     .balancer
@@ -433,6 +578,7 @@ impl Pools {
                         healthy: group.balancer.ready(backend),
                         passive_fails: group.passive_snapshot(backend).fails,
                         passive_down_secs_left: group.passive_snapshot(backend).down_secs_left,
+                        inflight: group.inflight(backend),
                     })
                     .collect(),
             })
@@ -475,18 +621,34 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
 
         let configured = backends.len();
         let (backends, discovery) = BackendSet::pair(backends);
+        // One table per pool, shared between the balancer that ranks on it and the group that
+        // counts onto it: a reload rebuilds the balancer, the load picture carries over.
+        let inflight = Arc::new(InflightTable::default());
         let balancer = match u.algorithm {
             LbAlgorithm::RoundRobin => {
-                Balancer::RoundRobin(spawn(discovery, hc, interval, name, server))
+                Balancer::RoundRobin(spawn(discovery, hc, interval, name, server, None))
             }
-            LbAlgorithm::Random => Balancer::Random(spawn(discovery, hc, interval, name, server)),
-            LbAlgorithm::IpHash => Balancer::IpHash(spawn(discovery, hc, interval, name, server)),
+            LbAlgorithm::Random => {
+                Balancer::Random(spawn(discovery, hc, interval, name, server, None))
+            }
+            LbAlgorithm::IpHash => {
+                Balancer::IpHash(spawn(discovery, hc, interval, name, server, None))
+            }
+            LbAlgorithm::LeastConn => Balancer::LeastConn(spawn(
+                discovery,
+                hc,
+                interval,
+                name,
+                server,
+                Some(inflight.clone()),
+            )),
         };
 
         let group = Arc::new(UpstreamGroup {
             name: name.clone(),
             backends,
             balancer,
+            inflight,
             metrics: crate::metrics::upstream(name),
             // Counters only: the thresholds are read from the options snapshot on every call, so
             // `passive:` can be changed by a reload too.
@@ -514,16 +676,21 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
 
 /// Build a typed `LoadBalancer` over `discovery`, with the active health check and the refresh
 /// cycle wired up. Split out of [`spawn`] so a test can drive one without a `Server`.
+/// `config` is whatever the selection algorithm needs to be built (for [`LeastConn`], the
+/// in-flight table); the algorithms pingora ships take `()` and are passed `None`.
 fn make_balancer<S>(
     discovery: Box<BackendDiscovery>,
     hc: Option<Box<dyn HealthCheck + Send + Sync>>,
     interval: Duration,
+    config: Option<S::Config>,
 ) -> LoadBalancer<S>
 where
     S: BackendSelection + 'static,
     S::Iter: BackendIter,
 {
-    let mut lb = LoadBalancer::<S>::from_backends(Backends::new(discovery));
+    // The config is kept, so a later rebuild (discovery changed) rebuilds the selector with the
+    // same table it started with rather than a fresh empty one.
+    let mut lb = LoadBalancer::<S>::from_backends_with_config(Backends::new(discovery), config);
     if let Some(hc) = hc {
         lb.set_health_check(hc);
         lb.health_check_frequency = Some(interval);
@@ -543,12 +710,13 @@ fn spawn<S>(
     interval: Duration,
     name: &str,
     server: &mut Server,
+    config: Option<S::Config>,
 ) -> Arc<LoadBalancer<S>>
 where
     S: BackendSelection + Send + Sync + 'static,
     S::Iter: BackendIter,
 {
-    let lb = make_balancer(discovery, hc, interval);
+    let lb = make_balancer(discovery, hc, interval, config);
     // The background service is what populates the pool: its first run performs service
     // discovery, and with a health check installed it then keeps re-checking. Skipping it
     // would leave the pool empty, so it is registered even without a health check.
@@ -777,6 +945,7 @@ mod tests {
                 discovery,
                 None,
                 Duration::from_secs(10),
+                None,
             ));
             groups.insert(
                 name.clone(),
@@ -786,6 +955,7 @@ mod tests {
                     balancer: Balancer::RoundRobin(lb),
                     passive: Passive::default(),
                     opts: ArcSwap::from_pointee(UpstreamOptions::new(u)),
+                    inflight: Arc::new(InflightTable::default()),
                     metrics: crate::metrics::upstream(name),
                 }),
             );

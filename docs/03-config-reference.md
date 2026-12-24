@@ -141,7 +141,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
 | `servers` | 条目列表 | `[]` | 空 → error `no servers`;见下 | **热加载** |
-| `algorithm` | `round_robin` \| `random` \| `ip_hash` | `round_robin` | 只有这三个值,没有 `weighted`/`least_conn`;单后端配 `ip_hash` 只 warn | `--upgrade` |
+| `algorithm` | `round_robin` \| `random` \| `ip_hash` \| `least_conn` | `round_robin` | 只有这四个值,没有 `weighted`;单后端配 `ip_hash` 只 warn | `--upgrade` |
 | `tls` | bool | `false` | 与后端讲 TLS | 热加载 |
 | `sni` | 字符串 | 未配 = 第一个后端的主机名(去端口) | `tls: true` 且无 `sni` → warn(RFC 6066 禁止 IP 字面量当 SNI);`tls: false` 时配了 → warn 忽略 | 热加载 |
 | `verify_cert` | bool | `false` | `tls: true` 且 `verify_cert: true` 而 `sni` 未显式给出 → error | 热加载 |

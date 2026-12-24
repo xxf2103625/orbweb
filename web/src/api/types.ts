@@ -30,6 +30,8 @@ export interface BackendRow {
   passive_fails: number;
   /** 被动摘除的冷却剩余秒数;在轮换里就是 null */
   passive_down_secs_left: number | null;
+  /** 此刻在途的请求数(`least_conn` 就是按它挑后端) */
+  inflight: number;
 }
 
 export interface UpstreamRow {

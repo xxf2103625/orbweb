@@ -113,6 +113,12 @@ function Backends({ row, writable }: { row: UpstreamRow; writable: boolean }) {
         { title: "地址", dataIndex: "addr", render: (addr: string) => <Typography.Text code>{addr}</Typography.Text> },
         { title: "权重", dataIndex: "weight", width: 72 },
         {
+          title: "在途",
+          dataIndex: "inflight",
+          width: 72,
+          render: (inflight: number) => (inflight > 0 ? inflight : "—"),
+        },
+        {
           title: "状态",
           dataIndex: "healthy",
           width: 110,

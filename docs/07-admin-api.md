@@ -98,6 +98,7 @@ server:
 表里 `POST`/`PUT` 那几行都要 admin 角色:`viewer` 凭据问它们得到 `403`。`POST /cache/purge` 算写:它改的是运行状态,虽然不进审计也不推进版本。
 
 `GET /status` 的 `marked_down` 是被动摘除的即时状态(连接失败累计到 `passive.fall` 次),不是主动健康检查的历史。
+每个后端还带 `inflight`:此刻压在它身上的请求数。`algorithm: least_conn` 就是按它(除以权重)挑后端;别的算法下它只是旁证 —— 但「摘除该不该再等等」看它比看累计计数准。
 
 ## 为什么需要版本号
 

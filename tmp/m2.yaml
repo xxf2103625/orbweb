@@ -52,6 +52,10 @@ upstreams:
   hang:
     servers: ["127.0.0.1:19004"]
     read_timeout: 1s
+  # 同一批后端,另一种挑法:谁在途少给谁(权重是除数)。
+  lc:
+    servers: ["127.0.0.1:19001", "127.0.0.1:19002"]
+    algorithm: least_conn
 
 sites:
   - name: app
@@ -112,6 +116,13 @@ sites:
       - path: /
         root: /Users/xxf/work/orbweb/tmp/web
         index: [index.html]
+
+  - name: lc
+    server_names: [lc.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: lc
 
   - name: auth
     server_names: [auth.test]
