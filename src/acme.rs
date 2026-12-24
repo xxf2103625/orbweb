@@ -1600,6 +1600,82 @@ mod tests {
         })
     }
 
+    /// The same `Acme`, with its state directory somewhere this test owns: a shared-directory test
+    /// has to write files into it.
+    fn test_acme_in(dir: &Path) -> Arc<Acme> {
+        Arc::new(Acme {
+            cfg: AutoTlsConfig {
+                dir: dir.to_path_buf(),
+                ..AutoTlsConfig::default()
+            },
+            store: Arc::new(CertStore::empty()),
+            challenges: Arc::new(Challenges::default()),
+            alpn: Arc::new(crate::tlsalpn::Answers::default()),
+            plan: Arc::new(ArcSwap::from_pointee(Vec::new())),
+            attempts: Mutex::new(BTreeMap::new()),
+            in_flight: Mutex::new(BTreeSet::new()),
+            waiting_logged: Mutex::new(BTreeSet::new()),
+            renew_before: Duration::from_secs(30 * 86_400),
+        })
+    }
+
+    /// Leave a self-signed pair where a neighbour sharing the directory would have written one.
+    fn leave_on_disk(dir: &Path, primary: &str, names: &[&str], days: u32) {
+        let sans = names.iter().map(|n| n.to_string()).collect::<Vec<String>>();
+        let mut params = rcgen::CertificateParams::new(sans).expect("params");
+        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(days as i64);
+        let key = rcgen::KeyPair::generate().expect("key");
+        let cert = params.self_signed(&key).expect("self-signed");
+        let dir = dir.join("certs").join(primary);
+        fs::create_dir_all(&dir).expect("certificate directory");
+        fs::write(dir.join("fullchain.pem"), cert.pem()).expect("chain");
+        fs::write(dir.join("privkey.pem"), key.serialize_pem()).expect("key");
+    }
+
+    #[test]
+    fn a_renewal_a_neighbour_already_sent_is_adopted_not_repeated() {
+        let tmp = Tmp::new("adopt");
+        let acme = test_acme_in(&tmp.0);
+        let names = || vec!["adopt.test".to_string(), "www.adopt.test".to_string()];
+        assert!(
+            acme.adopt_from_disk(&names()).is_none(),
+            "an empty state directory means nothing was issued: order"
+        );
+        // Two instances over one `auto_tls.dir`. The neighbour renewed this name and wrote the pair;
+        // this process still serves what it restored at start-up, so its own arithmetic says "due".
+        // Only the file can stop the second order for the same name in the same week, which is the
+        // week Let's Encrypt counts.
+        leave_on_disk(&tmp.0, "adopt.test", &["adopt.test", "www.adopt.test"], 60);
+        let adopted = acme
+            .adopt_from_disk(&names())
+            .expect("a pair that is not due is taken off the disk instead of ordered");
+        assert!(
+            adopted.seconds_left() > 30 * 86_400,
+            "the adopted pair is the fresh one"
+        );
+        assert!(
+            acme.store.lookup("www.adopt.test").is_some(),
+            "every name the adopted pair carries is served from it"
+        );
+        assert!(
+            acme.is_issued("adopt.test"),
+            "and its renewals are this process's to keep an eye on"
+        );
+        // A pair that is inside the window after all is no reason to skip the order...
+        leave_on_disk(&tmp.0, "due.test", &["due.test"], 2);
+        assert!(
+            acme.adopt_from_disk(&["due.test".to_string()]).is_none(),
+            "two days left is due: order"
+        );
+        // ...and neither is a pair that does not carry every name the site asks for.
+        leave_on_disk(&tmp.0, "part.test", &["part.test"], 60);
+        assert!(
+            acme.adopt_from_disk(&["part.test".to_string(), "more.part.test".to_string()])
+                .is_none(),
+            "a pair missing a name the site has is not that site's certificate"
+        );
+    }
+
     /// A configuration asking for a certificate for `names`, with `server.auto_tls` written by the
     /// caller. `dir` is filled in so the state directory lands in the test's own tree. The
     /// validation errors come back rather than being unwrapped: half these tests are about them.
