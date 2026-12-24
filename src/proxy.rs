@@ -1039,10 +1039,10 @@ fn encode_header_value(value: &str) -> String {
 /// by.
 fn routing_path(session: &Session) -> String {
     let raw = session.req_header().uri.path();
-    match staticfile::decode_path(raw) {
-        Some(decoded) => decoded.into_owned(),
-        None => raw.to_string(),
-    }
+    // The same decoding the static lookup runs, so a location guard cannot be slipped past with
+    // `/%61dmin/`. A path that does not decode to text keeps the escaped spelling the client sent:
+    // that is what it was on the wire, and what the upstream would have to be given anyway.
+    String::from_utf8(staticfile::decode_path(raw)).unwrap_or_else(|_| raw.to_string())
 }
 
 /// Escape what a URI path cannot carry. `$uri` is decoded, so a target of `/v2$uri` for

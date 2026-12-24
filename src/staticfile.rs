@@ -13,6 +13,8 @@
 //! outside the root in that window is followed, as it is under nginx.
 
 use std::borrow::Cow;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -109,7 +111,8 @@ impl StaticSite {
     /// component is rejected instead of normalised away, so `%2e%2e%2f` cannot walk out of the
     /// base. What the joined path names must still be inside the canonicalised base directory
     /// once every symlink is followed: a link that leaves the root, or one that dangles, is a
-    /// `NotFound`. A path that does not decode to valid UTF-8 is a `NotFound` too.
+    /// `NotFound`. The decoded path is bytes, not text: a name that is not valid UTF-8 is still a
+    /// name on disk, and an `autoindex` that lists it has to be able to serve the click.
     ///
     /// A directory asked for without its trailing slash is always redirected to the slash form
     /// first; with the slash, `index` candidates are tried, then `autoindex`, then `NotFound`.
@@ -118,10 +121,8 @@ impl StaticSite {
         if req.method != "GET" && req.method != "HEAD" {
             return Decision::MethodNotAllowed;
         }
-        let Some(decoded) = decode_path(req.path) else {
-            return Decision::NotFound;
-        };
-        if decoded.bytes().any(|b| b == 0) {
+        let decoded = decode_path(req.path);
+        if decoded.contains(&0) {
             return Decision::NotFound;
         }
         let base = match (&self.root, &self.alias) {
@@ -139,20 +140,20 @@ impl StaticSite {
         // router did not match by prefix keeps its whole path, which is nginx's behaviour too.
         let tail = if self.alias.is_some() {
             decoded
-                .strip_prefix(location_path)
-                .unwrap_or(decoded.as_ref())
+                .strip_prefix(location_path.as_bytes())
+                .unwrap_or(decoded.as_slice())
         } else {
-            decoded.as_ref()
+            decoded.as_slice()
         };
         let mut path = PathBuf::from(base);
-        for comp in tail.split('/') {
+        for comp in tail.split(|byte| *byte == b'/') {
             if comp.is_empty() {
                 continue;
             }
-            if comp == "." || comp == ".." {
+            if comp == b"." || comp == b".." {
                 return Decision::NotFound;
             }
-            path.push(comp);
+            path.push(OsStr::from_bytes(comp));
         }
 
         let Some(meta) = inside(&base_canon, &path) else {
@@ -161,7 +162,7 @@ impl StaticSite {
         if !meta.is_dir {
             return Decision::Serve { path };
         }
-        if !decoded.ends_with('/') {
+        if !decoded.ends_with(b"/") {
             // nginx redirects before it looks for an index: a directory served at the
             // slashless path resolves every relative link inside it one level too high.
             return Decision::Redirect {
@@ -232,13 +233,15 @@ fn inside(base_canon: &Path, candidate: &Path) -> Option<FileMeta> {
 }
 
 /// Decode `%XX` escapes, leaving everything else alone: `+` is a literal plus in a path, and an
-/// escape that is not hex (`%zz`) or not valid UTF-8 stays as the client sent it, or is refused.
+/// escape that is not hex (`%zz`) stays as the client sent it. Bytes come back rather than text --
+/// a name on a filesystem does not have to be valid UTF-8, and the request that names it should
+/// still find it -- so the caller decides what to do when the result is not text.
 ///
 /// Location matching and the filesystem lookup both run on this, so `/%61dmin/` cannot slip past
 /// a `/admin/` guard the way it would if one side looked at raw bytes.
-pub fn decode_path(input: &str) -> Option<Cow<'_, str>> {
+pub fn decode_path(input: &str) -> Vec<u8> {
     if !input.contains('%') {
-        return Some(Cow::Borrowed(input));
+        return input.as_bytes().to_vec();
     }
     let raw = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(raw.len());
@@ -255,7 +258,7 @@ pub fn decode_path(input: &str) -> Option<Cow<'_, str>> {
         out.push(raw[i]);
         i += 1;
     }
-    String::from_utf8(out).ok().map(Cow::Owned)
+    out
 }
 
 /// Value of a hexadecimal digit, `None` for anything else.
@@ -400,13 +403,17 @@ fn without_weakness(tag: &str) -> &str {
 /// forms a client may still send. Anything else, the asctime form included, is treated as if
 /// the client had not sent it.
 fn parse_http_date(value: &str) -> Option<i64> {
+    // The two-digit-year forms have to be tried first: chrono's `%Y` reads `26` as the year 26 AD
+    // and calls it a match, so a `%Y` format ahead of them swallows the obsolete form and a client
+    // resuming from an old `Last-Modified` never gets its `304`. `%y` wants exactly two digits, so
+    // a four-digit year falls through to the `%Y` formats below it.
     const FORMATS: [&str; 6] = [
-        "%a, %d %b %Y %H:%M:%S",
         "%a, %d %b %y %H:%M:%S",
-        "%a, %d-%b-%Y %H:%M:%S",
         "%a, %d-%b-%y %H:%M:%S",
-        "%A, %d-%b-%Y %H:%M:%S",
         "%A, %d-%b-%y %H:%M:%S",
+        "%a, %d %b %Y %H:%M:%S",
+        "%a, %d-%b-%Y %H:%M:%S",
+        "%A, %d-%b-%Y %H:%M:%S",
     ];
     // A zone name is not something chrono turns into an offset, so take it off by hand: HTTP
     // dates are UTC, and the timestamp is only shifted when the client sent a real offset.
@@ -1123,6 +1130,45 @@ mod tests {
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(header_of(&resp, "Content-Length"), Some("5"));
         assert!(resp.headers.get("Content-Range").is_none());
+    }
+
+    #[test]
+    fn an_obsolete_two_digit_year_date_still_decides() {
+        // A client holding a `Last-Modified` from before 2000 has to get its `304`; if the
+        // two-digit-year formats are tried after the four-digit ones, chrono reads `26` as the year
+        // 26 AD, calls that a match, and the client re-pulls the body forever.
+        let at = parse_http_date("Wed, 23 Dec 2026 22:21:51 GMT").expect("imf-fixdate");
+        assert_eq!(parse_http_date("Wed, 23 Dec 26 22:21:51 GMT"), Some(at));
+        assert_eq!(parse_http_date("Wednesday, 23-Dec-26 22:21:51 GMT"), Some(at));
+        assert_eq!(parse_http_date("Wednesday, 23-Dec-2026 22:21:51 GMT"), Some(at));
+        assert_eq!(parse_http_date("Wed, 23 Dec 2026 22:21:51"), None, "no zone");
+    }
+
+    #[test]
+    fn a_name_that_is_not_valid_utf8_is_still_served() {
+        let sandbox = Sandbox::new("non-utf8-name");
+        let base = sandbox.dir.join("www");
+        fs::create_dir_all(&base).expect("create base");
+        // The request path is decoded to bytes, so `/%FF...` asks for the file whose name starts
+        // with the byte 0xFF -- a name no UTF-8 string can spell.
+        assert_eq!(decode_path("/%FFbad.html"), b"/\xffbad.html".to_vec());
+        if let Err(e) = fs::write(base.join(OsStr::from_bytes(b"\xffbad.html")), "served") {
+            // APFS refuses to hold a name that is not valid UTF-8 (`Illegal byte sequence`), so
+            // this platform cannot produce the file at all; on Linux, where it can, the lookup
+            // below is what runs.
+            assert_eq!(e.raw_os_error(), Some(92), "unexpected failure: {e}");
+            return;
+        }
+        let site = site_at(&base, true, &[]);
+        let none = HeaderMap::new();
+        // The listing links to it; the click has to arrive at the same file.
+        assert!(
+            matches!(
+                site.decide("/x", &request("/%FFbad.html", &none)),
+                Decision::Serve { .. }
+            ),
+            "the escaped name must reach the file it names"
+        );
     }
 
     #[test]

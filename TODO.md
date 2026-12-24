@@ -158,7 +158,7 @@
 | 上游写 `no-cache, stale-while-revalidate=30` 时仍会发 stale body:`must-revalidate` 只把新鲜期压成 0,stale 窗口照用 | `must-revalidate` 时 stale 窗口一并归零(RFC 9111 §4.2.4) | 单元 `must_revalidate_closes_the_stale_window` |
 | `listen: [web, web]` 且 `default_site: true` 时报「多个默认站点」,把同一个站点当成冲突 | 每个 listener 的默认站点名单先去重再判定 | `check accepts a repeated listen id` |
 | 大写正则 `server_name`(如 `~^API\\.Example\\.`)永不命中:待匹配主机已转小写 | 按大小写不敏感编译 | 单元 `server_name_regex_ignores_case` |
-| `autoindex` 里非 UTF-8 文件名的链接指向 U+FFFD,点开 404 | href 用 OS 原始字节编码,只有显示名用 lossy | 单元 `autoindex_links_a_name_by_its_bytes`(macOS 连这种文件名都建不出来,只能单元验) |
+| `autoindex` 里非 UTF-8 文件名的链接指向 U+FFFD,点开 404 | href 用 OS 原始字节编码,只有显示名用 lossy;而点开照样 404 —— 请求路径解码成 `String` 后,不是合法 UTF-8 的一律 404,于是列表链得到的文件名查找拒绝。现在解码结果是字节,直接拿去拼路径 | 单元 `autoindex_links_a_name_by_its_bytes`、`a_name_that_is_not_valid_utf8_is_still_served`(APFS 建不出这种名字,后半段只在 Linux 真正跑到) |
 | `$host` 保留端口与大小写,`https://$host/` 把人送到 `:18080` | 展开前过 `normalize_host` | `$host drops the port and the case` |
 | 空文件算出 `length = 1`,白做一次 open + read | 长度以 `meta.len` 收敛 | 随静态分段验证 |
 | 日志重开排在换表之后:logrotate 的 `postrotate` 只发一次 reload,那次若因结构改动被拒绝(或配置已写坏),改名后的访问日志永远不重开,新行继续写进旧文件 | 重开移到 `apply` 的第一行,先于配置解析与结构比对 | `a refused reload still reopens the moved log file`、`the moved file kept the lines written before it` |
