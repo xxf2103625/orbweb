@@ -139,6 +139,11 @@ pub struct Ctx {
     status: u16,
     /// Authenticated user, for the access log.
     user: Option<String>,
+    /// The address this request is judged by: the socket peer, or the one a proxy listed in
+    /// `listen.real_ip_from` forwarded. Resolved once per request, because the ACL, the
+    /// rate-limit bucket, the `ip_hash` key, the address appended to `X-Forwarded-For` and the
+    /// access log all have to agree about who is asking.
+    client_ip: Option<IpAddr>,
     /// Concurrency slot for the site; dropped when the request finishes.
     permit: Option<Permit>,
     /// `path?query` as the client sent it, kept only once a `rewrite` has replaced the
@@ -164,6 +169,7 @@ impl Default for Ctx {
             upstream_us: None,
             status: 0,
             user: None,
+            client_ip: None,
             permit: None,
             orig_target: None,
             _active: None,
@@ -219,12 +225,20 @@ impl ProxyHttp for Orbweb {
         };
         ctx.site = Some(site.clone());
 
+        // Who the request is *from*, settled before anything can act on it. Behind a proxy named
+        // in `real_ip_from` that is the address the proxy forwarded, not the proxy itself;
+        // everywhere else it is the socket peer, so a client cannot promote itself by sending its
+        // own `X-Forwarded-For`.
+        ctx.client_ip = site
+            .real_ip
+            .resolve(client_ip(session), &session.req_header().headers);
+
         // nginx's phases in order: `limit_req`/`limit_conn` run in preaccess, ahead of the
         // access phase where `auth_basic` and `allow`/`deny` live. Keeping that order is what
         // makes the rate limit a limit on credential checking too: a spray of bad passwords
         // is capped before each request gets a bcrypt verification.
         if let Some(limits) = &site.limits {
-            let key = limit_key(limits.key, client_ip(session), &site.name);
+            let key = limit_key(limits.key, ctx.client_ip, &site.name);
             let status = limits.status.unwrap_or(429);
             // `retry_after` is honoured by both refusals; only the rate path has a refill
             // estimate to offer, the concurrency path falls back to the configured wait.
@@ -303,7 +317,7 @@ impl ProxyHttp for Orbweb {
 
         // Last, as in nginx's access phase. A client orbweb cannot see an address for (a unix
         // socket) matches no rule, which is how nginx treats `allow`/`deny` against `unix:`.
-        if client_ip(session).is_some_and(|ip| !site.acl.allows(ip)) {
+        if ctx.client_ip.is_some_and(|ip| !site.acl.allows(ip)) {
             ctx.status = 403;
             session.respond_error(403).await?;
             return Ok(true);
@@ -427,7 +441,9 @@ impl ProxyHttp for Orbweb {
 
     async fn upstream_peer(
         &self,
-        session: &mut Session,
+        // The peer comes out of the pool and the context, never off the client's connection:
+        // which backend this request goes to is decided by `ctx.client_ip`, already resolved.
+        _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
         let group = ctx
@@ -437,7 +453,7 @@ impl ProxyHttp for Orbweb {
 
         // The attempt counter perturbs the key: `Consistent::iter` restarts at `hash(key)`,
         // so an unchanged key would hand the retry the backend that just failed.
-        let key = group.select_key(client_ip(session), ctx.attempts);
+        let key = group.select_key(ctx.client_ip, ctx.attempts);
         let (backend, fallback) = match group.select(&key) {
             Some(backend) => (backend, false),
             // Every backend is excluded (active checks down, or passive cooldown): still hand
@@ -469,7 +485,7 @@ impl ProxyHttp for Orbweb {
         };
 
         if location.proxy_headers {
-            if let Some(ip) = client_ip(session) {
+            if let Some(ip) = ctx.client_ip {
                 // XFF may arrive as several header lines; `insert_header` would collapse them
                 // to the first, so join every existing value before appending the client.
                 let chain = upstream_request
@@ -799,7 +815,7 @@ impl ProxyHttp for Orbweb {
         if !settings.enabled {
             return;
         }
-        let client = client_addr(session);
+        let client = client_addr(session, ctx.client_ip);
         let req = session.req_header();
         let total_ms = ctx.start.elapsed().as_millis();
         // What the client asked for, not what the last `rewrite` turned it into.
@@ -912,18 +928,17 @@ fn client_ip(session: &Session) -> Option<IpAddr> {
     let Some(SocketAddr::Inet(addr)) = session.client_addr() else {
         return None;
     };
-    match addr.ip() {
-        IpAddr::V6(v6) => Some(v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)),
-        other => Some(other),
-    }
+    Some(crate::access::normalize(addr.ip()))
 }
 
-fn client_addr(session: &Session) -> String {
+/// The client field of the access log: the address the rules were applied to, not necessarily
+/// the one the socket came from.
+fn client_addr(session: &Session, real: Option<IpAddr>) -> String {
     let Some(addr) = session.client_addr() else {
         return "-".into();
     };
     // The same unwrapping as `client_ip`, so the log names the address the rules matched on.
-    match (addr, client_ip(session)) {
+    match (addr, real) {
         // `SocketAddr::new` rather than `set_ip`: the family changes, and `set_ip` panics on
         // exactly that.
         (SocketAddr::Inet(addr), Some(ip)) => {

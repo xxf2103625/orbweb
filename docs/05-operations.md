@@ -264,7 +264,7 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | 504 | 上游 connect/TLS 握手/读/写超时(默认 `connect_timeout: 3s`、`read_timeout: 30s`、`write_timeout: 30s`) | 日志里 `err=` 会写明 `Upstream ReadTimedout` 之类,`ut=` 给出上游耗时。慢接口调大该 upstream 的 `read_timeout`,不要动全局。 |
 | 408 | 下游(客户端)读超时 | 客户端发得慢;与后端无关。 |
 | 请求中途断流但状态是 200 | 头已经写出去了,日志取的是 `response_written()` 的状态,不是错误码 | 这是有意的:客户端确实收到了 200。要看断流去 error log。 |
-| 429(带 `Retry-After`) | 命中 `limits.rate` 令牌桶;`limits.concurrent` 超限回同一个 `limits.status`(默认 429) | 确认限速的 `key`(`ClientIp` 还是 `ServerName`)与前面的代理层是否让所有请求共用一个源 IP(XFF)。需要不同状态码就设 `limits.status`。 |
+| 429(带 `Retry-After`) | 命中 `limits.rate` 令牌桶;`limits.concurrent` 超限回同一个 `limits.status`(默认 429) | 确认限速的 `key`(`ClientIp` 还是 `ServerName`)与前面的代理层是否让所有请求共用一个源 IP —— 是就给那个 listener 配 `real_ip_from`,否则所有人共用一个桶,见 [04-features.md](04-features.md) 的「客户端地址」。需要不同状态码就设 `limits.status`。 |
 | 413 | 请求体声明长度超过 `max_body_size`(站点级,location 级可覆盖,`0` 解除) | 只对有 `Content-Length` 的请求生效:chunked 请求是流式转发的,不量体截断。上传接口给对应 location 设 `max_body_size: 0` 或更大值。 |
 | `X-Cache: BYPASS` | 该 location 开了 `cache`,但这个请求不进缓存:带 `Authorization`;或请求本身不可缓存(例如非 GET/HEAD),POST 同理;或请求自己带了 `Cache-Control: no-cache` / `max-age=0`(浏览器刷新就是这种) | 正常行为 —— 带 `Authorization` 的请求一律不查也不写,免得把 A 用户的响应给 B;带 `no-cache` 的请求按 RFC 9111 必须回源确认。要缓存就换掉鉴权方式或把它放到不开 `cache` 的 location。 |
 | `X-Cache` 头根本没有 | 该 location 没开 `cache`,或是 `return`/静态响应 | 只有开了 `cache` 的 location 才发这个头。 |
@@ -300,5 +300,5 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 
 - 上游连接建立慢、504 集中在突发时刻 → 先 `upstream_keepalive_pool_size`,再看 `connect_timeout`。
 - 内存随运行时间涨 → 看 reload 日志里的 `cache: N of M bytes held`;涨到 `max_bytes` 就该停,继续涨说明漏在别处。
-- 429 误伤 → 是 `key` 选错(共享出口 IP)而不是 `rate` 太小,先修 XFF。
+- 429 误伤 → 是 `key` 选错(共享出口 IP)而不是 `rate` 太小:先给 listener 配 `real_ip_from` 让转发的地址参与判定,再谈 `rate`。
 - fd 不够 → `LimitNOFILE` 与 `upstream_keepalive_pool_size` 成对调整。

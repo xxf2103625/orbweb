@@ -8,7 +8,7 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use regex::{Regex, RegexBuilder};
 
-use crate::access::{Acl, BasicAuth};
+use crate::access::{Acl, BasicAuth, RealIp};
 use crate::cache::CachePolicy;
 use crate::config::{
     AccessLog, Config, LimitsConfig, LocationConfig, MatchKind, ReturnRule, RewriteRule,
@@ -71,6 +71,9 @@ pub struct Site {
     pub access_log: AccessLog,
     /// Compiled `access:` list; empty allows everything.
     pub acl: Acl,
+    /// The listener's `real_ip_from`, merged in like `server.access_log` is: the trust decision
+    /// is about the socket, but every rule that consumes it is a site rule.
+    pub real_ip: Arc<RealIp>,
     pub basic_auth: Option<Arc<BasicAuth>>,
     pub limits: Option<Arc<LimitsConfig>>,
     /// Parsed site-wide request body cap; `Some(0)` means no cap.
@@ -118,6 +121,23 @@ impl SiteTable {
     pub fn build(cfg: &Config, listen_id: &str) -> Result<SiteTable, Vec<String>> {
         let mut table = SiteTable::default();
         let mut errors = Vec::new();
+        // The listener's trust list, compiled once for the whole table rather than per site.
+        let entries: &[String] = cfg
+            .listen
+            .iter()
+            .find(|l| l.id == listen_id)
+            .map(|l| l.real_ip_from.as_slice())
+            .unwrap_or(&[]);
+        let real_ip = match RealIp::compile(entries) {
+            Ok(real_ip) => Arc::new(real_ip),
+            Err(list) => {
+                errors.extend(
+                    list.into_iter()
+                        .map(|e| format!("listen `{listen_id}`: {e}")),
+                );
+                return Err(errors);
+            }
+        };
         // Pattern key -> site, so two sites claiming the same name on this listener are
         // reported instead of the later definition silently winning (nginx's
         // "conflicting server name" equivalent).
@@ -127,7 +147,7 @@ impl SiteTable {
             // switched-off site cannot conflict with the site that replaced it.
             s.enabled && s.listen.iter().any(|l| l == listen_id)
         }) {
-            match build_site(sc, &cfg.server.access_log, listen_id) {
+            match build_site(sc, &cfg.server.access_log, listen_id, real_ip.clone()) {
                 Ok(site) => {
                     let site = Arc::new(site);
                     for p in &site.patterns {
@@ -238,7 +258,12 @@ impl SiteTable {
     }
 }
 
-fn build_site(sc: &SiteConfig, defaults: &AccessLog, listen_id: &str) -> Result<Site, String> {
+fn build_site(
+    sc: &SiteConfig,
+    defaults: &AccessLog,
+    listen_id: &str,
+    real_ip: Arc<RealIp>,
+) -> Result<Site, String> {
     let mut patterns = Vec::with_capacity(sc.server_names.len());
     for name in &sc.server_names {
         if let Some(pat) = name.strip_prefix('~') {
@@ -287,6 +312,7 @@ fn build_site(sc: &SiteConfig, defaults: &AccessLog, listen_id: &str) -> Result<
         locations,
         access_log: sc.effective_access_log(defaults),
         acl,
+        real_ip,
         basic_auth,
         limits: sc.limits.clone().map(Arc::new),
         max_body_size,
@@ -466,7 +492,13 @@ mod tests {
             listen: vec!["web".into()],
             ..Default::default()
         };
-        let site = build_site(&sc, &AccessLog::default(), "web").expect("the site builds");
+        let site = build_site(
+            &sc,
+            &AccessLog::default(),
+            "web",
+            Arc::new(RealIp::default()),
+        )
+        .expect("the site builds");
         let NamePattern::Regex(pattern) = &site.patterns[0] else {
             panic!("a `~` server name compiles to a regex pattern");
         };

@@ -81,6 +81,11 @@ include:
 listen:
   - id: web
     addr: "127.0.0.1:8080"
+    # Who may name the client for us. Unset = the socket peer decides everything, and a
+    # client-supplied X-Forwarded-For is worth nothing. Set this when the listener sits behind a
+    # proxy: `access:`, `limits` keyed on client_ip, `ip_hash`, the XFF we forward and the access
+    # log all then use the address that proxy forwarded.
+    # real_ip_from: ["10.0.0.0/8"]
 
   # One certificate per listener: TLS sites sharing this listener share this certificate.
   # conf/certs/example.* is a throwaway self-signed cert for demo.local (SAN: demo.local,

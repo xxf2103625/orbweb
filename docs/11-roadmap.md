@@ -31,9 +31,9 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 
 | 层 | 要验什么 | 现状 |
 | --- | --- | --- |
-| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 126 项(见 TODO.md 6.1) |
+| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 138 项(见 TODO.md 6.1) |
 | 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态 | **已过**:`cd web && pnpm test` 76 项(见 [09-web-ui.md](09-web-ui.md)) |
-| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败 | `tmp/m2_check.sh` 97 项断言已覆盖前几项 |
+| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数 | **已过**:`tmp/m2_check.sh` 110 项断言。WebSocket 往返原先也记在这里,实际没有断言,已单列为待办 |
 | ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 37 项全绿(pebble 配 8080 验证端口、120 秒证书) |
 | 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | **已测一轮**(Linux 容器,arm64,10 核,`ab -n 20000 -c 50`,3 轮取中位,数字见 [TODO.md](../TODO.md) 的 6.2):反代 orbweb 比 nginx 低 12–20%,RSS 高(32 MiB vs 14 MiB);**静态文件明显慢于 nginx,也慢于自己的反代路径**,见下面的已知限制。`wrk`/`hey` 没用上(本机没有),`ab` 的百分位表只有 1ms 分辨率,所以延迟只报均值 |
 | 升级 | fd 继承期间持续打流,断言 0 连接错误 | **已过**(`tmp/upgrade_check.sh` 21 项,连跑三遍):在途请求拿到完整响应、升级期间 0 连接错误、旧进程退出、reload 拒掉的 listener 在新进程上起来。顺带修了一个真 bug:`--upgrade` 原先没人给旧进程发 `SIGQUIT`,两个进程互相等到天黑,见 [05-operations.md](05-operations.md) 的零停机升级 |
