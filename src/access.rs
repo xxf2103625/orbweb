@@ -81,7 +81,7 @@ impl Acl {
 }
 
 /// Turn one config value into the networks it stands for.
-fn parse_networks(value: &str) -> Option<Vec<IpNet>> {
+pub(crate) fn parse_networks(value: &str) -> Option<Vec<IpNet>> {
     if matches!(value, "all" | "any") {
         return Some(ANY.to_vec());
     }

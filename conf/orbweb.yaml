@@ -27,8 +27,13 @@ server:
   # says so. Only sites can be changed this way — a structural change answers 409 and leaves the
   # file untouched. See docs/07-admin-api.md.
   # admin:
-  #   listen: 127.0.0.1:8088
-  #   token: "change-me"
+  #   listen: 127.0.0.1:8088              # or unix:/var/run/orbweb-admin.sock (mode 0600, no port)
+  #   token: "change-me"                  # one credential with the admin role
+  #   tokens:                             # named credentials; give the scraper a read-only one
+  #     - token: "readonly-change-me"
+  #       role: viewer
+  #       name: prometheus
+  #   allow: ["127.0.0.1/32", "::1/128"]  # who may connect; unset means loopback only
   #   audit_log: /tmp/orbweb_audit.jsonl
 
   # Response cache budget. Locations opt in with `cache:`; this says how much memory the stored

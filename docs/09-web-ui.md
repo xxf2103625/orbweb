@@ -59,8 +59,8 @@ SSE 尾随 `access_log.file` 与 `server.error_log`:按 1s 轮询 inode + offset
 
 ## 认证与角色
 
-- 两种凭据:长期 token(`Authorization: Bearer`,给脚本与 CI,权限只读)与 session cookie(给浏览器,登录得到)。
-- 两个角色:`viewer` 只能 `GET`,`admin` 可写。写接口一律要求 admin,读接口允许任一。
+- 两种凭据:长期 token(`Authorization: Bearer`,给脚本与 CI)与 session cookie(给浏览器,登录得到)。**长期 token 已实现**:`server.admin.tokens` 每项一个 `role` 与 `name`,来源白名单 `server.admin.allow`、`unix:` 监听都在,见 [07-admin-api.md](07-admin-api.md)。session cookie 这一路还没做,下面三条都是它的。
+- 两个角色:`viewer` 只能 `GET`(准确说是 `GET`/`HEAD`),`admin` 可写;写接口一律要求 admin,读接口允许任一 —— 已实现,`viewer` 的写请求得到 403。
 - 口令存 `state/ui/credentials.json`,bcrypt 哈希,校验直接复用 `access.rs` 里 htpasswd 的 bcrypt 路径,不引第二套实现。
 - 登录接口套 `limits.rs` 的令牌桶(按来源 IP),否则爆破无成本。
 - CSRF:cookie 用 `SameSite=Lax`,写接口额外校验 `Origin` 与自身监听地址一致;token 请求不受影响,因为它不带 cookie。

@@ -16,14 +16,29 @@
 ```yaml
 server:
   admin:
-    listen: 127.0.0.1:8088        # 必须是数字 IP:port,与 listen.addr 同形
-    token: "s3cret"               # 省略则不鉴权,`check` 会警告
+    listen: 127.0.0.1:8088        # 数字 IP:port(与 listen.addr 同形),或 unix:/var/run/orbweb-admin.sock
+    token: "s3cret"               # 一个 admin 角色凭据的简写;它和 tokens 都省略则不鉴权,`check` 会警告
+    tokens:                       # 具名凭据,各带角色:监控和 CI 用这些,别用那个能写的
+      - token: "read-only-s3cret"
+        role: viewer
+        name: prometheus
+      - token: "ci-s3cret"
+        name: ci-deploy           # `role` 省略就是 admin
+    allow: ["127.0.0.1/32", "::1/128"]   # 来源白名单;省略 = 只允许本机回环。注意加引号:裸 `::1/128` 在 YAML 里是隐式键
     audit_log: /var/log/orbweb/audit.jsonl   # 省略则不记审计
 ```
 
-除 `/healthz` 外每个请求都要 `Authorization: Bearer <token>`;比较不做提前退出,错的 token 只泄露长度。`listen` 与某个 `listen.addr` 撞口在 `check` 阶段就报错(pingora 会重试绑定 30 秒然后 panic)。监听失败只记 `error`,不把代理带下水。
+鉴权三道,顺序固定:**来源地址 → 凭据 → 角色**。
 
-操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权(角色与多 token 见 [09-web-ui.md](09-web-ui.md))。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。
+- **地址**:TCP 上每个连接先看来源在不在 `allow` 里(写法与 `access:` 同源:IP、CIDR 或 `all`)。不在就是 `403`,回答里点名那个地址。这一步排在查 token 之前,所以一台没被列出的机器既问不出这里有没有 API,也试不出 token。`/healthz` 不吃这道闸,监控不必被列进来。`allow: []` 就是「端口开着,但只有健康检查回答」。
+- **凭据**:除 `/healthz` 外每个请求都要 `Authorization: Bearer <token>`;比对不做提前退出,错的 token 只泄露长度;没带或不对 → `401`。
+- **角色**:`viewer` 只认 `GET`/`HEAD`,别的动词一律 `403` 并说明「这是只读凭据,要写得用 `role: admin` 的 token」—— 它已经证明了身份,缺的是权限,所以不是 `401`。
+
+`listen` 与某个 `listen.addr` 撞口、`allow` 里一项不像地址、同一个 token 配了两遍(那会让角色变成掷硬币)、`role` 写了不存在的值,都在 `check` 阶段拒绝。监听失败只记 `error`,不把代理带下水。
+
+`unix:/path` 没有端口也没有来源地址:`allow` 用不上(`check` 会警告),访问控制是 socket 文件自己的权限 —— orbweb 建完就 `chmod 0600`。启动时如果那个名字上还有人在听,新进程**不抢**,记一行 error 走开:抢过来会让旧进程在一个已被 `unlink` 的 inode 上继续服务,而路径上换成了新进程,两台机器一台 API。文件在、没人应答(崩溃留下的)就删掉重建,下次启动不必有人登录来 `rm`。
+
+操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权;没带这个头时,审计记的是**这次用的凭据的 `name`**(`tokens[].name`;没起名就是 `tokens#2` 这样的位置;`token:` 简写记 `token`;完全没配凭据记 `anonymous`)。一个 CI 舰队共用同一个 token 时,这是审计还能分清「哪次是谁」的唯一办法。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。浏览器用的 session cookie 登录与 CSRF 还没做,见 [09-web-ui.md](09-web-ui.md)。
 
 ## 接口
 
@@ -46,6 +61,8 @@ server:
 | PUT | `/log/level` | `{"level":"debug"}`,可选 `"target":"access"` | `200` 与 `GET` 同形状(改完立刻读到的就是这个),不需要 `If-Match`(不改配置),非法级别 `422` |
 | GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
 | POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}` 或 `{"prefix":"https://one.test/img/"}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;两个键都给或都不给、或目标不像 URL → `422` |
+
+表里 `POST`/`PUT` 那几行都要 admin 角色:`viewer` 凭据问它们得到 `403`。`POST /cache/purge` 算写:它改的是运行状态,虽然不进审计也不推进版本。
 
 `GET /status` 的 `marked_down` 是被动摘除的即时状态(连接失败累计到 `passive.fall` 次),不是主动健康检查的历史。
 
@@ -150,13 +167,14 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | 能力 | 状态 | 缺什么 |
 | --- | --- | --- |
 | 新增 upstream | 未实现 | 改**已有** upstream 的后端集合是 `PUT /upstreams/{name}/servers`,已实现;加一个新 upstream 是结构性变更(`Backends` 池与健康检查服务在建表时创建),`reload` 会 409,要 `orbweb run --upgrade`。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里对应 `LoadBalancer::update()` 回调 |
-| unix socket 监听、来源白名单、只读角色 | 未实现 | 见 [09-web-ui.md](09-web-ui.md) 的认证一节 |
+| 浏览器登录:session cookie、口令、CSRF | 未实现 | 凭据与角色已经有了,缺的是「浏览器用户」这一类凭据:`state/ui/credentials.json` 的 bcrypt 口令、登录接口套限速、`SameSite=Lax` 加 `Origin` 校验,见 [09-web-ui.md](09-web-ui.md) |
+| unix socket 的对端身份 | 未实现 | 现在靠文件权限(`0600`)。要区分「哪个用户」得读 `LOCAL_PEERCRED`(macOS)/ `SO_PEERCRED`(Linux)再决定放行,并回答「同一个 uid 里的哪个进程」这种没人问的问题 |
 | 文件事件驱动的 watcher | 未实现 | `server.watch_config` 是轮询 size+mtime(见 [05-operations.md](05-operations.md));换成 kqueue/inotify 事件只是省掉周期,行为不变 |
 | diff 预览 | 未实现 | `POST /check` 只回错误;Web UI 需要「改了哪几行」时在前端自己算,或在这里加一段 unified diff |
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,134 项断言):
+已验的(`tmp/m3_check.sh`,163 项断言):
 
 - 没有 `server.admin` 就没有端口。
 - 缺 token / 错 token / 少了 `Bearer ` 前缀都 401;`/healthz` 不要 token。
@@ -172,6 +190,11 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - 入口文件是符号链接时写入穿过链接落到目标,链接没被甩断;目标原本的 `0600` 没被洗成 `0644`。
 - 定义在 fragment 里的站点:`GET/PUT /sites/{name}` 点名那个 fragment(`X-Orbweb-File`)、入口文件一个字节不动、被拒的编辑把原文放回(不留被拒文本、站点继续服务),六轮「fragment 写入与 `SIGHUP` 同时打」之后文件仍然解析、只有一份定义 —— 这条覆盖的是 fragment 写与 reload 共用一把锁(`apply_inner`)那件事。
 - `POST /cache/purge` 的 `url`/`prefix` 语义与没开缓存时的 `409`(断言在 `tmp/cache_check.sh`,77 项里含 `url` 精确、`prefix` 前缀、没开缓存 409 三种)。
+- 只读凭据:`GET /status` 与 `/metrics` 都是 200,`PUT /config` 是 `403` 且回答点名角色,版本不动;没配与没带的 token 都是 `401`。
+- `allow: []` 的那个实例:API 回 `403` 并点名这条设置,`/healthz` 仍 `200`,启动日志写明「没有来源地址被允许」。
+- `unix:` 那个实例:socket 是 `0600`,只读凭据在上面同样不能写,第二个进程遇到有人在听的名字不抢、崩溃留下的文件下次启动清掉。
+- `check`:`unix:/path` 通过;`unix:` 后面没路径、`allow` 项不像地址、同一个 token 配两遍、`role: editor` 都被拒绝。
+- 审计的 `actor` 取凭据的 `name`(测试里是 `ci-deploy`),不带 `X-Orbweb-Actor` 也分得清是谁。
 - 后端集合运行期增删:`GET /status` 里池子跟着 `PUT` 变,新池子立刻接流量。
 
-未验的:unix socket 监听与来源白名单(功能未做)、跨重启的配置历史(内存里 8 版)。
+未验的:跨重启的配置历史(内存里 8 版,重启后 `available` 只剩 1)、unix socket 上按对端 uid 放行(功能未做)。

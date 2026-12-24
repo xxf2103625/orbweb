@@ -9,25 +9,30 @@
 //! the same [`Applier`] `SIGHUP` uses. `ETag`/`If-Match` keeps a Web UI from overwriting an edit
 //! someone else made to the file in the meantime.
 
+use std::net::SocketAddr;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use ipnet::IpNet;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use serde::Deserialize;
 use serde_json::json;
 use serde_yaml_ng::Value as Yaml;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UnixListener};
 
 use crate::acme::Acme;
-use crate::config::{AdminConfig, ServerEntry};
+use crate::config::{AdminConfig, AdminRole, ServerEntry};
 use crate::edit;
 use crate::limits::Limiters;
 use crate::metrics;
@@ -38,6 +43,19 @@ use crate::tls::CertStore;
 /// Who changed the configuration, from `X-Orbweb-Actor`; the audit log is near useless without it.
 const ACTOR_HEADER: &str = "x-orbweb-actor";
 
+/// What `server.admin.allow` means when it is not written: the API answers to this machine only.
+/// A management port bound to `0.0.0.0` with nothing said about who may connect is a port on every
+/// interface the box has.
+const DEFAULT_ALLOW: [&str; 2] = ["127.0.0.0/8", "::1/128"];
+
+/// One configured credential.
+struct Credential {
+    token: String,
+    role: AdminRole,
+    /// The audit-log name when the caller brings no `X-Orbweb-Actor`.
+    name: String,
+}
+
 struct AdminState {
     applier: Arc<Applier>,
     pools: Arc<Pools>,
@@ -47,7 +65,15 @@ struct AdminState {
     acme: Option<Arc<Acme>>,
     /// The limiter tables, so a scrape can report how many keys they are tracking.
     limits: Arc<Limiters>,
-    token: Option<String>,
+    /// Who may talk to this API at all. Empty means the API is unauthenticated: every request is
+    /// then an anonymous `admin`, which is what a configuration with no `token` asks for.
+    creds: Vec<Credential>,
+    /// Source addresses the API answers to. Empty when the listener has no address to check
+    /// (a unix socket), or when `allow` was written empty, which refuses everything.
+    allow: Vec<IpNet>,
+    /// True when the listener is a unix socket: there is no peer address, so `allow` is not
+    /// consulted and the socket's own mode is the access control.
+    socket: bool,
     started: Instant,
 }
 
@@ -66,6 +92,39 @@ impl AdminService {
         acme: Option<Arc<Acme>>,
         limits: Arc<Limiters>,
     ) -> Self {
+        let mut creds: Vec<Credential> = cfg
+            .tokens
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| Credential {
+                // An unnamed entry still has to be attributable in the audit log, and the position
+                // in the list is the one thing about it that is not a secret.
+                name: entry
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("tokens#{}", i + 1)),
+                role: entry.role,
+                token: entry.token.clone(),
+            })
+            .collect();
+        if let Some(token) = &cfg.token {
+            creds.push(Credential {
+                token: token.clone(),
+                role: AdminRole::Admin,
+                name: "token".into(),
+            });
+        }
+        // `check` has already rejected anything that does not parse, so a failure here is a
+        // configuration that arrived by some other route: keep the networks that did parse.
+        let entries: Vec<&str> = match &cfg.allow {
+            Some(list) => list.iter().map(String::as_str).collect(),
+            None => DEFAULT_ALLOW.to_vec(),
+        };
+        let allow = entries
+            .iter()
+            .filter_map(|entry| crate::access::parse_networks(entry))
+            .flatten()
+            .collect();
         AdminService {
             listen: cfg.listen.clone(),
             state: Arc::new(AdminState {
@@ -74,16 +133,57 @@ impl AdminService {
                 certs,
                 acme,
                 limits,
-                token: cfg.token.clone(),
+                creds,
+                allow,
+                socket: cfg.listen.starts_with("unix:"),
                 started: Instant::now(),
             }),
+        }
+    }
+
+    /// The credentials half of the start-up line: how many secrets answer, and whether any of them
+    /// is read-only, because a scrape that cannot write is a thing operators forget they set up.
+    fn creds_note(&self) -> String {
+        let creds = &self.state.creds;
+        match creds.len() {
+            0 => "no credentials configured".into(),
+            1 => format!("bearer token required, role {}", creds[0].role.name()),
+            len => format!(
+                "{len} bearer tokens, {} of them read-only",
+                creds.iter().filter(|c| c.role == AdminRole::Viewer).count()
+            ),
+        }
+    }
+
+    /// The other half: which source addresses get an answer at all.
+    fn allow_note(&self) -> String {
+        if self.state.socket {
+            "source addresses do not apply to a socket".into()
+        } else if self.state.allow.is_empty() {
+            "no source address is allowed".into()
+        } else {
+            self.state
+                .allow
+                .iter()
+                .map(|net| net.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     }
 }
 
 #[async_trait]
 impl BackgroundService for AdminService {
-    async fn start(&self, mut shutdown: ShutdownWatch) {
+    async fn start(&self, shutdown: ShutdownWatch) {
+        match self.listen.strip_prefix("unix:") {
+            Some(path) => self.serve_socket(PathBuf::from(path), shutdown).await,
+            None => self.serve_tcp(shutdown).await,
+        }
+    }
+}
+
+impl AdminService {
+    async fn serve_tcp(&self, mut shutdown: ShutdownWatch) {
         let listener = match TcpListener::bind(&self.listen).await {
             Ok(listener) => listener,
             // A management port we cannot bind must not take the proxy down with it.
@@ -93,13 +193,68 @@ impl BackgroundService for AdminService {
             }
         };
         log::info!(
-            "admin api on http://{} ({})",
+            "admin api on http://{} ({}; sources: {})",
             self.listen,
-            if self.state.token.is_some() {
-                "bearer token required"
-            } else {
-                "no token configured"
+            self.creds_note(),
+            self.allow_note()
+        );
+        let app = router(self.state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(e) = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .await
+        {
+            log::error!("admin api: {e}");
+        }
+    }
+
+    async fn serve_socket(&self, path: PathBuf, mut shutdown: ShutdownWatch) {
+        // A live process owns the name: taking it would leave that one serving on an unlinked
+        // inode while this one answers on the path, which is two processes and one socket file.
+        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+            log::error!(
+                "admin: something is already listening on {}; stop it first",
+                path.display()
+            );
+            return;
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                // Nothing answered the probe, so this is a file a crashed process left behind:
+                // removing it is what makes the next start-up work without someone logging in.
+                log::warn!("admin: removing the stale socket file {}", path.display());
+                if let Err(e) = std::fs::remove_file(&path) {
+                    log::error!("admin: cannot remove {}: {e}", path.display());
+                    return;
+                }
             }
+            Ok(_) => {
+                log::error!("admin: {} exists and is not a socket", path.display());
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                log::error!("admin: cannot inspect {}: {e}", path.display());
+                return;
+            }
+        }
+        let listener = match UnixListener::bind(&path) {
+            Ok(listener) => listener,
+            Err(e) => {
+                log::error!("admin: cannot bind unix:{}: {e}", path.display());
+                return;
+            }
+        };
+        // This API rewrites the configuration, so the socket is not another user's to talk to:
+        // the file mode is the access control a unix listener has.
+        if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+            log::warn!("admin: cannot set permissions on {}: {e}", path.display());
+        }
+        log::info!(
+            "admin api on unix:{} (0600; {})",
+            path.display(),
+            self.creds_note()
         );
         let app = router(self.state.clone());
         if let Err(e) = axum::serve(listener, app)
@@ -212,26 +367,79 @@ fn etag(version: u64) -> String {
     format!("\"{version}\"")
 }
 
-/// Every endpoint except `/healthz` needs `Authorization: Bearer <token>`, when a token is set.
-async fn authenticate(State(state): State<Arc<AdminState>>, req: Request, next: Next) -> Response {
-    let Some(token) = &state.token else {
-        return next.run(req).await;
-    };
-    let given = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    if matches_token(given, token) {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-            "missing or wrong bearer token\n",
-        )
-            .into_response()
+/// Source address, then credential, then whether that credential may write.
+///
+/// In that order on purpose: an address that is not in `server.admin.allow` gets the same flat
+/// refusal whether or not a token is configured, so a scan from an unlisted host does not learn that
+/// there is an API behind the port, let alone which token fits.
+async fn authenticate(
+    State(state): State<Arc<AdminState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if !state.socket {
+        match req.extensions().get::<ConnectInfo<SocketAddr>>() {
+            Some(info) if state.allow.iter().any(|net| net.contains(&info.0.ip())) => {}
+            Some(info) => {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    &format!("{} is not in `server.admin.allow`", info.0.ip()),
+                );
+            }
+            // A TCP listener that reports no peer address cannot be checked against the list, and
+            // "could not check" is not the same thing as "allowed".
+            None => {
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "no source address to check against `server.admin.allow`",
+                );
+            }
+        }
     }
+    let (who, role) = if state.creds.is_empty() {
+        // No credentials configured: the port itself is the access control, as documented.
+        ("anonymous".to_string(), AdminRole::Admin)
+    } else {
+        let given = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        match state
+            .creds
+            .iter()
+            .find(|cred| matches_token(given, &cred.token))
+        {
+            Some(cred) => (cred.name.clone(), cred.role),
+            None => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+                    "missing or wrong bearer token\n",
+                )
+                    .into_response();
+            }
+        }
+    };
+    // A read-only credential is authenticated, so the answer is 403 and not 401: what it lacks is
+    // permission, not proof.
+    if role == AdminRole::Viewer && !matches!(req.method(), &Method::GET | &Method::HEAD) {
+        return err(
+            StatusCode::FORBIDDEN,
+            &format!(
+                "`{who}` is a read-only credential (role: viewer); this needs a token whose role is \
+                 admin"
+            ),
+        );
+    }
+    // What the audit log records when the caller does not say who it is: the credential's configured
+    // `name`, so a shared CI token's writes are still attributable to the job that holds it.
+    if !req.headers().contains_key(ACTOR_HEADER) {
+        if let Ok(value) = HeaderValue::from_str(&who) {
+            req.headers_mut().insert(ACTOR_HEADER, value);
+        }
+    }
+    next.run(req).await
 }
 
 /// Compare without a short-circuiting byte loop: a wrong token then leaks only its length.
@@ -282,12 +490,15 @@ fn apply(state: &Arc<AdminState>, source: Source<'_>, what: &str, actor: &str) -
     }
 }
 
+/// Who a change goes into the audit log under. `authenticate` fills this header with the name of
+/// the credential that got through, so the fallback is only reachable if the middleware is bypassed.
 fn actor(headers: &HeaderMap) -> String {
     headers
         .get(ACTOR_HEADER)
         .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| "admin".to_string())
+        .unwrap_or_else(|| "anonymous".to_string())
 }
 
 /// `GET /status` — what is running, and which backends are currently marked down.

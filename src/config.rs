@@ -159,12 +159,23 @@ impl AutoTlsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AdminConfig {
-    /// Numeric `IP:port` to bind, same form as a `listen` address.
+    /// Numeric `IP:port` to bind, same form as a `listen` address, or `unix:/path` for a socket
+    /// only this machine can reach.
     pub listen: String,
-    /// When set, every request must carry `Authorization: Bearer <token>`. Without it the API is
-    /// unauthenticated, which is only safe behind another proxy or on a socket nobody else can
-    /// reach; `check` warns about it.
+    /// Shorthand for one credential with the `admin` role. When set, every request must carry
+    /// `Authorization: Bearer <token>`; with neither this nor `tokens` the API is unauthenticated,
+    /// which is only safe behind another proxy or on a socket nobody else can reach -- `check`
+    /// warns about it.
     pub token: Option<String>,
+    /// Named credentials, each with a role. Use this instead of `token` when a monitor or a CI job
+    /// should be able to read the state without being able to rewrite it.
+    #[serde(default)]
+    pub tokens: Vec<AdminToken>,
+    /// Which source addresses may talk to the API: `127.0.0.0/8`, `10.0.3.7`, `all`. Unset means
+    /// loopback only -- binding `0.0.0.0:8088` without saying who may connect is how a management
+    /// port ends up on the public interface. Ignored on a unix socket, which has no source address
+    /// to check; `/healthz` is always reachable so a monitor does not need to be listed.
+    pub allow: Option<Vec<String>>,
     /// Append-only JSON-lines record of every accepted change.
     pub audit_log: Option<PathBuf>,
 }
@@ -174,7 +185,42 @@ impl Default for AdminConfig {
         AdminConfig {
             listen: "127.0.0.1:8088".into(),
             token: None,
+            tokens: Vec::new(),
+            allow: None,
             audit_log: None,
+        }
+    }
+}
+
+/// One `server.admin.tokens` entry.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdminToken {
+    /// The bearer secret. Compare is constant-time; the length is not secret.
+    pub token: String,
+    /// What its holder may do.
+    pub role: AdminRole,
+    /// Who the request came from in the audit log, when the caller brings no `X-Orbweb-Actor`.
+    /// Without a name every CI write is attributed to whoever holds the shared token.
+    pub name: Option<String>,
+}
+
+/// Whether a credential may change anything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdminRole {
+    /// Read and write.
+    #[default]
+    Admin,
+    /// `GET` only: a Prometheus scrape, a dashboard, a status check from CI.
+    Viewer,
+}
+
+impl AdminRole {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AdminRole::Admin => "admin",
+            AdminRole::Viewer => "viewer",
         }
     }
 }
@@ -1596,28 +1642,87 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
         ));
     }
     if let Some(admin) = &cfg.server.admin {
-        if admin.listen.parse::<SocketAddr>().is_err() {
-            errors.push(format!(
-                "server.admin: `listen` must be a numeric IP:port, got `{}`",
-                admin.listen
-            ));
-        } else if let Some(l) = cfg.listen.iter().find(|l| l.addr == admin.listen) {
-            // Two services on one port: pingora retries the bind for 30 s and then panics,
-            // long after start-up looked fine.
-            errors.push(format!(
-                "server.admin: `{}` is already bound by listen `{}`",
-                admin.listen, l.id
-            ));
+        // `unix:/path` is the other half of "nobody else can reach it": no port, no interface.
+        let socket = admin.listen.strip_prefix("unix:");
+        match socket {
+            Some("") => {
+                errors.push("server.admin: `listen` is `unix:` with no path behind it".into())
+            }
+            Some(_) => {}
+            None => {
+                if admin.listen.parse::<SocketAddr>().is_err() {
+                    errors.push(format!(
+                        "server.admin: `listen` must be a numeric IP:port or `unix:/path`, got `{}`",
+                        admin.listen
+                    ));
+                } else if let Some(l) = cfg.listen.iter().find(|l| l.addr == admin.listen) {
+                    // Two services on one port: pingora retries the bind for 30 s and then panics,
+                    // long after start-up looked fine.
+                    errors.push(format!(
+                        "server.admin: `{}` is already bound by listen `{}`",
+                        admin.listen, l.id
+                    ));
+                }
+            }
         }
         if admin.token.as_deref().is_some_and(str::is_empty) {
             errors
                 .push("server.admin: `token` is empty; drop the key to run unauthenticated".into());
         }
-        if admin.token.is_none() {
+        for entry in &admin.tokens {
+            if entry.token.is_empty() {
+                errors.push("server.admin: a `tokens` entry has no `token`".into());
+            }
+            if entry.name.as_deref().is_some_and(str::is_empty) {
+                errors.push("server.admin: a `tokens` entry has an empty `name`".into());
+            }
+        }
+        // One secret with two roles would answer differently depending on which entry the loop
+        // happens to hit first, which is not a thing an operator can predict.
+        let secrets: Vec<&str> = admin
+            .token
+            .iter()
+            .map(String::as_str)
+            .chain(admin.tokens.iter().map(|t| t.token.as_str()))
+            .collect();
+        for (i, secret) in secrets.iter().enumerate() {
+            if secrets[..i].contains(secret) {
+                errors.push(
+                    "server.admin: the same `token` is configured twice, so its role would depend \
+                     on which entry is checked first"
+                        .into(),
+                );
+                break;
+            }
+        }
+        if admin.token.is_none() && admin.tokens.is_empty() {
             warnings.push(
                 "server.admin: no `token`, anyone who can reach the port can change the configuration"
                     .into(),
             );
+        }
+        if let Some(allow) = &admin.allow {
+            for entry in allow {
+                if crate::access::parse_networks(entry).is_none() {
+                    errors.push(format!(
+                        "server.admin: `allow` entry `{entry}` is not an IP address, a CIDR block \
+                         or `all`"
+                    ));
+                }
+            }
+            if allow.is_empty() {
+                warnings.push(
+                    "server.admin: `allow` is empty, so every request but `/healthz` is refused"
+                        .into(),
+                );
+            }
+            if socket.is_some() {
+                warnings.push(
+                    "server.admin: `allow` checks source addresses and a unix socket has none; \
+                     the socket's own permissions are the access control"
+                        .into(),
+                );
+            }
         }
     }
     for (name, u) in &cfg.upstreams {
