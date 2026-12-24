@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{HeaderValue, StatusCode, header};
+use http::{HeaderValue, Method, StatusCode, header};
 use pingora::cache::cache_control::CacheControl;
 use pingora::cache::key::CacheKey;
 use pingora::cache::{CacheOptionOverrides, NoCacheReason, RespCacheable, filters};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::lb::Backend;
 use pingora::prelude::{Error, ErrorSource, HTTPStatus, HttpPeer, Result};
+use pingora::protocols::http::compression::{Algorithm, ResponseCompressionCtx};
 use pingora::protocols::l4::socket::SocketAddr;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
@@ -162,6 +163,12 @@ pub struct Ctx {
     /// The listener's in-flight slot. Never read: the guard's `Drop` is the whole point, and it
     /// runs when this request's state is dropped, wherever that happens.
     _active: Option<ActiveGuard>,
+    /// The gzip encoder for this response, present only when the location compresses and the
+    /// request could still be answered with a compressed body. It is a phase machine (`request
+    /// header` -> `response header` -> `body`), so it lives with the request rather than being
+    /// rebuilt per chunk, and pingora's own module for it cannot be used here: a module is built
+    /// once for the whole service, while `gzip:` is per location.
+    gzip: Option<ResponseCompressionCtx>,
 }
 
 impl Default for Ctx {
@@ -184,6 +191,7 @@ impl Default for Ctx {
             orig_target: None,
             stale_on_error: false,
             _active: None,
+            gzip: None,
         }
     }
 }
@@ -506,6 +514,11 @@ impl ProxyHttp for Orbweb {
                 return Ok(true);
             }
         }
+
+        // The last thing before the request goes out, because it is only about the answer: the
+        // encoder is built here so the coding it negotiates is settled before the cache key is
+        // built from that same request header.
+        ctx.gzip = gzip_encoder(location, session.req_header());
         Ok(false)
     }
 
@@ -615,6 +628,67 @@ impl ProxyHttp for Orbweb {
             upstream_request.insert_header("Host", host.as_str()).ok();
         }
         Ok(())
+    }
+
+    /// Compress the backend's answer before anything else looks at it.
+    ///
+    /// This is the upstream hook rather than [`Self::response_filter`] for one reason: it runs
+    /// before pingora writes the response to the store, so what is stored is what the client got.
+    /// Compressing later would keep the plain bytes and replay them to the next reader as a body
+    /// whose `Content-Encoding` had already been promised, and compressing per reader would pay for
+    /// the same bytes once per request.
+    async fn upstream_response_filter(
+        &self,
+        session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        // A retry answers with a second response header, and the encoder of the attempt that just
+        // failed has left its header phase already: reusing it would compress this answer's body
+        // without ever having marked its headers. The new answer gets a new encoder.
+        if ctx
+            .gzip
+            .as_ref()
+            .is_some_and(|encoder| !encoder.is_header_phase())
+        {
+            ctx.gzip = self
+                .location(ctx)
+                .and_then(|location| gzip_encoder(location, session.req_header()));
+        }
+        let Some(encoder) = ctx.gzip.as_mut() else {
+            return Ok(());
+        };
+        // A response with no body must not leave an encoder half-used: `end` takes the ctx past the
+        // body phase. `304` is the one that matters -- revalidation answers with headers only, and
+        // it is most of what a compressing location says all day.
+        let status = upstream_response.status.as_u16();
+        encoder.response_header_filter(upstream_response, matches!(status, 204 | 304));
+        Ok(())
+    }
+
+    fn upstream_response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<Option<Duration>> {
+        // Only a ctx that has seen its response header may be fed bytes: the encoder panics in the
+        // header phase, and a `1xx` answer leaves it there on purpose.
+        let Some(encoder) = ctx
+            .gzip
+            .as_mut()
+            .filter(|encoder| !encoder.is_header_phase())
+        else {
+            return Ok(None);
+        };
+        // The encoder answers `None` for a chunk it has swallowed without producing bytes, which is
+        // normal mid-stream. The last call -- no data, stream ended -- is where the footer comes
+        // from, so a response that ends without it is a truncated gzip stream, not a short one.
+        if let Some(compressed) = encoder.response_body_filter(body.as_ref(), end_of_stream) {
+            *body = Some(compressed);
+        }
+        Ok(None)
     }
 
     async fn response_filter(
@@ -737,10 +811,22 @@ impl ProxyHttp for Orbweb {
             Some(query) => format!("{scheme}://{host}{path}?{query}"),
             None => format!("{scheme}://{host}{path}"),
         };
-        let tag = match self.location(ctx).and_then(|l| l.cache.as_ref()) {
+        let mut tag = match self.location(ctx).and_then(|l| l.cache.as_ref()) {
             Some(policy) => cache::variant_key(&req.headers, &policy.vary),
             None => String::new(),
         };
+        // A compressing location stores one coding's bytes, not the response, so which coding the
+        // client will get is part of what identifies them. Without this dimension the first gzip
+        // client would store compressed bytes that the next reader, who asked for something else,
+        // would be handed back with a `Content-Encoding` it never accepted.
+        if let Some(class) = cache::encoding_class(
+            &req.headers,
+            self.location(ctx).is_some_and(|l| l.gzip.is_some()),
+        ) {
+            tag.push_str("accept-encoding=");
+            tag.push_str(class);
+            tag.push('\u{1}');
+        }
         Ok(CacheKey::new(key, tag))
     }
 
@@ -997,6 +1083,25 @@ impl ProxyHttp for Orbweb {
 /// `Some` when the header is present and non-empty, so the log does not carry empty fields.
 fn opt_str(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
+}
+
+/// The gzip encoder for a compressing location, `None` when nothing here will be compressed.
+///
+/// The compressor is a phase machine -- request header, then response header, then body -- so it
+/// is built once per request and carried in [`Ctx`] rather than reconstructed per chunk. Level 0
+/// first and then gzip alone: `ResponseCompressionCtx::new` hands its level to every coding it
+/// knows, while `gzip:` promises gzip, so a client that prefers brotli gets the bytes as they came
+/// instead of a second encoder nobody asked for. A HEAD has no body: announcing
+/// `Content-Encoding` over bytes that never arrive is a promise the response cannot keep.
+fn gzip_encoder(location: &Location, req: &RequestHeader) -> Option<ResponseCompressionCtx> {
+    let level = location.gzip?;
+    if req.method == Method::HEAD {
+        return None;
+    }
+    let mut encoder = ResponseCompressionCtx::new(0, false, false);
+    encoder.adjust_algorithm_level(Algorithm::Gzip, level);
+    encoder.request_filter(req);
+    Some(encoder)
 }
 
 fn version_of(version: http::version::Version) -> &'static str {

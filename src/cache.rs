@@ -64,6 +64,12 @@ pub struct CachePolicy {
     /// How old a stored body may be and still answer when the origin is failing, for responses
     /// that do not say their own `stale-if-error`.
     pub stale_if_error: Duration,
+    /// The location compresses, so which coding the client gets is already a dimension of the
+    /// stored key ([`encoding_class`]). That is what makes a `Vary: Accept-Encoding` covered --
+    /// and the compressor writes that header itself onto every compressible answer, whether or not
+    /// this particular client could take it, so without it a compressing location could store
+    /// nothing at all.
+    pub varies_by_encoding: bool,
 }
 
 impl Default for CachePolicy {
@@ -73,6 +79,7 @@ impl Default for CachePolicy {
             max_ttl: Duration::from_secs(86_400),
             stale_while_revalidate: Duration::ZERO,
             vary: Vec::new(),
+            varies_by_encoding: false,
             stale_if_error: Duration::ZERO,
         }
     }
@@ -85,9 +92,11 @@ impl CachePolicy {
     fn covers_vary(&self, named: &[&str]) -> bool {
         !named.is_empty()
             && named.iter().all(|name| {
-                self.vary
-                    .iter()
-                    .any(|key| key.as_str().eq_ignore_ascii_case(name))
+                (self.varies_by_encoding && name.eq_ignore_ascii_case("accept-encoding"))
+                    || self
+                        .vary
+                        .iter()
+                        .any(|key| key.as_str().eq_ignore_ascii_case(name))
             })
     }
 }
@@ -110,6 +119,46 @@ pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> Stri
         tag.push('\u{1}');
     }
     tag
+}
+
+/// Which body a compressing location will hand this client, spelled the way [`variant_key`] spells
+/// its dimensions: `Some("gzip")` when the coding that decides the answer is gzip, `Some("identity")`
+/// when it is any other coding or none, and `None` when the location does not compress at all and
+/// the key needs no new dimension.
+///
+/// The rule is copied from the compressor rather than asked of it, because the key is built before
+/// the response exists: the coding that *first* appears in `Accept-Encoding` among the ones the
+/// compressor knows (`br`, `zstd`, `dcb`, `dcz`, `gzip`, `*`) decides what it will do, q-values
+/// ignored, and a coding it knows but was not told to produce means the body goes out as it came.
+/// So `Accept-Encoding: br, gzip` gets uncompressed bytes from a gzip-only proxy -- and must not be
+/// handed the entry stored for a gzip client. `deflate` and `identity` are not codings the
+/// compressor knows at all, so they are passed over like the whitespace around them: `deflate, gzip`
+/// asks for gzip and gets it.
+pub fn encoding_class(headers: &http::HeaderMap, compresses: bool) -> Option<&'static str> {
+    if !compresses {
+        return None;
+    }
+    Some(match first_coding(headers) {
+        Some("gzip") => "gzip",
+        _ => "identity",
+    })
+}
+
+/// The first coding in `Accept-Encoding` that the compressor has a name for. `None` when the header
+/// is absent or names nothing it knows, which is the same answer as `*`: nothing to negotiate for.
+fn first_coding(headers: &http::HeaderMap) -> Option<&str> {
+    let raw = headers.get(http::header::ACCEPT_ENCODING)?.to_str().ok()?;
+    // The fast path the compressor takes, and the header a browser actually sends, spelled so.
+    if raw == "gzip" {
+        return Some("gzip");
+    }
+    raw.split(',').find_map(|item| {
+        let token = item.split(';').next().unwrap_or("").trim();
+        // An empty item is `*` to the compressor, which is "anything", which is not gzip.
+        ["gzip", "br", "zstd", "dcb", "dcz", "*"]
+            .into_iter()
+            .find(|known| token.eq_ignore_ascii_case(known))
+    })
 }
 
 /// The host a stored key was built from: the text between `//` and the next `/`, `?` or `#`, with
@@ -1578,5 +1627,41 @@ mod tests {
             "an oversized body must report that nothing was admitted"
         );
         assert_eq!(store.bytes_held(), 0, "and it must not be counted");
+    }
+
+    #[test]
+    fn the_compressed_variant_is_a_dimension_of_its_own() {
+        let class = |ae: &str| encoding_class(&request_headers(&[("accept-encoding", ae)]), true);
+        // A location that does not compress adds nothing to the key: its stored bytes are the
+        // response, whoever asked for it.
+        assert_eq!(
+            encoding_class(&request_headers(&[("accept-encoding", "gzip")]), false),
+            None
+        );
+        assert_eq!(class("gzip"), Some("gzip"), "the fast path a browser sends");
+        assert_eq!(
+            class("gzip, br"),
+            Some("gzip"),
+            "gzip is the first coding the compressor knows"
+        );
+        assert_eq!(
+            class("br, gzip"),
+            Some("identity"),
+            "brotli comes first, and a gzip-only proxy will not produce either, so this client \
+             must not be handed the entry stored for a gzip one"
+        );
+        assert_eq!(
+            class("deflate, gzip;q=1.0"),
+            Some("gzip"),
+            "`deflate` is not a coding the compressor has a name for, so it is passed over, and \
+             q-values are ignored exactly as the compressor ignores them"
+        );
+        for ae in ["*", "compress", "", "identity"] {
+            assert_eq!(
+                class(ae),
+                Some("identity"),
+                "`{ae}` asks for nothing the compressor would produce"
+            );
+        }
     }
 }

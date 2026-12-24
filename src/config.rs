@@ -767,6 +767,13 @@ pub struct LocationConfig {
     /// Store upstream responses for this location. Absent, or `cache: false`, serves every request
     /// from the origin.
     pub cache: Option<LocationCache>,
+    /// Gzip the response body on the way to the client. `gzip: true` compresses at level 6; the
+    /// mapping form sets the level. Absent (the default) sends out what the backend produced.
+    ///
+    /// Only a proxied response is compressed: a location that answers by itself (`root`/`alias`,
+    /// `return`) has no body to compress on this path, and `check` says so when it is configured
+    /// there anyway.
+    pub gzip: Option<LocationGzip>,
     /// `access:` rules for this location only. A non-empty list here *replaces* the site's -- the
     /// whole list, not the entries it happens to share, which is how nginx's `allow`/`deny`
     /// inheritance works. Absent means the site's list.
@@ -806,6 +813,7 @@ impl Default for LocationConfig {
             read_timeout: None,
             write_timeout: None,
             cache: None,
+            gzip: None,
             access: Vec::new(),
             basic_auth: None,
             limits: None,
@@ -852,6 +860,43 @@ fn default_cache_max_ttl() -> Duration {
     Duration::from_secs(86_400)
 }
 
+/// `gzip: true` takes [default_gzip_level]; the mapping form sets it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum LocationGzip {
+    Enabled(bool),
+    Rules(GzipRules),
+}
+
+/// The mapping form of `gzip:`, a named struct so a misspelt key is an error rather than the
+/// default level. See [`LocationCache`] for why that matters inside an `untagged` enum.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GzipRules {
+    /// 1..=9, the same scale nginx's `gzip_comp_level` numbers. The compressor is flate2's, so the
+    /// levels mean the same thing but the cost/benefit curve is its own: level 6 is where the
+    /// returns stop being worth the CPU.
+    #[serde(default = "default_gzip_level")]
+    pub level: u32,
+}
+
+fn default_gzip_level() -> u32 {
+    6
+}
+
+impl LocationGzip {
+    /// The level to compress at, `None` when this location does not compress. A level outside
+    /// 1..=9 is a configuration error, checked in [Config::validate]; it comes through here as
+    /// some number the caller will hand to the compressor either way.
+    pub fn level(&self) -> Option<u32> {
+        match self {
+            LocationGzip::Enabled(false) => None,
+            LocationGzip::Enabled(true) => Some(default_gzip_level()),
+            LocationGzip::Rules(rules) => Some(rules.level),
+        }
+    }
+}
+
 impl LocationCache {
     /// `Some(policy)` when this location caches.
     pub fn policy(&self) -> Option<crate::cache::CachePolicy> {
@@ -872,6 +917,9 @@ impl LocationCache {
                         http::HeaderName::from_lowercase(name.to_ascii_lowercase().as_bytes()).ok()
                     })
                     .collect(),
+                // Not this function's to know: the router sets it when the same location also
+                // compresses, which is the only reason the coding is a dimension of the key.
+                varies_by_encoding: false,
             }),
         }
     }
@@ -1585,6 +1633,22 @@ impl Config {
                     if v == Some(Duration::ZERO) {
                         err(format!("{where_id}: `{field}` must be longer than 0"));
                     }
+                }
+                if let Some(GzipRules { level }) = loc.gzip.as_ref().and_then(|g| match g {
+                    LocationGzip::Rules(rules) => Some(rules),
+                    _ => None,
+                }) && !(1..=9).contains(level)
+                {
+                    err(format!(
+                        "{where_id}: `gzip.level` must be 1..=9, got {level}"
+                    ));
+                }
+                if loc.gzip.as_ref().is_some_and(|g| g.level().is_some()) && loc.upstream.is_none()
+                {
+                    warnings.push(format!(
+                        "{where_id}: `gzip` compresses what comes back from an upstream; this \
+                         location answers by itself, so nothing here is ever compressed"
+                    ));
                 }
                 if loc.upstream.is_none()
                     && (loc.connect_timeout.is_some()

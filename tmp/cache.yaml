@@ -27,10 +27,12 @@ sites:
     server_names: [cache.test]
     listen: [web]
     locations:
-      # `cache: true`: only what the origin declares fresh is stored.
+      # `cache: true`: only what the origin declares fresh is stored. `gzip` on top of it, because
+      # the two interact: what the compressor hands the first reader is what the store keeps.
       - path: /
         upstream: echo
         cache: true
+        gzip: true
       # The origin says nothing; `default_ttl` decides. `/size` is the backend's variable-size
       # route, so the object-size cap and the byte budget are both reachable at this budget.
       - path: /size
@@ -56,6 +58,12 @@ sites:
       # No cache at all: the response must not carry X-Cache.
       - path: /nocache
         upstream: echo
+      # Compressing a response nothing stores, under a path of its own so the checks above cannot
+      # reach it by prefix.
+      - path: /gz9
+        upstream: echo
+        gzip:
+          level: 9
       - path: /local
         return:
           status: 200

@@ -55,7 +55,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 两个坑:
 
-- 五处 `untagged` enum 里的键错**不点名**拼错的键,只报「不匹配任何变体」:`servers` 的元素(`ServerEntry`)、`return` 的映射(`ReturnRule`)、`rewrite` 的映射(`RewriteRule`)、location 的 `cache` 映射(`LocationCache`)、站点 `access_log` 的映射(`AccessLogSetting`)。例:`orbweb: …: sites[0].locations[0]: data did not match any variant of untagged enum LocationCache at line 9 column 9`。这是 `serde` 的限制:untagged 变体上 `deny_unknown_fields` 不生效,所以 `wieght: 5`、`{statuz: 418}`、`{max_tll: 1h}` 都落到这条。
+- 六处 `untagged` enum 里的键错**不点名**拼错的键,只报「不匹配任何变体」:`servers` 的元素(`ServerEntry`)、`return` 的映射(`ReturnRule`)、`rewrite` 的映射(`RewriteRule`)、location 的 `cache` 映射(`LocationCache`)、location 的 `gzip` 映射(`LocationGzip`)、站点 `access_log` 的映射(`AccessLogSetting`)。例:`orbweb: …: sites[0].locations[0]: data did not match any variant of untagged enum LocationCache at line 9 column 9`。这是 `serde` 的限制:untagged 变体上 `deny_unknown_fields` 不生效,所以 `wieght: 5`、`{statuz: 418}`、`{max_tll: 1h}` 都落到这条。
 - 路径前缀偶尔指错节点(实测:同一文件里 `listen:` 块在前时,`sites[0].limits` 的错被报成 `listen[0]`)。按 `unknown field \`…\`` 里的键名找更可靠。
 
 ## `server:`
@@ -292,6 +292,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `basic_auth` | 映射 | 未配 = 用站点那份 | 校验同站点级;`file` 相对配置文件定位 | 热加载 |
 | `limits` | 映射 | 未配 = 用站点那份 | 校验同站点级;自己的 `limits` 用自己的桶(桶名 = `站点名 路径`),不花站点那份预算 | 热加载 |
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
+| `gzip` | `true`/`false` 或映射 | 未配 = 不压缩 | 见下 | 热加载 |
 
 头名的合法定义(`valid_header_name`):非空、长度 < 200、只含字母数字与 `-` `_` `.` `!`、不以 `:` 开头。头值在**建表时**解析成 `HeaderValue`,非法值是 `check`/启动错误而不是运行期丢头。
 
@@ -312,6 +313,16 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 `vary` 决定带 `Vary` 的响应能不能存:源站说 `Vary: origin`,这个 location 的键里就必须有 `origin`,不然这份响应干脆不存(见 [04-features.md](04-features.md) 的响应缓存)。
 
 只有 `upstream` location 有缓存策略:在 `return` 或 `root`/`alias` 的 location 上开 `cache` 是 warning(`cache has no effect here, only upstream responses are stored`),并且建表时被丢弃。缓存预算在 `server.cache`,准入规则见 [04-features.md](04-features.md) 的响应缓存。
+
+### `locations[].gzip`
+
+`gzip: true` = 压缩回源响应,级别 6;`gzip: false` 与不写等价;映射形式设定级别。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `level` | 整数 | `6` | 必须 `1..=9`,否则 error(`gzip.level` must be 1..=9) | 热加载 |
+
+只有 `upstream` location 会被压缩:写在 `return` 或 `root`/`alias` 上是 warning(`gzip` compresses what comes back from an upstream; this location answers by itself…),同样在建表时被丢弃。压不压还要看响应本身与客户端的 `Accept-Encoding`,那套规则见 [04-features.md](04-features.md) 的响应压缩 —— 其中与缓存的交互是:存进去的是压缩后的字节,缓存键里多出一个 `accept-encoding` 维度。
 
 ## `limits:`
 

@@ -53,6 +53,8 @@ pub struct Location {
     pub write_timeout: Option<Duration>,
     /// Response cache limits; `None` for locations that store nothing (`return`, static files).
     pub cache: Option<CachePolicy>,
+    /// gzip level for this location's proxied responses; `None` sends bodies out as they came.
+    pub gzip: Option<u32>,
     /// The gates as they apply *here*: the location's own `access:`/`basic_auth:`/`limits:` if it
     /// wrote them, the site's if it did not. Resolved at compile time so the request path reads
     /// one place and cannot disagree with itself about which of the two applied.
@@ -393,6 +395,26 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
     } else {
         inherited.name.to_string().into_boxed_str()
     };
+    // Compression happens on the way back from a backend, so a level written on a location that
+    // answers by itself has nothing to compress -- the same rule the cache policy below follows.
+    let gzip = lc
+        .gzip
+        .as_ref()
+        .and_then(|g| g.level())
+        .filter(|_| lc.upstream.is_some());
+    // A compressing location keys on the coding the client will get, which is what makes the
+    // `Vary: Accept-Encoding` the compressor writes onto every compressible answer -- to itself,
+    // whether or not this client could take it -- a field the key covers rather than a reason to
+    // store nothing at all.
+    let cache = lc
+        .cache
+        .as_ref()
+        .and_then(|c| c.policy())
+        .filter(|_| lc.upstream.is_some())
+        .map(|mut policy| {
+            policy.varies_by_encoding = gzip.is_some();
+            policy
+        });
     Ok(Location {
         matching: lc.matching,
         path: lc.path.clone(),
@@ -421,13 +443,8 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
         connect_timeout: lc.connect_timeout,
         read_timeout: lc.read_timeout,
         write_timeout: lc.write_timeout,
-        // Only proxied responses reach the cache, so a policy on any other kind of location is
-        // dropped here after `validate_features` has already warned about it.
-        cache: lc
-            .cache
-            .as_ref()
-            .and_then(|c| c.policy())
-            .filter(|_| lc.upstream.is_some()),
+        cache,
+        gzip,
     })
 }
 
