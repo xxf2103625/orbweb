@@ -92,7 +92,7 @@ server:
 | GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
 | GET | `/logs` | `?kind=access\|error\|both`(默认 `access`)、`?tail=N`(每种多少行,默认 100,1..500) | `200 {"kinds":[…],"capacity":500,"held":{"access":N,"error":N},"lines":[{"seq","kind","text"}]}`(按 `seq` 升序);`kind` 认不出来 `400` 并点名可写的三个值 |
 | GET | `/logs/stream` | 同上,再加 `?follow=0`(只要尾巴,读完就断);重连带 `Last-Event-ID: <seq>` | `200 text/event-stream`:`hello`(JSON:种类、容量、此刻各留多少、是否续传)→ 需要时一个 `gap`(`{"dropped":N,"since":seq}`)→ 每行一个事件,**事件名就是种类**(`access`/`error`),`id:` 是那行的 `seq`;空闲 15s 一个 `: ping` 注释 |
-| POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}` 或 `{"prefix":"https://one.test/img/"}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;两个键都给或都不给、或目标不像 URL → `422` |
+| POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}`、`{"prefix":"https://one.test/img/"}` 或 `{"site":"one"}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;三个键给多于一或都不给、URL 不像键、站点名没人应答 → `422` |
 
 `GET /certs` 的两个时间量是同一个来源:`not_after` 是 unix 秒(不是 RFC3339 串),`seconds_left` 是它减现在;`planned[].renewing` 是「为什么要续期」那句话,没在续期就是 `null`。页面把 `renewing` 当布尔用会丢掉这台机器唯一说得出口的续期理由。
 
@@ -157,6 +157,8 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
     -d '{"url":"https://one.test/img/logo.png"}' http://127.0.0.1:8088/cache/purge
 {"ok":true,"purged":1,"bytes_freed":118,"entries_left":41,"bytes_held":1048576}
 ```
+
+`site` 问的不是存储而是路由表:把每个条目键里的 host 拿去问「这个名字归哪个站点」,答出来是它的就删。于是通配 `server_names: [*.example.com]` 的站点、以及答所有没人认领的 host 的 `default_site`,都能一次清干净 —— 这两种名单是 `prefix` 写不出来的。名字没人应答 → `422`,并告诉你去看 `GET /status`。
 
 - `url` 精确匹配一个键;`prefix` 删掉所有以它开头的键,用于「这次发布改了 `/img/` 下的东西」——写 `{"prefix":"https://one.test/img/"}` 而不是 `{"prefix":"/img/"}`,末尾斜杠决定 `/img.png` 是否被带上。
 - 匹配不到就是 `purged: 0`,不是错误:条目可能已经过期被逐出,也可能 URL 写错了,响应里的 `bytes_held` 没变即说明什么都没发生。

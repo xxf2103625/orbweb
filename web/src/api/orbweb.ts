@@ -74,7 +74,7 @@ export const issueCert = (site: string, force = false) =>
 export const setLogLevel = (level: string, target?: string) =>
   api.put<LogLevel>("/log/level", target ? { level, target } : { level });
 
-export const purge = (body: { url: string } | { prefix: string }) =>
+export const purge = (body: { url: string } | { prefix: string } | { site: string }) =>
   api.post<PurgeResult>("/cache/purge", body);
 
 /**
