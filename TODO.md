@@ -80,7 +80,7 @@
 
 ## 1.2 已知限制(M1)
 
-- 一个 listener 一张默认证书 + 按 SNI 换证已实现;但除 listener 自带那张外,目前还没有别的来源能往证书表里放证(ACME 未做),所以同端口多域名要各自一张证还得等 M4 的签发
+- 一个 listener 一张默认证书 + 按 SNI 换证已实现,ACME 也已能往仓库里放证(M4);但**不走 ACME 的域名没有放证入口** —— 自购证书只能配成 listener 的默认证书,通配符要 DNS-01
 - `least_conn` 不可用(pingora 0.9 未提供),用加权 `random` 近似;真要精确再做 `BackendSelection`
 - 配置热加载已可用(`SIGHUP` / `orbweb reload`),但改 listener 地址、加 listener、加 upstream 仍需 `run --upgrade` 重启进程
 - 零停机升级依赖 pingora 的 fd 继承,**仅 Linux**;开发机上 `--upgrade` 会直接报错退出
@@ -188,7 +188,7 @@
   - [x] `GET/PUT /sites/{name}` 站点级读改写:在运行配置真正读过的文件里定位那一个条目,只替换它占的那几行(注释与其余条目不动);diff 预览由调用方做(`GET` 旧文 + 本地拼接 + `POST /check`,与应用同源校验)
   - [x] `PUT /upstreams/{name}/servers` 后端摘除/恢复:写定义该 upstream 的那个文件再走同一条 `apply`,被拒不留在盘上;空数组 `422`
   - [x] `POST /cache/purge`:按完整 URL 精确清,或按前缀清一整棵子树;存储里记下键的原文(`scheme://host/path?query`)才认得出「`/img/` 下面都清掉」,响应回 `purged`/`bytes_freed`;没开缓存 `409`,目标不像 URL 或两个键都给 `422`
-  - [x] `GET /certs`:SNI 表里每个名字用哪张证(issuer、序列号、`not_after`、剩余秒数),外加 `sni_unmatched`(握手要了这个名字但表里没有,于是回落到 listener 自带的证书);签发来源与续期错误等 ACME 落地后再加
+  - [x] `GET /certs`:SNI 表里每个名字用哪张证(issuer、序列号、`not_after`、剩余秒数),外加 `sni_unmatched`(握手要了这个名字但表里没有,于是回落到 listener 自带的证书);ACME 落地后又补了 `planned`(哪些站点在队列里、有没有证)、`pending`(上次失败原因与下次重试倒计时)与 `renew_before_secs`
   - [ ] unix socket 监听、来源白名单、只读角色
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
@@ -207,16 +207,18 @@
 
 ## 4. 进阶:HTTPS 证书自动申请与续期(ACME)
 
-- [ ] ACME 客户端选型定案(RFC 8555;HTTP-01 + TLS-ALPN-01)
-- [ ] 账户管理:密钥持久化、注册、ToS 接受、CA 端点可配(默认 Let's Encrypt,可切 STAGING)
-- [ ] 站点开关 `auto_tls: true` 即自动签发;显式配置 `cert/key` 时优先手动证书
-- [ ] challenge 与代理规则共存:ACME 路径(`/.well-known/acme-challenge/`)优先命中内部 handler,不被站点 rewrite/限速/重定向拦截
-- [ ] 证书仓库:`certs/<domain>/`(全链 + 私钥),原子写入 + 权限 0600
-- [ ] 热替换:新证书装入对应 SNI 的 TLS 上下文,不重启、不断连
-- [ ] 续期循环:到期前 30 天触发,失败指数退避;连续失败告警日志 + `/api/certs` 暴露到期倒计时
-- [ ] 多域名/SAN 单证书;通配符需 DNS-01(依赖 DNS provider 插件,列为后续)
-- [ ] 异常兜底:签发失败继续用旧证书;新站点签发期间先用自签/降级 HTTP
+- [x] ACME 客户端选型定案:`instant-acme 0.8.6`(features `hyper-rustls`/`ring`/`rcgen`),只让它做 RFC 8555 协议与 JWS,challenge、仓库、节奏、退避都在 orbweb 侧。挑战类型只实现了 **HTTP-01**;TLS-ALPN-01 未做(握手侧挂载点已有)
+- [x] 账户管理:`dir/account.json` 存 instant-acme 的凭据,启动时 `from_credentials` 复用,没有才注册一次并立刻落盘(LE 按 IP 计注册数);CA 端点 `letsencrypt` / `letsencrypt-staging` / 自定义目录 URL,`ca_root` 信任 pebble 或私有 ACME 的根
+- [x] 站点开关 `auto_tls: true` 即自动签发(需要 `server.auto_tls`);`listen.tls.cert/key` 仍是该 listener 的默认证书,签发成功后按名字命中优先
+- [x] challenge 与代理规则共存:`request_filter` 在**站点查找之前**查 token 表,`limits`/`basic_auth`/`access`/`rewrite`/location 都挡不住它;token 不认识就直接 404 而不落回站点。已用 pebble 的 VA 与「同站点限速确实生效」两侧同时证明(`tmp/acme_check.sh`)
+- [x] 证书仓库:`dir/certs/<primary>/fullchain.pem` + `privkey.pem`,0600,先写 `<name>.pem.tmp` 再 `rename`;链是 CA 给的整条(leaf + 中间证书)
+- [x] 热替换:新证写进 `CertStore` 的 `ArcSwap` 条目即生效,不重启不断连;`server.auto_tls` 单独进结构指纹,证书内容变化不在指纹里
+- [x] 续期循环:60s 扫一次计划,`seconds_left < server.auto_tls.renew_before`(默认 30d)触发;失败按 primary 名退避 `60s·2^(n-1)` 封顶 6h,连续第 3 次 `log::error!` 一次不刷屏,`GET /certs` 的 `pending` 给出原因与下次重试时间
+- [x] 多域名/SAN 单证书:一个站点的可签发名进同一个 order,仓库里每个名字指向同一个 `CertPair`;通配符需 DNS-01(未实现,只有通配名的站点被 `check` 拒绝)
+- [x] 异常兜底:失败不动仓库里的旧证;新站第一张证之前由 listener 默认证书服务;重启时 `restore()` 从磁盘装回并打日志,CA 不可达也照服务
 - [ ] OCSP stapling(取决于 TLS 后端能力,见「待决策」)
+- [ ] TLS-ALPN-01;DNS-01 与通配符;多实例共享账户的外部锁
+- 验证:`tmp/acme_check.sh` 25 项全绿(pebble + pebble-challtestsrv,验证端口 8080、证书 120 秒)——`check` 接受并 warn 端口、空仓库时 SNI 回落、7 秒内完成 order→HTTP-01→安装、`account.json` 与 0600 私钥落盘、一张证两个 SAN、链含中间证书、`openssl s_client -CAfile` 对两个名字都 `Verify return code: 0`、52 秒后续期且序列号变化且不断连、30 连发 challenge 全 404(同站点普通路径确实 429)、杀掉 pebble 重启后证书从磁盘恢复
 
 ## 5. 进阶:Web 配置页面
 
@@ -242,7 +244,7 @@
 
 - [ ] 单元:location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶
 - [ ] 集成:orbweb + 两个 HTTP 后端,断言 LB 分布、健康摘除与恢复、WebSocket 往返、配置热加载期间请求不失败
-- [ ] ACME:本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路
+- [x] ACME:本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路(`tmp/acme_check.sh`,25 项)
 - [ ] 基准:`wrk`/`hey` 与 nginx 同机对比(目标:吞吐不低于 nginx,P99 更低,内存占用显著更小)
 - [ ] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误
 
@@ -266,7 +268,7 @@
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
 | M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **进行中**:站点级改动、乐观锁、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(102 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
-| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | 未开始 |
+| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 25 项);真实域名签发 + 自动续期待验 |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | 未开始 |
 
 ## 代码结构(M3 进行中)

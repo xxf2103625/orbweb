@@ -20,3 +20,4 @@ tmp/tls/
 !tmp/watch.d/
 !tmp/watch.d/10-site.yaml
 !tmp/echo.py
+!tmp/acme_check.sh
