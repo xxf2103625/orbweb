@@ -19,6 +19,7 @@ const Upstreams = lazy(() => import("../pages/Upstreams"));
 const Certs = lazy(() => import("../pages/Certs"));
 const ConfigPage = lazy(() => import("../pages/Config"));
 const Logs = lazy(() => import("../pages/Logs"));
+const Metrics = lazy(() => import("../pages/Metrics"));
 
 const fallback = (
   <div style={{ padding: 16 }}>
@@ -49,6 +50,7 @@ export const router = createBrowserRouter(
         { path: "certs", element: page(<Certs />) },
         { path: "config", element: page(<ConfigPage />) },
         { path: "logs", element: page(<Logs />) },
+        { path: "metrics", element: page(<Metrics />) },
         { path: "*", element: <NotFound /> },
       ],
     },

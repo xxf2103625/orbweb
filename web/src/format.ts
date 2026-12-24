@@ -47,3 +47,32 @@ export function unixStamp(secs: number): string {
   const at = dayjs.unix(secs);
   return at.isValid() ? at.format("YYYY-MM-DD HH:mm") : "—";
 }
+
+/**
+ * 速率的短写法,给指标页的纵轴与图例用:`824/s`、`12.3k/s`。
+ * 纵轴标签宽度有限,所以千位以上一定收成两位有效数字。
+ */
+export function perSec(n: number): string {
+  if (!Number.isFinite(n)) return "—";
+  if (Math.abs(n) >= 1000) return `${(n / 1000).toFixed(1)}k/s`;
+  if (Math.abs(n) >= 10) return `${n.toFixed(0)}/s`;
+  return `${n.toFixed(1)}/s`;
+}
+
+/**
+ * 秒数收成够短也能读的样子:`820µs`、`1.66ms`、`2.40s`。
+ * 指标页的延迟轴与 P99 都靠它 —— 桶边界最细到 2ms,再细就没有意义了。
+ */
+export function seconds(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n < 0.001) return `${Math.round(n * 1e6)}µs`;
+  if (n < 1) return `${(n * 1000).toFixed(2)}ms`;
+  if (n < 60) return `${n.toFixed(2)}s`;
+  return duration(n);
+}
+
+/** 比率收成百分比;`0.9841` → `98.4%`。纵轴要更短时用 digits=0 */
+export function percent(n: number, digits = 1): string {
+  if (!Number.isFinite(n)) return "—";
+  return `${(n * 100).toFixed(digits)}%`;
+}
