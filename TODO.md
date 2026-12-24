@@ -189,11 +189,11 @@
   - [x] `PUT /upstreams/{name}/servers` 后端摘除/恢复:写定义该 upstream 的那个文件再走同一条 `apply`,被拒不留在盘上;空数组 `422`
   - [x] `POST /cache/purge`:按完整 URL 精确清,或按前缀清一整棵子树;存储里记下键的原文(`scheme://host/path?query`)才认得出「`/img/` 下面都清掉」,响应回 `purged`/`bytes_freed`;没开缓存 `409`,目标不像 URL 或两个键都给 `422`
   - [x] `GET /certs`:SNI 表里每个名字用哪张证(issuer、序列号、`not_after`、剩余秒数),外加 `sni_unmatched`(握手要了这个名字但表里没有,于是回落到 listener 自带的证书);ACME 落地后又补了 `planned`(哪些站点在队列里、有没有证)、`pending`(上次失败原因与下次重试倒计时)与 `renew_before_secs`
-  - [ ] unix socket 监听、来源白名单、只读角色
+  - [x] 监听形态与访问控制:`listen` 除 `IP:port` 外还认 `unix:/path`(建好 `chmod 0600`;名字上有人在听就不抢、记 error,崩溃留下的文件下次启动清掉);`server.admin.allow` 是来源白名单(IP/CIDR/`all`,复用 `access.rs` 的解析),**省略即只允许本机回环**,`/healthz` 不受它管;`server.admin.tokens` 每项带 `role`(`admin` 默认 / `viewer` 只读,写请求得 403)与 `name`,审计在调用方不带 `X-Orbweb-Actor` 时记这个名字
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);134 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);163 项端到端断言在 `tmp/m3_check.sh`。
 
 ### 3.1 后端池运行时更新验证(已执行)
 
@@ -244,18 +244,23 @@
 ### 6.1 M5 可观测性与本轮复审验证(已执行)
 
 - 单元:`cargo test` 117 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染)
-- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 134 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 16 项全绿
+- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 163 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 16 项全绿
 - `cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 - 本轮复审修掉并复验的四件事,每件都带上了能挡住回归的断言:
   - `PUT /sites/{name}` 与 `PUT /upstreams/{name}/servers` 改 fragment 时没拿写锁,与 `SIGHUP` 并发会读半个文件、也会把 reload 刚写的东西盖掉 → 与入口路径共用 `apply_inner` 那把锁。新增 12 项:站点定义在 fragment 里(fixture `tmp/m3.d/10-site.yaml`)时读/写点名那个文件、入口文件不动、被拒的 fragment 编辑原文放回、六轮「写入与 `SIGHUP` 同时打」之后文件仍解析且只有一份定义
   - `If-Match` 只比版本号,磁盘上有一次没应用的手工改动时写入会静默删掉它 → 版本号之后比文件指纹,变了就 412 并说明怎么办(新增 2 项)
   - 原子写用 `rename` 覆盖,把 `0600` 洗成 `0644`、把符号链接甩断 → 穿过链接写目标并保留 mode/owner(新增 5 项)
   - `PUT /upstreams/{name}/servers` 只替换换行写的 flow 序列的首行,剩下的 `]` 与地址留在原地把文件弄成解析不了 → 替换整个值(新增 4 项,fixture 里加了 `flowed` 这个 upstream)
+- 之后补的第 3 节遗留三项(`tmp/m3_check.sh` 134 → 163):
+  - `server.admin.tokens` 每项一个 `role`:`viewer` 读 `/status`、`/metrics` 都是 200,`PUT /config` 是 403 且回答点名角色、版本不动;`role` 省略就是 `admin`(fixture 里那个 `ci-deploy` 就是这么写的);没配/没带 token 都是 401
+  - 审计的 `actor` 在调用方不带 `X-Orbweb-Actor` 时取凭据的 `name`,共用一个 CI token 也分得清哪次是谁
+  - `server.admin.allow`:省略就是只允许回环,`allow: []` 单独起一个实例验(所有 API 403、`/healthz` 仍 200、启动日志说明「没有来源地址被允许」);`listen: unix:/path` 也单独起实例验 `0600`、只读凭据同样不能写、第二个进程不抢有人在听的名字、`kill -9` 留下的文件下次启动清掉
+  - `check` 侧:`unix:/path` 通过,`unix:` 无路径、`allow` 项不像地址、同一 token 配两遍、`role: editor` 都拒绝
 
 ## 7. 验证方案
 
 - [x] 单元:`cargo test` 117 项(location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 134 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 16 项)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 163 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 16 项)
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
 - [ ] 基准:`wrk`/`hey` 与 nginx 同机对比(目标:吞吐不低于 nginx,P99 更低,内存占用显著更小)
@@ -280,7 +285,7 @@
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
-| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(134 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
+| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(163 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项,首次签发手动触发);真实域名签发 + 自动续期待验 |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **可观测性已完成**(`/metrics`、`/healthz`、`/readyz`、运行时日志级别,`tmp/metrics_check.sh` 55 项);**Web UI 未开始** —— 浏览器全流程要等第 5 节 |
 
@@ -320,7 +325,7 @@ orbweb/
 ./tmp/m2_check.sh                                 # 97 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 16 项断言,约 30s
-./tmp/m3_check.sh                                 # Admin API 134 项断言,约 13s
+./tmp/m3_check.sh                                 # Admin API 163 项断言,约 20s
 ./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 55 项断言,约 10s
 ./tmp/acme_check.sh                               # ACME 37 项断言,约 100s(要 pebble + challtestsrv)
 ```

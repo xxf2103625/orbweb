@@ -10,7 +10,18 @@ server:
   grace_period: 2s
   admin:
     listen: 127.0.0.1:18088
+    # Three credentials on purpose: the shorthand (admin), a named read-only one for a scrape, and
+    # a named one whose role is left out so the default is exercised too.
     token: m3token
+    tokens:
+      - token: m3viewer
+        role: viewer
+        name: grafana
+      - token: m3ci
+        name: ci-deploy
+    # Not 127.0.0.0/8: the harness also connects from 127.0.0.2 to show a refusal. Quoted, because
+    # a bare `::1/128` is what YAML calls an implicit key, not an address.
+    allow: ["127.0.0.1/32", "::1/128"]
     audit_log: /Users/xxf/work/orbweb/tmp/m3-audit.log
 
 listen:

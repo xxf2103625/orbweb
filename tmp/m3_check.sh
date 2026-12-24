@@ -47,6 +47,9 @@ field() { jq -r "$1" 2>/dev/null; }
 
 cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
+  [ -n "${UD:-}" ] && kill "$UD" 2>/dev/null
+  [ -n "${DUP:-}" ] && kill "$DUP" 2>/dev/null
+  [ -n "${ALP:-}" ] && kill "$ALP" 2>/dev/null
   [ -n "${E1:-}" ] && kill "$E1" 2>/dev/null
   [ -n "${E2:-}" ] && kill "$E2" 2>/dev/null
   wait 2>/dev/null
@@ -77,6 +80,30 @@ $BIN check -c tmp/m3-warn.yaml 2>&1 | grep -q 'no .token.' \
 printf 'server:\n  admin:\n    listens: 127.0.0.1:18088\n' > tmp/m3-bad3.yaml
 [ "$($BIN check -c tmp/m3-bad3.yaml >/dev/null 2>&1; echo $?)" != 0 ] \
   && ok "check rejects an unknown admin key" || bad "check rejects an unknown admin key" "exit 0"
+
+# A configuration that is otherwise valid, so the only thing a `check` answer can be about is the
+# admin block handed to the helper.
+admin_cfg() { # admin_cfg <admin lines with their indentation> <file>
+  printf 'server:\n  admin:\n%b\nlisten:\n  - id: web\n    addr: 127.0.0.1:18099\nsites:\n  - name: s\n    server_names: [s.test]\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: "x\\n"\n' "$1" > "$2"
+}
+admin_cfg '    listen: unix:tmp/orbweb_check.sock\n    token: t' tmp/m3-uds-ok.yaml
+want "check accepts a unix admin socket" \
+  "$($BIN check -c tmp/m3-uds-ok.yaml >/dev/null 2>&1; echo $?)" "0"
+admin_cfg '    listen: "unix:"' tmp/m3-uds-empty.yaml
+has "check rejects \`unix:\` with no path behind it" \
+  "$($BIN check -c tmp/m3-uds-empty.yaml 2>&1)" "no path behind it"
+admin_cfg '    listen: 127.0.0.1:18099\n    allow: [10.0.0.0/8, nope]' tmp/m3-allow-bad.yaml
+has "check rejects an \`allow\` entry that is not an address or a block" \
+  "$($BIN check -c tmp/m3-allow-bad.yaml 2>&1)" "is not an IP address"
+admin_cfg '    listen: 127.0.0.1:18099\n    tokens:\n      - token: dup\n      - token: dup' tmp/m3-dup.yaml
+has "check rejects one token written twice, whose role would be a coin flip" \
+  "$($BIN check -c tmp/m3-dup.yaml 2>&1)" "configured twice"
+admin_cfg '    listen: 127.0.0.1:18099\n    tokens:\n      - token: x\n        role: editor' tmp/m3-role.yaml
+has "check rejects a role that does not exist" \
+  "$($BIN check -c tmp/m3-role.yaml 2>&1)" "unknown variant \`editor\`"
+admin_cfg '    listen: unix:tmp/orbweb_check.sock\n    token: t\n    allow: [127.0.0.0/8]' tmp/m3-uds-allow.yaml
+has "check says an allowlist is not what guards a socket" \
+  "$($BIN check -c tmp/m3-uds-allow.yaml 2>&1)" "the socket's own permissions"
 
 # --- off unless configured ---------------------------------------------------
 python3 - <<'PY'
@@ -301,10 +328,44 @@ want "the pool is still the one that applied" \
 # made in an editor, so it has to say false.
 has "an API edit of a file is audited as an API edit" "$(tail -1 tmp/m3-audit.log)" '"from_file":false'
 
+# --- who may reach the port, and what each credential may do ------------------
+# `$AUTH` is the `token:` shorthand, which is an admin credential. `server.admin.tokens` holds a
+# named read-only one and a named one whose role is left out, so the default is exercised too.
+ver=$(api GET /status '' | field .version)
+current=$(api GET /config '' | body_of)
+want "a read-only token reads" \
+  "$(api GET /status '' 'Authorization: Bearer m3viewer' | code_of)" "200"
+want "and scrapes /metrics" \
+  "$(api GET /metrics '' 'Authorization: Bearer m3viewer' | code_of)" "200"
+want "but a write from it is refused" \
+  "$(api PUT /config "$current" 'Authorization: Bearer m3viewer' "If-Match: $ver" | code_of)" "403"
+has "and the answer says the role is the reason" \
+  "$(api PUT /config "$current" 'Authorization: Bearer m3viewer' "If-Match: $ver" | body_of)" \
+  "read-only credential (role: viewer)"
+want "a token that is not configured gets 401, not 403" \
+  "$(api GET /status '' 'Authorization: Bearer nothing-here' | code_of)" "401"
+want "and so does a request with no Authorization at all" \
+  "$(api GET /status '' 'Authorization:' | code_of)" "401"
+want "the read-only refusal left no version behind" \
+  "$(api GET /status '' | field .version)" "$ver"
+
+# The list is `127.0.0.1/32` and this harness connects from 127.0.0.1, which is why every request
+# above got an answer at all; the refusal side is a run of its own, because macOS will not let a
+# process bind an address the loopback interface does not have.
+want "an address inside \`allow\` gets an answer" "$(api GET /status '' | code_of)" "200"
+
+# A write by a named credential that says nothing about who it is: with a token shared by a whole
+# CI fleet, the audit log is only useful if the credential's name goes into it.
+want "a \`tokens\` entry whose role is left out can write" \
+  "$(api PUT /config "$current" 'Authorization: Bearer m3ci' "If-Match: $ver" | code_of)" "200"
+has "and the audit line records that name, not whoever holds the token" \
+  "$(tail -1 tmp/m3-audit.log)" '"actor":"ci-deploy"'
+
 # --- rotating the admin token over the API ------------------------------------
 # The address, the token and the audit path are read once when the admin service is built: the
 # write has to be refused and name what needs a new process, not answered with a 200 that leaves
 # the old token in place.
+ver=$(api GET /status '' | field .version)
 rotated=$(api GET /config '' | body_of | sed 's/token: m3token/token: rotatedtoken/')
 want "PUT /config with a new admin token is refused" \
   "$(api PUT /config "$rotated" "If-Match: $ver" | code_of)" "409"
@@ -419,6 +480,86 @@ want "the 0600 mode of a token-bearing config survives the write" \
 kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
 grep -q 'admin api on http://127.0.0.1:18088' tmp/m3-run.log \
   && ok "start-up logs the admin address" || bad "start-up logs the admin address" "$(grep -c admin tmp/m3-run.log)"
+grep -q '3 bearer tokens, 1 of them read-only' tmp/m3-run.log \
+  && ok "start-up says how many credentials answer and how many cannot write" \
+  || bad "start-up says how many credentials answer and how many cannot write" "$(grep 'admin api' tmp/m3-run.log)"
+
+# --- the same API on a unix socket --------------------------------------------
+# No port, so no address to filter: the file mode is the access control, and the two things that can
+# go wrong are a socket a crash left behind and a second process stealing the name.
+UDS=tmp/m3-admin.sock
+rm -f "$UDS"
+sed -e "s|listen: 127.0.0.1:18088|listen: unix:$UDS|" \
+    -e 's|addr: 127.0.0.1:18081|addr: 127.0.0.1:18091|' tmp/m3.yaml > tmp/m3-uds.yaml
+uds() { curl -sS -m 10 --unix-socket "$UDS" -H "$1" "http://orbweb$2"; }
+$BIN run -c tmp/m3-uds.yaml > tmp/m3-uds-run.log 2>&1 & UD=$!
+for _ in $(seq 1 60); do [ -S "$UDS" ] && break; sleep 0.25; done
+want "the socket answers" "$(uds "$AUTH" /status | jq -r 'has("version")')" "true"
+want "and it is 0600, so another user's process cannot talk to it" "$(stat -f %Lp "$UDS")" "600"
+want "a read-only token reads over the socket" \
+  "$(uds 'Authorization: Bearer m3viewer' /status | jq -r 'has("version")')" "true"
+want "and still cannot write over it" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' --unix-socket "$UDS" -X PUT \
+      -H 'Authorization: Bearer m3viewer' -H 'If-Match: "1"' -d 'server: {}' http://orbweb/config)" \
+  "403"
+
+# A second process on the same socket: taking the name would leave the first serving on an unlinked
+# inode while this one answers on the path.
+sed -e 's|addr: 127.0.0.1:18091|addr: 127.0.0.1:18092|' \
+    -e 's|/tmp/orbweb_m3\.pid|/tmp/orbweb_m3_dup.pid|' \
+    -e 's|/tmp/orbweb_m3\.sock|/tmp/orbweb_m3_dup.sock|' \
+    tmp/m3-uds.yaml > tmp/m3-uds-dup.yaml
+$BIN run -c tmp/m3-uds-dup.yaml > tmp/m3-uds-dup.log 2>&1 & DUP=$!
+for _ in $(seq 1 60); do
+  grep -q 'something is already listening' tmp/m3-uds-dup.log && break
+  sleep 0.25
+done
+grep -q "something is already listening on $UDS" tmp/m3-uds-dup.log \
+  && ok "a second process refuses the socket instead of stealing it" \
+  || bad "a second process refuses the socket instead of stealing it" "$(tail -3 tmp/m3-uds-dup.log)"
+kill "$DUP" 2>/dev/null; wait "$DUP" 2>/dev/null
+
+# `kill -9` leaves the socket file with nothing behind it; the next start-up has to clear it.
+kill -9 "$UD" 2>/dev/null; wait "$UD" 2>/dev/null
+[ -S "$UDS" ] && ok "a killed process leaves the socket file behind" \
+  || bad "a killed process leaves the socket file behind" "gone"
+$BIN run -c tmp/m3-uds.yaml > tmp/m3-uds2-run.log 2>&1 & UD=$!
+for _ in $(seq 1 60); do
+  grep -q 'removing the stale socket file' tmp/m3-uds2-run.log && break
+  sleep 0.25
+done
+grep -q 'removing the stale socket file' tmp/m3-uds2-run.log \
+  && ok "the next start-up clears the socket a crash left behind" \
+  || bad "the next start-up clears the socket a crash left behind" "$(tail -3 tmp/m3-uds2-run.log)"
+want "and the API answers again" "$(uds "$AUTH" /status | jq -r 'has("version")')" "true"
+kill "$UD" 2>/dev/null; wait "$UD" 2>/dev/null
+rm -f "$UDS" tmp/m3-uds.yaml tmp/m3-uds-dup.yaml tmp/m3-uds-dup.log tmp/m3-uds2-run.log
+
+# --- an allowlist that names nobody -------------------------------------------
+# `allow: []` is the "the port is open on the interface, but only the health check answers" shape.
+# The one thing it must not do is answer the API anyway because the list happened to be empty.
+sed -e 's|addr: 127.0.0.1:18081|addr: 127.0.0.1:18093|' \
+    -e 's|listen: 127.0.0.1:18088|listen: 127.0.0.1:18098|' \
+    -e 's|allow: \["127.0.0.1/32", "::1/128"\]|allow: []|' \
+    -e 's|/tmp/orbweb_m3\.pid|/tmp/orbweb_m3_allow.pid|' \
+    -e 's|/tmp/orbweb_m3\.sock|/tmp/orbweb_m3_allow.sock|' \
+    tmp/m3.yaml > tmp/m3-allow.yaml
+$BIN run -c tmp/m3-allow.yaml > tmp/m3-allow-run.log 2>&1 & ALP=$!
+for _ in $(seq 1 60); do
+  curl -sS -m 2 -o /dev/null http://127.0.0.1:18098/healthz 2>/dev/null && break
+  sleep 0.25
+done
+want "an empty \`allow\` refuses the API even to a listed-looking loopback request" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H "$AUTH" http://127.0.0.1:18098/status)" "403"
+has "and says which setting refused" \
+  "$(curl -sS -m 10 -H "$AUTH" http://127.0.0.1:18098/status)" "is not in"
+want "liveness still answers, which is the reason the setting is usable" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:18098/healthz)" "200"
+grep -q 'no source address is allowed' tmp/m3-allow-run.log \
+  && ok "start-up says the API is answering nobody" \
+  || bad "start-up says the API is answering nobody" "$(grep 'admin api' tmp/m3-allow-run.log)"
+kill "$ALP" 2>/dev/null; wait "$ALP" 2>/dev/null
+rm -f tmp/m3-allow.yaml tmp/m3-allow-run.log
 
 echo
 if [ "${#fails[@]}" -eq 0 ]; then

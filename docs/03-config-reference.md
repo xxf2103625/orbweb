@@ -307,13 +307,17 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 ## `server.admin`
 
-控制 API。整块不写 = 一个监听口都不开。`listen`/`token`/`audit_log` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),所以 `server.admin` 在结构指纹里:改它 reload 会 `409` 并点名 `server.admin`,而不是回一个 `200` 却继续用旧 token —— 要换得 `orbweb run --upgrade` 或重启。语义与端点见 [07-admin-api.md](07-admin-api.md)。
+控制 API。整块不写 = 一个监听口都不开。`listen`/`token`/`tokens`/`allow`/`audit_log` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),所以 `server.admin` 在结构指纹里:改它 reload 会 `409` 并点名 `server.admin`,而不是回一个 `200` 却继续用旧 token —— 要换得 `orbweb run --upgrade` 或重启。鉴权顺序是**来源地址 → 凭据 → 角色**,语义与端点见 [07-admin-api.md](07-admin-api.md)。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
-| `listen` | `IP:port` | `127.0.0.1:8088` | 必须能解析成 `SocketAddr`;与任一 `listen[].addr` 相同 → error | 启动 |
-| `token` | 字符串 | 未配 = 不认证(warn) | 空串(`""`)→ error,要匿名就别写这个键 | 启动 |
+| `listen` | `IP:port` 或 `unix:/path` | `127.0.0.1:8088` | 前者必须解析成 `SocketAddr`,与任一 `listen[].addr` 相同 → error;后者 `unix:` 后面必须有路径 → 否则 error。socket 建好就 `0600`;名字上还有人在听就不抢(记 error 走开),没人应答的残留文件删掉重建 | 启动 |
+| `token` | 字符串 | 未配且无 `tokens` = 不认证(warn) | 空串(`""`)→ error,要匿名就别写这个键;与 `tokens` 里某项同值 → error(同一个密钥两个角色,谁生效看遍历顺序) | 启动 |
+| `tokens` | 列表 | 空 | 每项:`token` 必填(空串 → error)、`role` 取 `admin`(默认)或 `viewer`(只读,写请求 `403`)、`name` 写进审计(空串 → error;省略则记 `tokens#N`) | 启动 |
+| `allow` | 字符串列表 | 未配 = 只允许本机回环(`127.0.0.0/8`、`::1/128`) | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。空列表 = 谁都拒,`/healthz` 除外(warn)。`listen` 是 unix 时 warn:socket 没有来源地址可查,访问控制是文件权限 | 启动 |
 | `audit_log` | 路径 | 未配 = 不记 | 不校验存在性;追加写,交给日志轮转归档 | 启动 |
+
+YAML 里 IPv6 记得加引号:裸 `::1/128` 会被解析成隐式键(`mapping values are not allowed in this context`),`allow: ["127.0.0.1/32", "::1/128"]` 才是两个地址。
 
 ## 单位与格式
 
@@ -461,7 +465,13 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | `cache.max_bytes` 解析失败 | ``server.cache: `max_bytes` unknown size unit `x` in `256x` `` |
 | `cache.max_object_size` 解析失败 | ``server.cache: `max_object_size` `8.5m` is not a size`` |
 | `max_object_size` > `max_bytes` | ``server.cache: `max_object_size` 8m exceeds `max_bytes` 4m, so no response of that size can ever be stored`` |
-| `admin.listen` 不是数字 `IP:port` | ``server.admin: `listen` must be a numeric IP:port, got `localhost:8088` `` |
+| `admin.listen` 既不是数字 `IP:port` 也不是 `unix:/path` | ``server.admin: `listen` must be a numeric IP:port or `unix:/path`, got `localhost:8088` `` |
+| `admin.listen` 写成 `unix:` 后面没有路径 | ``server.admin: `listen` is `unix:` with no path behind it`` |
+| `admin.allow` 里一项解不出 | ``server.admin: `allow` entry `nope` is not an IP address, a CIDR block or `all` `` |
+| `admin.tokens` 里一项没写 `token` | ``server.admin: a `tokens` entry has no `token` `` |
+| `admin.tokens` 里一项 `name: ""` | ``server.admin: a `tokens` entry has an empty `name` `` |
+| `admin.tokens` 的 `role` 不认识 | ``server.admin.tokens[0].role: unknown variant `editor`, expected `admin` or `viewer` `` |
+| 同一个密钥既写在 `token` 又写在 `tokens` | ``server.admin: the same `token` is configured twice, so its role would depend on which entry is checked first`` |
 | `admin.listen` 撞上某个 listener | ``server.admin: `0.0.0.0:80` is already bound by listen `web` `` |
 | `admin.token` 是空串 | ``server.admin: `token` is empty; drop the key to run unauthenticated`` |
 | `next_upstream.statuses` 里有越界状态 | ``upstream `app`: `next_upstream.statuses` entry 302 must be 400..=599`` |
@@ -505,7 +515,9 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `index` 清空且 `autoindex` 关 | ``site `app` location #5: no `index` file and `autoindex` off, directory requests will 404`` |
 | 跳转目标是相对路径 | ``site `app` location #4: redirect target `/new` is relative, some clients require an absolute URL`` |
 | `next_upstream.statuses` 配了但 `retries: 0` | ``upstream `app`: `next_upstream.statuses` has no effect with `retries: 0` `` |
-| `admin` 没配 `token` | ``server.admin: no `token`, anyone who can reach the port can change the configuration`` |
+| `admin` 没配任何凭据 | ``server.admin: no `token`, anyone who can reach the port can change the configuration`` |
+| `admin.allow` 写成空列表 | ``server.admin: `allow` is empty, so every request but `/healthz` is refused`` |
+| `admin.allow` 配在 unix socket 上 | ``server.admin: `allow` checks source addresses and a unix socket has none; the socket's own permissions are the access control`` |
 
 另外两条与配置有关但只在**运行时**出现(`server.error_log`、`server.user`/`group` 在前景模式下不生效),原文与原因见 [05-operations.md](05-operations.md) 的前台与 daemon。
 

@@ -1,10 +1,10 @@
 # 指标与健康端点(M5)
 
-本文范围:`/metrics` 暴露什么、Prometheus 文本格式约定、`/healthz` 与 `/readyz`、运行时改日志级别。全部已实现;端到端断言在 `tmp/metrics_check.sh`(55 项,含计数自洽、缓存命中、限速拒绝、后端全挂时的 readiness、日志级别热调)。
+本文范围:`/metrics` 暴露什么、Prometheus 文本格式约定、`/healthz` 与 `/readyz`、运行时改日志级别。全部已实现;端到端断言在 `tmp/metrics_check.sh`(55 项,含计数自洽、缓存命中、限速拒绝、后端全挂时的 readiness、日志级别热调)。给抓取器单开一个 `role: viewer` 的 token:它读得到全部指标,写不动任何东西。
 
 ## 暴露位置
 
-与 Admin API 同端口同进程,即 `server.admin.listen`(默认 `127.0.0.1:8088`),同样吃 `server.admin.token` —— 抓取器要带 `Authorization: Bearer <token>`(见 [07-admin-api.md](07-admin-api.md))。`/metrics` 不挂到业务 listener 上:抓取流量混进访问日志会污染每站 QPS,而且指标本来就不该对公网开放。渲染是拉取时现算 —— gauge 读原子量,histogram 读预置桶,不缓存整篇文本。
+与 Admin API 同端口同进程,即 `server.admin.listen`(默认 `127.0.0.1:8088`,也可以是 `unix:/path`),同样吃 `server.admin` 的凭据 -- 抓取器要带 `Authorization: Bearer <token>`(见 [07-admin-api.md](07-admin-api.md))。`/metrics` 不挂到业务 listener 上:抓取流量混进访问日志会污染每站 QPS,而且指标本来就不该对公网开放。渲染是拉取时现算 —— gauge 读原子量,histogram 读预置桶,不缓存整篇文本。
 
 ## 指标集
 
