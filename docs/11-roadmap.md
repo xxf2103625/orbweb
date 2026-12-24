@@ -9,7 +9,7 @@
 | M1 | 静态配置多站点反向代理 | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 TODO.md 1.1 验证记录 |
 | M2 | nginx 基础功能补齐 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 TODO.md 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
 | M3 | 动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **进行中**:站点级改动、乐观锁、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(102 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,见 [07-admin-api.md](07-admin-api.md) |
-| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | 未开始,设计见 [08-tls-acme.md](08-tls-acme.md) |
+| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 25 项:签发 7s、续期 52s、CA 挂掉后从磁盘恢复);真实域名签发 + 自动续期待验,见 [08-tls-acme.md](08-tls-acme.md) |
 | M5 | Web UI + 可观测性 | 浏览器完成建站 → 签发 → 看指标全流程 | 未开始,设计见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md) |
 
 M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API 上。M4 与 M5 之间没有硬依赖,但 SNI 逐连接选证是证书页能看到东西的前提,所以顺序上 M4 先。
@@ -21,7 +21,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 节 | 内容 | 状态 | 设计文档 |
 | --- | --- | --- | --- |
 | 3 | 配置分层与内存快照、后端池运行时增删、路由表原子替换、配置 watcher、Admin API、审计与回滚、乐观锁 | 部分完成:除后端增删与 watcher 外都已落地 | [07-admin-api.md](07-admin-api.md) |
-| 4 | ACME 选型定案、账户管理、`auto_tls`、challenge 共存、证书仓库、热替换、续期与退避、SAN/通配符、异常兜底、OCSP | 未开始 | [08-tls-acme.md](08-tls-acme.md) |
+| 4 | ACME 选型定案、账户管理、`auto_tls`、challenge 共存、证书仓库、热替换、续期与退避、SAN/通配符、异常兜底、OCSP | 大部分完成:HTTP-01 签发、账户持久化、challenge 先于站点规则、仓库与热替换、续期与退避、多 SAN 单证、失败兜底、`/certs` 诊断已落地;TLS-ALPN-01、DNS-01/通配符、OCSP stapling 未做 | [08-tls-acme.md](08-tls-acme.md) |
 | 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证与角色、UI 自身证书 | 未开始 | [09-web-ui.md](09-web-ui.md) |
 | 6 | `/metrics`、`/healthz`、`/readyz`、运行时调日志级别、优雅停机核对 | 未开始 | [10-metrics.md](10-metrics.md) |
 
@@ -33,7 +33,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | --- | --- | --- |
 | 单元 | location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶 | 已有 59 项单元测试覆盖其中大部分(见 TODO.md 2.1),但没按第 7 节口径逐项核对过,勾掉之前要补齐缺口 |
 | 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败 | `tmp/m2_check.sh` 97 项断言已覆盖前几项 |
-| ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | 未开始,计划脚本 `tmp/acme_check.sh` |
+| ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 25 项全绿(pebble 配 8080 验证端口、120 秒证书) |
 | 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | 未跑过;没有实测数据前不宣称「比 nginx 快多少」 |
 | 升级 | fd 继承期间持续打流,断言 0 连接错误 | 只在 Linux 可验,待 Linux CI |
 
@@ -54,7 +54,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 限制 | 说明与绕过 |
 | --- | --- |
 | 零停机升级只在 Linux | pingora 的 fd 继承只在 Linux 实现;非 Linux 上 `orbweb run --upgrade` 在启动前就报错退出,不会拖到 bootstrap 里冒 `ECONNREFUSED` |
-| 一个 listener 一张证书 | 同端口多域名需要 SNI 逐连接选证,与 ACME 一起做(M4) |
+| 不走 ACME 的域名没有放证入口 | SNI 逐连接选证与 ACME 签发已实现,但仓库的条目只来自 ACME;自购证书只能当 listener 默认证书,通配符要 DNS-01 |
 | 结构性变更必须换进程 | 线程数、listener 地址/增删、TLS 材料、upstream 拓扑、`server.cache` 由 `reload.rs::structural_parts` 判定,`reload` 会整次拒绝并点名是哪几项,要 `orbweb run --upgrade` |
 | `least_conn` 缺失 | pingora 0.9 未提供,先用加权 `random` 近似;要精确得自实现 `BackendSelection` |
 | 缓存只在内存,整存整取 | 响应要等最后一个字节才写入存储,第一个读者承担一次完整回源;没有磁盘后端,重启即空;淘汰是插入前扫一遍找最冷条目,预算打满时才成热点 |

@@ -1,0 +1,339 @@
+#!/usr/bin/env bash
+# ACME end-to-end against pebble: order -> HTTP-01 validation -> install -> serve by SNI ->
+# renew -> hot swap -> survive a restart with the CA unreachable.
+#
+# Needs pebble, its challenge test server, and the pebble source tree (for the TLS fixtures that
+# sign pebble's own API). Roughly:
+#
+#   git clone --depth 1 https://github.com/letsencrypt/pebble ~/work/pebble-src
+#   cd ~/work/pebble-src
+#   go build -o /tmp/pb/pebble ./cmd/pebble
+#   go build -o /tmp/pb/pebble-challtestsrv ./cmd/pebble-challtestsrv
+#   PEBBLE_SRC=~/work/pebble-src PEBBLE_BIN=/tmp/pb tmp/acme_check.sh
+#
+# pebble is told to validate on port 8080 (it is a test CA; the port is its own configuration) and
+# to issue 120-second certificates, so the renewal window opens about a minute after issuance and
+# the renewal is observable inside the run.
+#
+# Everything it writes goes to tmp/acme-run/, which is not tracked.
+set -uo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+PEBBLE_SRC=${PEBBLE_SRC:-$HOME/work/pebble-src}
+PEBBLE_BIN=${PEBBLE_BIN:-/tmp/pb}
+BIN=${ORBWEB:-$REPO/target/debug/orbweb}
+D=$REPO/tmp/acme-run
+ROOT=$PEBBLE_SRC/test/certs/pebble.minica.pem # signs pebble's own HTTPS API: what orbweb trusts
+ISSUER_ROOT=$D/pebble-root.pem                # signs what it issues: generated at each start-up
+CFG=$D/orbweb.yaml
+STATE=$D/acme-state
+pass=0
+fail=0
+
+ok() { printf 'PASS  %s\n' "$1"; pass=$((pass + 1)); }
+no() { printf 'FAIL  %s\n' "$1"; fail=$((fail + 1)); }
+note() { printf '      %s\n' "$1"; }
+
+# waitfor <description> <seconds> <command...>
+waitfor() {
+  local what=$1 limit=$2
+  shift 2
+  local i
+  for ((i = 0; i < limit; i++)); do
+    if "$@" >/dev/null 2>&1; then
+      ok "$what (after ${i}s)"
+      return 0
+    fi
+    sleep 1
+  done
+  no "$what (not within ${limit}s)"
+  return 1
+}
+
+pids=()
+start() { # start <logfile> <command...>
+  local log=$1
+  shift
+  # A new session per process: whatever cleans up the shell that launched this script (a CI
+  # runner, an agent harness) tends to signal the whole process group, and a renewal that takes
+  # two minutes should not be at the mercy of that. `kill` below still works because setsid execs
+  # the program rather than forking it.
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" >"$log" 2>&1 &
+  else
+    "$@" >"$log" 2>&1 &
+  fi
+  pids+=($!)
+}
+
+finish() {
+  local pid
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done
+  wait 2>/dev/null
+}
+trap finish EXIT
+
+for binary in "$PEBBLE_BIN/pebble" "$PEBBLE_BIN/pebble-challtestsrv" "$BIN"; do
+  if [ ! -x "$binary" ]; then
+    printf 'no executable at %s — see the header of this script\n' "$binary" >&2
+    exit 1
+  fi
+done
+if [ ! -f "$ROOT" ]; then
+  printf 'no pebble fixtures at %s — set PEBBLE_SRC\n' "$ROOT" >&2
+  exit 1
+fi
+command -v jq >/dev/null || {
+  echo "needs jq" >&2
+  exit 1
+}
+
+rm -rf "$D"
+mkdir -p "$STATE"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+  -keyout "$D/bootstrap.key" -out "$D/bootstrap.crt" \
+  -subj "/CN=fallback.test" -addext "subjectAltName=DNS:fallback.test" >/dev/null 2>&1
+
+cat >"$D/pebble.json" <<JSON
+{
+  "pebble": {
+    "listenAddress": "127.0.0.1:14000",
+    "managementListenAddress": "127.0.0.1:15000",
+    "certificate": "$PEBBLE_SRC/test/certs/localhost/cert.pem",
+    "privateKey": "$PEBBLE_SRC/test/certs/localhost/key.pem",
+    "httpPort": 8080,
+    "tlsPort": 5001,
+    "ocspResponderURL": "",
+    "externalAccountBindingRequired": false,
+    "keyAlgorithm": "ecdsa",
+    "profiles": {
+      "default": {
+        "description": "two minute certificates so renewal is observable",
+        "validityPeriod": 120
+      }
+    }
+  }
+}
+JSON
+
+# One site on two listeners, with a rate limit and a redirect that must not get in the way of the
+# CA's validation request. `web6` exists because pebble's validator prefers the AAAA it is given.
+cat >"$CFG" <<YAML
+server:
+  threads: 2
+  daemon: false
+  pid_file: $D/orbweb.pid
+  upgrade_sock: $D/orbweb.sock
+  grace_period: 2s
+  admin:
+    listen: 127.0.0.1:8088
+  auto_tls:
+    ca: https://127.0.0.1:14000/dir
+    contact: ["ops@orbweb.test"]
+    dir: $STATE
+    ca_root: $ROOT
+    renew_before: 110s
+
+listen:
+  - id: web
+    addr: "127.0.0.1:8080"
+  - id: web6
+    addr: "[::1]:8080"
+  - id: web-tls
+    addr: "127.0.0.1:8443"
+    tls:
+      cert: $D/bootstrap.crt
+      key: $D/bootstrap.key
+
+sites:
+  - name: acme
+    server_names: ["acme.test", "www.acme.test"]
+    listen: [web, web6, web-tls]
+    auto_tls: true
+    limits:
+      rate: 1
+      burst: 2
+      key: client_ip
+      status: 429
+    locations:
+      - match: regex
+        path: "^/old\$"
+        rewrite:
+          to: "https://\$host/new"
+          status: 301
+      - path: /
+        return:
+          status: 200
+          body: "hello from orbweb\n"
+YAML
+
+# --- the CA -------------------------------------------------------------------
+start "$D/challtestsrv.log" "$PEBBLE_BIN/pebble-challtestsrv" \
+  -dnsserver 127.0.0.1:8053 -management 127.0.0.1:8055 -http01 "" -https01 "" -tlsalpn01 ""
+waitfor "challtestsrv answering DNS" 15 curl -s -o /dev/null http://127.0.0.1:8055/ || true
+curl -s -o /dev/null -d '{"ip":"127.0.0.1"}' http://127.0.0.1:8055/set-default-ipv4
+curl -s -o /dev/null -d '{"ip":"::1"}' http://127.0.0.1:8055/set-default-ipv6
+start "$D/pebble.log" "$PEBBLE_BIN/pebble" -config "$D/pebble.json" -dnsserver 127.0.0.1:8053
+waitfor "pebble serving an ACME directory" 20 \
+  bash -c "curl -sk https://127.0.0.1:14000/dir | grep -q newNonce" || {
+  tail -20 "$D/pebble.log"
+  exit 1
+}
+# pebble generates its issuance root at start-up and serves it on the management interface, which
+# speaks HTTPS with a certificate signed by the fixtures in its own source tree.
+curl -sf --cacert "$ROOT" https://127.0.0.1:15000/roots/0 >"$ISSUER_ROOT" &&
+  ok "pebble's issuance root is readable from its management port" ||
+  no "pebble's issuance root is readable from its management port"
+
+# --- orbweb -------------------------------------------------------------------
+if "$BIN" check -c "$CFG" >"$D/check.log" 2>&1; then
+  ok "orbweb check accepts the auto_tls configuration"
+else
+  no "orbweb check accepts the auto_tls configuration"
+  cat "$D/check.log"
+fi
+grep -q "port 80" "$D/check.log" &&
+  ok "check warns that the validation listener is not on port 80" ||
+  no "check warns that the validation listener is not on port 80"
+
+start "$D/orbweb.log" "$BIN" run -c "$CFG"
+waitfor "orbweb serving the site before any certificate exists" 20 \
+  bash -c "curl -sf --resolve acme.test:8080:127.0.0.1 http://acme.test:8080/ |
+    grep -q 'hello from orbweb'" || {
+  tail -30 "$D/orbweb.log"
+  exit 1
+}
+
+current_serial() {
+  curl -s http://127.0.0.1:8088/certs |
+    jq -r '.certificates[] | select(.name == "acme.test") | .serial' 2>/dev/null
+}
+
+served_cn() {
+  echo | openssl s_client -connect 127.0.0.1:8443 -servername "$1" 2>/dev/null |
+    openssl x509 -noout -subject 2>/dev/null
+}
+
+# macOS curl is SecureTransport/LibreSSL and will not take a private root from --cacert, so chain
+# verification is done with openssl and the body is fetched with -k: two separate claims.
+verifies() {
+  echo | openssl s_client -connect 127.0.0.1:8443 -servername "$1" -CAfile "$ISSUER_ROOT" 2>/dev/null |
+    grep -q "Verify return code: 0"
+}
+
+served_cn acme.test | grep -q fallback.test &&
+  ok "SNI with nothing in the store falls back to the listener's certificate" ||
+  no "SNI with nothing in the store falls back to the listener's certificate"
+
+# --- issuance -----------------------------------------------------------------
+waitfor "the order completes and the certificate is in the store" 150 \
+  bash -c "curl -sf http://127.0.0.1:8088/certs | jq -e '.planned[0].issued == true'"
+
+grep -q "issued acme.test for" "$D/orbweb.log" &&
+  ok "the issuance is logged with the names it covers" ||
+  no "the issuance is logged with the names it covers"
+[ -s "$STATE/account.json" ] &&
+  ok "the ACME account is persisted for the next restart" ||
+  no "the ACME account is persisted for the next restart"
+
+CHAIN=$STATE/certs/acme.test/fullchain.pem
+KEY=$STATE/certs/acme.test/privkey.pem
+[ -s "$CHAIN" ] && [ -s "$KEY" ] &&
+  ok "the pair is written under dir/certs/<primary>/" ||
+  no "the pair is written under dir/certs/<primary>/"
+if [ -f "$KEY" ]; then
+  mode=$(stat -f %Lp "$KEY")
+  [ "$mode" = 600 ] && ok "the private key is 0600" || no "the private key is 0600 (got $mode)"
+fi
+
+san=$(openssl x509 -in "$CHAIN" -noout -ext subjectAltName 2>/dev/null)
+issuer=$(openssl x509 -in "$CHAIN" -noout -issuer 2>/dev/null)
+echo "$san" | grep -q "DNS:acme.test" && echo "$san" | grep -q "DNS:www.acme.test" &&
+  ok "one certificate covers both names of the site" ||
+  no "one certificate covers both names of the site: $san"
+echo "$issuer" | grep -q "Pebble Intermediate CA" &&
+  ok "the certificate is issued by pebble's CA" ||
+  no "the certificate is issued by pebble's CA: $issuer"
+blocks=$(grep -c "BEGIN CERTIFICATE" "$CHAIN")
+[ "$blocks" -eq 2 ] &&
+  ok "the stored chain is leaf + intermediate, not a leaf alone" ||
+  no "the stored chain is leaf + intermediate, not a leaf alone (got $blocks)"
+
+# --- serving it ---------------------------------------------------------------
+verifies acme.test &&
+  ok "the chain served for acme.test verifies against pebble's root" ||
+  no "the chain served for acme.test verifies against pebble's root"
+body=$(curl -sk --resolve acme.test:8443:127.0.0.1 https://acme.test:8443/)
+[ "$body" = "hello from orbweb" ] &&
+  ok "the TLS site answers over the issued certificate" ||
+  no "the TLS site answers over the issued certificate (got: $body)"
+verifies www.acme.test &&
+  ok "the second name is served by the same certificate" ||
+  no "the second name is served by the same certificate"
+curl -s http://127.0.0.1:8088/certs |
+  jq -e '.certificates[] | select(.name == "acme.test") | .seconds_left < 130' >/dev/null &&
+  ok "GET /certs reports the pebble certificate and its countdown" ||
+  no "GET /certs reports the pebble certificate and its countdown"
+
+# --- renewal and hot swap -----------------------------------------------------
+serial=$(current_serial)
+note "serial at issuance: $serial"
+renewed=0
+for ((i = 0; i < 180; i++)); do
+  now=$(current_serial)
+  if [ -n "$now" ] && [ "$now" != "$serial" ]; then
+    renewed=1
+    break
+  fi
+  sleep 1
+done
+if [ "$renewed" -eq 1 ]; then
+  ok "the renewal lands inside the window (after ${i}s)"
+else
+  no "the renewal lands inside the window (serial still $serial after 180s)"
+fi
+note "serial after renewal: $(current_serial)"
+verifies acme.test &&
+  ok "the renewed chain verifies too, and is served without a restart" ||
+  no "the renewed chain verifies too, and is served without a restart"
+
+# --- the CA must not be blockable by a site rule ------------------------------
+codes=$(
+  for _ in $(seq 30); do
+    curl -s -o /dev/null -w '%{http_code}\n' \
+      --resolve acme.test:8080:127.0.0.1 \
+      http://acme.test:8080/.well-known/acme-challenge/nosuchtoken
+  done
+)
+distinct=$(printf '%s\n' "$codes" | sort -u | paste -sd, -)
+[ "$distinct" = "404" ] &&
+  ok "30 validation requests in a row get a 404, never a 429, 301 or the site's 200" ||
+  no "30 validation requests in a row get a 404, never a 429, 301 or the site's 200 (got $distinct)"
+# The limit really is armed on this site: the same burst against the site answers 429.
+sleep 3
+limited=$(
+  for _ in $(seq 10); do
+    curl -s -o /dev/null -w '%{http_code}\n' --resolve acme.test:8080:127.0.0.1 http://acme.test:8080/
+  done
+)
+printf '%s\n' "$limited" | grep -q 429 &&
+  ok "the site's own rate limit is armed, so the check above proves something" ||
+  no "the site's own rate limit is armed, so the check above proves something ($limited)"
+
+# --- persistence with the CA gone ---------------------------------------------
+for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done
+pids=()
+sleep 1
+start "$D/orbweb2.log" "$BIN" run -c "$CFG"
+waitfor "the certificate is restored from disk with pebble unreachable" 20 verifies acme.test
+grep -q "certificate(s) restored" "$D/orbweb2.log" &&
+  ok "the restore is reported at start-up" || no "the restore is reported at start-up"
+
+printf '\n%d passed, %d failed\n' "$pass" "$fail"
+if [ "$fail" -ne 0 ]; then
+  echo "--- orbweb.log"
+  grep -vE '"GET /' "$D/orbweb.log" | tail -40
+  echo "--- orbweb2.log"
+  tail -20 "$D/orbweb2.log"
+fi
+[ "$fail" -eq 0 ]

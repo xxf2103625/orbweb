@@ -118,7 +118,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls.key` | 路径 | 未配 = error | 同上 | `--upgrade` |
 | `tls.h2` | bool | `true` | 无 | `--upgrade` |
 
-一个 listener 一张证书:同一 `addr` 上的多个 TLS 站点共用它。站点级**没有** TLS 字段,SNI 逐连接选证随 ACME 一起来,见 [08-tls-acme.md](08-tls-acme.md)。
+`tls.cert/key` 是这个 listener 的**默认**证书:同一 `addr` 上任何没能在 SNI 仓库里命中的连接都用它。站点级**没有** TLS 字段;按名字换证由 `CertStore` 完成,里面的条目来自 ACME(`server.auto_tls` + `sites[].auto_tls`),机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
 
 ## `upstreams:`
 
