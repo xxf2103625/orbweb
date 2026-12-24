@@ -229,7 +229,7 @@
 - [x] 站点编辑器:YAML 原文编辑,保存前 `POST /check/site` + diff 预览再应用;412 给「重新拉取 / 明确覆盖」两条出路 —— 表单与 YAML 双向(表单 schema 由配置模型生成)未做,真源是 YAML
 - [x] upstream 实时视图:每个后端健康状态、被动摘除的剩余冷却、失败计数;摘除/恢复用 `PUT /upstreams/{name}/servers` 整组替换(写回定义它的文件)
 - [x] 证书页:已签发列表(到期与剩余)、`planned` 的首次签发按钮、`pending` 的失败原因与下次重试;强制续签走 `force`
-- [ ] 日志页:access/error log 尾部实时流(SSE 或 WebSocket)—— 后置,`GET /logs/stream` 还没做;配置页先给了运行期日志级别开关
+- [x] 日志页:access/error log 尾部实时流 —— `GET /logs`(一次性尾巴)与 `GET /logs/stream`(SSE,`Last-Event-ID` 续传、`gap` 事件说明丢了几行),读的是进程内的环形缓冲(`live.rs`),所以没配 `file` 的访问行与错误日志也在;页面用 `fetch` 读流而不是 `EventSource`(它带不了 `Authorization`)。见 [docs/07-admin-api.md](docs/07-admin-api.md)
 - [ ] 指标页:QPS、P99 延迟、错误率、缓存命中率(读 `/metrics` 快照)—— 后置,概览页只报缓存占用
 - [x] 认证:token + 只读/管理员两角色(UI 按 `/whoami` 收起写控件)。**session 登录、登录限速、CSRF 未做**:浏览器里用的是长期 token,存 sessionStorage
 - [ ] UI 自身可走 orbweb 的证书体系(内置站点 `ui.orbweb.local` 之类)
@@ -347,7 +347,7 @@
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级已在 Linux 容器里打流验证(`tmp/upgrade_check.sh` 21 项,见 6.2) |
 | M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(214 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项,首次签发手动触发);真实域名签发 + 自动续期待验 |
-| M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流与指标图后置,签发本身仍要人点第一次 |
+| M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流已做(`tmp/logs_check.sh` 35 项),指标图后置,签发本身仍要人点第一次 |
 
 ## 代码结构(M5)
 

@@ -115,6 +115,24 @@ export interface LogLevel {
   targets: Record<string, string>;
 }
 
+/** 一行日志。`GET /logs` 的 `lines[]` 与 `/logs/stream` 的 `line` 事件是同一个形状 */
+export interface LogLine {
+  /** 进程内的行号,也是 SSE 的 event id:重连时靠它接着要 */
+  seq: number;
+  kind: "access" | "error";
+  text: string;
+}
+
+/** GET /logs/stream 的第一个事件:这条流从哪儿开始、内存里还留着多少 */
+export interface LogHello {
+  kinds: string[];
+  capacity: number;
+  held: { access: number; error: number };
+  follow: boolean;
+  /** 带了 `Last-Event-ID` 才会是 true:接着上次的地方来,不是从头给 */
+  resumed: boolean;
+}
+
 /** 各写接口成功后的公共部分 */
 export interface ApplyResult {
   ok: true;

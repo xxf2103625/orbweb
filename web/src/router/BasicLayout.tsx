@@ -14,6 +14,7 @@ import {
 import {
   CloudServerOutlined,
   DashboardOutlined,
+  FileSearchOutlined,
   KeyOutlined,
   ProfileOutlined,
   SettingOutlined,
@@ -42,6 +43,7 @@ const MENU: MenuProps["items"] = [
   { key: "/upstreams", icon: <CloudServerOutlined />, label: "后端" },
   { key: "/certs", icon: <KeyOutlined />, label: "证书" },
   { key: "/config", icon: <SettingOutlined />, label: "配置" },
+  { key: "/logs", icon: <FileSearchOutlined />, label: "日志" },
 ];
 
 /**

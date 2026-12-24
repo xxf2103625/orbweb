@@ -11,7 +11,7 @@
 GET  /ui/              → index.html(内嵌,no-store)
 GET  /ui/assets/*      → 带内容哈希的前端资源(内嵌,一年 immutable)
 GET  /config /status … → Admin API(路径没有 /api 前缀)
-GET  /logs/stream      → SSE(未实现,日志页因此后置)
+GET  /logs/stream      → SSE(日志页的数据源)
 ```
 
 三条边界:
@@ -34,7 +34,7 @@ GET  /logs/stream      → SSE(未实现,日志页因此后置)
 | 后端视图 | 每个后端的可用性、被动摘除的剩余冷却、失败计数;整组替换 `servers:`(摘除与恢复) | `GET /status`、`PUT /upstreams/{name}/servers` | 已实现 |
 | 证书页 | 已签发(到期、剩余、强制续签)、`planned`(首次签发按钮)、`pending`(失败原因与下次重试) | `GET /certs`、`POST /certs/issue` | 已实现 |
 | 配置页 | 入口文件原文编辑 + 校验 + diff 写回、应用磁盘上的改动、历史与回滚、日志级别、清响应缓存 | `GET/PUT /config`、`POST /reload`、`/config/history`、`/config/rollback`、`GET/PUT /log/level`、`POST /cache/purge` | 已实现 |
-| 日志页 | access/error log 尾部实时流 | `GET /logs/stream` | 后置(未实现) |
+| 日志页 | 访问/错误两种日志的实时流:种类切换、按站点筛、跟随开关、重连、清空,断线补不上时说明丢了几行 | `GET /logs/stream` | 已实现 |
 | 指标页 | QPS、P99、错误率、命中率的图 | 读 `/metrics` 快照([10-metrics.md](10-metrics.md)) | 后置(未实现) |
 
 ## 表单与 YAML 的关系
@@ -66,6 +66,12 @@ GET  /logs/stream      → SSE(未实现,日志页因此后置)
 手动摘除/恢复是**整组替换** `servers:`(`PUT /upstreams/{name}/servers`),写的是定义这个 upstream 的文件,所以摘掉的那台重启之后还是摘着 —— 它不是熔断器,`passive:` 才是自动的那一套。页面上这句话写在弹窗里。
 
 刷新用轮询,不用 WebSocket:健康状态变化本身以 `health_check.interval` 为尺度,推流不会更快,反而要多维护一路连接。`["status"]` 只有一个 query key,顶栏与概览/后端页共用一次往返;标签页切走停止轮询(`hooks/useHiddenTab.ts`)。还没开始读的查询(`enabled: false`,即还没填凭据)显示「还没开始读」而不是一段永远转不完的骨架屏。
+
+日志页是唯一的例外,它读 `GET /logs/stream`(SSE),因为「刚写了哪一行」这件事轮询答不好:要么每秒问一次(99% 的往返是空的),要么等得比 tail 久。三处决定写在 `hooks/useLogStream.ts`:
+
+- **不用 `EventSource`**:它不能带请求头,而凭据是 `Authorization: Bearer`。把 token 挪进 URL 也能跑,但那样它会出现在访问日志、代理日志和浏览器历史里。所以用 `fetch` 自己读流(`parseFrame`/`splitFrames` 有单测:帧解析最容易犯的错是悄悄吞掉一行)。
+- **切走标签页就断开,回来带 `Last-Event-ID` 续上**,而不是继续读一个没人看的流。后台那段时间只要还在环形缓冲里就一行不丢;真被挤掉了,后端发 `gap` 事件,页面说明丢了几行、去文件里看,而不是给一段少了几行却假装连续的列表。
+- **贴在底部才跟着新行走**:用户翻上去之后把滚动条还给他,新来的行数进「跳到最新(+N)」。
 
 ## 认证与角色
 
@@ -106,4 +112,5 @@ cargo test                             # 含 ui.rs 对资源的解析测试
 - `role: viewer` 的 token:写按钮全部收起、开关不可点、顶栏标出「只读」。已验。
 - 未鉴权访问写接口回 401、`viewer` 回 403 —— 服务端行为,见 [07-admin-api.md](07-admin-api.md) 的验收。
 - 后端摘掉一台后在 `health_check.interval` 内变红并给出原因;冷却剩余时间显示出来。已验(主动检查失败那一类)。
-- 日志页与指标页是后置项,`GET /logs/stream` 与指标图未实现。
+- 日志页:浏览器里看到「先给尾巴 → 新写的行自己出现 → 关掉跟随再打开,断线期间那几百行补回来并说明丢了 103 行 → 翻到顶部时新行不抢滚动条 → 清空之后只来新行」。已验。
+- 指标页(图)仍是后置项,`/metrics` 的文本已经有了,缺的是把快照画成图。

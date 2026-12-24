@@ -64,6 +64,8 @@ server:
 | GET | `/log/level` | — | `200 {"level":"info","targets":{"access":"warn"}}` —— `targets` 是当前生效的按 target 覆盖,来源可能是启动时的 `RUST_LOG`,也可能是之前某次 `PUT` 带过 `target` |
 | PUT | `/log/level` | `{"level":"debug"}`,可选 `"target":"access"` | `200` 与 `GET` 同形状(改完立刻读到的就是这个),不需要 `If-Match`(不改配置),非法级别 `422` |
 | GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
+| GET | `/logs` | `?kind=access\|error\|both`(默认 `access`)、`?tail=N`(每种多少行,默认 100,1..500) | `200 {"kinds":[…],"capacity":500,"held":{"access":N,"error":N},"lines":[{"seq","kind","text"}]}`(按 `seq` 升序);`kind` 认不出来 `400` 并点名可写的三个值 |
+| GET | `/logs/stream` | 同上,再加 `?follow=0`(只要尾巴,读完就断);重连带 `Last-Event-ID: <seq>` | `200 text/event-stream`:`hello`(JSON:种类、容量、此刻各留多少、是否续传)→ 需要时一个 `gap`(`{"dropped":N,"since":seq}`)→ 每行一个事件,**事件名就是种类**(`access`/`error`),`id:` 是那行的 `seq`;空闲 15s 一个 `: ping` 注释 |
 | POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}` 或 `{"prefix":"https://one.test/img/"}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;两个键都给或都不给、或目标不像 URL → `422` |
 
 `GET /certs` 的两个时间量是同一个来源:`not_after` 是 unix 秒(不是 RFC3339 串),`seconds_left` 是它减现在;`planned[].renewing` 是「为什么要续期」那句话,没在续期就是 `null`。页面把 `renewing` 当布尔用会丢掉这台机器唯一说得出口的续期理由。
@@ -135,6 +137,26 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - 只清存储,不动配置:不要求 `If-Match`,不产生新版本,不进审计日志(审计记的是配置变更),但会在错误日志里留一行 `admin POST /cache/purge: N purged`。
 - `server.cache.max_bytes: 0` 时根本没有存储,返回 `409` 而不是 `200 purged:0`,免得脚本以为清干净了。
 
+## 看日志:`/logs` 与 `/logs/stream`
+
+日志页要回答的是「这个进程刚写了什么」,而日志文件答不了这个问题,有两个洞:访问日志没配 `file` 时那些行只出现在 stderr(`log` 的 `access` target),错误日志压根没有自己的文件(前台是 stderr,`daemon: true` 时被重定向进 `server.error_log`)。所以这个接口读的是**进程自己那份环形缓冲**(`live.rs`):每条日志在写出去的同时被 `publish` 进缓冲并广播,和它落在哪个文件、有没有文件无关。
+
+| 事实 | 值 | 为什么 |
+| --- | --- | --- |
+| 每种日志留多少行 | 500 | 日志页看的是几屏,更早的是文件的事 |
+| 每种日志的字节上限 | 1 MiB | 500 行很长的行也不该把内存吃掉 |
+| 单行超过 8 KiB | 截断并以 `…` 结尾 | 文件里是完整的一行(实测 9181 字符的 UA 行,流里 8193),流不该为一条超长 UA 挤掉几百行 |
+| 广播队列 | 1024,有损 | 一个读不过来的订阅者不该拖慢日志:它得到 `Lagged`,页面收到 `gap` 事件 |
+| 并发流条数 | 不限 | 一条流 = 一个 `broadcast` 订阅 + 一个任务 + 一个 64 格通道;浏览器反复重连也堆不出多少 |
+
+三处顺序是承重的:
+
+- **先订阅再读缓冲**。中间那一瞬写出的行会排在订阅者的队列里,再由 `seq` 过滤掉重复,所以「历史」与「实时」之间不漏一行,也不重一行。
+- **`seq` 是全局的**,两种日志共用一个计数器。这样一条 `kind=both` 的流才能说清自己跳过了什么;`dropped` 因此是个下界(缓冲知道自己淘汰了几行,不知道你看没看过它们)。
+- **续传靠 `Last-Event-ID`**。带上来就给 `seq` 之后还留着的那些行,并说明有几行已经不在了;不带就按 `tail` 给尾巴。`dropped` 只在真丢的时候发,一条没丢的流不该有条红字。
+
+零停机升级期间,老进程带着它自己的缓冲退出:一条跨了升级的流会看到一段 gap,这是实话而不是故障。`viewer` 凭据能读这两个接口(都是 `GET`),所以值班的人可以看着一次发布过去。
+
 ## 与热加载的接合点
 
 | 真实符号 | 位置 | 用法 |
@@ -151,6 +173,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | `Applier::config_changed()` | `reload.rs` | `If-Match` 的第二道闸:磁盘上的改动还没被应用时拒绝写入 |
 | `Acme::issue_now(names, force)` | `acme.rs` | `POST /certs/issue`:同步下单,同名一单互斥 |
 | `Acme::plan()` / `logger::set()` | `acme.rs` / `logger.rs` | `/certs` 的 `planned`(含 `awaiting_first_order`)、`/log/level` |
+| `live::publish(kind, line)` | `live.rs` | 日志进环形缓冲与广播的两条路:`logger.rs` 的 `Log::log`(错误日志,以及没有 `file` 的访问日志)与 `proxy.rs` 写完访问日志文件之后 |
 
 `ReloadService` 现在只剩「等 `SIGHUP`,调 `applier.apply(Source::File, "sighup")`」。把校验与换表抽成 `Applier` 而不是让 API 直接调 `ReloadableTable::replace`(它仍是私有的),是为了「文件是唯一真源」这条不变量只有一条实现路径:API 改配置与 `SIGHUP` 改配置接受同一套配置、拒绝同一套改动、留同一种日志,不存在「内存新、文件旧」的中间状态。开了 `server.watch_config` 也不会因此多跑一次:每次成功应用都会按新配置重取文件指纹,API 自己写的那次文件变化不算带外编辑。
 
@@ -201,6 +224,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - `unix:` 那个实例:socket 是 `0600`,只读凭据在上面同样不能写,第二个进程遇到有人在听的名字不抢、崩溃留下的文件下次启动清掉。
 - `check`:`unix:/path` 通过;`unix:` 后面没路径、`allow` 项不像地址、同一个 token 配两遍、`role: editor` 都被拒绝。
 - 审计的 `actor` 取凭据的 `name`(测试里是 `ci-deploy`),不带 `X-Orbweb-Actor` 也分得清是谁。
+- 日志的两种读法(`tmp/logs_check.sh`,35 项):只进 stderr 的访问行与进文件的访问行出现在同一条流里;`slow` 行归 `error`;`kind=both` 按 `seq` 有序;认不出的 `kind` 是 `400`;`viewer` 读得到;`follow=0` 读完即断;订阅之后写的行自己到达并带数字 id;按 id 续传不重不漏;环形缓冲写满后续传得到 `gap` 并报出丢了几行;超过 8 KiB 的行在流里截断、在文件里完整。
 - 后端集合运行期增删:`GET /status` 里池子跟着 `PUT` 变,新池子立刻接流量。
 - `GET /sites`:文件里定义的每一行都在(`name`/`server_names`/`listen`/`enabled`/`live`/`locations`/`upstreams`/`file`),定义在 fragment 里的那一行点名那个 fragment;有人改了 fragment 还没应用 → 那几行 `live: false`,`POST /reload` 之后回到 `true`。
 - `PUT /sites/{name}/enabled`:不带 `If-Match` → 412,`viewer` → 403,未知站点 → 404,正文缺 `enabled` → 422;关掉站点 → 版本 +1、文件里多出 `enabled: false` 那一行(邻居的注释不动)、那个名字得到 orbweb 自己的 404;再关一次 → `200` 但 `unchanged: true` 且版本不动;关一个单行 flow 写法的站点 → 422 并说明「没有那一行可改」,文件保持原样。

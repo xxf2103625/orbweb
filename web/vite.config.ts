@@ -16,6 +16,8 @@ const API_PATHS = [
   "upstreams",
   "certs",
   "log",
+  // `/log/level` 与 `/logs`、`/logs/stream` 是两个前缀,少一个就代理不到
+  "logs",
   "metrics",
   "cache",
   "whoami",
