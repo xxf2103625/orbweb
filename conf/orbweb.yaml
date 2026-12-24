@@ -128,3 +128,13 @@ sites:
         return:
           status: 404
           body: "no route for this path\n"
+
+    # A location may keep its own clock: these three override `upstreams.*` for this prefix only.
+    # The usual reason is one backend group serving both a WebSocket tunnel (whose `read_timeout`
+    # must outlast the application's ping interval) and an API that should fail fast.
+    #   - path: /ws
+    #     upstream: app-a
+    #     read_timeout: 5m
+    #   - path: /api
+    #     upstream: app-a
+    #     read_timeout: 2s

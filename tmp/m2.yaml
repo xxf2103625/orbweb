@@ -197,6 +197,12 @@ sites:
     server_names: [hang.test]
     listen: [web]
     locations:
+      # One upstream, two clocks: this location gives up in 300ms while the one below waits the
+      # upstream's whole second. Without per-location timeouts the pair needed a second
+      # `upstreams:` name pointing at the same backend. (`/hang*` is the path the backend sleeps on.)
+      - path: /hang/quick
+        upstream: hang
+        read_timeout: 300ms
       - path: /
         upstream: hang
 

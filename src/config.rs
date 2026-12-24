@@ -728,6 +728,21 @@ pub struct LocationConfig {
     pub rewrite: Option<RewriteRule>,
     /// Per-location request body cap, overrides the site value; `0` means no cap.
     pub max_body_size: Option<String>,
+    /// Waiting for the backend to accept the connection, for this location only. Absent means the
+    /// `upstreams:` value. See [`LocationConfig::read_timeout`] for why these live here at all.
+    #[serde(with = "humantime_serde")]
+    pub connect_timeout: Option<Duration>,
+    /// Waiting for the next byte of the response, for this location only.
+    ///
+    /// The reason a location gets a clock of its own: one upstream often serves both a WebSocket
+    /// tunnel -- whose `read_timeout` must exceed the application's ping interval -- and an API
+    /// beside it that should fail in a second. With upstream-level timeouts only, that pair needs a
+    /// second `upstreams:` name pointing at the same backends.
+    #[serde(with = "humantime_serde")]
+    pub read_timeout: Option<Duration>,
+    /// Waiting to hand the request to the backend, for this location only.
+    #[serde(with = "humantime_serde")]
+    pub write_timeout: Option<Duration>,
     /// Store upstream responses for this location. Absent, or `cache: false`, serves every request
     /// from the origin.
     pub cache: Option<LocationCache>,
@@ -754,6 +769,9 @@ impl Default for LocationConfig {
             fallback: None,
             rewrite: None,
             max_body_size: None,
+            connect_timeout: None,
+            read_timeout: None,
+            write_timeout: None,
             cache: None,
         }
     }
@@ -1482,6 +1500,25 @@ impl Config {
                     err(format!(
                         "{where_id}: duplicate `match`/`path` pair `{:?} {}`",
                         loc.matching, loc.path
+                    ));
+                }
+                for (field, v) in [
+                    ("connect_timeout", loc.connect_timeout),
+                    ("read_timeout", loc.read_timeout),
+                    ("write_timeout", loc.write_timeout),
+                ] {
+                    if v == Some(Duration::ZERO) {
+                        err(format!("{where_id}: `{field}` must be longer than 0"));
+                    }
+                }
+                if loc.upstream.is_none()
+                    && (loc.connect_timeout.is_some()
+                        || loc.read_timeout.is_some()
+                        || loc.write_timeout.is_some())
+                {
+                    warnings.push(format!(
+                        "{where_id}: a timeout is time spent waiting on an upstream; this location \
+                         answers by itself, so the value is never spent"
                     ));
                 }
                 match (&loc.upstream, &loc.r#return) {

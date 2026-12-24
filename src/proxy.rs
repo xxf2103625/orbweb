@@ -482,7 +482,23 @@ impl ProxyHttp for Orbweb {
         ctx.fallback = fallback;
         ctx.upstream_start = Some(Instant::now());
         ctx.backend = Some(backend.clone());
-        Ok(Box::new(group.peer(&backend)))
+        let mut peer = group.peer(&backend);
+        // One upstream can serve a WebSocket tunnel and an API at once, and those two want
+        // different clocks: the tunnel's `read_timeout` has to outlast the application's ping
+        // interval while the API should fail fast. The location's own values win over the
+        // upstream's, which is what `group.peer` just wrote onto the peer.
+        if let Some(location) = self.location(&*ctx) {
+            if location.connect_timeout.is_some() {
+                peer.options.connection_timeout = location.connect_timeout;
+            }
+            if location.read_timeout.is_some() {
+                peer.options.read_timeout = location.read_timeout;
+            }
+            if location.write_timeout.is_some() {
+                peer.options.write_timeout = location.write_timeout;
+            }
+        }
+        Ok(Box::new(peer))
     }
 
     async fn upstream_request_filter(
