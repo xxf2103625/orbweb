@@ -1,0 +1,701 @@
+//! Prometheus text exposition.
+//!
+//! Counters and histograms live on the objects that serve requests -- a [`Site`][crate::router::Site],
+//! an [`UpstreamGroup`][crate::pool::UpstreamGroup], one per listener -- so the request path pays an
+//! atomic add and a bucket scan and nothing else: no lock, no allocation, no map lookup. The label
+//! sets are fixed by the configuration, so the series a scrape will contain are known once the
+//! tables are built.
+//!
+//! The text is rendered at scrape time from those handles plus whatever is read live (cache
+//! gauges, backend health, certificate expiry, the configuration version). Nothing is cached
+//! between scrapes: a scrape is once every few seconds and the work is proportional to the number
+//! of sites, not to traffic.
+//!
+//! Naming follows the Prometheus conventions: unit in the name, `_total` on counters, present
+//! tense on gauges. Status is bucketed into `status_class` (`2xx`…`5xx`, `err`) rather than the
+//! numeric code, because one site that answers 404 to everything would otherwise mint dozens of
+//! series on its own.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Bucket edges in seconds, plus the `le` spelling each one is published with. P99 is an
+/// acceptance target, and on loopback every request would land in a single bucket if the low end
+/// were not split up.
+const BUCKETS: [(f64, &str); 13] = [
+    (0.002, "0.002"),
+    (0.005, "0.005"),
+    (0.01, "0.01"),
+    (0.025, "0.025"),
+    (0.05, "0.05"),
+    (0.1, "0.1"),
+    (0.25, "0.25"),
+    (0.5, "0.5"),
+    (1.0, "1"),
+    (2.5, "2.5"),
+    (5.0, "5"),
+    (10.0, "10"),
+    (f64::INFINITY, "+Inf"),
+];
+
+/// The response classes a request is counted under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusClass {
+    S2,
+    S3,
+    S4,
+    S5,
+    /// No response reached the client: the connection died, or orbweb gave up on the upstream.
+    Err,
+}
+
+const CLASSES: [StatusClass; 5] = [
+    StatusClass::S2,
+    StatusClass::S3,
+    StatusClass::S4,
+    StatusClass::S5,
+    StatusClass::Err,
+];
+
+impl StatusClass {
+    /// `errored` is pingora's verdict that the request failed, which outranks whatever status
+    /// header happened to be written: a 200 whose body died halfway is not a success.
+    pub fn of(status: u16, errored: bool) -> Self {
+        if errored {
+            return StatusClass::Err;
+        }
+        match status / 100 {
+            2 => StatusClass::S2,
+            3 => StatusClass::S3,
+            4 => StatusClass::S4,
+            5 => StatusClass::S5,
+            // 1xx got here without a final response, which counts as no response.
+            _ => StatusClass::Err,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            StatusClass::S2 => "2xx",
+            StatusClass::S3 => "3xx",
+            StatusClass::S4 => "4xx",
+            StatusClass::S5 => "5xx",
+            StatusClass::Err => "err",
+        }
+    }
+
+    fn index(self) -> usize {
+        CLASSES.iter().position(|c| *c == self).unwrap_or(4)
+    }
+}
+
+/// Why a request was turned away by `limits:`.
+#[derive(Debug, Clone, Copy)]
+pub enum RejectKind {
+    Rate,
+    Concurrent,
+}
+
+/// The `X-Cache` verdicts, fixed at compile time so the label set cannot grow at runtime.
+pub const CACHE_VERDICTS: [&str; 5] = ["HIT", "MISS", "STALE", "REVALIDATED", "BYPASS"];
+
+/// A cumulative histogram: every bucket counts the observations at or below its edge, so a bucket
+/// is written as it stands and `+Inf` is always the total.
+#[derive(Debug, Default)]
+pub struct Histogram {
+    counts: [AtomicU64; 13],
+    sum_us: AtomicU64,
+    count: AtomicU64,
+}
+
+impl Histogram {
+    pub fn observe(&self, seconds: f64) {
+        for (i, (edge, _)) in BUCKETS.iter().enumerate() {
+            if seconds <= *edge {
+                self.counts[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // Microseconds: the sums are published in seconds, and a float atomic is not worth it.
+        self.sum_us
+            .fetch_add((seconds * 1_000_000.0).max(0.0) as u64, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `labels` is the caller's own label set (`listener="web",site="one"`); the bucket edge joins
+    /// it as one more label, and with no labels of their own the series must still not come out
+    /// with a leading comma inside the braces.
+    ///
+    /// The buckets go under `<name>_bucket`, like the `_sum` and `_count` below them: a Prometheus
+    /// parser finds a histogram's buckets by that suffix and reads a sample named `<name>{le=…}` as
+    /// an unrelated metric with an unexpected label.
+    fn write(&self, out: &mut String, name: &str, labels: &str) {
+        let with_edge = |le: &str| {
+            if labels.is_empty() {
+                format!("le=\"{le}\"")
+            } else {
+                format!("{labels},le=\"{le}\"")
+            }
+        };
+        for (i, (_, le)) in BUCKETS.iter().enumerate() {
+            let value = self.counts[i].load(Ordering::Relaxed);
+            sample(out, &format!("{name}_bucket"), &with_edge(le), value as f64);
+        }
+        let sum = self.sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        sample(out, &format!("{name}_sum"), labels, sum);
+        sample(
+            out,
+            &format!("{name}_count"),
+            labels,
+            self.count.load(Ordering::Relaxed) as f64,
+        );
+    }
+}
+
+/// Per-listener series: what is in flight right now.
+#[derive(Debug, Default)]
+pub struct ListenerMetrics {
+    pub listener: String,
+    active: AtomicI64,
+}
+
+/// Per-listener, per-site series. A site that listens on two listeners is built twice (one table
+/// per listener), so each of those gets its own counters and its own pair of labels.
+#[derive(Debug, Default)]
+pub struct SiteMetrics {
+    pub listener: String,
+    pub site: String,
+    requests: [AtomicU64; 5],
+    duration: Histogram,
+    rejected: [AtomicU64; 2],
+}
+
+impl SiteMetrics {
+    /// One request finished: what the client got, and how long it took.
+    pub fn record(&self, class: StatusClass, seconds: f64) {
+        self.requests[class.index()].fetch_add(1, Ordering::Relaxed);
+        self.duration.observe(seconds);
+    }
+
+    pub fn rejected(&self, kind: RejectKind) {
+        let index = match kind {
+            RejectKind::Rate => 0,
+            RejectKind::Concurrent => 1,
+        };
+        self.rejected[index].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Per-`upstreams:` entry series.
+#[derive(Debug, Default)]
+pub struct UpstreamMetrics {
+    pub name: String,
+    duration: Histogram,
+    attempts: AtomicU64,
+}
+
+impl UpstreamMetrics {
+    /// One request that went upstream: how long the upstream took, and how many tries it needed.
+    pub fn record(&self, seconds: f64, attempts: u64) {
+        self.duration.observe(seconds);
+        self.attempts.fetch_add(attempts, Ordering::Relaxed);
+    }
+}
+
+/// The registries below exist so a counter survives a reload: the tables are rebuilt from the
+/// configuration and would otherwise start counting again from zero, which a `rate()` cannot
+/// recover from. The scrape walks these registries, so a name that leaves the configuration keeps
+/// the numbers it accumulated rather than dropping out of a graph mid-window -- bounded by the
+/// number of names ever configured, which is what makes keeping them honest.
+struct Registry<T> {
+    slots: OnceLock<Mutex<BTreeMap<String, Arc<T>>>>,
+}
+
+impl<T: Default> Registry<T> {
+    const fn new() -> Self {
+        Registry {
+            slots: OnceLock::new(),
+        }
+    }
+
+    /// The handle for `key`, with `fill` applied to a handle seen for the first time (a name that
+    /// comes back after a reload keeps the counters it already had, so `fill` only ever sets the
+    /// labels).
+    fn get(&self, key: &str, fill: impl FnOnce(&mut T)) -> Arc<T> {
+        let slots = self.slots.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut slots = slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = slots.entry(key.to_string()).or_insert_with(|| {
+            let mut value = T::default();
+            fill(&mut value);
+            Arc::new(value)
+        });
+        Arc::clone(entry)
+    }
+
+    fn visit(&self, mut each: impl FnMut(&Arc<T>)) {
+        let Some(slots) = self.slots.get() else {
+            return;
+        };
+        let slots = slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for value in slots.values() {
+            each(value);
+        }
+    }
+}
+
+static LISTENERS: Registry<ListenerMetrics> = Registry::new();
+static SITES: Registry<SiteMetrics> = Registry::new();
+static UPSTREAMS: Registry<UpstreamMetrics> = Registry::new();
+static CACHE: Registry<CacheMetrics> = Registry::new();
+
+/// The cache verdict counters are one set for the process, not per name; the registry keeps a
+/// single entry under `"cache"` so it can share the `Registry` code above.
+#[derive(Debug, Default)]
+struct CacheMetrics {
+    verdicts: [AtomicU64; 5],
+}
+
+/// Counters for one listener's in-flight requests.
+pub fn listener(id: &str) -> Arc<ListenerMetrics> {
+    LISTENERS.get(id, |m| m.listener = id.to_string())
+}
+
+/// Holds one slot in the listener's in-flight gauge. It lives in the request's
+/// [`Ctx`][crate::proxy::Ctx], so the count goes back down wherever the request ends -- including
+/// a path that never reaches the logging hook.
+pub struct ActiveGuard(Arc<ListenerMetrics>);
+
+impl ListenerMetrics {
+    pub fn enter(self: &Arc<Self>) -> ActiveGuard {
+        self.active.fetch_add(1, Ordering::Relaxed);
+        ActiveGuard(Arc::clone(self))
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Counters for one site on one listener. Called when the table is built, not per request.
+pub fn site(listener: &str, name: &str) -> Arc<SiteMetrics> {
+    let key = format!("{listener}\u{0}{name}");
+    SITES.get(&key, |m| {
+        m.listener = listener.to_string();
+        m.site = name.to_string();
+    })
+}
+
+/// Counters for one `upstreams:` entry. Called when the pools are built.
+pub fn upstream(name: &str) -> Arc<UpstreamMetrics> {
+    UPSTREAMS.get(name, |m| m.name = name.to_string())
+}
+
+/// Count one `X-Cache` verdict. An unknown verdict (pingora adding one) is dropped rather than
+/// becoming a new label value at runtime.
+pub fn cache_verdict(verdict: &str) {
+    let Some(index) = CACHE_VERDICTS.iter().position(|v| *v == verdict) else {
+        return;
+    };
+    let metrics = CACHE.get("cache", |_| {});
+    metrics.verdicts[index].fetch_add(1, Ordering::Relaxed);
+}
+
+/// What a scrape reads live, alongside the counters above.
+pub struct Snapshot<'a> {
+    pub pools: &'a crate::pool::Pools,
+    pub certs: &'a crate::tls::CertStore,
+    pub config_version: u64,
+    pub last_apply_ok: bool,
+    /// Keys the rate table is tracking. The concurrency table is a count-min sketch over a fixed
+    /// array, so it has no honest "distinct keys right now" to report and gets no series.
+    pub rate_keys: usize,
+}
+
+/// The whole exposition: `# HELP`/`# TYPE` per metric, then its samples.
+pub fn render(snapshot: &Snapshot) -> String {
+    let mut out = String::with_capacity(16 * 1024);
+    family(&mut out, "orbweb_build_info", "gauge", "What is running.");
+    sample(
+        &mut out,
+        "orbweb_build_info",
+        &format!("version=\"{}\"", escape(env!("CARGO_PKG_VERSION"))),
+        1.0,
+    );
+
+    family(
+        &mut out,
+        "orbweb_requests_active",
+        "gauge",
+        "Requests being served right now.",
+    );
+    LISTENERS.visit(|metrics| {
+        sample(
+            &mut out,
+            "orbweb_requests_active",
+            &format!("listener=\"{}\"", escape(&metrics.listener)),
+            metrics.active.load(Ordering::Relaxed) as f64,
+        )
+    });
+
+    family(
+        &mut out,
+        "orbweb_requests_total",
+        "counter",
+        "Responses sent, by listener, site and status class.",
+    );
+    family(
+        &mut out,
+        "orbweb_limit_rejected_total",
+        "counter",
+        "Requests turned away by `limits:`, by listener, site and kind.",
+    );
+    family(
+        &mut out,
+        "orbweb_request_duration_seconds",
+        "histogram",
+        "Time from the first byte read to the last byte written.",
+    );
+    // The registry, not the routing table: the `-` series belongs to the listener rather than to
+    // any site, so it is in no table, and a site that a reload dropped keeps the numbers it earned
+    // instead of vanishing from the middle of a graph.
+    SITES.visit(|metrics| {
+        let labels = format!(
+            "listener=\"{}\",site=\"{}\"",
+            escape(&metrics.listener),
+            escape(&metrics.site)
+        );
+        for class in CLASSES {
+            sample(
+                &mut out,
+                "orbweb_requests_total",
+                &format!("{labels},status_class=\"{}\"", class.label()),
+                metrics.requests[class.index()].load(Ordering::Relaxed) as f64,
+            );
+        }
+        sample(
+            &mut out,
+            "orbweb_limit_rejected_total",
+            &format!("{labels},kind=\"rate\""),
+            metrics.rejected[0].load(Ordering::Relaxed) as f64,
+        );
+        sample(
+            &mut out,
+            "orbweb_limit_rejected_total",
+            &format!("{labels},kind=\"concurrent\""),
+            metrics.rejected[1].load(Ordering::Relaxed) as f64,
+        );
+        metrics
+            .duration
+            .write(&mut out, "orbweb_request_duration_seconds", &labels);
+    });
+
+    family(
+        &mut out,
+        "orbweb_upstream_duration_seconds",
+        "histogram",
+        "Time spent with the upstream, from peer selection to the last byte read.",
+    );
+    family(
+        &mut out,
+        "orbweb_upstream_attempts_total",
+        "counter",
+        "Tries made against upstreams; more than the request count means retries.",
+    );
+    family(
+        &mut out,
+        "orbweb_backend_healthy",
+        "gauge",
+        "1 when the backend passes the active check and is not marked down by `passive:`.",
+    );
+    for upstream in snapshot.pools.status() {
+        let labels = format!("upstream=\"{}\"", escape(&upstream.name));
+        let metrics = UPSTREAMS.get(&upstream.name, |_| {});
+        sample(
+            &mut out,
+            "orbweb_upstream_attempts_total",
+            &labels,
+            metrics.attempts.load(Ordering::Relaxed) as f64,
+        );
+        metrics
+            .duration
+            .write(&mut out, "orbweb_upstream_duration_seconds", &labels);
+        for backend in &upstream.backends {
+            let healthy = backend.healthy && !backend.marked_down;
+            sample(
+                &mut out,
+                "orbweb_backend_healthy",
+                &format!("{labels},backend=\"{}\"", escape(&backend.addr)),
+                if healthy { 1.0 } else { 0.0 },
+            );
+        }
+    }
+
+    family(
+        &mut out,
+        "orbweb_cache_responses_total",
+        "counter",
+        "Responses by what the cache did for them, the same verdict as the `X-Cache` header.",
+    );
+    if let Some(cache) = CACHE.get_if("cache") {
+        for (index, verdict) in CACHE_VERDICTS.iter().enumerate() {
+            sample(
+                &mut out,
+                "orbweb_cache_responses_total",
+                &format!("verdict=\"{verdict}\""),
+                cache.verdicts[index].load(Ordering::Relaxed) as f64,
+            );
+        }
+    }
+    // A cache that was never configured has nothing to report, and reporting zeros for the
+    // verdicts would look like a cache that is only ever missing.
+    if let Some(cache) = crate::cache::handle() {
+        family(
+            &mut out,
+            "orbweb_cache_bytes_held",
+            "gauge",
+            "Bytes the response cache is holding.",
+        );
+        sample(
+            &mut out,
+            "orbweb_cache_bytes_held",
+            "",
+            cache.bytes_held() as f64,
+        );
+        family(
+            &mut out,
+            "orbweb_cache_budget_bytes",
+            "gauge",
+            "The `server.cache.max_bytes` this store was built with.",
+        );
+        sample(
+            &mut out,
+            "orbweb_cache_budget_bytes",
+            "",
+            cache.budget() as f64,
+        );
+    }
+
+    family(
+        &mut out,
+        "orbweb_rate_limit_keys",
+        "gauge",
+        "Distinct keys the rate-limit table is tracking.",
+    );
+    sample(
+        &mut out,
+        "orbweb_rate_limit_keys",
+        "",
+        snapshot.rate_keys as f64,
+    );
+
+    family(
+        &mut out,
+        "orbweb_cert_expiry_days",
+        "gauge",
+        "Whole days until a certificate stops validating; negative means it already has.",
+    );
+    for (domain, pair) in snapshot.certs.snapshot().iter() {
+        sample(
+            &mut out,
+            "orbweb_cert_expiry_days",
+            &format!("domain=\"{}\"", escape(domain)),
+            pair.seconds_left() as f64 / 86_400.0,
+        );
+    }
+
+    family(
+        &mut out,
+        "orbweb_config_version",
+        "gauge",
+        "The configuration version now serving; the Admin API's `ETag`.",
+    );
+    sample(
+        &mut out,
+        "orbweb_config_version",
+        "",
+        snapshot.config_version as f64,
+    );
+    family(
+        &mut out,
+        "orbweb_config_last_apply_success",
+        "gauge",
+        "1 when the last attempt to apply a configuration succeeded.",
+    );
+    sample(
+        &mut out,
+        "orbweb_config_last_apply_success",
+        "",
+        if snapshot.last_apply_ok { 1.0 } else { 0.0 },
+    );
+    out
+}
+
+/// `Registry::get` without creating anything: a scrape reports what exists.
+impl<T> Registry<T> {
+    fn get_if(&self, key: &str) -> Option<Arc<T>> {
+        let slots = self.slots.get()?;
+        let slots = slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slots.get(key).cloned()
+    }
+}
+
+/// One `# HELP`/`# TYPE` pair.
+fn family(out: &mut String, name: &str, kind: &str, help: &str) {
+    out.push_str("# HELP ");
+    out.push_str(name);
+    out.push(' ');
+    out.push_str(help);
+    out.push('\n');
+    out.push_str("# TYPE ");
+    out.push_str(name);
+    out.push(' ');
+    out.push_str(kind);
+    out.push('\n');
+}
+
+fn sample(out: &mut String, name: &str, labels: &str, value: f64) {
+    out.push_str(name);
+    if !labels.is_empty() {
+        out.push('{');
+        out.push_str(labels);
+        out.push('}');
+    }
+    out.push(' ');
+    // Prometheus wants a plain number; `f64::INFINITY` is not one, and only ever shows up in a
+    // sum after an absurd uptime.
+    if value.is_finite() {
+        out.push_str(&format!("{value}"));
+    } else if value > 0.0 {
+        out.push_str("1.7976931348623157e308");
+    } else {
+        out.push('0');
+    }
+    out.push('\n');
+}
+
+/// Escape what a label value cannot carry raw.
+fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buckets_are_cumulative_and_add_up() {
+        let histogram = Histogram::default();
+        for seconds in [0.000_5, 0.003, 0.003, 0.4, 30.0] {
+            histogram.observe(seconds);
+        }
+        let mut out = String::new();
+        histogram.write(&mut out, "h", "");
+        // The buckets carry the `_bucket` suffix a Prometheus parser looks for, and the braces hold
+        // labels separated by commas: with no labels of its own a bucket is `h_bucket{le="…"}`,
+        // never `h_bucket{,le="…"}`, which a Prometheus parser rejects.
+        assert!(out.contains("h_bucket{le=\"0.002\"} 1"), "{out}");
+        let mut labelled = String::new();
+        histogram.write(&mut labelled, "h", "listener=\"web\",site=\"one\"");
+        assert!(
+            labelled.contains("h_bucket{listener=\"web\",site=\"one\",le=\"0.002\"} 1"),
+            "{labelled}"
+        );
+        let count = |le: &str| -> u64 {
+            out.lines()
+                .find(|line| line.starts_with(&format!("h_bucket{{le=\"{le}\"}}")))
+                .unwrap_or_else(|| panic!("no bucket for {le} in {out}"))
+                .rsplit(' ')
+                .next()
+                .and_then(|v| v.parse().ok())
+                .expect("a number")
+        };
+        // Cumulative: each edge counts everything at or below it, and `+Inf` is every observation.
+        assert_eq!(count("0.002"), 1, "the half-millisecond request");
+        assert_eq!(count("0.005"), 3, "plus the two at three milliseconds");
+        assert_eq!(count("0.5"), 4, "plus the 400ms one");
+        assert_eq!(count("+Inf"), 5, "and the 30s one");
+        let sum: f64 = out
+            .lines()
+            .find(|line| line.starts_with("h_sum"))
+            .expect("a sum")
+            .rsplit(' ')
+            .next()
+            .and_then(|v| v.parse().ok())
+            .expect("a number");
+        // 0.0005 + 0.003 + 0.003 + 0.4 + 30.0
+        assert!(
+            (sum - 30.4065).abs() < 0.000_1,
+            "sum of the observations: {sum}"
+        );
+        assert!(out.contains("h_count 5"), "{out}");
+    }
+
+    #[test]
+    fn a_status_becomes_a_class() {
+        assert_eq!(StatusClass::of(200, false).label(), "2xx");
+        assert_eq!(StatusClass::of(404, false).label(), "4xx");
+        assert_eq!(StatusClass::of(502, false).label(), "5xx");
+        // A 200 header whose body died is not a success.
+        assert_eq!(StatusClass::of(200, true).label(), "err");
+        assert_eq!(StatusClass::of(101, false).label(), "err");
+    }
+
+    #[test]
+    fn a_name_keeps_its_counters_across_lookups() {
+        let first = site("web", "round-trip");
+        first.record(StatusClass::S2, 0.01);
+        let again = site("web", "round-trip");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the same handle, so a reload does not reset the count"
+        );
+        assert_eq!(
+            again.requests[StatusClass::S2.index()].load(Ordering::Relaxed),
+            1
+        );
+        // The same site on another listener is a different series.
+        assert!(!Arc::ptr_eq(&first, &site("web-tls", "round-trip")));
+    }
+
+    #[test]
+    fn a_label_value_is_escaped() {
+        assert_eq!(escape("one.test"), "one.test");
+        assert_eq!(escape("a\"b"), "a\\\"b");
+        assert_eq!(escape("a\\b"), "a\\\\b");
+        assert_eq!(escape("a\nb"), "a\\nb");
+    }
+
+    #[test]
+    fn an_unknown_verdict_is_not_a_new_series() {
+        cache_verdict("HIT");
+        cache_verdict("SOMETHING NEW");
+        let metrics = CACHE.get("cache", |_| {});
+        assert_eq!(metrics.verdicts[0].load(Ordering::Relaxed), 1);
+        assert_eq!(
+            metrics
+                .verdicts
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .sum::<u64>(),
+            1,
+            "the unknown verdict went nowhere rather than becoming a label value"
+        );
+    }
+}

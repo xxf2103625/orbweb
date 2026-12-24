@@ -133,7 +133,9 @@ fn strip_comment(value: &str) -> &str {
     let mut quote = 0u8;
     for (n, byte) in bytes.iter().enumerate() {
         match (quote, *byte) {
-            (0, b'#') if n == 0 || matches!(bytes[n - 1], b' ' | b'\t') => return value[..n].trim_end(),
+            (0, b'#') if n == 0 || matches!(bytes[n - 1], b' ' | b'\t') => {
+                return value[..n].trim_end();
+            }
             (0, b'"') | (0, b'\'') => quote = *byte,
             (open, c) if open == c => quote = 0,
             _ => {}
@@ -282,10 +284,26 @@ pub fn servers_span(text: &str, upstream: &str) -> Result<ServersSpan, String> {
             .unwrap_or("")
             .to_string();
         if !inline.is_empty() {
+            // A flow sequence wrapped across lines — what an editor or `yq -i` leaves behind once a
+            // pool gets long — is still one value. Replacing only its opening line would orphan the
+            // rest of it under the new block, so take the whole thing; if it does not close inside
+            // this entry, name the shape rather than corrupting the file.
+            let mut end = servers + 1;
+            if inline.starts_with('[') && !inline.contains(']') {
+                match (servers + 1..entry_end).find(|&i| lines[i].trim_end().ends_with(']')) {
+                    Some(closed) => end = closed + 1,
+                    None => {
+                        return Err(format!(
+                            "upstream `{upstream}`: `servers:` is a flow sequence that does not \
+                             close inside this entry; write it as a block list to edit it here"
+                        ));
+                    }
+                }
+            }
             return Ok(ServersSpan {
                 span: Span {
                     start: servers,
-                    end: servers + 1,
+                    end,
                 },
                 key_indent: entry_level,
                 item_indent: entry_level + 2,
@@ -304,9 +322,7 @@ pub fn servers_span(text: &str, upstream: &str) -> Result<ServersSpan, String> {
                 continue;
             }
             let at = indent(lines[i]);
-            if at > entry_level
-                || (at == entry_level && lines[i].trim_start().starts_with("- "))
-            {
+            if at > entry_level || (at == entry_level && lines[i].trim_start().starts_with("- ")) {
                 item_indent.get_or_insert(at);
                 end = i + 1;
                 i += 1;
@@ -334,11 +350,7 @@ pub fn servers_span(text: &str, upstream: &str) -> Result<ServersSpan, String> {
 /// The document comes back re-serialized: key order and scalars are preserved, but a comment the
 /// caller put in the request body does not survive. Comments already in the file, outside the
 /// entry being replaced, are untouched — only this entry's lines move.
-pub fn site_block(
-    site: &serde_yaml_ng::Value,
-    item_indent: usize,
-    anchor: Option<&str>,
-) -> String {
+pub fn site_block(site: &serde_yaml_ng::Value, item_indent: usize, anchor: Option<&str>) -> String {
     let pad = " ".repeat(item_indent);
     let rendered = serde_yaml_ng::to_string(site).unwrap_or_default();
     let mut out = String::new();
@@ -581,8 +593,7 @@ sites:
                 .find(|entry| entry["name"].as_str() == Some(name))
                 .cloned()
                 .unwrap_or_else(|| panic!("{name} is in the file"));
-            let block =
-                site_block(&entry, found.item_indent, found.anchor.as_deref());
+            let block = site_block(&entry, found.item_indent, found.anchor.as_deref());
             let edited = splice(text, &found.span, &block);
             let after: serde_yaml_ng::Value = serde_yaml_ng::from_str(&edited)
                 .unwrap_or_else(|e| panic!("{name}: the rewrite does not parse: {e}\n{edited}"));

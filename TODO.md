@@ -193,7 +193,7 @@
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);102 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);134 项端到端断言在 `tmp/m3_check.sh`。
 
 ### 3.1 后端池运行时更新验证(已执行)
 
@@ -209,16 +209,17 @@
 
 - [x] ACME 客户端选型定案:`instant-acme 0.8.6`(features `hyper-rustls`/`ring`/`rcgen`),只让它做 RFC 8555 协议与 JWS,challenge、仓库、节奏、退避都在 orbweb 侧。挑战类型只实现了 **HTTP-01**;TLS-ALPN-01 未做(握手侧挂载点已有)
 - [x] 账户管理:`dir/account.json` 存 instant-acme 的凭据,启动时 `from_credentials` 复用,没有才注册一次并立刻落盘(LE 按 IP 计注册数);CA 端点 `letsencrypt` / `letsencrypt-staging` / 自定义目录 URL,`ca_root` 信任 pebble 或私有 ACME 的根
-- [x] 站点开关 `auto_tls: true` 即自动签发(需要 `server.auto_tls`);`listen.tls.cert/key` 仍是该 listener 的默认证书,签发成功后按名字命中优先
+- [x] 站点开关 `auto_tls: true` 声明这个名字归 ACME 管(需要 `server.auto_tls`);`listen.tls.cert/key` 仍是该 listener 的默认证书,签发成功后按名字命中优先
+- [x] **首次签发由人下单**:`POST /certs/issue {"site":"…"}`(可选 `force`)→ `Acme::issue_now`,同步跑完整单再回答;续期之前没有任何自动下单。理由:下单会打 CA,而配置里写下一个名字不等于它已经能被公网验证 —— 自动下单会把「DNS 还没切」变成 LE 注册域名数上限的消耗,`check` 也早于「现在能不能签」这个事实。同一个名字一次只允许一单(409),`GET /certs` 用 `awaiting_first_order` 指出在等下单的站点
 - [x] challenge 与代理规则共存:`request_filter` 在**站点查找之前**查 token 表,`limits`/`basic_auth`/`access`/`rewrite`/location 都挡不住它;token 不认识就直接 404 而不落回站点。已用 pebble 的 VA 与「同站点限速确实生效」两侧同时证明(`tmp/acme_check.sh`)
 - [x] 证书仓库:`dir/certs/<primary>/fullchain.pem` + `privkey.pem`,0600,先写 `<name>.pem.tmp` 再 `rename`;链是 CA 给的整条(leaf + 中间证书)
 - [x] 热替换:新证写进 `CertStore` 的 `ArcSwap` 条目即生效,不重启不断连;`server.auto_tls` 单独进结构指纹,证书内容变化不在指纹里
-- [x] 续期循环:60s 扫一次计划,`seconds_left < server.auto_tls.renew_before`(默认 30d)触发;失败按 primary 名退避 `60s·2^(n-1)` 封顶 6h,连续第 3 次 `log::error!` 一次不刷屏,`GET /certs` 的 `pending` 给出原因与下次重试时间
+- [x] 续期循环:60s 扫一次计划,**只处理已经签发过的名字**,`seconds_left < server.auto_tls.renew_before`(默认 30d)触发;失败按 primary 名退避 `60s·2^(n-1)` 封顶 6h,连续第 3 次 `log::error!` 一次不刷屏,`GET /certs` 的 `pending` 给出原因与下次重试时间
 - [x] 多域名/SAN 单证书:一个站点的可签发名进同一个 order,仓库里每个名字指向同一个 `CertPair`;通配符需 DNS-01(未实现,只有通配名的站点被 `check` 拒绝)
 - [x] 异常兜底:失败不动仓库里的旧证;新站第一张证之前由 listener 默认证书服务;重启时 `restore()` 从磁盘装回并打日志,CA 不可达也照服务
 - [ ] OCSP stapling(取决于 TLS 后端能力,见「待决策」)
 - [ ] TLS-ALPN-01;DNS-01 与通配符;多实例共享账户的外部锁
-- 验证:`tmp/acme_check.sh` 25 项全绿(pebble + pebble-challtestsrv,验证端口 8080、证书 120 秒)——`check` 接受并 warn 端口、空仓库时 SNI 回落、7 秒内完成 order→HTTP-01→安装、`account.json` 与 0600 私钥落盘、一张证两个 SAN、链含中间证书、`openssl s_client -CAfile` 对两个名字都 `Verify return code: 0`、52 秒后续期且序列号变化且不断连、30 连发 challenge 全 404(同站点普通路径确实 429)、杀掉 pebble 重启后证书从磁盘恢复
+- 验证:`tmp/acme_check.sh` 37 项全绿(pebble + pebble-challtestsrv,验证端口 8080、证书 120 秒)——`check` 接受并 warn 端口、空仓库时 SNI 回落、站点起来后**没有任何自动下单**且 `awaiting_first_order` 为真、`POST /certs/issue` 之后几秒内完成 order→HTTP-01→安装、未知站点 404、已有证时不带 `force` 409、带 `force` 重新下单且序列号变化、`account.json` 与 0600 私钥落盘、一张证两个 SAN(覆盖站点全部可签发名)、链含中间证书、`openssl s_client -CAfile` 对两个名字都 `Verify return code: 0`、续期窗口打开后自动换证且序列号变化且不断连、30 连发 challenge 全 404(同站点普通路径确实 429)、杀掉 pebble 重启后证书从磁盘恢复
 
 ## 5. 进阶:Web 配置页面
 
@@ -235,16 +236,28 @@
 
 ## 6. 可观测性与运维
 
-- [ ] `/metrics`(Prometheus 文本):活跃连接、每站 QPS、延迟直方图、upstream 健康与重试数、缓存命中率、限速拒绝数、证书到期天数
-- [ ] `GET /healthz`(进程存活)、`GET /readyz`(配置已加载且有健康后端)
-- [ ] 结构化日志 + 运行时调级别(Admin API)
-- [ ] 优雅停机:停止接受新连接 → 等待存量请求(超 `grace_period` 强制)
+- [x] `/metrics`(Prometheus 文本,与 Admin API 同端口同鉴权):在飞请求数、每站点请求数与延迟直方图、上游尝试数与耗时、后端健康、缓存命中/字节/预算、限速拒绝、证书到期天数、配置版本与最近一次应用是否成功。没有 `connections_active`:pingora 0.9.1 没有 per-listener 的 accept/close 钩子,在飞请求数由 `Ctx` 的 guard 提供,覆盖每条退出路径。见 [docs/10-metrics.md](docs/10-metrics.md)
+- [x] `GET /healthz`(进程存活,不鉴权)、`GET /readyz`(有站点在服务,且被引用的每个 upstream 至少还有一个可用后端,否则 503 并点名)
+- [x] 结构化日志(text/JSON,已在第 2 节)+ 运行时调级别:`GET|PUT /log/level`,级别存在原子里、每条日志读它;自建 logger(`src/logger.rs`)保留 `RUST_LOG` 的「级别 + `target=级别`」指令,启动时定过级别则端点回答 409 而不是静默失效
+- [x] 优雅停机:停止接受新连接 → 等待存量请求(超 `grace_period` 强制),停机窗口内继续 flush 缓冲日志
+
+### 6.1 M5 可观测性与本轮复审验证(已执行)
+
+- 单元:`cargo test` 117 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染)
+- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 134 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 97 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 16 项全绿
+- `cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
+- 本轮复审修掉并复验的四件事,每件都带上了能挡住回归的断言:
+  - `PUT /sites/{name}` 与 `PUT /upstreams/{name}/servers` 改 fragment 时没拿写锁,与 `SIGHUP` 并发会读半个文件、也会把 reload 刚写的东西盖掉 → 与入口路径共用 `apply_inner` 那把锁。新增 12 项:站点定义在 fragment 里(fixture `tmp/m3.d/10-site.yaml`)时读/写点名那个文件、入口文件不动、被拒的 fragment 编辑原文放回、六轮「写入与 `SIGHUP` 同时打」之后文件仍解析且只有一份定义
+  - `If-Match` 只比版本号,磁盘上有一次没应用的手工改动时写入会静默删掉它 → 版本号之后比文件指纹,变了就 412 并说明怎么办(新增 2 项)
+  - 原子写用 `rename` 覆盖,把 `0600` 洗成 `0644`、把符号链接甩断 → 穿过链接写目标并保留 mode/owner(新增 5 项)
+  - `PUT /upstreams/{name}/servers` 只替换换行写的 flow 序列的首行,剩下的 `]` 与地址留在原地把文件弄成解析不了 → 替换整个值(新增 4 项,fixture 里加了 `flowed` 这个 upstream)
 
 ## 7. 验证方案
 
-- [ ] 单元:location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶
-- [ ] 集成:orbweb + 两个 HTTP 后端,断言 LB 分布、健康摘除与恢复、WebSocket 往返、配置热加载期间请求不失败
-- [x] ACME:本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路(`tmp/acme_check.sh`,25 项)
+- [x] 单元:`cargo test` 117 项(location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败(`tmp/m2_check.sh` 97 项 + `tmp/m3_check.sh` 134 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 16 项)
+- [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
+- [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
 - [ ] 基准:`wrk`/`hey` 与 nginx 同机对比(目标:吞吐不低于 nginx,P99 更低,内存占用显著更小)
 - [ ] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误
 
@@ -267,11 +280,11 @@
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
-| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **进行中**:站点级改动、乐观锁、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(102 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
-| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 25 项);真实域名签发 + 自动续期待验 |
-| M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | 未开始 |
+| M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(134 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
+| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项,首次签发手动触发);真实域名签发 + 自动续期待验 |
+| M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **可观测性已完成**(`/metrics`、`/healthz`、`/readyz`、运行时日志级别,`tmp/metrics_check.sh` 55 项);**Web UI 未开始** —— 浏览器全流程要等第 5 节 |
 
-## 代码结构(M3 进行中)
+## 代码结构(M5)
 
 :::tree
 orbweb/
@@ -285,15 +298,20 @@ orbweb/
     ├── main.rs           # CLI: run / check / reload;ServerConf 映射;按 listener 建服务;维护服务
     ├── config.rs         # 配置模型 + include 合并 + 静态校验(含 rewrite/limits/auth 规则)
     ├── router.rs         # SiteTable(Host 匹配)+ location 优先级 + 头改写表 + rewrite 编译
-    ├── pool.rs           # 后端池:LB 算法、主动/被动健康、后台服务
+    ├── pool.rs           # 后端池:LB 算法、主动/被动健康、运行时换集合、后台服务
+    ├── tls.rs            # CertStore + SniSelector:逐连接按 SNI 选证,热替换
+    ├── acme.rs           # ACME 账户、下单、HTTP-01 challenge 表、续期循环与退避
     ├── access.rs         # allow/deny 网络匹配 + htpasswd(明文/bcrypt)Basic Auth
     ├── limits.rs         # 令牌桶限速 + 并发槽位(Permit 随请求上下线)
-    ├── logging.rs        # 访问日志行(text/JSON)、日志文件表、1s flush
+    ├── logging.rs        # 访问日志行(text/JSON)、日志文件表、1s flush、轮转 reopen
+    ├── logger.rs         # error log 的级别开关:原子阈值 + `RUST_LOG` 指令解析
+    ├── metrics.rs        # Prometheus 文本:计数器挂在服务对象上,抓取时渲染
     ├── staticfile.rs     # root/alias 决策、条件请求、Range、autoindex
     ├── cache.rs          # 响应缓存:pingora Storage 实现、字节预算 + LRU、Cache-Control 准入
-    ├── reload.rs         # Applier:校验→换表、结构指纹、版本与历史;SIGHUP 服务
-    ├── admin.rs          # Admin API:token、ETag/If-Match、审计、状态视图(axum)
-    └── proxy.rs          # ProxyHttp:准入(ACL/Auth/限速)→ 路由 → rewrite → 静态/上游 → 日志
+    ├── reload.rs         # Applier:校验→换表、结构指纹、版本与历史、文件指纹;SIGHUP/watcher
+    ├── edit.rs           # 条目级 YAML 编辑:只替换那一个条目占的那几行
+    ├── admin.rs          # Admin API:token、ETag/If-Match、审计、状态视图、证书与日志级别(axum)
+    └── proxy.rs          # ProxyHttp:challenge→准入(ACL/Auth/限速)→ 路由 → rewrite → 静态/上游 → 日志
 :::
 
 端到端检查(自带 fixture,跑完自清理):
@@ -301,8 +319,10 @@ orbweb/
 ```sh
 ./tmp/m2_check.sh                                 # 97 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
-./tmp/watch_check.sh                              # 配置 watcher 12 项断言,约 28s
-./tmp/m3_check.sh                                 # Admin API 102 项断言,约 13s
+./tmp/watch_check.sh                              # 配置 watcher 16 项断言,约 30s
+./tmp/m3_check.sh                                 # Admin API 134 项断言,约 13s
+./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 55 项断言,约 10s
+./tmp/acme_check.sh                               # ACME 37 项断言,约 100s(要 pebble + challtestsrv)
 ```
 
 常用命令:

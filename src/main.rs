@@ -9,7 +9,9 @@ mod cache;
 mod config;
 mod edit;
 mod limits;
+mod logger;
 mod logging;
+mod metrics;
 mod pool;
 mod proxy;
 mod reload;
@@ -87,7 +89,13 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Our own logger, because the threshold has to be movable while the process runs
+    // (`PUT /log/level`) and a logger that filtered with its own start-up copy of `RUST_LOG` would
+    // quietly ignore the new one.
+    if let Err(e) = logger::init() {
+        eprintln!("orbweb: {e}");
+        return ExitCode::FAILURE;
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Check { config } => cmd_check(&config),
@@ -384,7 +392,14 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     if let Some(admin) = &cfg.server.admin {
         server.add_service(background_service(
             "admin",
-            AdminService::new(admin, applier, pools, Arc::clone(&certs), admin_acme),
+            AdminService::new(
+                admin,
+                applier,
+                pools,
+                Arc::clone(&certs),
+                admin_acme,
+                limits.clone(),
+            ),
         ));
     }
     server.add_service(background_service(

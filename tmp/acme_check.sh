@@ -226,8 +226,63 @@ served_cn acme.test | grep -q fallback.test &&
   no "SNI with nothing in the store falls back to the listener's certificate"
 
 # --- issuance -----------------------------------------------------------------
-waitfor "the order completes and the certificate is in the store" 150 \
-  bash -c "curl -sf http://127.0.0.1:8088/certs | jq -e '.planned[0].issued == true'"
+# Nothing orders on its own. The site has been up long enough for the sweep to have been over the
+# plan, and what it should have done is say so, not burn an order against a CA that counts them.
+issue() { # issue <json> -> status code; the body lands in $D/issue
+  curl -s -o "$D/issue" -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' -d "$1" http://127.0.0.1:8088/certs/issue
+}
+
+curl -s http://127.0.0.1:8088/certs |
+  jq -e '.planned[0].issued == false and .planned[0].awaiting_first_order == true' >/dev/null &&
+  ok "GET /certs says the site is waiting for its first order" ||
+  no "GET /certs says the site is waiting for its first order: $(curl -s http://127.0.0.1:8088/certs)"
+grep -q "no certificate of their own yet" "$D/orbweb.log" &&
+  ok "the sweep reports the site as waiting" ||
+  no "the sweep reports the site as waiting"
+grep -q "auto_tls: ordering" "$D/orbweb.log" &&
+  no "the sweep ordered the first certificate by itself" ||
+  ok "the sweep ordered nothing before it was asked"
+
+[ "$(issue '{"site":"nosuch"}')" = "404" ] &&
+  ok "a site that never asked for a certificate is a 404" ||
+  no "a site that never asked for a certificate is a 404 (got $(cat "$D/issue"))"
+
+code=$(issue '{"site":"acme"}')
+[ "$code" = "200" ] &&
+  ok "POST /certs/issue orders the first certificate" ||
+  no "POST /certs/issue orders the first certificate (got $code: $(cat "$D/issue"))"
+jq -e '(.names | sort) == ["acme.test", "www.acme.test"] and .seconds_left > 0' \
+  "$D/issue" >/dev/null &&
+  ok "the response names the certificate it installed" ||
+  no "the response names the certificate it installed: $(cat "$D/issue")"
+grep -q "first certificate, requested over the API" "$D/orbweb.log" &&
+  ok "the log says who started that order" ||
+  no "the log says who started that order"
+curl -s http://127.0.0.1:8088/certs |
+  jq -e '.planned[0].issued == true and .planned[0].awaiting_first_order == false' >/dev/null &&
+  ok "the site is no longer waiting for anything" ||
+  no "the site is no longer waiting for anything: $(curl -s http://127.0.0.1:8088/certs)"
+
+[ "$(issue '{"site":"acme"}')" = "409" ] &&
+  ok "ordering again before it is due is refused" ||
+  no "ordering again before it is due is refused (got $(cat "$D/issue"))"
+grep -qi "force" "$D/issue" &&
+  ok "and the refusal says how to override it" || no "and the refusal says how to override it"
+
+before=$(current_serial)
+code=$(issue '{"site":"acme","force":true}')
+[ "$code" = "200" ] && ok "force orders another one today" ||
+  no "force orders another one today (got $code: $(cat "$D/issue"))"
+after=$before
+for ((i = 0; i < 20; i++)); do
+  now=$(current_serial)
+  if [ -n "$now" ] && [ "$now" != "$before" ]; then after=$now; break; fi
+  sleep 1
+done
+[ "$after" != "$before" ] &&
+  ok "the forced certificate replaced the one in service" ||
+  no "the forced certificate replaced the one in service (serial still $before)"
 
 grep -q "issued acme.test for" "$D/orbweb.log" &&
   ok "the issuance is logged with the names it covers" ||
@@ -292,6 +347,9 @@ if [ "$renewed" -eq 1 ]; then
 else
   no "the renewal lands inside the window (serial still $serial after 180s)"
 fi
+grep -q "ordering .* (inside the renewal window)" "$D/orbweb.log" &&
+  ok "the sweep ordered that one itself, with the reason" ||
+  no "the sweep ordered that one itself, with the reason"
 note "serial after renewal: $(current_serial)"
 verifies acme.test &&
   ok "the renewed chain verifies too, and is served without a restart" ||

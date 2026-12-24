@@ -44,13 +44,25 @@ orbweb run    -c /etc/orbweb/orbweb.yaml --test     # 再加证书解析 + 端�
 
 两条独立的通道。
 
-**error log**(运行日志,`log::info!/warn!/error!`)由 `RUST_LOG` 控制,`env_logger` 初始化时的默认过滤级别是 `info`。访问日志行用 target `access`(info 级)、慢请求行用 target `slow`(warn 级)发出,所以:
+**error log**(运行日志,`log::info!/warn!/error!`)由 `src/logger.rs` 里那个自建 logger 决定,默认 `info`。`RUST_LOG` 仍然认,但只认「级别」与「`target=级别`」这一种指令(`env-filter` 的语法子集,`orbweb` 与 `pingora` 的 target 前缀都归到 `orbweb`),写在启动命令里:
 
 ```sh
 RUST_LOG=warn  orbweb run -c ...   # 只剩运行日志,访问日志(信息级)一起被关掉
 RUST_LOG=warn,access=info orbweb run -c ...   # 只放开访问日志
 RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 debug 细节
 ```
+
+级别存在一个原子里,每条日志读它,所以**运行中就能调**、不需要重启也不需要 `RUST_LOG` 重来一遍:
+
+```sh
+curl -s -H "$H" $A/log/level                                    # 现在是什么级别
+curl -s -X PUT -H "$H" -H 'Content-Type: application/json' \
+     -d '{"level":"debug"}' $A/log/level                         # 立刻生效,再抓一遍就有 debug 行
+curl -s -X PUT -H "$H" -H 'Content-Type: application/json' \
+     -d '{"level":"info"}' $A/log/level                          # 查完调回去
+```
+
+它不改配置文件,因此不需要 `If-Match`、不产生新版本,重启回到默认 `info`(或启动时 `RUST_LOG` 给的那个);级别变了会往 error log 记一行,而且那一行是 error 级 —— 无论刚把阈值调到哪儿它都留得下,否则日志里看不出这一段为什么突然变密。带 `"target":"access"` 就只调那一个 target(`RUST_LOG` 的 `target=级别` 与它写进同一张表,后写的算,`GET` 的 `targets` 字段列的就是这些)。
 
 **access log** 有两种落点,由 `server.access_log.file`(站点可用 `access_log.file` 覆盖)决定:
 
@@ -154,13 +166,20 @@ curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
      -d '{"url":"https://one.test/img/logo.png"}' $A/cache/purge    # 发布后清掉一个 URL
 curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
      -d '{"prefix":"https://one.test/img/"}' $A/cache/purge         # 或清掉一整棵子树
+curl -s -H "$H" $A/certs | jq                                        # 每个 SNI 名用哪张证、还剩几天、
+                                                                    # 哪些站点在等首次签发
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+     -d '{"site":"acme"}' $A/certs/issue                            # 首次签发要人下单,见 08-tls-acme.md
+curl -s -H "$H" $A/metrics                                           # Prometheus 文本,见 10-metrics.md
 ```
 
 三条要记住的:
 
 - `PUT /config` 不带 `If-Match` 直接 412。这是防「Web UI 里开着旧页面,一保存把别人刚改的站点抹掉」;确实要强行覆盖就发 `If-Match: *`。
+- 版本号对上了也可能 412:磁盘上有一次**还没被应用**的编辑(`watch_config: 0`,默认)。这时写下去就会删掉那次手工改动,所以先 `POST /reload` 把它应用掉,或者 `GET /config` 读现在的内容。
 - 写请求先验后写:校验或结构指纹过不去时**文件保持原样**,运行中的配置也不动,所以 409/422 之后不需要任何补救动作。
 - 版本是进程内计数,重启回到 1,内存里的历史也只剩启动时那一版。`server.admin.audit_log` 记的 JSONL 是磁盘上唯一的变更线索,想留历史就把它交给日志轮转以外的归档。
+- 日志级别可以运行中调(`PUT /log/level`),证书首次签发要人下单(`POST /certs/issue`),这两个都不改配置文件。
 - `/cache/purge` 清的是响应缓存,不是配置:不要求 `If-Match`、不产生新版本、不进审计日志,只回 `{"purged":N,"bytes_freed":B,…}`。正文里的 URL 必须和当初存它时那次请求的 `scheme://host/path?query` 完全一致,`?v=1` 清不掉 `?v=2` 的条目;`server.cache.max_bytes: 0` 时没有存储,返回 409。
 
 ## 零停机升级

@@ -21,3 +21,6 @@ tmp/tls/
 !tmp/watch.d/10-site.yaml
 !tmp/echo.py
 !tmp/acme_check.sh
+!tmp/metrics_check.sh
+!tmp/m3.d/
+!tmp/m3.d/10-site.yaml

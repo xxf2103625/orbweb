@@ -55,6 +55,8 @@ trap cleanup EXIT
 
 # Start from the committed baseline every run: the API writes the live copy.
 cp tmp/m3.yaml $CFG
+rm -rf tmp/m3-live.d
+cp -R tmp/m3.d tmp/m3-live.d
 rm -f tmp/m3-audit.log tmp/m3-error.log tmp/m3-run.log
 python3 tmp/echo.py 19101 a1 >/dev/null 2>&1 & E1=$!
 python3 tmp/echo.py 19102 a2 >/dev/null 2>&1 & E2=$!
@@ -311,6 +313,108 @@ has "and the refusal names server.admin" \
 want "the old token still authenticates" "$(api GET /status '' | code_of)" "200"
 want "and the refused write left no version behind" \
   "$(api GET /status '' | field .version)" "$ver"
+
+# --- an entry that lives in an included fragment ------------------------------
+# `PUT /sites/{name}` writes the file that defines the site. When that is a fragment, the write
+# lands in a file a `SIGHUP` may be reading at the same moment, and a rejected write has to put the
+# previous text back -- neither is exercised by the entry-file path, which validates through a
+# probe file first.
+want "the site in the fragment serves" "$(req frag.test / | body_of)" "from the fragment"
+has "GET /sites names the fragment as its file" \
+  "$(curl -sS -m 10 -D - -o /dev/null -H "$AUTH" "$ADMIN/sites/frag" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" \
+  'x-orbweb-file: tmp/m3-live.d/10-site.yaml'
+ver=$(api GET /status '' | field .version)
+frag='name: frag
+server_names: [frag.test]
+listen: [web]
+locations:
+  - path: /
+    return:
+      status: 200
+      body: "fragment rewritten\n"
+'
+want "PUT /sites on a fragment site applies" \
+  "$(api PUT /sites/frag "$frag" "If-Match: $ver" | code_of)" "200"
+want "and the site answers with the new body" "$(req frag.test / | body_of)" "fragment rewritten"
+want "the entry file was not touched" "$(grep -c 'name: frag' $CFG)" "0"
+want "and the fragment holds exactly one definition" \
+  "$(grep -c 'name: frag' tmp/m3-live.d/10-site.yaml)" "1"
+ver=$(api GET /status '' | field .version)
+want "a fragment edit the configuration rejects is refused" \
+  "$(api PUT /sites/frag "$(printf '%s' "$frag" | sed 's/listen: \[web\]/listen: [nosuch]/')" "If-Match: $ver" | code_of)" \
+  "422"
+want "the fragment was put back, so the site still serves" \
+  "$(req frag.test / | body_of)" "fragment rewritten"
+want "with no leftover of the rejected text" \
+  "$(grep -c 'nosuch' tmp/m3-live.d/10-site.yaml)" "0"
+
+# The race itself: a `SIGHUP` landing in the middle of a fragment write used to read a half-written
+# file, and the write used to be renamed over whatever the reload had left. Both paths take the same
+# lock now, so what is on disk afterwards is always a whole configuration.
+for i in 1 2 3 4 5 6; do
+  body=$(printf '%s' "$frag" | sed "s/fragment rewritten/rewritten $i/")
+  api PUT /sites/frag "$body" 'If-Match: *' >/dev/null & writer=$!
+  kill -HUP "$ORB" 2>/dev/null
+  wait "$writer"
+done
+want "a fragment write racing SIGHUP leaves a file that parses" \
+  "$($BIN check -c $CFG >/dev/null 2>&1; echo $?)" "0"
+want "and exactly one definition of the site" \
+  "$(grep -c 'name: frag' tmp/m3-live.d/10-site.yaml)" "1"
+want "and the site still serves" "$(req frag.test / | code_of)" "200"
+
+# --- a `servers:` list an editor wrapped across lines -------------------------
+# What `yq -i` writes once a pool gets long. The endpoint has to replace the whole value, not just
+# its opening line, or the rest of the sequence is left under the new block and the file stops
+# parsing on the next read.
+ver=$(api GET /status '' | field .version)
+want "PUT /upstreams on that shape is accepted" \
+  "$(api PUT /upstreams/flowed/servers '{"servers":["127.0.0.1:19101"]}' 'Content-Type: application/json' "If-Match: $ver" | code_of)" \
+  "200"
+want "the file still parses" \
+  "$($BIN check -c $CFG >/dev/null 2>&1; echo $?)" "0"
+want "and no orphan line of the old sequence is left" \
+  "$(grep -cE '^[[:space:]]*(\]|"127\.0\.0\.1)' $CFG)" "0"
+want "the pool is the one the endpoint wrote" \
+  "$(api GET /status '' | field '[.upstreams[]|select(.name=="flowed").backends[].addr]|join(",")')" \
+  "127.0.0.1:19101"
+
+# --- an edit made in an editor that nobody has applied ------------------------
+# The version only moves when something is applied, so `If-Match` on the number alone cannot see a
+# hand edit sitting on disk unapplied (`watch_config` is off here). Writing over it would delete it
+# and answer 200, which is the accident the endpoint exists to prevent.
+current=$(api GET /config '' | body_of)
+printf '%s\n# a hand edit, not applied yet\n' "$current" > "$CFG"
+ver=$(api GET /status '' | field .version)
+over=$(printf '%s\n# written over the hand edit\n' "$current")
+want "a write over an unapplied hand edit is refused" \
+  "$(api PUT /config "$over" "If-Match: $ver" | code_of)" "412"
+has "and the refusal says the files moved" \
+  "$(api PUT /config "$over" "If-Match: $ver" | body_of)" "on disk changed since version"
+want "the hand edit is still in the file" \
+  "$(grep -c 'a hand edit, not applied yet' $CFG)" "1"
+want "POST /reload takes it" "$(api POST /reload '' | code_of)" "200"
+want "and the running config is the hand-edited one" \
+  "$(api GET /config '' | body_of | grep -c 'a hand edit, not applied yet')" "1"
+want "the same write goes through once the file has been applied" \
+  "$(api PUT /config "$over" "If-Match: $(api GET /status '' | field .version)" | code_of)" "200"
+
+# --- what a write does to the file it replaces --------------------------------
+# A configuration carrying the admin token is often 0600, and an entry file is often a symlink into
+# a Salt/nix tree. Renaming a fresh file over it would fix the mode at 0644 and detach the link:
+# the manager keeps writing the target, orbweb keeps reading its own copy, and nothing says so.
+mv "$CFG" tmp/m3-live-target.yaml
+ln -s m3-live-target.yaml "$CFG"
+chmod 600 tmp/m3-live-target.yaml
+current=$(printf '%s\n# written through the link\n' "$(api GET /config '' | body_of)")
+want "POST /reload reads the file behind the link" "$(api POST /reload '' | code_of)" "200"
+want "a write through a symlinked entry file is accepted" \
+  "$(api PUT /config "$current" "If-Match: $(api GET /status '' | field .version)" | code_of)" "200"
+[ -L "$CFG" ] && ok "the entry file is still a symlink" || bad "the entry file is still a symlink" "$(ls -l "$CFG")"
+want "and the text landed in the file the link points at" \
+  "$(grep -c 'written through the link' tmp/m3-live-target.yaml)" "1"
+want "the 0600 mode of a token-bearing config survives the write" \
+  "$(stat -f %Lp tmp/m3-live-target.yaml)" "600"
 
 kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
 grep -q 'admin api on http://127.0.0.1:18088' tmp/m3-run.log \

@@ -29,6 +29,8 @@ use tokio::net::TcpListener;
 use crate::acme::Acme;
 use crate::config::{AdminConfig, ServerEntry};
 use crate::edit;
+use crate::limits::Limiters;
+use crate::metrics;
 use crate::pool::Pools;
 use crate::reload::{Applier, EditError, Reject, Source};
 use crate::tls::CertStore;
@@ -43,6 +45,8 @@ struct AdminState {
     /// Issuance state, `None` when `server.auto_tls` is off. `GET /certs` reports what is *missing*
     /// from here: a site whose order keeps failing has no certificate to list at all.
     acme: Option<Arc<Acme>>,
+    /// The limiter tables, so a scrape can report how many keys they are tracking.
+    limits: Arc<Limiters>,
     token: Option<String>,
     started: Instant,
 }
@@ -60,6 +64,7 @@ impl AdminService {
         pools: Arc<Pools>,
         certs: Arc<CertStore>,
         acme: Option<Arc<Acme>>,
+        limits: Arc<Limiters>,
     ) -> Self {
         AdminService {
             listen: cfg.listen.clone(),
@@ -68,6 +73,7 @@ impl AdminService {
                 pools,
                 certs,
                 acme,
+                limits,
                 token: cfg.token.clone(),
                 started: Instant::now(),
             }),
@@ -119,6 +125,11 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/upstreams/{name}/servers", put(put_servers))
         .route("/cache/purge", post(purge_cache))
         .route("/certs", get(list_certs))
+        .route("/certs/issue", post(issue_cert))
+        .route("/log/level", get(get_log_level).put(put_log_level))
+        // A scrape is a monitor too, but one that reads which sites and backends exist, so it is
+        // not open the way `/healthz` is: metrics should not face the public internet.
+        .route("/metrics", get(scrape))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             authenticate,
@@ -126,8 +137,69 @@ fn router(state: Arc<AdminState>) -> Router {
     // Liveness stays open so a monitor does not need the token.
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
+        .route("/readyz", get(readyz))
         .merge(api)
         .with_state(state)
+}
+
+/// `GET /metrics`: the Prometheus text exposition, rendered now rather than cached.
+async fn scrape(State(state): State<Arc<AdminState>>) -> Response {
+    let snapshot = metrics::Snapshot {
+        pools: &state.pools,
+        certs: &state.certs,
+        config_version: state.applier.version(),
+        last_apply_ok: state.applier.last_apply_ok(),
+        rate_keys: state.limits.rate.len(),
+    };
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        metrics::render(&snapshot),
+    )
+        .into_response()
+}
+
+/// `GET /readyz`: can this instance serve traffic? Deliberately not the same question as
+/// `/healthz`: an orchestrator should stop sending requests to an instance whose backends are all
+/// dead, and should not restart it -- a new process would find the same dead backends, and killing
+/// the ones that are still answering would only spread the outage.
+async fn readyz(State(state): State<Arc<AdminState>>) -> Response {
+    let tables = state.applier.tables();
+    if tables.is_empty() || tables.iter().all(|table| table.site_count() == 0) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no site is serving\n").into_response();
+    }
+    let pools = state.pools.status();
+    let mut dead: Vec<String> = Vec::new();
+    for table in tables {
+        let guard = table.load();
+        for site in guard.sites() {
+            for location in &site.locations {
+                let name: &str = match &location.upstream {
+                    Some(name) => name,
+                    None => continue,
+                };
+                if let Some(upstream) = pools.iter().find(|u| u.name == name)
+                    && !upstream
+                        .backends
+                        .iter()
+                        .any(|b| b.healthy && !b.marked_down)
+                    && !dead.iter().any(|held| held == name)
+                {
+                    dead.push(name.to_string());
+                }
+            }
+        }
+    }
+    if dead.is_empty() {
+        return (StatusCode::OK, "ready\n").into_response();
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("no healthy backend behind: {}\n", dead.join(", ")),
+    )
+        .into_response()
 }
 
 /// `{"error": "..."}` with a status.
@@ -309,7 +381,25 @@ fn precondition(state: &Arc<AdminState>, headers: &HeaderMap) -> Option<Response
     match given {
         // `*` means "I know the file may have moved, write it anyway".
         Some("*") => None,
-        Some(value) if value.trim_matches('"') == current.to_string() => None,
+        Some(value) if value.trim_matches('"') == current.to_string() => {
+            // The version only moves when something is applied. An edit made in an editor is on
+            // the disk but not applied yet -- with `watch_config: 0`, the default, nothing applies
+            // it -- so writing now would delete that edit and answer `200` while doing it. That is
+            // the accident `If-Match` exists to prevent, so the check looks at the files as well
+            // as at the number.
+            if state.applier.config_changed() {
+                return Some(err(
+                    StatusCode::PRECONDITION_FAILED,
+                    &format!(
+                        "the configuration files on disk changed since version {current} was \
+                         applied, and that edit has not been applied yet: GET /config to read what \
+                         is there now, POST /reload to apply it, or send `If-Match: *` to \
+                         overwrite regardless"
+                    ),
+                ));
+            }
+            None
+        }
         Some(_) | None => Some(err(
             StatusCode::PRECONDITION_FAILED,
             &format!(
@@ -545,17 +635,106 @@ async fn list_certs(State(state): State<Arc<AdminState>>) -> Response {
             acme.planned()
                 .into_iter()
                 .map(|site| {
-                    let primary = site.names.first().map(String::as_str);
+                    // The same test the sweep applies: a pair under the primary name counts only
+                    // when it carries every name the site is configured with *and* orbweb issued it.
+                    // The listener's own `tls.cert` answering for the name is not the site's
+                    // certificate, and does not make its first order any less outstanding.
+                    let need = acme.need(&site);
                     json!({
                         "site": site.site,
                         "names": site.names,
-                        "issued": primary.is_some_and(|p| store.contains_key(p)),
+                        "issued": !matches!(need, crate::acme::Need::AwaitingFirstOrder),
+                        "awaiting_first_order": matches!(
+                            need,
+                            crate::acme::Need::AwaitingFirstOrder
+                        ),
+                        "renewing": match &need {
+                            crate::acme::Need::Renew(why) => json!(*why),
+                            _ => serde_json::Value::Null,
+                        },
                     })
                 })
                 .collect(),
         );
     }
     Json(body).into_response()
+}
+
+#[derive(Deserialize)]
+struct LogLevelBody {
+    level: String,
+    /// A module or target to set instead of the global ceiling: `access`, `orbweb::pool`.
+    target: Option<String>,
+}
+
+/// `GET /log/level` — what the error log threshold is right now, globally and per target.
+async fn get_log_level() -> Response {
+    Json(crate::logger::report()).into_response()
+}
+
+/// `PUT /log/level` `{"level": "debug", "target": "orbweb::pool"}` — move the error log's threshold
+/// on a running process.
+///
+/// The change is not written to the configuration and does not survive a restart: turning debug on
+/// is a debugging act, and a process that came back up at debug on its own would be surprising in a
+/// different way. `RUST_LOG` stays the start-up answer, and the access log's own file settings are
+/// configuration — those go through `PUT /config`.
+async fn put_log_level(Json(body): Json<LogLevelBody>) -> Response {
+    let level = match crate::logger::parse_level(&body.level) {
+        Ok(level) => level,
+        Err(e) => {
+            return err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &format!("{e}; use one of {}", crate::logger::LEVEL_NAMES.join(", ")),
+            );
+        }
+    };
+    crate::logger::set(level, body.target.as_deref());
+    // Error level, so the line survives whichever way the threshold just moved: without it the log
+    // cannot explain why a stretch of it is empty.
+    let level = crate::logger::name(level);
+    match &body.target {
+        Some(target) => log::error!("log level for {target} set to {level} over the Admin API"),
+        None => log::error!("log level set to {level} over the Admin API"),
+    }
+    Json(crate::logger::report()).into_response()
+}
+
+#[derive(Deserialize)]
+struct IssueBody {
+    site: String,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `POST /certs/issue` `{"site": "www", "force": false}` — order a site's first certificate, or
+/// order another one before the current one is due.
+///
+/// The first issuance is an act, not a background job: the name has to point at this machine before
+/// any CA will validate it, and an order every minute against a CA that counts orders per week is
+/// worse than none. Renewals after the first are automatic — this endpoint is how a site gets its
+/// first certificate, and `force` is how a key or a SAN list gets replaced today instead of in
+/// thirty days.
+async fn issue_cert(State(state): State<Arc<AdminState>>, Json(body): Json<IssueBody>) -> Response {
+    let Some(acme) = &state.acme else {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "server.auto_tls is not configured, so there is no CA to order from",
+        );
+    };
+    match acme.issue_now(&body.site, body.force).await {
+        Ok(summary) => Json(summary).into_response(),
+        Err(e) => {
+            let status = match &e {
+                crate::acme::IssueError::NotPlanned(_) => StatusCode::NOT_FOUND,
+                crate::acme::IssueError::NotDue(_) | crate::acme::IssueError::Running(_) => {
+                    StatusCode::CONFLICT
+                }
+                crate::acme::IssueError::Failed(_) => StatusCode::BAD_GATEWAY,
+            };
+            err(status, &e.to_string())
+        }
+    }
 }
 
 #[derive(Deserialize)]

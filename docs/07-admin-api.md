@@ -40,7 +40,11 @@ server:
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
 | GET | `/config/history` | — | `200 {"current":N,"available":[…]}` |
 | POST | `/config/rollback` | `{"version":N}` | 把那一版内容当作一次新的应用 |
-| GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left"}]}`,开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
+| GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left"}]}`,开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued","awaiting_first_order","renewing"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
+| POST | `/certs/issue` | `{"site":"site-a"}`,可选 `"force":true` | `200` 那张证书的 names 与倒计时(与 `/certs` 里 `certificates` 的元素同形状);站点不存在或没开 `auto_tls` → `404`,名字没解析到本机 listener → `422`,已经有一张证且没给 `force` → `409`,同一个名字正有一单在跑 → `409` | **首次签发只能从这里下单**,续期由后台自动做,见 [08-tls-acme.md](08-tls-acme.md) |
+| GET | `/log/level` | — | `200 {"level":"info","targets":{"access":"warn"}}` —— `targets` 是当前生效的按 target 覆盖,来源可能是启动时的 `RUST_LOG`,也可能是之前某次 `PUT` 带过 `target` |
+| PUT | `/log/level` | `{"level":"debug"}`,可选 `"target":"access"` | `200` 与 `GET` 同形状(改完立刻读到的就是这个),不需要 `If-Match`(不改配置),非法级别 `422` |
+| GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
 | POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}` 或 `{"prefix":"https://one.test/img/"}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;两个键都给或都不给、或目标不像 URL → `422` |
 
 `GET /status` 的 `marked_down` 是被动摘除的即时状态(连接失败累计到 `passive.fall` 次),不是主动健康检查的历史。
@@ -48,6 +52,8 @@ server:
 ## 为什么需要版本号
 
 入口从「一个人 + 一个编辑器」变成「编辑器 + Web UI + CI」之后,`PUT` 全量配置就是 last-writer-wins:甲读出配置、乙在此期间加了站点、甲保存,乙的站点静默消失,而且配置仍然合法,`check` 不会报。所以 `PUT /config` 必须带 `If-Match`:不匹配(或没带)→ `412`,响应里给出当前版本;`If-Match: *` 表示「我知道文件可能已经变了,照写」。版本是进程内单调递增计数,启动为 1,每次应用 +1 —— 回滚同样 +1,不 rewind,这样审计日志读起来就是时间线本身。
+
+`If-Match` 比对的版本只在**有东西被应用**时才动,所以它看不见「文件已经改了、但没人应用」这一种状态:`watch_config` 默认是 0,编辑器里存的那次改动会一直躺在磁盘上不被应用。这时带着正确版本号来的 `PUT` 会把那次手工改动删掉,还回答 `200` —— 正是这个端点想挡掉的事故。所以版本号对上之后还要比一次文件指纹(每个配置文件的 size + mtime,与 watcher 用的同一份状态):文件动过 → `412`,回答里说明「磁盘上的改动还没被应用」,让你先 `GET /config` 读现在的内容或 `POST /reload` 把它应用掉;`If-Match: *` 同样是照写。orbweb 自己写的文件不算带外改动 —— 每次成功应用都按新配置重取指纹。
 
 ## 写请求的语义:先验后写
 
@@ -57,7 +63,7 @@ server:
 2. 候选文本写进入口文件旁边的探针文件,`Config::load` 它 —— include 是相对所在文件解析的,所以必须在同一个目录;报错里的探针文件名会换回真文件名,操作员看到的是自己编辑的那个路径。
 3. 结构指纹比对(见下),不同 → `409`。
 4. 为每个 listener 编译新 `SiteTable`,任一失败 → `422`。
-5. 原子写入口文件(同目录临时文件 + `rename`,缺尾换行则补一个)。
+5. 原子写入口文件:同目录临时文件 + `rename`,`fsync` 之后才换名(崩溃后文件里不会是半个版本);入口文件是符号链接就**穿过链接写目标**(Salt/nix 把入口链到它管的树上,换名会把链接甩断,配置管理器继续写目标而 orbweb 读自己那份);写目标时保留原来的 mode 与 owner(带 admin token 的配置常是 `0600`,换名会把权限洗成 0644),取不到原属性就用 `0600` 而不是 umask 默认的 0644。缺尾换行则补一个。
 6. 换表、推进版本、记审计。
 
 `POST /check` 只跑 2 和 4,不写不换 —— Web UI 的「预览」用的就是它。
@@ -84,7 +90,7 @@ server:
 2. 只替换那一个条目占的那几行,文件其余部分一字不动 —— 包括注释。`src/edit.rs` 干这件事:定位 `sites:` 里 `name:` 匹配的那一项、或 `upstreams.<name>.servers` 的值块,连缩进一起按原文件的写法写回。整文件 `serde_yaml` 往返也能改,但那会把操作员写的注释全抹掉,diff 变成「整个文件变了」。
 3. 走同一条 `apply`:入口文件被改 → `Source::Text`(探针文件先验后写);fragment 被改 → 先写文件再 `apply`,被拒就把原文写回去(fragment 没法做探针校验:同名的探针会被同一个 `include:` 通配符收进去,配置里就会多出两份那个站点)。写失败与回滚失败都如实报:回滚没成时正文会点名那个文件现在留着被拒的文本。
 
-`PUT /sites/{name}` 找得到任何写法的条目 —— `- name: one`、单独一个 `-` 把键写在下面、`- name: one  # 注释`、单行 flow 风格 `- {name: one, …}`(跨行的 flow 除外);条目原本带的 `&anchor` 会写回去,指向它的 `*anchor` 不会因此断掉。正文会被重新序列化(键顺序与值保留,正文里的注释不保留);`GET /sites/{name}` 返回的是文件里原本那几行,所以带注释读、改完写回去,只有那一项的注释会丢。`PUT /upstreams/{name}/servers` 空数组直接 `422`(空池子等于每个请求 502),地址写错由配置校验拒绝,被拒的文本不会留在磁盘上,watcher 也不会把它当成一次新的外部改动再应用一遍。`servers:` 列表两种合法缩进(`- ` 比键深,或与键同列 —— 后者是 YAML 库自己会写出来的形状)都认。
+`PUT /sites/{name}` 找得到任何写法的条目 —— `- name: one`、单独一个 `-` 把键写在下面、`- name: one  # 注释`、单行 flow 风格 `- {name: one, …}`(跨行的 flow 除外);条目原本带的 `&anchor` 会写回去,指向它的 `*anchor` 不会因此断掉。正文会被重新序列化(键顺序与值保留,正文里的注释不保留);`GET /sites/{name}` 返回的是文件里原本那几行,所以带注释读、改完写回去,只有那一项的注释会丢。`PUT /upstreams/{name}/servers` 空数组直接 `422`(空池子等于每个请求 502),地址写错由配置校验拒绝,被拒的文本不会留在磁盘上,watcher 也不会把它当成一次新的外部改动再应用一遍。`servers:` 列表两种合法缩进(`- ` 比键深,或与键同列 —— 后者是 YAML 库自己会写出来的形状)都认,换行写的 flow 序列(`servers: [` 起、`]` 单独收口,`yq -i` 把列表写长了就是这个形状)也认:替换的是整个值,不会只吃掉首行再把剩下的 `]` 和几行地址留在原地把文件弄成解析不了。
 
 改名不是 `PUT /sites/{name}` 的职责:正文里的 `name` 与路径不一致就是 `422`,改名 = 写一个新站点 + 删掉旧的。
 
@@ -119,6 +125,9 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | `structural_parts` / `changed_parts` | `reload.rs` | 409 判定与文案 |
 | `Pools::status()` | `pool.rs` | `/status` 的后端视图 |
 | `logging::files().reopen()` | `logging.rs` | 在 `apply` 的第一行,与 logrotate 同一条路径 |
+| `Applier::config_changed()` | `reload.rs` | `If-Match` 的第二道闸:磁盘上的改动还没被应用时拒绝写入 |
+| `Acme::issue_now(names, force)` | `acme.rs` | `POST /certs/issue`:同步下单,同名一单互斥 |
+| `Acme::plan()` / `logger::set()` | `acme.rs` / `logger.rs` | `/certs` 的 `planned`(含 `awaiting_first_order`)、`/log/level` |
 
 `ReloadService` 现在只剩「等 `SIGHUP`,调 `applier.apply(Source::File, "sighup")`」。把校验与换表抽成 `Applier` 而不是让 API 直接调 `ReloadableTable::replace`(它仍是私有的),是为了「文件是唯一真源」这条不变量只有一条实现路径:API 改配置与 `SIGHUP` 改配置接受同一套配置、拒绝同一套改动、留同一种日志,不存在「内存新、文件旧」的中间状态。开了 `server.watch_config` 也不会因此多跑一次:每次成功应用都会按新配置重取文件指纹,API 自己写的那次文件变化不算带外编辑。
 
@@ -140,14 +149,14 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 
 | 能力 | 状态 | 缺什么 |
 | --- | --- | --- |
-| `PUT /upstreams/{name}/servers` 运行期增删后端 | 未实现 | `pool.rs::spawn` 用 `Backends::new(Static::new(backends))`,`Static` 的后端集合建好就不变。要换成 orbweb 自己的 `Discovery`(`pingora::lb::discovery`),`discover()` 从 `ArcSwap<BTreeSet<Backend>>` 读,写侧改完 `ArcSwap` 再调 `LoadBalancer::update()`:它跑一次 discovery 并在回调里重建 selector,健康检查与被动摘除的状态不受影响。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里就是这个 `update` 回调,没有独立的 `Notification` 类型。新增 upstream 本身仍是结构性变更,要 `--upgrade` |
+| 新增 upstream | 未实现 | 改**已有** upstream 的后端集合是 `PUT /upstreams/{name}/servers`,已实现;加一个新 upstream 是结构性变更(`Backends` 池与健康检查服务在建表时创建),`reload` 会 409,要 `orbweb run --upgrade`。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里对应 `LoadBalancer::update()` 回调 |
 | unix socket 监听、来源白名单、只读角色 | 未实现 | 见 [09-web-ui.md](09-web-ui.md) 的认证一节 |
 | 文件事件驱动的 watcher | 未实现 | `server.watch_config` 是轮询 size+mtime(见 [05-operations.md](05-operations.md));换成 kqueue/inotify 事件只是省掉周期,行为不变 |
 | diff 预览 | 未实现 | `POST /check` 只回错误;Web UI 需要「改了哪几行」时在前端自己算,或在这里加一段 unified diff |
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,102 项断言):
+已验的(`tmp/m3_check.sh`,134 项断言):
 
 - 没有 `server.admin` 就没有端口。
 - 缺 token / 错 token / 少了 `Bearer ` 前缀都 401;`/healthz` 不要 token。
@@ -158,5 +167,11 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - 回滚到版本 1 后新站点消失、基线站点仍在,版本推进而不是回退;不存在的版本 404。
 - `GET /status` 里死掉的后端 `marked_down: true`,活着的 `false`。
 - 被拒绝的 `PUT` 不留半成品:文件里没有那段文本,代理照常服务。
+- 版本号对得上但磁盘上还有一次没应用的手工改动 → `412` 并说明原因,那次改动仍在文件里;`POST /reload` 之后同一笔写入就通了。
+- 换行写的 flow 序列 `servers:` 能被 `PUT /upstreams/{name}/servers` 整段替换,文件仍解析,池子就是写进去的那一个。
+- 入口文件是符号链接时写入穿过链接落到目标,链接没被甩断;目标原本的 `0600` 没被洗成 `0644`。
+- 定义在 fragment 里的站点:`GET/PUT /sites/{name}` 点名那个 fragment(`X-Orbweb-File`)、入口文件一个字节不动、被拒的编辑把原文放回(不留被拒文本、站点继续服务),六轮「fragment 写入与 `SIGHUP` 同时打」之后文件仍然解析、只有一份定义 —— 这条覆盖的是 fragment 写与 reload 共用一把锁(`apply_inner`)那件事。
+- `POST /cache/purge` 的 `url`/`prefix` 语义与没开缓存时的 `409`(断言在 `tmp/cache_check.sh`,77 项里含 `url` 精确、`prefix` 前缀、没开缓存 409 三种)。
+- 后端集合运行期增删:`GET /status` 里池子跟着 `PUT` 变,新池子立刻接流量。
 
-未验的:后端集合运行期增删、purge(功能本身还没做)。
+未验的:unix socket 监听与来源白名单(功能未做)、跨重启的配置历史(内存里 8 版)。

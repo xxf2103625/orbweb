@@ -1,6 +1,6 @@
-# 证书:SNI 选证与 ACME 自动签发续期
+# 证书:SNI 选证与 ACME 签发续期
 
-本文范围:同端口多证书的逐连接选证、ACME(RFC 8555)自动签发与续期、证书热替换。三件事都已落地:选证与仓库在 `src/tls.rs`,签发/续期/challenge 状态在 `src/acme.rs`,CA 回访的接法在 `proxy.rs::request_filter`。目前只做 HTTP-01;TLS-ALPN-01 与 DNS-01 未实现(见下表与文末)。
+本文范围:同端口多证书的逐连接选证、ACME(RFC 8555)签发与续期、证书热替换。**首次签发由人下单,续期自动** —— 这条策略在「签发与续期的实际行为」一节说明理由。三件事都已落地:选证与仓库在 `src/tls.rs`,签发/续期/challenge 状态在 `src/acme.rs`,CA 回访的接法在 `proxy.rs::request_filter`。目前只做 HTTP-01;TLS-ALPN-01 与 DNS-01 未实现(见下表与文末)。
 
 ## 现状
 
@@ -9,8 +9,9 @@
 | SNI 逐连接选证 | 已实现 | `src/tls.rs` 的 `CertStore` + `SniSelector`,`main.rs::tls_listener` |
 | ACME 客户端与账户 | 已实现 | `src/acme.rs`:`instant-acme 0.8.6` 只负责协议与 JWS;账户落 `dir/account.json` |
 | challenge handler | 已实现 | `proxy.rs::request_filter` 的第一步(先于站点查找),状态在 `acme::Challenges` |
-| 续期循环与退避 | 已实现 | `acme::AcmeService` 后台服务,60s 一扫 |
-| `GET /certs` | 已实现 | `admin.rs::list_certs`:`sni_unmatched`、每张证的 `not_after`/`seconds_left`,开了 auto_tls 再加 `planned`/`pending`/`renew_before_secs` |
+| 首次签发 | 已实现,**手动触发** | `POST /certs/issue {"site":"…"}` → `acme::Acme::issue_now`;续期之前没有任何自动下单 |
+| 续期循环与退避 | 已实现 | `acme::AcmeService` 后台服务,60s 一扫,只处理已经签发过的名字 |
+| `GET /certs` | 已实现 | `admin.rs::list_certs`:`sni_unmatched`、每张证的 `not_after`/`seconds_left`,开了 auto_tls 再加 `planned`(含 `awaiting_first_order`/`renewing`)/`pending`/`renew_before_secs` |
 | TLS-ALPN-01 | 未实现 | 只有 HTTP-01。握手侧的挂载点(`SniSelector`)已经在,缺的是 `acme-tls/1` 一次性自签 |
 | DNS-01 / 通配符 | 未实现 | 要 DNS provider 凭证;只有通配名的 `auto_tls` 站点被 `check` 直接拒绝,而不是等一次失败的 order |
 | OCSP stapling | 未定 | 取决于 openssl 侧能力 |
@@ -40,6 +41,8 @@ pingora 提供 `TlsAccept` trait(`pingora-core/src/listeners/mod.rs`),`certifica
 
 `server.auto_tls` 本身在结构指纹里(单独一项,拒绝时点名 `server.auto_tls`):CA、contact、`dir` 是 `acme` 服务建立时读一次的东西,reload 改不动它们,要 `orbweb run --upgrade`。
 
+换 CA 不止是改配置:`instant-acme` 用 `dir/account.json` 里存的 `directory` 重建客户端,不看配置里的 `ca`。所以启动时会比对两者,不一致就直接失败并说明怎么办 —— 把 `ca` 指回原来那个,或者挪走 `account.json` 让 orbweb 在新 CA 重新注册。ACME 账户不能在 CA 之间搬,静默地继续用旧 CA、同时在启动日志里打印新 CA,只会让人多查一天。
+
 ## challenge 不能被站点规则拦住
 
 `/.well-known/acme-challenge/<token>` 在 `request_filter` 里**先于站点查找**命中内部 handler,因此也先于 `limits`、`basic_auth`、`access:`、`rewrite`、location 匹配。理由与「限速排在认证之前」同源:CA 的探测请求不该被用户配置的 `limits.rate` 打成 429、被 `rewrite` 改走、被整站 `deny` 挡掉,否则签发失败的原因藏在别人的配置里,而 CA 只回一句 `unauthorized`,查起来极慢。
@@ -55,13 +58,18 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 
 ## 签发与续期的实际行为
 
-- **计划**:`acme::publish_plan(cfg)` 把配置里的 `auto_tls: true` 站点折算成 `Vec<SitePlan>`(站点名 + 排序去重的可签发名)。启动时算一次,每次 reload 应用成功后再算一次,所以给一个站点新加 `auto_tls: true` 是热生效的:下一次扫描就进队列。
-- **扫描**:`AcmeService` 每 60s 看一遍计划。`store.lookup(primary)` 空 → 签发;`seconds_left < renew_before` → 续期;其余跳过。扫的代价是一次内存查表,所以不需要每站一个定时器。
-- **一站一证**:一个 order 里放该站点全部可签发名,拿到的是带多 SAN 的一张证书;仓库里每个名字都指向同一个 `CertPair`。
-- **账户**:`dir/account.json` 在就先 `from_credentials`,不在就注册一次并**立刻**落盘(LE 按 IP 统计注册数,注册成功却没存下密钥比重试一次贵得多)。`ca_root` 用来信任 pebble 或私有 ACME 的根。
-- **退避**:按 primary 名 `60s · 2^(n-1)`,封顶 6h;连续第 3 次失败 `log::error!` **一次**,之后同一个原因不再每小时刷屏;成功即清零。`GET /certs` 的 `pending` 给出 `failures` / `error` / `retry_in_secs`。
+- **计划**:`acme::publish_plan(cfg)` 把配置里的 `auto_tls: true` 站点折算成 `Vec<SitePlan>`(站点名 + 排序去重的可签发名)。启动时算一次,每次 reload 应用成功后再算一次,所以给一个站点新加 `auto_tls: true` 是热生效的:下一次扫描就把它列进「等你下单」。
+- **首次签发是人的动作**:一个名字还没有我们签发的证书时,扫描只报告不动手 —— `auto_tls: N site(s) have no certificate of their own yet (…)`,集合变了才再打一次。要下单:`POST /certs/issue {"site":"www"}`(见 [07-admin-api.md](07-admin-api.md))。理由很实在:CA 只认已经指到这台机器的名字,而 Let's Encrypt 按周计 order 数,替操作员猜一个「现在应该试」既容易白烧额度,又会在 DNS 还没切过来时留下一串失败。
+  - 判据是「**我们**签过没有」(`dir/certs/<primary>/` 在不在),不是「仓库里有没有东西回答这个名字」:listener 自带的 `tls.cert` 也会被装进仓库并回答 SNI,但它不是这个站点的证书,不该因此把站点切到自动续期。
+  - `{"force":true}` 立刻再签一张(换密钥、补 SAN);已经覆盖且没到期的站点不带 `force` 下单会得到 409,回答里写明怎么覆盖。同名 order 正在跑时也是 409,不会有两个进程似地下两单。
+- **扫描**:`AcmeService` 每 60s 看一遍计划,只处理 `need()` 说是我们的活的站点:窗口内(`seconds_left < renew_before`)→ 续期;证书不再覆盖站点当前的全部 `server_names`(站点加了名字)→ 重签;其余跳过。扫的代价是一次内存查表,所以不需要每站一个定时器。
+- **一站一证**:一个 order 里放该站点全部可签发名,拿到的是带多 SAN 的一张证书;仓库里每个名字都指向同一个 `CertPair`。「覆盖了没有」按 SAN 列表判,不按「主名下面有没有东西」—— 后者会让加了 `server_names` 的站点在旧证的剩余寿命里一直把新名字发成证书不匹配。
+- **落盘顺序**:先用 PEM 构造 `CertPair`(密钥与链必须成对),再写 `privkey.pem`、后写 `fullchain.pem`。写坏一半或写进去一对不匹配,`restore()` 会拒绝整目录,站点退回 listener 自带证书 —— 所以宁可在落盘前失败。临时名带 pid:`--upgrade` 的新旧进程会重叠几秒,共用临时名可能拼出一对来自不同 order 的文件。
+- **短寿命 CA**:如果 CA 签出的证书寿命本来就短于 `renew_before`(pebble、多数私有 CA),签发成功后不会每分钟重下一单:下一次下单排在 `(剩余寿命 - renew_before)`,已经必然在窗口内时排 `renew_before/4`(最少 60s),并 warn 一次说明这个 CA 满足不了那个窗口。
+- **账户**:`dir/account.json` 在就先 `from_credentials`,不在就注册一次并**立刻**落盘(LE 按 IP 统计注册数,注册成功却没存下密钥比重试一次贵得多)。`ca_root` 用来信任 pebble 或私有 ACME 的根。账户相关的错误都带上文件名与 CA 地址,否则「删掉 account.json 重来」这条出路没人知道。
+- **退避**:按 primary 名 `60s · 2^(n-1)`,封顶 6h;连续第 3 次失败 `log::error!` **一次**,之后同一个原因不再每小时刷屏;成功即清零,但成功也会把该名字排到上面那条时间。`GET /certs` 的 `pending` 给出 `failures` / `error` / `retry_in_secs`(只列真失败的,成功后排定的复查不算)。
 - **兜底**:失败只更新状态,绝不把仓库里的旧证摘掉;新站在拿到第一张证之前,由 listener 自带的 `tls.cert`(或 SNI 回落)服务,HTTP 侧一直正常。
-- **重启**:`AcmeService::start` 先 `restore()` 扫 `dir/certs/*` 装回仓库,并打一行 `N issued certificate(s) restored from <dir>`。CA 完全不可达时,重启后的进程仍然服务上个月的证书。
+- **重启**:`AcmeService::start` 先 `restore()` 扫 `dir/certs/*` 装回仓库,并打一行 `N issued certificate(s) restored from <dir>`;恢复回来的名字算「已签发」,所以重启后只续期、不重复首签。CA 完全不可达时,重启后的进程仍然服务上个月的证书。目录名只决定文件放哪,**能服务哪些名字以 SAN 列表为准**;目录名不在 SAN 里会 warn,并且不会替那个名字挡下单。
 
 ## 依赖选型
 
@@ -77,13 +85,15 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 
 ## 验证方式
 
-`tmp/acme_check.sh`(需要 pebble 与 pebble-challtestsrv,脚本头部有取法)。它把 pebble 配成「验证端口 8080、签 120 秒证书」,于是续期窗口在签发后约一分钟打开,续期与热替换在同一次运行里可观测。25 项断言全绿:
+`tmp/acme_check.sh`(需要 pebble 与 pebble-challtestsrv,脚本头部有取法)。它把 pebble 配成「验证端口 8080、签 120 秒证书」,于是续期窗口在签发后约一分钟打开,续期与热替换在同一次运行里可观测。37 项断言全绿:
 
 - `check` 接受这份 auto_tls 配置,并 warn 验证 listener 不在 80。
 - 仓库为空时,`acme.test` 的握手拿到 listener 自带的 fallback 证书。
-- 7 秒内走完 order → HTTP-01(两个名字各一次,由 pebble 的 VA 打到 `[::1]:8080`)→ 安装;`account.json` 落盘;`dir/certs/acme.test/` 两个文件、私钥 0600;一张证书两个 SAN;链是 leaf + intermediate 两段。
+- 站点起来足够一轮扫描之后:`/certs` 说它 `awaiting_first_order`,日志里有「等你下单」那行,并且**一条 `ordering` 都没有** —— 没有任何自动下单。
+- `POST /certs/issue {"site":"nosuch"}` → 404;`{"site":"acme"}` → 200 并回一张证书的 names 与倒计时,日志写明这单是 API 要求的;`awaiting_first_order` 转 false。再下一单不带 force → 409 且回答里给出 force;带 `force:true` → 200 且序列号变化(顺带证明同名 order 的闸门会释放)。
+- 几秒内走完 order → HTTP-01(两个名字各一次,由 pebble 的 VA 打到 `[::1]:8080`)→ 安装;`account.json` 落盘;`dir/certs/acme.test/` 两个文件、私钥 0600;一张证书两个 SAN;链是 leaf + intermediate 两段。
 - `openssl s_client -CAfile <pebble 签发根证书>` 对 `acme.test` 与 `www.acme.test` 都是 `Verify return code: 0`,TLS 站点返回预期 body。`/certs` 里能看到这张证与倒计时。
-- 52 秒后续期成功,序列号变化,新链同样验证通过 —— 没重启、没断连。
+- 续期在窗口打开后的下一轮扫描落地(约一分钟,日志里那条是 `(inside the renewal window)`),序列号变化,新链同样验证通过 —— 没重启、没断连,也没有人再下单。
 - 连打 30 次 challenge 路径全是 404,一次 429/301/200 都没有;而同一个站点的 `limits.rate: 1` 对普通路径确实会 429。这条断言防的就是「用户配置挡住签发」的回归。
 - 杀掉 pebble 再重启 orbweb:证书从磁盘恢复并继续通过验证,启动日志说明恢复了几张。
 
