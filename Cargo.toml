@@ -39,13 +39,14 @@ serde_yaml_ng = "0.10"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
+# TLS-ALPN-01 signs its own throwaway certificate and its own CSR (RFC 8737); `instant-acme` uses
+# the same crate for the CSR its `Order::finalize` would have built.
+rcgen = "0.14"
 openssl = "0.10"
 mimalloc = "0.1"
 
 [dev-dependencies]
-# `rcgen` and `time` are what the tests sign throwaway certificates with; `instant-acme`
-# uses the same `rcgen` for the CSR it sends when finalizing an order.
-rcgen = "0.14"
+# The tests sign throwaway certificates with these.
 time = "0.3"
 
 [profile.release]

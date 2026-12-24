@@ -38,6 +38,7 @@ use pingora::services::background::BackgroundService;
 
 use crate::config::{AutoTlsConfig, Config};
 use crate::tls::{CertPair, CertStore, Origin};
+use crate::tlsalpn::{self, Answers, OrderKey};
 
 /// One site's request: the names a single certificate should cover, sorted and deduplicated so two
 /// reloads of the same configuration produce the same order.
@@ -246,11 +247,25 @@ struct Attempt {
     reported: bool,
 }
 
+/// What to call a challenge type in a message: the CA's own spelling, so the operator can find the
+/// same words in the CA's documentation.
+fn challenge_name(kind: ChallengeType) -> &'static str {
+    match kind {
+        ChallengeType::Http01 => "HTTP-01",
+        ChallengeType::Dns01 => "DNS-01",
+        ChallengeType::TlsAlpn01 => "TLS-ALPN-01",
+        _ => "unknown",
+    }
+}
+
 /// Issuance and renewal for every site that asked for it.
 pub struct Acme {
     cfg: AutoTlsConfig,
     store: Arc<CertStore>,
     challenges: Arc<Challenges>,
+    /// TLS-ALPN-01 answers, published for the seconds a validation is open and read by the TLS
+    /// callbacks on the handshake path.
+    alpn: Arc<Answers>,
     plan: Arc<ArcSwap<Vec<SitePlan>>>,
     attempts: Mutex<BTreeMap<String, Attempt>>,
     /// Names with an order running right now. The sweep and `POST /certs/issue` are two paths into
@@ -439,6 +454,7 @@ impl Acme {
         cfg: AutoTlsConfig,
         store: Arc<CertStore>,
         challenges: Arc<Challenges>,
+        alpn: Arc<Answers>,
         plan: Arc<ArcSwap<Vec<SitePlan>>>,
     ) -> Result<Acme, String> {
         let certs = cfg.dir.join("certs");
@@ -450,6 +466,7 @@ impl Acme {
             cfg,
             store,
             challenges,
+            alpn,
             plan,
             attempts: Mutex::new(BTreeMap::new()),
             in_flight: Mutex::new(BTreeSet::new()),
@@ -584,10 +601,19 @@ impl Acme {
             .map_err(|e| format!("new order for {}: {e}", names.join(", ")))?;
 
         let dns01 = self.cfg.dns01();
+        let alpn01 = self.cfg.alpn01();
+        // The key is chosen before anything is answered, not at finalize: RFC 8737 requires the
+        // certificate the CA reads to be signed with the key the certificate is issued to, and
+        // `Order::finalize` would only mint its own once validation had already passed.
+        let order_key = match alpn01 {
+            true => Some(OrderKey::generate()?),
+            false => None,
+        };
         let mut published = Published {
             challenges: &self.challenges,
             tokens: Vec::new(),
         };
+        let mut published_alpn = tlsalpn::Published::new(&self.alpn);
         {
             let mut authorizations = order.authorizations();
             while let Some(result) = authorizations.next().await {
@@ -600,19 +626,40 @@ impl Acme {
                     // reuse it, which is why a renewal is usually faster than the first order.
                     continue;
                 }
-                let wanted = if dns01 {
-                    ChallengeType::Dns01
-                } else {
-                    ChallengeType::Http01
+                let wanted = match (dns01, alpn01) {
+                    (true, _) => ChallengeType::Dns01,
+                    (false, true) => ChallengeType::TlsAlpn01,
+                    (false, false) => ChallengeType::Http01,
                 };
-                let Some(mut challenge) = authz.challenge(wanted) else {
+                let Some(mut challenge) = authz.challenge(wanted.clone()) else {
                     return Err(format!(
                         "the CA offered no {} challenge for {} ({} offered)",
-                        if dns01 { "DNS-01" } else { "HTTP-01" },
+                        challenge_name(wanted),
                         names.join(", "),
                         url
                     ));
                 };
+                let key_authorization = challenge.key_authorization();
+                if alpn01 {
+                    let asked = challenge.identifier().to_string();
+                    let answer = order_key
+                        .as_ref()
+                        .expect("an alpn01 order has its key before it has an answer")
+                        .answer(&asked, key_authorization.as_str())?;
+                    // Published before `set_ready`, exactly as HTTP-01 publishes its token: the CA
+                    // starts dialling the moment it is told, and a handshake that arrives before the
+                    // answer is in the map gets the name's real certificate and a failed validation.
+                    published_alpn.publish(&asked, answer);
+                    log::debug!(
+                        "auto_tls: {} name(s) awaiting a TLS-ALPN-01 validation",
+                        self.alpn.len()
+                    );
+                    challenge
+                        .set_ready()
+                        .await
+                        .map_err(|e| format!("challenge ready: {e}"))?;
+                    continue;
+                }
                 if dns01 {
                     // The wildcard's authorization is for the name without the `*.`, and so is its
                     // record: one TXT at `_acme-challenge.example.com` answers for every label.
@@ -621,7 +668,7 @@ impl Acme {
                         "_acme-challenge.{}",
                         asked.strip_prefix("*.").unwrap_or(&asked)
                     );
-                    let value = challenge.key_authorization().dns_value();
+                    let value = key_authorization.dns_value();
                     self.run_dns_hook("present", &asked, &domain, &value)
                         .await?;
                     presented.push(Presented {
@@ -631,7 +678,6 @@ impl Acme {
                     });
                     continue;
                 }
-                let key_authorization = challenge.key_authorization();
                 // The token is the part the CA asks for in the URL path; the thumbprint after the
                 // dot is what the response body must contain.
                 let token = key_authorization
@@ -706,10 +752,22 @@ impl Acme {
                 false => format!("{base}: {}", extra.join("; ")),
             });
         }
-        let key_pem = order
-            .finalize()
-            .await
-            .map_err(|e| format!("finalize: {e}"))?;
+        // The CSR is ours when the key is: same names, and the key the challenge certificate was
+        // signed with. `Order::finalize` would generate a fresh one, which RFC 8737 §3 forbids.
+        let key_pem = match &order_key {
+            Some(key) => {
+                let csr = key.csr(names)?;
+                order
+                    .finalize_csr(&csr)
+                    .await
+                    .map_err(|e| format!("finalize: {e}"))?;
+                key.private_key_pem()
+            }
+            None => order
+                .finalize()
+                .await
+                .map_err(|e| format!("finalize: {e}"))?,
+        };
         let chain_pem = order
             .poll_certificate(&retry)
             .await
@@ -1402,6 +1460,7 @@ mod tests {
             cfg: AutoTlsConfig::default(),
             store: Arc::new(CertStore::empty()),
             challenges: Arc::new(Challenges::default()),
+            alpn: Arc::new(crate::tlsalpn::Answers::default()),
             plan: Arc::new(ArcSwap::from_pointee(Vec::new())),
             attempts: Mutex::new(BTreeMap::new()),
             in_flight: Mutex::new(BTreeSet::new()),
