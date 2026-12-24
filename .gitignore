@@ -30,3 +30,5 @@ tmp/tls/
 !tmp/ws.yaml
 !tmp/ws_echo.py
 !tmp/ws_client.py
+!tmp/h2_check.sh
+!tmp/h2.yaml

@@ -1,0 +1,83 @@
+# HTTP/2 to the backends. One orbweb is the front, another site on the same process is the
+# origin, and the hop between them is the thing under test: `upstreams.*.h2` decides what ALPN
+# the front offers, and the origin's own access log is the only place that says which protocol
+# actually arrived.
+#
+# The front listens in plaintext on purpose -- the client side stays HTTP/1.1, so a `HTTP/2.0`
+# in the origin's log can only have come from the upstream hop.
+
+server:
+  threads: 2
+  daemon: false
+  pid_file: /tmp/orbweb_h2.pid
+  upgrade_sock: /tmp/orbweb_h2.sock
+  # No location here caches, so the store is never asked to hold anything.
+  access_log:
+    format: text
+    file: /Users/xxf/work/orbweb/tmp/h2-access.log
+
+listen:
+  # TLS, so ALPN is on the table at all; `h2` defaults to true for a listener with a certificate.
+  - id: origin
+    addr: "127.0.0.1:18743"
+    tls:
+      cert: tls/h2.test.crt
+      key: tls/h2.test.key
+  - id: front
+    addr: "127.0.0.1:18700"
+
+upstreams:
+  # Both point at the same TLS listener; only `h2` differs, so the pair of them is the proof
+  # that the field is wired to something.
+  via-h2:
+    servers: ["127.0.0.1:18743"]
+    tls: true
+    sni: h2.test
+    verify_cert: false
+    h2: true
+  via-h1:
+    servers: ["127.0.0.1:18743"]
+    tls: true
+    sni: h2.test
+    verify_cert: false
+    h2: false
+  # `h2` on a plaintext backend: ALPN does not exist there, so this must simply keep working.
+  plain-h2:
+    servers: ["127.0.0.1:19101"]
+    h2: true
+  plain:
+    servers: ["127.0.0.1:19101"]
+
+sites:
+  # The origin. Its catch-all is tmp/echo.py, which describes the request it received. It is the
+  # listener's default site because the front forwards the client's `Host` untouched: a request
+  # aimed at the origin by name would otherwise be answered by the origin's router with a 404
+  # before it ever reached a backend.
+  - name: origin
+    server_names: [h2.test]
+    listen: [origin]
+    default_site: true
+    locations:
+      - path: /
+        upstream: plain
+
+  - name: front-h2
+    server_names: [h2-front.test]
+    listen: [front]
+    locations:
+      - path: /
+        upstream: via-h2
+
+  - name: front-h1
+    server_names: [h1-front.test]
+    listen: [front]
+    locations:
+      - path: /
+        upstream: via-h1
+
+  - name: front-plain-h2
+    server_names: [plain-front.test]
+    listen: [front]
+    locations:
+      - path: /
+        upstream: plain-h2

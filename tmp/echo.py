@@ -4,7 +4,8 @@
     echo.py PORT NAME
 
 Routes:
-  /            JSON describing the request as the backend saw it
+  /            JSON describing the request as the backend saw it; `echo_body=1` adds the request
+               body it read, so a proxy hop that lost the tail of one is visible
   /healthz     "ok" (health-check target)
   /slow?ms=N   sleep N ms, then answer (concurrency-limit target)
   /size?n=N    N bytes of 'x'
@@ -99,16 +100,20 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         else:
-            body = json.dumps(
-                {
-                    "backend": name,
-                    "path": path,
-                    "host": self.headers.get("Host"),
-                    "xff": self.headers.get("X-Forwarded-For"),
-                    "xa": self.headers.get("X-Alpha"),
-                    "upgrade": self.headers.get("Upgrade"),
-                }
-            ).encode() + b"\n"
+            described = {
+                "backend": name,
+                "path": path,
+                "host": self.headers.get("Host"),
+                "xff": self.headers.get("X-Forwarded-For"),
+                "xa": self.headers.get("X-Alpha"),
+                "upgrade": self.headers.get("Upgrade"),
+            }
+            if args.get("echo_body"):
+                # What a proxy hop did to the request body, which is the only way to see a tail
+                # that went missing: the bytes read are counted, not trusted.
+                n = int(self.headers.get("Content-Length", 0) or 0)
+                described["body"] = self.rfile.read(n).decode("utf-8", "replace")
+            body = json.dumps(described).encode() + b"\n"
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
