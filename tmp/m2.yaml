@@ -85,6 +85,20 @@ sites:
         response_headers:
           X-Static: "yes"
 
+  # `fallback`:SPA 的深链要拿到入口文件,而真实文件与真实目录仍归自己。
+  # /assets/ 那条没有 fallback,用来对照「没配就是 404」。
+  - name: spa
+    server_names: [spa.test]
+    listen: [web]
+    locations:
+      - path: /assets/
+        root: /Users/xxf/work/orbweb/tmp/web
+        index: [index.html]
+      - path: /
+        root: /Users/xxf/work/orbweb/tmp/web
+        index: [index.html]
+        fallback: /index.html
+
   # A guard location in front of a `root`: matching and the file lookup have to agree on the
   # decoded path, or `/%61dmin/secret.txt` reaches the file behind the guard.
   - name: guard

@@ -105,7 +105,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 全局校验另有两条:`server.auto_tls` 配了却没有任何站点 `auto_tls: true` → warn `nothing will be issued`;`contact` 为空不报错,但 Let's Encrypt 到期提醒就没地方发。
 
-`check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe、`PUT /config` 要写回这里。两条都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
+`check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe、`PUT /config` 要写回这里;`fallback` 指的那个入口文件不在 → warn `is not a file, every miss here will still 404`。这些都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
 
 两件 `check` 看不出来的事:
 
@@ -272,6 +272,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `alias` | 路径 | 未配 | 与 `root` 互斥;不能配 `match: regex`(正则没有可替换的前缀) | 热加载 |
 | `autoindex` | bool | `false` | 必须有 `root` 或 `alias` | 热加载 |
 | `index` | 字符串列表 | `["index.html", "index.htm"]` | 清空且 `autoindex: false` → warn(目录请求必然 404) | 热加载 |
+| `fallback` | 路径 | 未配 | 静态 location 的 `try_files`:请求没有落上任何文件时改发这个入口文件(深链 `/deep/route` 拿到 SPA 外壳)。必须以 `/` 开头、相对 `root`/`alias`、不含 `.`/`..` 或空段(否则 error);没有 `root`/`alias` → error;根在而入口文件不在 → warn。顺序 `index` → `autoindex` → `fallback`,只试一次,不递归 | 热加载 |
 | `rewrite` | 字符串 或 映射 | 未配 | 字符串 = 内部重写;映射 = `{to, status}` 跳转。目标非空且 `/` 开头或含 `://`;内部重写含 `://` → error;`status` 只能 301/302/303/307/308;相对目标 → warn | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 用站点值 | `parse_byte_size`;`0` = 解除站点上限 | 热加载 |
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |

@@ -28,7 +28,7 @@ RUST_LOG=info target/release/orbweb run -c conf/orbweb.yaml
 
 仓库自带的 `conf/orbweb.yaml` + `conf/conf.d/example.yaml` 是可跑的:HTTP 与 HTTPS 各一个 listener,静态站点、反代站点、维护页兜底,后端指向 `127.0.0.1:9001/9002`(自己起两个 echo 服务即可看到加权分配)。
 
-冒烟测试(自带 echo 后端、静态目录、htpasswd、自签证书,120 项断言,约 30 秒):
+冒烟测试(自带 echo 后端、静态目录、htpasswd、自签证书,134 项断言,约 30 秒):
 
 ```sh
 ./tmp/m2_check.sh

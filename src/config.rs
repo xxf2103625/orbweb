@@ -681,6 +681,10 @@ pub struct LocationConfig {
     pub autoindex: bool,
     /// Files to try for a directory request.
     pub index: Vec<String>,
+    /// Serve this instead when the request names no file: the SPA answer to `/deep/route`.
+    /// Absolute, relative to the same base as `index` (`/index.html` is `<root>/index.html`),
+    /// tried once — a missing entry file is the plain 404. See [`LocationConfig::index`].
+    pub fallback: Option<String>,
     /// Internal path rewrite, or a redirect when `status` is set.
     pub rewrite: Option<RewriteRule>,
     /// Per-location request body cap, overrides the site value; `0` means no cap.
@@ -708,6 +712,7 @@ impl Default for LocationConfig {
             alias: None,
             autoindex: false,
             index: vec!["index.html".into(), "index.htm".into()],
+            fallback: None,
             rewrite: None,
             max_body_size: None,
             cache: None,
@@ -1629,10 +1634,46 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                      a prefix to replace; use `root`"
                 ));
             }
-            if files && loc.index.is_empty() && !loc.autoindex {
+            if files && loc.index.is_empty() && !loc.autoindex && loc.fallback.is_none() {
                 warnings.push(format!(
                     "{at}: no `index` file and `autoindex` off, directory requests will 404"
                 ));
+            }
+            if let Some(fallback) = &loc.fallback {
+                if !files {
+                    errors.push(format!("{at}: `fallback` needs `root` or `alias`"));
+                }
+                // 它是相对 base 的文件名,不是 URL:`/spa/index.html` 就是 `<base>/spa/index.html`。
+                let rel = fallback.trim_start_matches('/');
+                let shaped = !fallback.is_empty()
+                    && fallback.starts_with('/')
+                    && !fallback.contains('\0')
+                    && !rel.is_empty()
+                    && rel
+                        .split('/')
+                        .all(|c| !c.is_empty() && c != "." && c != "..");
+                if !shaped {
+                    errors.push(format!(
+                        "{at}: `fallback` must be an absolute path inside the base without `.`, \
+                         `..` or empty segments (got `{fallback}`)"
+                    ));
+                }
+                if files && shaped {
+                    let base = loc
+                        .root
+                        .as_ref()
+                        .or(loc.alias.as_ref())
+                        .expect("root or alias");
+                    // 根不在的情况上面那条 warn 已经说了,这里只在根确实在的时候找入口文件。
+                    if fs::metadata(base).is_ok_and(|m| m.is_dir())
+                        && !fs::metadata(base.join(rel)).is_ok_and(|m| m.is_file())
+                    {
+                        warnings.push(format!(
+                            "{at}: `fallback` `{}` is not a file, every miss here will still 404",
+                            base.join(rel).display()
+                        ));
+                    }
+                }
             }
             if files {
                 // 根目录不在这里,整条 location 就是 404,而请求日志只会说"没有这个文件"。
