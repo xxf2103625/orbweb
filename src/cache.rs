@@ -403,7 +403,12 @@ impl MemoryCache {
                 // Readers may still hold the old entry, so this replaces it rather than mutating
                 // in place; the body is shared, so the copy is a refcount bump.
                 let previous = Arc::clone(slot);
-                let bytes = meta.0.len() + meta.1.len() + previous.body.len();
+                // The key is cloned into the replacement entry, so it still costs what it cost
+                // before: leaving it out here would make every revalidation report the entry as
+                // smaller than it is, and the budget check in `put` would evict late by exactly
+                // the bytes it lost.
+                let bytes =
+                    meta.0.len() + meta.1.len() + previous.body.len() + previous.primary.len();
                 // Every writer of `held` holds the entries lock, so this read-modify-write cannot
                 // race despite being three steps.
                 let held = self.held.load(Ordering::Relaxed);
@@ -904,7 +909,17 @@ mod tests {
         hit.seek(4, Some(3)).expect("clamped seek");
         assert_eq!(hit.start, hit.end);
 
-        assert!(store.replace_meta(&key, &meta,));
+        // A revalidation replaces the meta of an entry that is already there; the key and the body
+        // are carried over into the replacement, so it costs exactly what it cost before. Pricing
+        // it without the key would report the store as smaller than it is, and the budget check in
+        // `put` would evict late by every byte the accounting lost.
+        let held_before = store.bytes_held();
+        assert!(store.replace_meta(&key, &meta));
+        assert_eq!(
+            store.bytes_held(),
+            held_before,
+            "a revalidation re-prices the same bytes, it does not shrink them"
+        );
         assert!(!store.replace_meta(
             &map_key(&CacheKey::new(b"https://a.test/other".to_vec(), "")),
             &meta
@@ -925,7 +940,7 @@ mod tests {
             map_key(&CacheKey::new(b"https://a.test/hot".to_vec(), "")),
             "https://a.test/hot".to_string(),
             meta_bytes(),
-            Bytes::from(vec![b'y'; 1_800]),
+            Bytes::from(vec![b'y'; 1_500]),
         );
         assert!(
             store.bytes_held() <= 2_048,

@@ -78,6 +78,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `access_log` | 映射 | 见下 | 见下 | **热加载** |
 | `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` | 见 `server.cache` | `--upgrade` |
 | `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 启动 |
+| `auto_tls` | 映射 | 未配 = 不自动签发 | 见 `server.auto_tls` | 启动 |
 
 ### `server.access_log`
 
@@ -89,6 +90,20 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `format` | `text` \| `json` | `text` | 只有这两个值;两种格式的字段表见 [04-features.md](04-features.md) | 热加载 |
 | `file` | 路径 | 未配 = 走 log target `access`(stderr 或 `error_log`) | 相对路径按所在文件解析;**不校验存在性**,目录不可写要到第一次写入才暴露 | 热加载 |
 | `slow` | 时长 | 未配 = 不单独记慢请求 | 无下限校验 | 热加载 |
+
+### `server.auto_tls`
+
+配了它才有 ACME:站点再用自己的 `auto_tls: true` 领证。CA、账户、状态目录都在 `acme` 服务建立时读一次,改它们要 `orbweb run --upgrade`(指纹项 `server.auto_tls` 会点名拒绝 reload)。字段与语义见 [08-tls-acme.md](08-tls-acme.md)。
+
+| 字段 | 类型 | 默认 | 校验 | 生效 |
+| --- | --- | --- | --- | --- |
+| `ca` | 字符串 | `letsencrypt` | `letsencrypt` / `letsencrypt-prod` / `letsencrypt-staging` 三个别名,或 `http(s)://` 开头的 ACME 目录 URL;其它 → error | 启动 |
+| `contact` | 字符串列表 | `[]` | 每项必须含 `@`,否则 error `contact \`x\` is not an address`;注册时自动补 `mailto:` 前缀 | 启动 |
+| `dir` | 路径 | `/var/lib/orbweb/acme` | 非空;启动时 `create_dir_all`,建不出来就直接启动失败(消息里有路径)。里面长 `account.json` 与 `certs/<domain>/{fullchain,privkey}.pem`(0600) | 启动 |
+| `renew_before` | 时长 | `30d` | `> 0`;`> 45d` → error(比 CA 签发的 90 天整条生命周期还长,等于每次扫都判定该续,先撞上 CA 的速率限制) | 启动 |
+| `ca_root` | 路径 | 未配 = 只信系统根 | `check` 会真读一次,读不到 → error;pebble 或私有 ACME 服务器要配 | 启动 |
+
+全局校验另有两条:`server.auto_tls` 配了却没有任何站点 `auto_tls: true` → warn `nothing will be issued`;`contact` 为空不报错,但 Let's Encrypt 到期提醒就没地方发。
 
 ## `listen:`
 
@@ -194,6 +209,7 @@ servers:
 | `basic_auth` | 映射 | 未配 = 不认证 | `realm` 非空且不含控制字符;`file` 必须存在 | 热加载 |
 | `limits` | 映射 | 未配 = 不限 | 见 `limits:` | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限 | 热加载 |
+| `auto_tls` | bool | `false` | 需要 `server.auto_tls`;`server_names` 里至少一个可签发名(`*.` 要 DNS-01、`~` 是集合不是名字,都不行),否则 error;`listen` 里至少一个明文 listener 供 CA 回访,全是 TLS listener → error;那个 listener 端口不是 80 → warn | 热加载(改完下一次扫描就进签发队列,不用重启) |
 
 站点级**没有** TLS 字段(证书在 listener 上),也**没有** location 级的 `limits`/`basic_auth`/`access`(未实现,见 [04-features.md](04-features.md) 的未实现表)。
 

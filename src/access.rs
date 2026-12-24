@@ -122,13 +122,13 @@ impl BasicAuth {
             fs::read_to_string(&cfg.file).map_err(|e| format!("{}: {e}", cfg.file.display()))?;
         let mut users = HashMap::new();
         for (index, raw) in text.lines().enumerate() {
-            // Only the line ending is insignificant. Everything after the first `:` is the
-            // stored password, spaces included, exactly as `htpasswd` wrote it.
-            let line = raw.trim_end();
-            if line.is_empty() || line.trim_start().starts_with('#') {
+            // `lines()` already took the line ending; nothing else is stripped. Everything after
+            // the first `:` is the stored password, spaces included — including trailing ones,
+            // which `htpasswd` keeps and a password may legitimately end with.
+            let line = raw.trim_start();
+            if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let line = line.trim_start();
             let position = index + 1;
             let (name, hash) = match line.split_once(':') {
                 Some(half) => half,
