@@ -442,6 +442,11 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     }
     // Opt-in, because the API writes the configuration file: no `server.admin` section, no port.
     if let Some(admin) = &cfg.server.admin {
+        // The management port is not part of the fd handover -- pingora moves its own listener
+        // sockets, and this one belongs to axum -- so the process being retired keeps it until its
+        // drain ends. The API waits that long plus a margin instead of starting without one.
+        let bind_wait =
+            cfg.server.grace_period.unwrap_or(Duration::from_secs(15)) + Duration::from_secs(5);
         server.add_service(background_service(
             "admin",
             AdminService::new(
@@ -451,6 +456,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
                 Arc::clone(&certs),
                 admin_acme,
                 limits.clone(),
+                bind_wait,
             ),
         ));
     }

@@ -219,8 +219,9 @@ orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
   ```
 
 - 两个进程可以短暂同时持有监听口;`server.upgrade_sock`(默认 `/tmp/orbweb.sock`)必须对两者可见。
+- **`server.admin` 的端口不在交接名单里**:fd 交接搬的是 pingora 自己的监听 socket,管理口是 axum 绑的,新进程只能重新 bind —— 而旧进程要到排空结束才松手。所以新进程等这个口(`admin::bind_waiting`,等 `server.grace_period` + 5s,先打一行 warn 说明在等谁),等到就用,等不到才记 error 放弃:一个代理了几周、直到有人去点 `/ui/` 才发现没有 API 的进程,不如多等十秒。
 - 交接要发 fd,所以手工停旧进程时发 `SIGQUIT`。排空本身两个信号都做 —— pingora 0.9.1 的语义是 `SIGQUIT` = graceful **upgrade**(停接受 → 发 fd → 排空),`SIGTERM` = graceful **terminate**(停接受 → 排空,不发 fd),见 `pingora-core/src/server/mod.rs` 的 `init_signals` 注释。
-- 验证:`tmp/upgrade_check.sh`(21 项)只能在 Linux 跑,容器口径见 [06-development.md](06-development.md)。断言的是升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那一项在新进程上开始监听;另外断言冷启动的 `--upgrade` 会 warn 并自己 bind。
+- 验证:`tmp/upgrade_check.sh`(23 项)只能在 Linux 跑,容器口径见 [06-development.md](06-development.md)。断言的是升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那一项在新进程上开始监听,管理口在交接之后仍然应答(拿旧二进制跑会在这里红:新进程一次 bind 失败就走,管理口整个进程寿命都没了);另外断言冷启动的 `--upgrade` 会 warn 并自己 bind。
 
 ## systemd
 
@@ -258,6 +259,7 @@ TimeoutStopSec=45s
   无害 —— 只有 `orbweb run --upgrade` 才需要这批 fd。这就是 unit 默认 `KillSignal=SIGTERM` 的理由:排空语义一模一样,而停机不会平白多出五秒重试和两行没人认领的 ERROR。
 - 部署机上的对照(`grace_period: 15s`,前面是 Cloudflare 这种会长期挂着空闲 keepalive 连接的代理):`KillSignal=SIGQUIT` 的停机先打 `SIGQUIT received, sending socks and gracefully exiting`,五秒之后交不出去,留下上面那两行;换成 SIGTERM 只有 `SIGTERM received, gracefully exiting`,一行 ERROR 都没有。两种信号都要等存量连接排空,所以 `systemctl restart` 实测 16 秒 —— 那 15 秒是排空上限而不是卡住:前置代理的空闲长连接不会自己先走,要快就调小 `server.grace_period`。
 - 二进制升级(unit 注释里的两种做法):手工 `orbweb run ... --upgrade` 一条命令就够(新进程自己 `SIGQUIT` 旧进程);交给 unit 管时顺序反过来 —— 先用新二进制带 `--upgrade` 起(它在等 fd),再 `systemctl kill -s QUIT orbweb` 把 fd 发出去。这一步别用 `systemctl stop`:默认信号是 SIGTERM,fd 不发,交接退化成「旧的走了、新的重新 bind」,那一瞬间会掉连接。
+- 手工起的那个进程不归 unit 管:unit 的主进程交接完就干净退出,`Restart=on-failure` 不会补,于是流量在一个 systemd 看不见的进程上。要把它收回 unit 名下,再走一次同样的交接 —— 给 unit 挂一个临时 drop-in 把 `ExecStart` 换成同一行加 `--upgrade`,然后 `systemctl start orbweb`:第三个进程从第二个手里接走 fd,主进程重新是 unit 的,drop-in 删掉就行(放 `/run/systemd/system/` 下的话重启自动消失)。别指望 `systemctl restart` 收尾:那时端口已被手工进程占着,新进程 bind 不上,proxy 线程 panic 之后它只剩一个管理口。
 
 ## Docker
 
