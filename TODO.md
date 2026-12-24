@@ -220,9 +220,10 @@
 - [x] 异常兜底:失败不动仓库里的旧证;新站第一张证之前由 listener 默认证书服务;重启时 `restore()` 从磁盘装回并打日志,CA 不可达也照服务
 - [x] **预置已有证书**(从 certbot / 自购证书迁移):把 `fullchain.pem`+`privkey.pem` 拷进 `dir/certs/<名字>/`,`restore()` 不问来路照样装进仓库并按 SAN 回答 SNI。配了 `server.auto_tls` 但不给任何站点 `auto_tls: true` 时仓库仍然装满,续期留在 certbot,代价是 `check` 一条 `nothing will be issued` 的 warn。要拷副本不要软链接到 certbot 的 `live/`(续期的 tmp+rename 会把那层链接换成普通文件)。见 [docs/08-tls-acme.md](docs/08-tls-acme.md) 的预置已有证书
 - [x] **真实域名签发**(生产 Let's Encrypt,域名在 Cloudflare 后面):`POST /certs/issue` 下单到装好 8 秒,`GET /certs` 与 `openssl s_client -servername` 都对得上;同一轮带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,摘掉之后立刻签成 —— 「一个名字验证不了整单作废」由此写进文档。自动续期要等窗口打开,见 6.3
+- [x] **作废的 order 点名那个名字**(2026-12-25 在生产 LE 上复验,见 6.3):LE 只把原因写在各 authorization 上,`poll_ready` 回来 `Ok(Invalid)`,原来整句话里没有任何名字;现在判负之后逐个 authorization 再问一次,回答与 `GET /certs` 的 `pending.error` 都是 `order never became ready (status Invalid): <名字>: <CA 的 problem>`
 - [ ] OCSP stapling(取决于 TLS 后端能力,见「待决策」)
 - [ ] TLS-ALPN-01;DNS-01 与通配符;多实例共享账户的外部锁
-- 验证:`tmp/acme_check.sh` 37 项全绿(pebble + pebble-challtestsrv,验证端口 8080、证书 120 秒)——`check` 接受并 warn 端口、空仓库时 SNI 回落、站点起来后**没有任何自动下单**且 `awaiting_first_order` 为真、`POST /certs/issue` 之后几秒内完成 order→HTTP-01→安装、未知站点 404、已有证时不带 `force` 409、带 `force` 重新下单且序列号变化、`account.json` 与 0600 私钥落盘、一张证两个 SAN(覆盖站点全部可签发名)、链含中间证书、`openssl s_client -CAfile` 对两个名字都 `Verify return code: 0`、续期窗口打开后自动换证且序列号变化且不断连、30 连发 challenge 全 404(同站点普通路径确实 429)、杀掉 pebble 重启后证书从磁盘恢复
+- 验证:`tmp/acme_check.sh` 40 项全绿(pebble + pebble-challtestsrv,验证端口 8080、证书 120 秒)——`check` 接受并 warn 端口、空仓库时 SNI 回落、站点起来后**没有任何自动下单**且 `awaiting_first_order` 为真、`POST /certs/issue` 之后几秒内完成 order→HTTP-01→安装、未知站点 404、已有证时不带 `force` 409、带 `force` 重新下单且序列号变化、`account.json` 与 0600 私钥落盘、一张证两个 SAN(覆盖站点全部可签发名)、链含中间证书、`openssl s_client -CAfile` 对两个名字都 `Verify return code: 0`、续期窗口打开后自动换证且序列号变化且不断连、30 连发 challenge 全 404(同站点普通路径确实 429)、杀掉 pebble 重启后证书从磁盘恢复、一个名字验证不了整单作废时 502 点得出那个名字且 `GET /certs` 的 pending 留着同一句话
 
 ## 5. 进阶:Web 配置页面
 
@@ -255,8 +256,8 @@
 
 ### 6.1 M5 可观测性与本轮复审验证(已执行)
 
-- 单元:`cargo test` 138 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染、`access::tests` 的 `real_ip_from` 链判定)
-- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 115 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
+- 单元:`cargo test` 148 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染、`access::tests` 的 `real_ip_from` 链判定)
+- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 40 项、`tmp/m2_check.sh` 120 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
 - 端到端:`tmp/ws_check.sh` 43 项全绿。补这条的时候撞到两处「WebSocket 会话在可观测性上是个洞」:
   - 隧道没有响应体,`logging` 里那句「取已写出的非 1xx 响应头」拿不到东西,退回 `ctx.status` = 0 —— 日志写 `status: 0`,而 `StatusClass::of(0)` 是 `err`,于是一条跑了一小时干净关闭的连接在 `/metrics` 上是一次失败请求。改成:没有最终响应但这次会话完成了协议切换(`was_upgraded()`),状态就是 101,并新增 `status_class="upgrade"`(101 既不是 2xx 也不是错误)
   - 加第六个类的时候 `SiteMetrics::requests` 还是 `[AtomicU64; 5]`,`StatusClass::index()` 又用 `unwrap_or(4)` 兜底,于是 `upgrade` 那次 `fetch_add` 越界 —— 单元测试没碰它(没有测试往新类上记数),`metrics_check` 也没碰(它不产生 101),是 `ws_check` 抓到的:`/metrics` 抓取直接 panic,admin 服务整个下线。数组改成按 `CLASSES.len()` 定长,并补了「每个类都有槽位且标签如声明」的断言
@@ -365,6 +366,12 @@
 
 待观察:`auto_tls` 的自动续期要等窗口打开(预置进来的那张到期前 30 天)。部署机上的完整记录:`/root/orbweb-xg-issues.md`。
 
+00:15 用新二进制(658e618)在 xg 上复验过一遍,三条都对上了:
+
+- 静态根:`/home/backrun` 不存在时 `check` 与启动都打 `site backrun location #0: /home/backrun cannot be read … ProtectHome=true …`,目录建好之后 warn 消失;同一份配置在旧二进制(971e445)上只有 "configuration is valid"。配置目录 warn 没误报(unit 里 `ReadWritePaths=/etc/orbweb` 在位)。
+- 点名:临时把 NXDOMAIN 的 `orbweb-check-7q9k.com` 加进 `backrun-http`,`POST /certs/issue` → 502 `order never became ready (status Invalid): orbweb-check-7q9k.com: API error: DNS problem: NXDOMAIN looking up A …`,pending 里留着同一句话与 `failures: 2`。这条 pebble 演不出(它把原因挂在 order 上,走的是 `poll_ready` 报错那条),只有生产 LE 走 `Ok(Invalid)`。顺带:`.invalid` 结尾的名字 LE 在下单时就拒(`rejectedIdentifier`),要走完验证再判 Invalid 得用真实 TLD 下不存在的域名。
+- 摘掉坏名重签:15 秒 200,`issuer = Let's Encrypt YE2`,SAN `backrun.cn, www.backrun.cn`,notAfter 2027-03-24,`curl https://backrun.cn/`(真校验)拿到静态页,80 上 301 保留路径。这是第一张由 orbweb 自己签、能等到续期窗口的证:2027-02-22 前后自动续。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 114 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染),`pnpm lint` 与 `pnpm build` 干净
@@ -372,7 +379,7 @@
 - [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 120 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
-- [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
+- [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,40 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
 - [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 21 项,Linux 容器),见 6.2
 - [~] 基准:与 nginx 同容器对比跑过四轮(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 当时仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。第四轮把静态 keepalive 从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒,`strace` 数出来的系统调用与 nginx 齐平),`hey` 仍未用,真机 Linux 上的数字待补
@@ -397,7 +404,7 @@
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级已在 Linux 容器里打流验证(`tmp/upgrade_check.sh` 21 项,见 6.2) |
 | M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(214 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
-| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项,首次签发手动触发);**真实域名签发已过**(生产 LE,穿过 Cloudflare,见 6.3);自动续期待窗口打开(预置进来的证到期前 30 天) |
+| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 40 项,首次签发手动触发);**真实域名签发已过**两次(生产 LE,一次穿过 Cloudflare、一次 `backrun.cn` 直连,见 6.3);自动续期待窗口打开(预置进来的证到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口) |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流已做(`tmp/logs_check.sh` 35 项),指标图已做(浏览器里对着 127/s 的流量验过四张图与窗口/筛选/暂停),签发本身仍要人点第一次 |
 
 ## 代码结构(M5)
@@ -439,12 +446,12 @@ orbweb/
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh                                 # 115 项断言,约 30s
+./tmp/m2_check.sh                                 # 120 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
 ./tmp/m3_check.sh                                 # Admin API 与站点启停 214 项断言,约 45s
 ./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 55 项断言,约 10s
-./tmp/acme_check.sh                               # ACME 37 项断言,约 100s(要 pebble + challtestsrv)
+./tmp/acme_check.sh                               # ACME 40 项断言,约 100s(要 pebble + challtestsrv)
 ```
 
 常用命令:

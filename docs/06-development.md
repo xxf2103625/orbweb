@@ -13,13 +13,13 @@ cd web && pnpm install           # 前端依赖(只有 `web/` 需要 node)
 cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
 cd web && pnpm test              # 前端单元(vitest,76 项)
 cd web && pnpm lint              # oxlint
-./tmp/m2_check.sh                # 端到端:115 项 curl 断言,约 30 秒
+./tmp/m2_check.sh                # 端到端:120 项 curl 断言,约 30 秒
 ./tmp/cache_check.sh             # 响应缓存:77 项断言,约 20 秒
 ./tmp/watch_check.sh             # 配置 watcher:25 项断言,约 45 秒
 ./tmp/m3_check.sh                # Admin API、运行时改后端与站点启停:214 项断言,约 45 秒
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/ws_check.sh                # WebSocket 隧道:43 项断言,约 40 秒
-./tmp/acme_check.sh              # ACME 首次签发与续期,要 pebble + challtestsrv:37 项断言,约 100 秒
+./tmp/acme_check.sh              # ACME 首次签发与续期,要 pebble + challtestsrv:40 项断言,约 100 秒
 
 # 只能在 Linux 跑的两条(fd 继承是 Linux 独有的;基准要 nginx + ab)。容器口径:
 #   docker run -d --name owlinux --platform linux/arm64 -v "$PWD":/src:ro \
