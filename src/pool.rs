@@ -363,6 +363,7 @@ impl Pools {
                     addrs.join(", ")
                 );
             }
+            group.passive.forget_except(&backends);
             group.backends.set(backends);
             group.opts.store(Arc::new(opts));
         }
@@ -610,6 +611,18 @@ struct PassiveState {
 }
 
 impl Passive {
+    /// Forget every backend the pool no longer has. Only a successful request clears a counter, so
+    /// an address that left the pool keeps its entry for the life of the process, and one that
+    /// comes back later would inherit a `down_until` from before it left -- skipped for a while
+    /// for a failure nobody remembers making.
+    fn forget_except(&self, keep: &BTreeSet<Backend>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.retain(|backend, _| keep.contains(backend));
+    }
+
     fn available(&self, backend: &Backend, cfg: &PassiveConfig) -> bool {
         if !cfg.enabled {
             return true;
@@ -744,6 +757,39 @@ mod tests {
             .build()
             .expect("runtime");
         rt.block_on(pools.refresh());
+    }
+
+    #[test]
+    fn a_backend_that_leaves_the_pool_leaves_its_counter_behind() {
+        let pools = pools(&[("app", &upstream("servers: [\"127.0.0.1:9001\"]"))]);
+        let group = pools.get("app").expect("the pool is there").clone();
+        let gone = Backend::new_with_weight("127.0.0.1:9001", 1).expect("backend");
+        let cfg = PassiveConfig {
+            enabled: true,
+            fall: 1,
+            ..Default::default()
+        };
+        group.passive.note_failure(&gone, &cfg);
+        assert!(
+            !group.passive.available(&gone, &cfg),
+            "one failure in a row marks it down"
+        );
+
+        pools
+            .apply(&config(&[(
+                "app",
+                &upstream("servers: [\"127.0.0.1:9002\"]"),
+            )]))
+            .expect("the pool moves");
+        assert!(
+            group
+                .passive
+                .state
+                .lock()
+                .expect("unpoisoned")
+                .is_empty(),
+            "the counter leaves with the backend it was about"
+        );
     }
 
     /// A reload that only changes `servers:` moves the pool in place: same `UpstreamGroup`, same
