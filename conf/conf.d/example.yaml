@@ -45,6 +45,13 @@ sites:
   - name: demo
     server_names: ["demo.local", "*.demo.local"]
     listen: [web]
+    # Ask for a certificate covering the plain names above (`*.demo.local` is a wildcard, so it
+    # is not issuable over HTTP-01 and is left out of the order; a site whose *only* names are
+    # wildcards is refused by `check`). Needs `server.auto_tls`, and the site must also be served
+    # by a plain listener so the CA can reach `/.well-known/acme-challenge/`. A `tls.cert` on the
+    # listener stays the certificate that listener presents until a renewal lands in the SNI
+    # store, which then wins for this name.
+    # auto_tls: true
     # First match wins, top to bottom. Anything not listed is allowed, so a list that only
     # has `allow` entries locks everyone else out.
     access:

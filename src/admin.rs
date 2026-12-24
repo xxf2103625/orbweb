@@ -26,6 +26,7 @@ use serde_json::json;
 use serde_yaml_ng::Value as Yaml;
 use tokio::net::TcpListener;
 
+use crate::acme::Acme;
 use crate::config::{AdminConfig, ServerEntry};
 use crate::edit;
 use crate::pool::Pools;
@@ -39,6 +40,9 @@ struct AdminState {
     applier: Arc<Applier>,
     pools: Arc<Pools>,
     certs: Arc<CertStore>,
+    /// Issuance state, `None` when `server.auto_tls` is off. `GET /certs` reports what is *missing*
+    /// from here: a site whose order keeps failing has no certificate to list at all.
+    acme: Option<Arc<Acme>>,
     token: Option<String>,
     started: Instant,
 }
@@ -55,6 +59,7 @@ impl AdminService {
         applier: Arc<Applier>,
         pools: Arc<Pools>,
         certs: Arc<CertStore>,
+        acme: Option<Arc<Acme>>,
     ) -> Self {
         AdminService {
             listen: cfg.listen.clone(),
@@ -62,6 +67,7 @@ impl AdminService {
                 applier,
                 pools,
                 certs,
+                acme,
                 token: cfg.token.clone(),
                 started: Instant::now(),
             }),
@@ -524,11 +530,32 @@ async fn list_certs(State(state): State<Arc<AdminState>>) -> Response {
             })
         })
         .collect();
-    Json(json!({
+    let mut body = json!({
         "sni_unmatched": state.certs.unmatched_count(),
         "certificates": certs,
-    }))
-    .into_response()
+    });
+    // With auto_tls on, half the answer is what is *not* here yet. A site whose order keeps failing
+    // has no entry in `certificates` at all, so the endpoint would read as "nothing configured"
+    // exactly when something is wrong; `planned` names the sites we are working on and `pending`
+    // says what the last attempt got back and when the next one runs.
+    if let Some(acme) = &state.acme {
+        body["renew_before_secs"] = acme.renew_before_secs().into();
+        body["pending"] = acme.status();
+        body["planned"] = serde_json::Value::Array(
+            acme.planned()
+                .into_iter()
+                .map(|site| {
+                    let primary = site.names.first().map(String::as_str);
+                    json!({
+                        "site": site.site,
+                        "names": site.names,
+                        "issued": primary.is_some_and(|p| store.contains_key(p)),
+                    })
+                })
+                .collect(),
+        );
+    }
+    Json(body).into_response()
 }
 
 #[derive(Deserialize)]

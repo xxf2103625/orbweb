@@ -41,6 +41,25 @@ server:
     # A response bigger than this is streamed to the client and not stored.
     max_object_size: 4m
 
+  # Automatic certificates (RFC 8555, HTTP-01). Off unless this section exists; a site then opts
+  # in with `auto_tls: true`. orbweb orders a certificate covering that site's `server_names`,
+  # answers the CA's validation itself (ahead of every site rule, so a rate limit or a redirect
+  # cannot break issuance), and renews in the background from then on.
+  #
+  # The CA must be able to reach a *plain* listener of that site on port 80 — `check` warns when
+  # the listener it would use is somewhere else. Wildcards need DNS-01, which orbweb does not do
+  # yet, so a site whose only names are `*.example.com` is refused by `check`.
+  #
+  # `dir` holds the ACME account key and everything issued: `account.json`,
+  # `certs/<domain>/{fullchain,privkey}.pem` (0600). Read at start-up: moving the CA or the
+  # directory needs `orbweb run --upgrade`, not a reload. See docs/08-tls-acme.md.
+  # auto_tls:
+  #   ca: letsencrypt            # or letsencrypt-staging, or an https:// ACME directory URL
+  #   contact: ["ops@example.com"]   # `mailto:` is added for you
+  #   dir: /var/lib/orbweb/acme
+  #   renew_before: 30d          # Let's Encrypt issues for 90 days; 30d matches certbot
+  #   # ca_root: certs/pebble-root.pem   # extra root to trust: pebble or a private ACME server
+
   # One line per finished request. `format: text` is the nginx `combined`-style line,
   # `format: json` one JSON object. `file` writes to that path instead of the log target
   # `access`; `slow` writes the same line again at warn level under the target `slow`.

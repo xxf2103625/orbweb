@@ -23,6 +23,7 @@ use pingora::protocols::l4::socket::SocketAddr;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
+use crate::acme::Challenges;
 use crate::cache::{self, MemoryCache};
 use crate::config::{AccessLog, ReturnRule};
 use crate::limits::{Limiters, Permit, limit_key};
@@ -31,6 +32,40 @@ use crate::pool::{Pools, UpstreamGroup};
 use crate::reload::ReloadableTable;
 use crate::router::{Location, Site, match_location, normalize_host};
 use crate::staticfile::{self, Decision, FileMeta, RangeOutcome, RequestInfo, StaticSite};
+
+/// The token in `/.well-known/acme-challenge/<token>`, if this is that path.
+///
+/// A trailing slash or a second segment is not a validation request: RFC 8555 puts exactly one
+/// path segment after the prefix, and treating anything longer as one would let a site's own path
+/// space collide with ours.
+fn challenge_token(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/.well-known/acme-challenge/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    Some(rest)
+}
+
+/// A small text response written by hand, for the two places that answer outside the
+/// `return`/static machinery.
+async fn respond_text(session: &mut Session, status: u16, body: &[u8]) -> Result<()> {
+    let mut header = ResponseHeader::build(status, Some(3))?;
+    header
+        .append_header("Content-Type", "text/plain; charset=utf-8")
+        .ok();
+    header
+        .append_header("Content-Length", body.len().to_string())
+        .ok();
+    header.append_header("Connection", "close").ok();
+    let end = body.is_empty();
+    session.write_response_header(Box::new(header), end).await?;
+    if !end {
+        session
+            .write_response_body(Some(Bytes::copy_from_slice(body)), true)
+            .await?;
+    }
+    Ok(())
+}
 
 /// How many internal rewrites one request may chain before orbweb serves what it has.
 const MAX_REWRITES: usize = 10;
@@ -47,6 +82,9 @@ pub struct Orbweb {
     default_log: AccessLog,
     /// Response store, `None` when `server.cache.max_bytes` is `0`.
     cache: Option<&'static MemoryCache>,
+    /// Published HTTP-01 answers, `None` when `server.auto_tls` is off — in which case the path
+    /// `/.well-known/acme-challenge/*` belongs to the site and is proxied like any other.
+    challenges: Option<Arc<Challenges>>,
 }
 
 impl Orbweb {
@@ -57,6 +95,7 @@ impl Orbweb {
         limits: Arc<Limiters>,
         default_log: AccessLog,
         cache: Option<&'static MemoryCache>,
+        challenges: Option<Arc<Challenges>>,
     ) -> Self {
         Orbweb {
             listen_id,
@@ -65,6 +104,7 @@ impl Orbweb {
             limits,
             default_log,
             cache,
+            challenges,
         }
     }
 
@@ -129,6 +169,25 @@ impl ProxyHttp for Orbweb {
     /// files and `return` rules.
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         ctx.start = Instant::now();
+
+        // ACME validation, ahead of the site lookup and therefore ahead of everything a site can
+        // configure. A challenge must not be answered with a 429 from `limits`, a 401 from
+        // `basic_auth`, a 301 from a redirect, or a 404 because the site's own `locations` do not
+        // mention it — and the CA's failure message ("unauthorized") distinguishes none of those.
+        // The token is answered from memory or not at all; a token nobody published is a 404 from
+        // us, not a proxied request.
+        if self.challenges.is_some()
+            && let Some(token) = challenge_token(session.req_header().uri.path())
+        {
+            let answer = self
+                .challenges
+                .as_ref()
+                .and_then(|c| c.answer(token))
+                .unwrap_or_default();
+            ctx.status = if answer.is_empty() { 404 } else { 200 };
+            respond_text(session, ctx.status, answer.as_bytes()).await?;
+            return Ok(true);
+        }
 
         // Snapshot the routing table. `arc_swap::Guard` is not `Send`, so it must not be held
         // across an await: take the site out of it and drop the guard right away.
