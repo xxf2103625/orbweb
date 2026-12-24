@@ -318,6 +318,20 @@ fn build_site(
         .transpose()
         .map_err(|e| format!("site `{}`: {e}", sc.name))?
         .map(Arc::new);
+    let limits = sc.limits.clone().map(Arc::new);
+    // A location inherits the gates its site did not have to spell out per prefix, so the site's
+    // have to exist before the locations are built.
+    let inherited = Inherited {
+        acl: &acl,
+        basic_auth: &basic_auth,
+        limits: &limits,
+        name: &sc.name,
+    };
+    let mut locations = Vec::with_capacity(sc.locations.len());
+    for lc in &sc.locations {
+        locations
+            .push(build_location(lc, &inherited).map_err(|e| format!("site `{}`: {e}", sc.name))?);
+    }
     let max_body_size = sc
         .max_body_size
         .as_deref()
@@ -352,6 +366,32 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
         Some(Regex::new(&lc.path).map_err(|e| format!("location `{}`: bad regex: {e}", lc.path))?)
     } else {
         None
+    };
+    // An `access:` list on the location replaces the site's whole list, as nginx's `allow`/`deny`
+    // inheritance does: merging the two would leave the site's `deny all` standing under a
+    // location that clearly meant to open the door.
+    let acl = if lc.access.is_empty() {
+        inherited.acl.clone()
+    } else {
+        Arc::new(
+            Acl::compile(&lc.access)
+                .map_err(|errs| format!("location `{}`: {}", lc.path, errs.join("; ")))?,
+        )
+    };
+    let basic_auth = match &lc.basic_auth {
+        Some(cfg) => Some(Arc::new(
+            BasicAuth::load(cfg).map_err(|e| format!("location `{}`: {e}", lc.path))?,
+        )),
+        None => inherited.basic_auth.clone(),
+    };
+    let limits = match &lc.limits {
+        Some(l) => Some(Arc::new(l.clone())),
+        None => inherited.limits.clone(),
+    };
+    let limit_ns: Box<str> = if lc.limits.is_some() {
+        format!("{} {}", inherited.name, lc.path).into()
+    } else {
+        inherited.name.to_string().into_boxed_str()
     };
     Ok(Location {
         matching: lc.matching,
@@ -546,5 +586,98 @@ mod tests {
         };
         assert!(pattern.is_match("api.example.com"));
         assert!(pattern.is_match("API.EXAMPLE.COM"));
+    }
+
+    fn rule(kind: &str, value: &str) -> crate::config::AccessRule {
+        crate::config::AccessRule {
+            allow: (kind == "allow").then(|| value.to_owned()),
+            deny: (kind == "deny").then(|| value.to_owned()),
+        }
+    }
+
+    fn gated_site(locations: Vec<LocationConfig>) -> SiteConfig {
+        SiteConfig {
+            name: "shop".into(),
+            server_names: vec!["shop.test".into()],
+            listen: vec!["web".into()],
+            access: vec![rule("deny", "127.0.0.0/8"), rule("allow", "all")],
+            limits: Some(LimitsConfig {
+                rate: Some(10),
+                ..Default::default()
+            }),
+            locations,
+            ..Default::default()
+        }
+    }
+
+    fn build(sc: &SiteConfig) -> Site {
+        build_site(
+            sc,
+            &AccessLog::default(),
+            "web",
+            Arc::new(RealIp::default()),
+        )
+        .expect("the site builds")
+    }
+
+    /// A location that writes none of the gates is guarded by its site's -- the same compiled list
+    /// and the same limiter buckets, not copies that could drift from the site on a reload.
+    #[test]
+    fn a_location_without_gates_is_guarded_by_its_site() {
+        let site = build(&gated_site(vec![LocationConfig {
+            path: "/".into(),
+            upstream: Some("x".into()),
+            ..Default::default()
+        }]));
+        let loc = &site.locations[0];
+        assert!(
+            Arc::ptr_eq(&loc.acl, &site.acl),
+            "the site's list, not a copy"
+        );
+        assert!(
+            Arc::ptr_eq(loc.limits.as_ref().unwrap(), site.limits.as_ref().unwrap()),
+            "the site's limits, not a copy"
+        );
+        assert_eq!(&*loc.limit_ns, "shop", "and spent from the site's buckets");
+        assert!(
+            !loc.acl.allows("127.0.0.1".parse().unwrap()),
+            "so the site's `deny` is what answers here"
+        );
+    }
+
+    /// `access:` on a location replaces the site's *whole* list -- merging would leave the site's
+    /// `deny 127.0.0.0/8` standing under a location that plainly meant to open the door -- and its
+    /// own `limits` spend their own buckets, so a strict prefix cannot drain the site's budget.
+    #[test]
+    fn a_location_with_its_own_gates_replaces_the_sites() {
+        let site = build(&gated_site(vec![
+            LocationConfig {
+                path: "/open".into(),
+                upstream: Some("x".into()),
+                access: vec![rule("allow", "all")],
+                limits: Some(LimitsConfig {
+                    rate: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            LocationConfig {
+                path: "/".into(),
+                upstream: Some("x".into()),
+                ..Default::default()
+            },
+        ]));
+        let open = &site.locations[0];
+        let rest = &site.locations[1];
+        assert!(
+            open.acl.allows("127.0.0.1".parse().unwrap()),
+            "the location's list answers for it"
+        );
+        assert!(
+            !rest.acl.allows("127.0.0.1".parse().unwrap()),
+            "and only for it"
+        );
+        assert_eq!(&*open.limit_ns, "shop /open");
+        assert_eq!(&*rest.limit_ns, "shop");
     }
 }
