@@ -33,7 +33,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | --- | --- | --- |
 | 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 150 项(见 TODO.md 6.1) |
 | 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态、日志流的帧解析与续传 | **已过**:`cd web && pnpm test` 83 项(见 [09-web-ui.md](09-web-ui.md)) |
-| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应 | **已过**:`tmp/m2_check.sh` 134 项断言 |
+| 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应 | **已过**:`tmp/m2_check.sh` 142 项断言 |
 | 集成 | WebSocket:101 之后字节还能来回、日志在隧道结束时写一条、`limits.concurrent` 什么时候放手 | **已过**:`tmp/ws_check.sh` 43 项断言(裸 socket 自己写帧的编解码)。原先这条记在上一行下面,实际 0 断言 |
 | ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 40 项全绿(pebble 配 8080 验证端口、120 秒证书);作废的 order 点名那个名字另在生产 LE 上验过一次,见 [08-tls-acme.md](08-tls-acme.md) |
 | 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | **测了四轮,三条里达成一条**(Linux 容器,arm64,10 核,`ab -n 20000 -c 50` 取三轮中位,`wrk -t4 -c 50 -d 5s` 量百分位,数字见 [TODO.md](../TODO.md) 的 6.2)。静态:新建连接 44.2k 对 nginx 41.1k(反超),keepalive 97.8k 对 170–185k —— 第四轮把这一格从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒),差距从 2.5 倍收窄到 1.8 倍。反代:第二轮的「低 12–25%」查到根因是分配器(on-cpu 早就齐平),换 mimalloc 后 2 worker keepalive 54.7k 对 56.7k、新建连接 40.9k 对 48.5k;同机加到 4 worker 则新建连接 46.1k 对 37.6k(反超)、keepalive 79.3k 对 106.3k。**P99 更低没达成**(1.66ms 对 1.26ms);**内存显著更小没达成**(启动 31.6 MiB 对 13.4 MiB,其中 9.6 MiB 是二进制 text、10 MiB 线程栈、10 MiB mimalloc 缓存),但 nginx 每加一个 worker 是一个进程,8 worker 时两边都是 ~51 MiB |
@@ -59,7 +59,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 不走 ACME 的域名没有放证入口 | SNI 逐连接选证与 ACME 签发已实现,但**配置里**没有「按名字给一张证」的字段,自购证书只能当 listener 默认证书。绕过:把证拷进 `server.auto_tls.dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库(续期责任随之过来),见 [08-tls-acme.md](08-tls-acme.md) 的预置已有证书;通配符要 DNS-01 |
 | 配置目录必须对服务用户可写 | 热加载校验要在入口文件旁边写 probe,Admin API 要写回文件;systemd 下 `ReadWritePaths` 少了这个目录就是每一次 reload 都被拒(退出码仍是 0),见 [05-operations.md](05-operations.md) |
 | `try_files` 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件,顺序 `index` → `autoindex` → `fallback`。没有「按列表逐级试多个候选」,而缺掉的文件也会拿到外壳(与 nginx 同一条代价,资源想 404 就单独给一条没有 `fallback` 的 location),见 [04-features.md](04-features.md) |
-| 没有 scheme 条件 | 整站 HTTP→HTTPS 跳转不能与内容写在同一个站点里(在 443 上会自己跳自己),要拆成明文/TLS 两个站点各挂一个 listener,见 [04-features.md](04-features.md) |
+| scheme 条件只有整站那一格 | 站点级 `redirect_https: true`:明文连接先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`,一个站点挂两个 listener 就够(以前必须拆成明文/TLS 两套、`server_names` 写两遍、`auto_tls` 只能挂明文那半)。按路径挑跳转仍要拆站点,见 [04-features.md](04-features.md) |
 | 超时只有 upstream 级 | 同一批后端要两套超时(典型:WebSocket 隧道要大于 ping 间隔的 `read_timeout`)只能再挂一个 upstream 名字,见 [04-features.md](04-features.md) |
 | 一个名字验证不了,整张 order 作废 | `auto_tls` 站点里放一个没有 A 记录(或还指着旧机器)的名字,同单里其他名字也签不下来,见 [08-tls-acme.md](08-tls-acme.md) |
 | 结构性变更必须换进程 | 线程数、listener 地址/增删、TLS 材料、upstream 拓扑、`server.cache` 由 `reload.rs::structural_parts` 判定,`reload` 会整次拒绝并点名是哪几项,要 `orbweb run --upgrade` |

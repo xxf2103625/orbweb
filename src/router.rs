@@ -79,6 +79,9 @@ pub struct Site {
     pub limits: Option<Arc<LimitsConfig>>,
     /// Parsed site-wide request body cap; `Some(0)` means no cap.
     pub max_body_size: Option<u64>,
+    /// Plaintext requests to this site get `301 https://$host$request_uri` before anything else
+    /// of the site runs; TLS requests are served normally.
+    pub redirect_https: bool,
     /// Counters for this site on this listener. Taken from a process-wide registry, so a reload
     /// that rebuilds the table carries on counting instead of starting from zero -- a counter that
     /// resets on every `SIGHUP` is useless to `rate()`.
@@ -317,6 +320,7 @@ fn build_site(
         basic_auth,
         limits: sc.limits.clone().map(Arc::new),
         max_body_size,
+        redirect_https: sc.redirect_https,
         metrics: crate::metrics::site(listen_id, &sc.name),
     })
 }

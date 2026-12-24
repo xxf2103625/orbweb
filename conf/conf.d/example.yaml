@@ -52,6 +52,12 @@ sites:
     # listener stays the certificate that listener presents until a renewal lands in the SNI
     # store, which then wins for this name.
     # auto_tls: true
+    # One site serving both schemes: a plaintext request gets
+    # `301 https://$host$request_uri` before `basic_auth` and before location matching, a TLS
+    # request is served by `locations` below. It replaces the two-site shape (a `-http` site
+    # doing nothing but the redirect) -- and it needs a plain listener in `listen` to have
+    # anything to redirect, which is why it stays commented here: `listen` above is only `web`.
+    # redirect_https: true
     # First match wins, top to bottom. Anything not listed is allowed, so a list that only
     # has `allow` entries locks everyone else out.
     access:

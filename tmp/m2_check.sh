@@ -205,9 +205,27 @@ $BIN check -c tmp/good10.yaml 2>&1 | grep -q 'location #0.*definitely-not-here.h
 $BIN check -c tmp/good10.yaml 2>&1 | grep -q 'location #1.*is not a file' \
   && bad "a present fallback file is not warned about" "$($BIN check -c tmp/good10.yaml 2>&1 | grep -i fallback | head -2)" \
   || ok "a present fallback file is not warned about"
+# redirect_https on a site that only hangs on TLS listeners has no plaintext request to redirect.
+cat > tmp/bad11.yaml <<YAML
+listen:
+  - {id: tls, addr: "127.0.0.1:18499", tls: {cert: $PWD/tmp/tls/tls.test.crt, key: $PWD/tmp/tls/tls.test.key}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [tls]
+    redirect_https: true
+    locations:
+      - {path: /, return: 200}
+YAML
+$BIN check -c tmp/bad11.yaml 2>&1 | grep -q 'nothing to redirect' \
+  && ok "check warns when redirect_https names only TLS listeners" || bad "check warns when redirect_https names only TLS listeners" "$($BIN check -c tmp/bad11.yaml 2>&1 | grep -i redirect | head -2)"
+$BIN check -c $CFG 2>&1 | grep -q 'nothing to redirect' \
+  && bad "a site with a plain listener is not warned about" "$($BIN check -c $CFG 2>&1 | grep -i redirect | head -2)" \
+  || ok "a site with a plain listener is not warned about"
+
 rm -f tmp/bad.yaml tmp/bad2.yaml tmp/bad3.yaml tmp/bad4.yaml tmp/bad5.yaml tmp/bad6.yaml \
       tmp/bad7.yaml tmp/bad8.yaml tmp/bad9.yaml tmp/good9.yaml tmp/bad10.yaml tmp/good10.yaml \
-      tmp/dup.yaml tmp/htpasswd-bad tmp/htpasswd-ok
+      tmp/bad11.yaml tmp/dup.yaml tmp/htpasswd-bad tmp/htpasswd-ok
 
 # --- servers ----------------------------------------------------------------
 want "run --test preflights and exits" "$($BIN run -c $CFG --test >/dev/null 2>&1; echo $?)" "0"
@@ -405,6 +423,14 @@ want "the site cap still applies beside it" "$(head -c 2000 /dev/zero | curl -sS
 want "https listener serves the site" "$(curl -ksS -m 5 --resolve tls.test:18443:127.0.0.1 https://tls.test:18443/)" "tls ok"
 ver=$(curl -ksS -m 5 -o /dev/null -w '%{http_version}' --resolve tls.test:18443:127.0.0.1 https://tls.test:18443/)
 case "$ver" in 1.1 | 2) ok "tls negotiates http/$ver";; *) bad "tls negotiates http" "got '$ver'";; esac
+
+# --- redirect_https: one site, both schemes ----------------------------------
+want 'plaintext gets a 301' "$(status redirect.test /)" "301"
+want 'the 301 keeps the path and the query' "$(hdrs redirect.test '/deep/page?a=1&b=2' | grep '^location:')" 'location: https://redirect.test/deep/page?a=1&b=2'
+want 'the 301 runs before basic_auth' "$(status redirect.test / 'Authorization: Basic YWxpY2U6YmFk')" "301"
+want 'a POST is redirected too' "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: redirect.test' -X POST -d hi "$BASE/")" "301"
+want 'https serves the site' "$(curl -ksS -m 5 -u alice:secret --resolve redirect.test:18443:127.0.0.1 https://redirect.test:18443/)" "secure"
+want 'https still asks for credentials' "$(curl -ksS -m 5 -o /dev/null -w '%{http_code}' --resolve redirect.test:18443:127.0.0.1 https://redirect.test:18443/)" "401"
 
 # fd handover is a Linux-only pingora feature; elsewhere orbweb must say so up front
 if [ "$(uname -s)" != Linux ]; then

@@ -92,6 +92,7 @@
 - [x] 访问日志:格式可配(text / JSON)、慢请求阈值、按站点分文件、1s 定时 flush;站点只写 `file` 时其余字段沿用 `server.access_log`
 - [x] `rewrite`(`rewrite: /to` 内部重写并重匹配,保留客户端 query,目标以 `?` 结尾则丢弃;`{to, status}` 外部跳转,默认 302;目标里的 `$host` 是规范化主机名(小写、去端口);链路上限 10 跳,超出按 nginx 回 500)
 - [x] 静态文件服务:`root`/`alias`、`index`、`autoindex`、`ETag`/`Last-Modified`/`If-None-Match`/`If-Modified-Since`/`If-Range`、`Range`(206/416)、目录先补斜杠 301;location 匹配与文件查找都走解码后的路径;能看不能读的文件回 403
+- [x] `redirect_https: true`(站点级):明文连接进来先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations` —— 一个站点挂明文+TLS 两个 listener 就够,不用再拆 `-http`/内容两套、`server_names` 写两遍、`auto_tls` 只能挂明文那半。跳转跑在 `basic_auth`/`access`/location 匹配之前(nginx 的 `return` 也在 access 之前),方法不挑;`listen` 全是 TLS listener 时 `check` warn
 - [x] `fallback: /index.html`(`try_files` 的 SPA 那一格):路径没落上任何文件(或目录里没有 `index`)就改发根目录下的入口文件,200 加外壳自己的 `ETag`。排在 `index`/`autoindex` 之后,只试一次不递归;`.`/`..` 那种被拒绝的路径不回落,`POST` 仍 405,目录仍先 301;回落答案不进解析缓存。`check` 校验形状(必须 `/` 开头、不含 `.`/`..`,没有 `root`/`alias` → error)并在入口文件不在时 warn
 - [x] 限速:令牌桶 `rate`+`burst`、并发数 `concurrent`,超限状态码与 `Retry-After` 可配;闲置键由后台服务回收
 - [x] 访问控制:IP/CIDR `allow`/`deny`(自上而下首次命中)、Basic Auth(htpasswd,明文 + bcrypt)
@@ -114,6 +115,7 @@
   - Basic Auth:无凭据 401 且 `WWW-Authenticate` 带 realm、错密码 401、明文与 bcrypt 口令各 200
   - 限速:8 连发出现 429 且带 `Retry-After`、2s 后恢复 200;`concurrent: 2` 时第 3 个并发请求 503
   - 静态:`Content-Type`、`ETag`、`If-None-Match` → 304、`Range` → 206 带 `Content-Range`、越界 → 416、`If-Range` 匹配续 206 / 不匹配回整包 200、目录 301 且 Location 保留 query(非 ASCII 目录名编码后仍带上)、`index`、`autoindex` 列表、缺失 404、`%2e%2e%2f` 穿越 404、不可读文件 403、POST → 405、`fallback` 深链拿入口文件且真实文件不被顶替、没配 `fallback` 的 location 照样 404、回落不吞 POST/穿越/目录 301、回落答复带入口文件的 ETag
+  - 整站跳 HTTPS:同一个站点挂明文+TLS 两个 listener,明文口 301 且保住 path+query、跑在 `basic_auth` 之前(带错凭据也是 301)、`POST` 也跳,TLS 口照常服务且仍要凭据;`listen` 全是 TLS listener 时 `check` warn
   - 解码路径:`/%61dmin/secret.txt` 命中 `/admin/` 的 403 守卫,而不是绕过它拿到文件
   - 响应头映射:`response_headers` 对上游、`return`、静态三种响应都生效
   - 访问日志:JSON 行含 site/status/真实耗时(1.2s 上游请求 `total_ms >= 1000`)、403 与静态请求都落盘、站点单独指定的 `file` 仍按全局 `format: json` 落盘、前台模式下 `error_log` 给出「只在 daemon 模式生效」告警
@@ -348,7 +350,7 @@
 - SNI 逐名选证:四个名字各自拿到自己的证(预置的四张被 `restore()` 装回仓库,`4 issued certificate(s) restored`)
 - 静态:200 / 目录无斜杠 301 / 404 / `If-None-Match`→304 / `Range`→206 带正确 `Content-Range` / HEAD 200 / POST 405
 - 反代:`/v1/health/live` 200、`/api/user/create` 405、`/v1/licenses/status` 400,与直连后端逐字一致;访问日志的 `upstream=`/`backend=`/`location=` 都对
-- SPA 深链 200(rewrite 回退),真实 hash 资源 200
+- SPA 深链 200(`fallback: /index.html`,原先是「无点号路径 rewrite 到入口文件」的近似,已切过去:两个 dist 的深链与 `/` 同一张 `ETag`,真实 hash 资源仍是自己的类型,`/v1/`、`/api/` 前缀不被回落吞掉),缺掉的资源现在拿外壳(与 nginx `try_files` 同一条代价)
 - ACME 生产签发 + 热替换;`/.well-known/acme-challenge/*` 在 80 上被内部 handler 接住(404 而不是被整站 301 挡掉)
 - 热加载 `configuration 2 applied, 5 site(s)`;Admin API 与 `/ui/` 正常
 
@@ -363,7 +365,7 @@
 | `systemctl stop nginx` 不等于 disable:nginx 单元还是 `enabled`,一重启就回来抢 80/443 | `systemctl disable nginx` | `systemctl is-enabled nginx` → `disabled` |
 | WebSocket 隧道在真机上拿不到 101:后端 `/api/room/join/<token>` 恒 401,直连后端 9080 也一样,nginx 历史 access.log 里这条路径从来没有一条 101 | 不是代理的问题,记为「未能在真机验」;隧道行为仍由 `tmp/ws_check.sh`(43 项)覆盖 | orbweb 侧与直连后端的响应逐字一致,日志 `location=/api/room/ upstream=rust-ws-room backend=127.0.0.1:9080` |
 
-与 nginx 的口径差(能力差,不是 bug,已逐条写进文档):`try_files` 只有 SPA 那一格(`fallback: /index.html`,缺掉的文件也拿外壳;资源想 404 就单独给一条不带 `fallback` 的 location)、没有 scheme 条件、超时只有 upstream 级、不压缩、请求体上限默认不限(nginx 默认 1m)、`.`/`..` 段直接 404、Cloudflare 这类前置代理后面要配 `real_ip_from` 才有真实客户端地址。
+与 nginx 的口径差(能力差,不是 bug,已逐条写进文档):`try_files` 只有 SPA 那一格(`fallback: /index.html`,缺掉的文件也拿外壳;资源想 404 就单独给一条不带 `fallback` 的 location)、scheme 条件只有整站那一格(`redirect_https: true`)、超时只有 upstream 级、不压缩、请求体上限默认不限(nginx 默认 1m)、`.`/`..` 段直接 404、Cloudflare 这类前置代理后面要配 `real_ip_from` 才有真实客户端地址。
 
 待观察:`auto_tls` 的自动续期要等窗口打开(预置进来的那张到期前 30 天)。部署机上的完整记录:`/root/orbweb-xg-issues.md`。
 
@@ -377,7 +379,7 @@
 
 - [x] 前端:`cd web && pnpm test` 114 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染),`pnpm lint` 与 `pnpm build` 干净
 - [x] 单元:`cargo test` 150 项(静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 134 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 142 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,40 项)

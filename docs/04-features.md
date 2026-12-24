@@ -159,17 +159,36 @@ query 的三条规则(`set_path`):
 
 访问日志记的是**重写前**的 `path?query`(nginx 记 `$request`,同样在 rewrite 之前取),`location` 字段则是最终生效的那个 location 的 `path`。
 
-### 没有 scheme 条件:HTTP→HTTPS 跳转要两个站点
+### 整站跳 HTTPS:`redirect_https`
 
 `$scheme` 按**当前连接**是否 TLS 展开,location 上没有任何「只在明文连接上做这件事」的条件。所以一个同时挂明文与 TLS 两个 listener 的站点,写 `rewrite: {to: "https://$host$request_uri", status: 301}` 会在 443 上把自己跳自己(浏览器拿到 `https://host/...`,再命中同一条规则,再拿一个 301)。
 
-标准做法是拆成两套站点:明文 listener 上只做跳转,TLS listener 上放内容,`server_names` 写两遍。
+站点级开关 `redirect_https: true` 补的就是这一格:明文连接进来先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`。
+
+```yaml
+sites:
+  - name: app
+    server_names: [app.example.com]
+    listen: [web, web-tls]   # 同一个站点挂两个 listener
+    redirect_https: true     # 明文那半只负责跳转
+    auto_tls: true           # 领证的站点因此自己就有明文 listener
+    locations:
+      - path: /
+        upstream: app
+```
+
+跳转跑在 `basic_auth`、`access` 与 location 匹配**之前** —— nginx 的 `return` 也在 access 之前:明文连接上的请求没有先认证一次的道理,`/admin` 的 401 不会挡在 301 前面。方法不挑,`POST` 也跳。`$host` 是归一化后的名字(小写、去端口),所以 `http://host:8080/x` 跳到 `https://host/x`;TLS 不在 443 上时这条跳法目标就是错的,那种部署回去用带 `status` 的 `rewrite` 自己写目标。`auto_tls` 的连带要求也一起没了:站点自己挂着明文 listener,而 challenge 的处理先于站点查找,跳转挡不住签发。
+
+还需要两套站点的场景只剩两种:跳转要按路径挑(只跳一部分),或者明文与 TLS 两侧内容根本不同。`redirect_https` 只管整站。`check` 会 warn:`listen` 里一个明文 listener 都没有(``site `app`: `redirect_https` has nothing to redirect``),配置写反了通常就是这个。
+
+旧写法仍然有效,而且同一个名字在不同 listener 上由两个站点各自声明时 `check` 不判冲突(冲突只在**同一 listener** 内算,见虚拟主机匹配一节)。
 
 ```yaml
 sites:
   - name: app-http          # 只在 80:整站跳 https
     server_names: [app.example.com]
     listen: [web]
+    auto_tls: true          # 只能写在这里:这个站点才有明文 listener
     locations:
       - path: /
         rewrite: {to: "https://$host$request_uri", status: 301}
@@ -180,8 +199,6 @@ sites:
       - path: /
         upstream: app
 ```
-
-同一个名字在不同 listener 上由两个站点各自声明,`check` 不判冲突(冲突只在**同一 listener** 内算,见虚拟主机匹配一节)。一个连带后果:`auto_tls` 要求领证的站点必须挂一个明文 listener(全是 TLS listener 是 error,见 [08-tls-acme.md](08-tls-acme.md)),所以 `auto_tls: true` 只能写在 `app-http` 上 —— challenge 的处理先于站点查找,跳转挡不住签发。
 
 ## 请求头改写
 
@@ -565,7 +582,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 按站点配证书路径 | M4 | 逐连接选证已实现(`tls.rs`),但站点级没有 TLS 字段:仓库的条目只来自 ACME,`listen.tls.cert/key` 是整个 listener 一张。已有证书(自购、certbot 签过的)只能按 `server.auto_tls.dir` 的目录形态预置,见 [08-tls-acme.md](08-tls-acme.md) |
 | `try_files` | 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件(顺序 `index` → `autoindex` → `fallback`)。不是完整的 `try_files` —— 没有「按列表逐级试多个候选」,见静态文件一节 |
 | location 级超时 | 未排期 | `connect/read/write_timeout` 只有 upstream 级。要给同一后端的某个前缀单独放宽(典型是 WebSocket 隧道要大于 ping 间隔的 `read_timeout`),只能再挂一个指向同一批后端的 upstream |
-| scheme / 协议条件 | 未排期 | location 上没有「仅明文连接」这种条件,整站跳 https 因此不能与内容同站,见 rewrite 一节 |
+| scheme / 协议条件 | 只有整站那一格 | 站点级 `redirect_https: true` 顶掉「明文/TLS 两个站点各写一遍」;location 上仍没有「仅明文连接」这种条件,按路径挑跳转还是要拆站点,见 rewrite 一节 |
 | OCSP stapling | M4 | 取决于 TLS 后端能力 |
 | HTTP/3 | 未开始 | |
 

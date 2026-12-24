@@ -218,6 +218,7 @@ servers:
 | `basic_auth` | 映射 | 未配 = 不认证 | `realm` 非空且不含控制字符;`file` 必须存在 | 热加载 |
 | `limits` | 映射 | 未配 = 不限 | 见 `limits:` | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限 | 热加载 |
+| `redirect_https` | bool | `false` | 明文连接进来先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`;跳转跑在 `basic_auth`/`access`/location 匹配之前,方法不挑。`listen` 里一个明文 listener 都没有 → warn。TLS 不在 443 时 `$host` 去端口会跳错目标,那种部署用带 `status` 的 `rewrite` 自己写 | 热加载 |
 | `auto_tls` | bool | `false` | 需要 `server.auto_tls`;`server_names` 里至少一个可签发名(`*.` 要 DNS-01、`~` 是集合不是名字,都不行),否则 error;`listen` 里至少一个明文 listener 供 CA 回访,全是 TLS listener → error;那个 listener 端口不是 80 → warn | 热加载(改完下一次扫描就进签发队列,不用重启) |
 
 站点级**没有** TLS 字段(证书在 listener 上),也**没有** location 级的 `limits`/`basic_auth`/`access`(未实现,见 [04-features.md](04-features.md) 的未实现表)。
@@ -468,6 +469,8 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | 动作键一个都没有(`validate_features` 侧的同一判定) | ``site `app` location #3: needs one of `upstream`, `return`, `root`/`alias` or `rewrite` `` |
 | 动作键写了两个以上 | ``site `app` location #3: `upstream`, `return` and `root`/`alias` are mutually exclusive`` |
 | `autoindex` 没有 `root`/`alias` | ``site `app` location #3: `autoindex` needs `root` or `alias` `` |
+| `fallback` 形状不对 | ``site `app` location #3: `fallback` must be an absolute path inside the base without `.`, `..` or empty segments (got `../outside.html`)`` |
+| `fallback` 配在不发文件的 location | ``site `app` location #1: `fallback` needs `root` or `alias` `` |
 | `cache.default_ttl` > `cache.max_ttl` | ``site `app` location #1: `cache.default_ttl` 7200s exceeds `cache.max_ttl` 3600s, entries will live at most the shorter of the two`` |
 | `alias` 配 `match: regex` | ``site `app` location #3: `alias` cannot be used with `match: regex`, the matched pattern is not a prefix to replace; use `root` `` |
 | `rewrite` 目标为空 | ``site `app` location #3: `rewrite` target is empty`` |
@@ -532,6 +535,8 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `admin.allow` 配在 unix socket 上 | ``server.admin: `allow` checks source addresses and a unix socket has none; the socket's own permissions are the access control`` |
 | 某个 listener 的兜底站点被 `enabled: false` 关掉,且它没有别的兜底 | ``listener `web`: its default site(s) app are `enabled: false`, so hosts that match no name get orbweb's own 404`` |
 | `ui: true` 而这个二进制没有页面(只在 `--no-default-features` 的构建里出现) | ``server.admin: `ui` is on, but this binary was built without the embedded page (cargo build --no-default-features); /ui/ will answer 404`` |
+| `fallback` 指的入口文件不在(根在) | ``site `app` location #0: `fallback` `/var/www/dist/index.html` is not a file, every miss here will still 404`` |
+| `redirect_https` 的站点没挂明文 listener | ``site `app`: `redirect_https` has nothing to redirect: every listener it names terminates TLS, so no plaintext request ever reaches this site`` |
 | `real_ip_from` 里有 `all` | ``listen `web`: `real_ip_from` trusts `all`, so any peer can name the client in `X-Forwarded-For`; an `access:` rule and a `client_ip` limit are then only as honest as that header`` |
 
 另外两条与配置有关但只在**运行时**出现(`server.error_log`、`server.user`/`group` 在前景模式下不生效),原文与原因见 [05-operations.md](05-operations.md) 的前台与 daemon。

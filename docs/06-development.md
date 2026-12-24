@@ -13,7 +13,7 @@ cd web && pnpm install           # 前端依赖(只有 `web/` 需要 node)
 cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
 cd web && pnpm test              # 前端单元(vitest,76 项)
 cd web && pnpm lint              # oxlint
-./tmp/m2_check.sh                # 端到端:134 项 curl 断言,约 30 秒
+./tmp/m2_check.sh # 端到端:142 项 curl 断言,约 40 秒
 ./tmp/cache_check.sh             # 响应缓存:77 项断言,约 20 秒
 ./tmp/watch_check.sh             # 配置 watcher:25 项断言,约 45 秒
 ./tmp/m3_check.sh                # Admin API、运行时改后端与站点启停:214 项断言,约 45 秒

@@ -125,6 +125,22 @@ sites:
           status: 200
           body: "secret\n"
 
+  # redirect_https: one site hanging on the plain listener and the TLS one. The plaintext half is
+  # a 301 that runs before `basic_auth`; the TLS half serves `locations` -- which is why the
+  # credentials below are asked for on 18443 and never on 18080.
+  - name: redirect
+    server_names: [redirect.test]
+    listen: [web, tls]
+    redirect_https: true
+    basic_auth:
+      realm: "orbweb test"
+      file: /Users/xxf/work/orbweb/tmp/htpasswd
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "secure\n"
+
   - name: deny
     server_names: [deny.test]
     listen: [web]
