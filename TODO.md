@@ -219,14 +219,15 @@
 - [x] 证书仓库:`dir/certs/<primary>/fullchain.pem` + `privkey.pem`,0600,先写 `<name>.pem.tmp` 再 `rename`;链是 CA 给的整条(leaf + 中间证书)
 - [x] 热替换:新证写进 `CertStore` 的 `ArcSwap` 条目即生效,不重启不断连;`server.auto_tls` 单独进结构指纹,证书内容变化不在指纹里
 - [x] 续期循环:60s 扫一次计划,**只处理已经签发过的名字**,`seconds_left < server.auto_tls.renew_before`(默认 30d)触发;失败按 primary 名退避 `60s·2^(n-1)` 封顶 6h,连续第 3 次 `log::error!` 一次不刷屏,`GET /certs` 的 `pending` 给出原因与下次重试时间
-- [x] 多域名/SAN 单证书:一个站点的可签发名进同一个 order,仓库里每个名字指向同一个 `CertPair`;通配符需 DNS-01(未实现,只有通配名的站点被 `check` 拒绝)
-- [x] 异常兜底:失败不动仓库里的旧证;新站第一张证之前由 listener 默认证书服务;重启时 `restore()` 从磁盘装回并打日志,CA 不可达也照服务
+- [x] 多域名/SAN 单证书:一个站点的可签发名进同一个 order,仓库里每个名字指向同一个 `CertPair`
+- [x] **DNS-01 与通配符**:`server.auto_tls.challenge: dns01` + `dns_command`(绝对路径的可执行程序),契约只有四个环境变量(`ORBWEB_ACME_ACTION`/`NAME`/`DOMAIN`/`VALUE`),orbweb 不认识任何 DNS provider。`present` 非 0 退出就作废 order,并把 hook stderr 的**最后一行**带进回答与 `GET /certs` 的 `pending.error`;`dns_propagate`(默认 30s)是整个 order 等**一次**而不是每个名字等一次;`dns_cleanup`(默认 true)在 order 结束后撤记录。`*.example.com` 从此是一个普通名字:进计划、进 order、进仓库(`dir/certs/*.example.com/`)、按 SAN 回答 SNI,`a.x` 命中而 `deep.a.x` 不命中。dns01 下站点**不再需要有明文 listener**,`check` 也不再 warn 80 端口
+- [x] 异常兜底:失败不动仓库里的旧证;新站第一张证之前 TLS 握手对它失败(见 6.3 的 02:40 那段),HTTP 侧照常;重启时 `restore()` 从磁盘装回并打日志,CA 不可达也照服务 —— `restore()` 现在在 `Acme::open` 里做,早于建 listener,因为启动那句「哪些名字还没有证」的 warn 读的就是这个仓库
 - [x] **预置已有证书**(从 certbot / 自购证书迁移):把 `fullchain.pem`+`privkey.pem` 拷进 `dir/certs/<名字>/`,`restore()` 不问来路照样装进仓库并按 SAN 回答 SNI。配了 `server.auto_tls` 但不给任何站点 `auto_tls: true` 时仓库仍然装满,续期留在 certbot,代价是 `check` 一条 `nothing will be issued` 的 warn。要拷副本不要软链接到 certbot 的 `live/`(续期的 tmp+rename 会把那层链接换成普通文件)。见 [docs/08-tls-acme.md](docs/08-tls-acme.md) 的预置已有证书
 - [x] **真实域名签发**(生产 Let's Encrypt,域名在 Cloudflare 后面):`POST /certs/issue` 下单到装好 8 秒,`GET /certs` 与 `openssl s_client -servername` 都对得上;同一轮带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,摘掉之后立刻签成 —— 「一个名字验证不了整单作废」由此写进文档。自动续期要等窗口打开,见 6.3
 - [x] **作废的 order 点名那个名字**(2026-12-25 在生产 LE 上复验,见 6.3):LE 只把原因写在各 authorization 上,`poll_ready` 回来 `Ok(Invalid)`,原来整句话里没有任何名字;现在判负之后逐个 authorization 再问一次,回答与 `GET /certs` 的 `pending.error` 都是 `order never became ready (status Invalid): <名字>: <CA 的 problem>`
 - [ ] OCSP stapling(取决于 TLS 后端能力,见「待决策」)
-- [ ] TLS-ALPN-01;DNS-01 与通配符;多实例共享账户的外部锁
-- 验证:`tmp/acme_check.sh` 40 项全绿(pebble + pebble-challtestsrv,验证端口 8080、证书 120 秒)——`check` 接受并 warn 端口、空仓库时 SNI 回落、站点起来后**没有任何自动下单**且 `awaiting_first_order` 为真、`POST /certs/issue` 之后几秒内完成 order→HTTP-01→安装、未知站点 404、已有证时不带 `force` 409、带 `force` 重新下单且序列号变化、`account.json` 与 0600 私钥落盘、一张证两个 SAN(覆盖站点全部可签发名)、链含中间证书、`openssl s_client -CAfile` 对两个名字都 `Verify return code: 0`、续期窗口打开后自动换证且序列号变化且不断连、30 连发 challenge 全 404(同站点普通路径确实 429)、杀掉 pebble 重启后证书从磁盘恢复、一个名字验证不了整单作废时 502 点得出那个名字且 `GET /certs` 的 pending 留着同一句话
+- [ ] TLS-ALPN-01;多实例共享账户的外部锁
+- 验证:`tmp/acme_check.sh` 47 项 + `tmp/dns01_check.sh` 32 项全绿(pebble + pebble-challtestsrv,验证端口 8080、证书 120 秒)——`check` 接受并 warn 端口、空仓库时 SNI 回落、站点起来后**没有任何自动下单**且 `awaiting_first_order` 为真、`POST /certs/issue` 之后几秒内完成 order→HTTP-01→安装、未知站点 404、已有证时不带 `force` 409、带 `force` 重新下单且序列号变化、`account.json` 与 0600 私钥落盘、一张证两个 SAN(覆盖站点全部可签发名)、链含中间证书、`openssl s_client -CAfile` 对两个名字都 `Verify return code: 0`、续期窗口打开后自动换证且序列号变化且不断连、30 连发 challenge 全 404(同站点普通路径确实 429)、杀掉 pebble 重启后证书从磁盘恢复、一个名字验证不了整单作废时 502 点得出那个名字且 `GET /certs` 的 pending 留着同一句话
 
 ## 5. 进阶:Web 配置页面
 
@@ -376,7 +377,17 @@
 
 - 静态根:`/home/backrun` 不存在时 `check` 与启动都打 `site backrun location #0: /home/backrun cannot be read … ProtectHome=true …`,目录建好之后 warn 消失;同一份配置在旧二进制(971e445)上只有 "configuration is valid"。配置目录 warn 没误报(unit 里 `ReadWritePaths=/etc/orbweb` 在位)。
 - 点名:临时把 NXDOMAIN 的 `orbweb-check-7q9k.com` 加进 `backrun-http`,`POST /certs/issue` → 502 `order never became ready (status Invalid): orbweb-check-7q9k.com: API error: DNS problem: NXDOMAIN looking up A …`,pending 里留着同一句话与 `failures: 2`。这条 pebble 演不出(它把原因挂在 order 上,走的是 `poll_ready` 报错那条),只有生产 LE 走 `Ok(Invalid)`。顺带:`.invalid` 结尾的名字 LE 在下单时就拒(`rejectedIdentifier`),要走完验证再判 Invalid 得用真实 TLD 下不存在的域名。
-- 摘掉坏名重签:15 秒 200,`issuer = Let's Encrypt YE2`,SAN `backrun.cn, www.backrun.cn`,notAfter 2027-03-24,`curl https://backrun.cn/`(真校验)拿到静态页,80 上 301 保留路径。这是第一张由 orbweb 自己签、能等到续期窗口的证:2027-02-22 前后自动续。
+- 摘掉坏名重签:15 秒内 200,`issuer = Let's Encrypt YE2`,SAN `backrun.cn, www.backrun.cn`,notAfter 2027-03-24,`curl https://backrun.cn/`(真校验)拿到静态页,80 上 301 保留路径。这是第一张由 orbweb 自己签、能等到续期窗口的证:2027-02-22 前后自动续。
+
+02:40 修「浏览器拿到别的站点的证书」(现象:Chrome 打开 `https://www.backrun.cn` 报 `net::ERR_CERT_COMMON_NAME_INVALID`,说证书来自 `www.rust-doc.com`;`curl` 与 `openssl s_client` 却都拿对证):
+
+- 根因不是证书发错,是**同一个 acceptor 上两张证在竞争**:`TlsSettings::with_callbacks` 建出的 acceptor 之前还被 `tls.cert/key` 填了一张 RSA 证,`certificate_callback` 又为 SNI 装上 LE 那张 EC 证。openssl 按密钥类型各存一张,握手时按客户端的 `signature_algorithms` 从这些里面挑 —— `openssl s_client` 的默认列表 ECDSA 在前所以看着对,Chrome 的列表偏 RSA 所以拿到错的那张。同一 URL 两种答案,「curl 对浏览器错」「清缓存重开无痕都没用」都是必然的;唯一能一眼看穿的做法是把证书按名字取出来比 SAN,而不是比 `s_client` 的默认输出。
+- 修法:acceptor 从此不装任何证书,回调是唯一来源。`SniSelector` 自己持有 listener 的 `tls.cert/key`:无 SNI → 发它;有 SNI 且仓库覆盖 → 发那张;有 SNI 但没覆盖 → **什么都不装**,握手失败 + `sni_unmatched`。判据抽成可测的 `Pick`/`pick()`。启动时每个 TLS listener warn 出「哪些站点名字还没有证书」,`auto_tls` 的名字不 warn(它们在等的就是签发)。
+- 复验(本地):`tmp/acme_check.sh` 40 → 47 项(空仓库时 `acme.test` 握手失败、无 SNI 与 `fallback.test` 都拿 `tls.cert`、`-tls1_2` 在空 acceptor 上也能握手、签发后偏向 RSA 的 sigalgs 两个名字都拿到自己的证、未知名签发后仍失败、`sni_unmatched` 计数)、`cargo test` 161 → 162、`tmp/m3_check.sh` 238 项、clippy 与 rustfmt 干净。
+- 两条口径记下来:探针的 `-sigalgs` 只给两项(`RSA-PSS+SHA256:ECDSA+SHA256`)会被**客户端自己**拒(alert 40 —— 链里中间证书的签名算法不在允许列表里),所以要比的就给一整套;换证之后浏览器可能仍显示旧证,同一 socket 被复用,得 `chrome://net-internals/#sockets` Flush 或重启浏览器才会重新握手。
+- 交接的坑:`systemctl kill -s QUIT orbweb` **不能单独用**。发 QUIT 之前必须已经有一个等 fd 的新进程,否则旧进程重试五次(`Max retry: 5 reached … ENOENT`)就当没事发生,继续排空到退出 —— 而它是干净退出,`Restart=on-failure` 不救,服务直接躺平(02:56 就这么停了一次,80/443 空了 40 秒)。零停机且最后仍归 systemd 管的顺序是:装好新二进制 → 确认 unit 的 `ExecStart` 带 `--upgrade`(runtime drop-in)→ **手工 `setsid orbweb run --upgrade` 起来等 fd** → `systemctl kill -s QUIT orbweb` 交棒 → 此时新进程不归 unit 管,再来一次:`systemctl restart orbweb`(unit 是 dead,所以是 start,带着 `--upgrade` 等 fd)→ `kill -QUIT <手工那个>`。
+- 启动 warn 的假阳性:`listen web-tls: no certificate for backrun.cn, www.backrun.cn, rust-doc.com` 是在**同一秒**里 `5 issued certificate(s) restored` 之前打的 —— warn 在建 listener 时读仓库,而仓库是 `acme` 服务 `start()` 才填的。修:`restore()` 移进 `Acme::open`(早于建 listener),顺带把判据从「这个站点自己是不是 `auto_tls`」换成「这个名字有没有被某个 `auto_tls` 站点认领」(拆成明文/内容两套站点时,`auto_tls` 挂在明文那半)。修完 xg 上只剩 `rust-doc.com` 那条真话。
+- pebble 那两条(`the failure names the identifier the CA refused`、`GET /certs keeps the named failure for the next retry`)在本地红过一次,原因是 pebble 的 VA 在 challtestsrv 的 DNS 记录生效之前就去解析 `acme.test`,报的是 `could not resolve URL http://acme.test:8080/…`;整脚本重跑全绿。记为环境竞态,不是代码问题 —— 但脚本可以改成先等 challtestsrv 的名字可解析再进签发段。
 
 ## 7. 验证方案
 
@@ -411,7 +422,7 @@
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
 | M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级已在 Linux 容器与部署机上打流验证(`tmp/upgrade_check.sh` 23 项,见 6.2 与 6.3) |
 | M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(238 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
-| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 40 项,首次签发手动触发);**真实域名签发已过**两次(生产 LE,一次穿过 Cloudflare、一次 `backrun.cn` 直连,见 6.3);自动续期待窗口打开(预置进来的证到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口) |
+| M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 47 项,首次签发手动触发);**真实域名签发已过**两次(生产 LE,一次穿过 Cloudflare、一次 `backrun.cn` 直连,见 6.3);自动续期待窗口打开(预置进来的证到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口) |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流已做(`tmp/logs_check.sh` 35 项),指标图已做(浏览器里对着 127/s 的流量验过四张图与窗口/筛选/暂停),签发本身仍要人点第一次 |
 
 ## 代码结构(M5)

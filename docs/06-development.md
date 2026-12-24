@@ -20,6 +20,7 @@ cd web && pnpm lint              # oxlint
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/ws_check.sh                # WebSocket 隧道:43 项断言,约 40 秒
 ./tmp/acme_check.sh              # ACME 首次签发与续期,要 pebble + challtestsrv:47 项断言,约 100 秒
+./tmp/dns01_check.sh             # ACME DNS-01 与通配符(hook 写 TXT),要 pebble + challtestsrv:32 项断言,约 30 秒
 
 # 只能在 Linux 跑的两条(fd 继承是 Linux 独有的;基准要 nginx + ab)。容器口径:
 #   docker run -d --name owlinux --platform linux/arm64 -v "$PWD":/src:ro \

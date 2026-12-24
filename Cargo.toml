@@ -36,7 +36,7 @@ log = { version = "0.4", features = ["std"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
 openssl = "0.10"

@@ -99,6 +99,38 @@ pub struct AutoTlsConfig {
     /// Extra PEM root to trust when talking to the CA: pebble's self-signed CA in tests, a private
     /// ACME server in production. The public CAs need nothing here.
     pub ca_root: Option<PathBuf>,
+    /// How the CA proves the name is yours. `http01` (default) answers a token over plain port 80;
+    /// `dns01` has a command you own write a TXT record, which is the only way to get
+    /// `*.example.com` and the way that works for a host nothing can reach on port 80.
+    pub challenge: AcmeChallenge,
+    /// The program `dns01` runs to put the TXT record down and take it away again. Absolute path,
+    /// required by `dns01`; contract in [08-tls-acme.md](../docs/08-tls-acme.md).
+    pub dns_command: Option<PathBuf>,
+    /// Wait this long after the hook returns before telling the CA to look, so the record has had a
+    /// chance to reach the authoritative servers. `0` trusts the hook to have waited already.
+    #[serde(with = "humantime_serde")]
+    pub dns_propagate: Duration,
+    /// Run the hook with `ORBWEB_ACME_ACTION=cleanup` once the order is over, so a failed order
+    /// does not leave TXT records behind forever.
+    pub dns_cleanup: bool,
+}
+
+/// Which ACME challenge answers for `auto_tls` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AcmeChallenge {
+    /// RFC 8555 §8.3: `GET /.well-known/acme-challenge/<token>` on port 80, answered in-process.
+    #[default]
+    Http01,
+    /// RFC 8555 §8.4: a TXT record `_acme-challenge.<name>`, written by `dns_command`.
+    Dns01,
+}
+
+impl AutoTlsConfig {
+    /// Whether names are proven with a TXT record rather than a port-80 fetch.
+    pub fn dns01(&self) -> bool {
+        matches!(self.challenge, AcmeChallenge::Dns01)
+    }
 }
 
 impl Default for AutoTlsConfig {
@@ -111,6 +143,13 @@ impl Default for AutoTlsConfig {
             // and leaves two full retry windows at the 6-hour backoff cap before expiry.
             renew_before: Duration::from_secs(30 * 86_400),
             ca_root: None,
+            challenge: AcmeChallenge::default(),
+            dns_command: None,
+            // Authoritative servers see a new record within seconds; the CA's resolvers and any
+            // delegation in between need longer, and 30 seconds is what the client-side guides
+            // suggest. Too short costs a retry, which is a rate-limit window.
+            dns_propagate: Duration::from_secs(30),
+            dns_cleanup: true,
         }
     }
 }
@@ -1474,25 +1513,36 @@ fn validate_auto_tls(
         ));
         return;
     }
+    let auto = cfg.server.auto_tls.as_ref().expect("checked above");
+    let dns01 = auto.dns01();
+    // A wildcard is a name a certificate can carry, it just cannot be proven over port 80. A `~`
+    // regex never can: it names a set of hosts, not a subjectAltName.
     let issuable = site
         .server_names
         .iter()
-        .any(|n| !n.starts_with("*.") && !n.starts_with('~'));
+        .any(|n| !n.starts_with('~') && (!n.starts_with("*.") || dns01));
     if !issuable {
         errors.push(format!(
-            "{at}: `auto_tls` needs at least one plain host name in `server_names`: `*.example.com` \
-             can only be issued with DNS-01 and a `~` regex names a set, not a certificate"
+            "{at}: `auto_tls` needs at least one issuable name in `server_names`: `*.example.com` \
+             needs `server.auto_tls.challenge: dns01` and a `~` regex names a set, not a certificate"
         ));
     }
-    if !site
-        .listen
-        .iter()
-        .any(|id| *plain.get(id.as_str()).unwrap_or(&false))
+    // HTTP-01 is answered by this process, so it needs a plaintext listener of its own. DNS-01 is
+    // answered by a program the operator runs, against a name that may not resolve here at all.
+    if !dns01
+        && !site
+            .listen
+            .iter()
+            .any(|id| *plain.get(id.as_str()).unwrap_or(&false))
     {
         errors.push(format!(
             "{at}: `auto_tls` needs one plain (non-TLS) listener for the HTTP-01 validation, and \
              every listener it names terminates TLS"
         ));
+    }
+    if dns01 {
+        // The CA never dials this host, so which port the site listens on is none of its business.
+        return;
     }
     // The CA dials port 80 of the public address. A validation listener on another port only works
     // behind something that forwards, which is worth saying before the first order fails.
@@ -1790,6 +1840,46 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 "server.auto_tls: `ca_root` {}: {e}",
                 root.display()
             ));
+        }
+        if auto.dns01() {
+            use std::os::unix::fs::PermissionsExt;
+            match &auto.dns_command {
+                None => errors.push(
+                    "server.auto_tls: `challenge: dns01` needs `dns_command`: the program that \
+                     writes the `_acme-challenge` TXT record"
+                        .to_string(),
+                ),
+                Some(cmd) => {
+                    // An absolute path, not one resolved against the file that names it: this is a
+                    // program the process executes, and a service unit's WorkingDirectory is not
+                    // something the operator is thinking about while editing a hook path.
+                    if !cmd.is_absolute() {
+                        errors.push(format!(
+                            "server.auto_tls: `dns_command` {} must be an absolute path",
+                            cmd.display()
+                        ));
+                    } else {
+                        match std::fs::metadata(cmd) {
+                            Err(e) => errors.push(format!(
+                                "server.auto_tls: `dns_command` {}: {e}",
+                                cmd.display()
+                            )),
+                            Ok(meta) if !meta.is_file() => errors.push(format!(
+                                "server.auto_tls: `dns_command` {} is not a file",
+                                cmd.display()
+                            )),
+                            Ok(meta) if meta.permissions().mode() & 0o111 == 0 => {
+                                warnings.push(format!(
+                                    "server.auto_tls: `dns_command` {} has no execute bit, every \
+                                     order will fail to start",
+                                    cmd.display()
+                                ));
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                }
+            }
         }
     }
 

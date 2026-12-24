@@ -352,6 +352,23 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     };
     acme::publish_plan(&cfg);
     let challenge_answers = acme.as_ref().map(|_| Arc::clone(&challenges));
+    // Names on their way to being issued. `auto_tls` sits on whichever half of a split site answers
+    // the CA -- often the plaintext one -- so judging by the site that owns *this* listener would
+    // warn about names whose certificate is being ordered right now.
+    let issuing: std::collections::BTreeSet<String> = cfg
+        .sites
+        .iter()
+        .filter(|site| site.enabled && site.auto_tls)
+        .flat_map(|site| site.server_names.iter())
+        .map(|name| router::normalize_host(name))
+        .collect();
+    let being_issued = |name: &str| {
+        let name = router::normalize_host(name);
+        issuing.contains(&name)
+            || name
+                .split_once('.')
+                .is_some_and(|(_, parent)| issuing.contains(&format!("*.{parent}")))
+    };
     let mut admin_acme: Option<Arc<acme::Acme>> = None;
     let mut reloadable: Vec<Arc<ReloadableTable>> = Vec::with_capacity(cfg.listen.len());
 
@@ -378,16 +395,18 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             },
         }
         // On a TLS listener a name with no certificate is a handshake that fails, so say which
-        // names those are before a browser does. `auto_tls` sites are left out: their names are on
-        // their way to being issued, and `GET /certs` already reports what is pending.
+        // names those are before a browser does. Names an `auto_tls` site claims are left out: they
+        // are on their way to being issued, and `GET /certs` already reports what is pending.
         if listen.tls.is_some() {
             let bare: Vec<&str> = cfg
                 .sites
                 .iter()
-                .filter(|site| site.enabled && !site.auto_tls)
+                .filter(|site| site.enabled)
                 .filter(|site| site.listen.iter().any(|l| l == &listen.id))
                 .flat_map(|site| site.server_names.iter().map(String::as_str))
-                .filter(|name| !name.starts_with('~') && certs.lookup(name).is_none())
+                .filter(|name| {
+                    !name.starts_with('~') && certs.lookup(name).is_none() && !being_issued(name)
+                })
                 .collect();
             if !bare.is_empty() {
                 log::warn!(
