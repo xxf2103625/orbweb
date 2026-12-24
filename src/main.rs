@@ -176,6 +176,16 @@ fn cmd_reload(path: &Path) -> ExitCode {
         Ok(cfg) => cfg,
         Err(errors) => return fail(errors),
     };
+    // 信号送达不等于配置被应用:运行进程先在入口文件旁边写一个 probe 校验新配置,目录写不进去
+    // 就整次被拒。这一步失败是注定的,那就在这里退非零,而不是让人去 error log 里找。
+    if let Some(problem) = config::write_probe_error(&cfg.path) {
+        return fail(vec![format!(
+            "{}: {problem}; the running process validates a reload by writing a probe file next to \
+             the entry file, so it would refuse this one — `orbweb reload` exiting 0 only ever \
+             meant the signal arrived",
+            cfg.path.display()
+        )]);
+    }
     let pid_file = cfg
         .server
         .pid_file

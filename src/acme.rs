@@ -31,7 +31,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
-    NewOrder, OrderStatus, RetryPolicy,
+    NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
@@ -571,13 +571,30 @@ impl Acme {
         }
 
         let retry = RetryPolicy::default().timeout(Duration::from_secs(180));
-        match order
-            .poll_ready(&retry)
-            .await
-            .map_err(|e| format!("authorizations: {e}"))?
-        {
-            OrderStatus::Ready => {}
-            other => return Err(format!("order never became ready (status {other:?})")),
+        // 一张作废的 order 有两种写法:Let's Encrypt 只把原因写在各名字的 authorization 上(order
+        // 自己没有 error),`poll_ready` 于是回来 `Ok(Invalid)`,一句话里没有任何名字;pebble 会把
+        // 原因挂在 order 上,`poll_ready` 直接报错。两种都要点名是哪个名字 —— 现场最常见的原因是
+        // 那个名字根本没有 A 记录,或者还指着旧机器。
+        let failed = match order.poll_ready(&retry).await {
+            Ok(OrderStatus::Ready) => None,
+            Ok(other) => Some(format!("order never became ready (status {other:?})")),
+            Err(e) => Some(format!("order never became ready: {e}")),
+        };
+        if let Some(base) = failed {
+            let named = refused_names(&mut order).await;
+            // CA 已经把名字写进原因里的那种(上面 pebble 那条)不再重复一遍,只补它没点到的
+            let extra: Vec<String> = named
+                .into_iter()
+                .filter(|(name, _)| !base.contains(name.as_str()))
+                .map(|(name, detail)| match detail {
+                    Some(detail) => format!("{name}: {detail}"),
+                    None => name,
+                })
+                .collect();
+            return Err(match extra.is_empty() {
+                true => base,
+                false => format!("{base}: {}", extra.join("; ")),
+            });
         }
         let key_pem = order
             .finalize()
@@ -814,6 +831,34 @@ impl Acme {
             );
         }
     }
+}
+
+/// 这张作废的 order 里,CA 认为哪个名字验证不了,以及它给的原因。
+///
+/// order 是原子的:一个名字失败整单作废,而 `status Invalid` 不点名。验证结果是写在各自的
+/// authorization 上的,所以要逐个再问一次(只在失败这条路上,一次一个请求)。问不到的跳过 ——
+/// 点名是加分,状态本身不能因为点不到名就丢掉。
+async fn refused_names(order: &mut Order) -> Vec<(String, Option<String>)> {
+    let mut refused: Vec<(String, Option<String>)> = Vec::new();
+    let mut authorizations = order.authorizations();
+    while let Some(result) = authorizations.next().await {
+        let Ok(mut authz) = result else { continue };
+        let Ok(state) = authz.refresh().await else {
+            continue;
+        };
+        if !matches!(state.status, AuthorizationStatus::Invalid) {
+            continue;
+        }
+        let name = state.identifier().to_string();
+        // CA 的失败原因挂在 challenge 上,不在 authorization 上;HTTP-01 那条就是它给的话
+        let detail = state
+            .challenges
+            .iter()
+            .find_map(|challenge| challenge.error.as_ref())
+            .map(|problem| problem.to_string());
+        refused.push((name, detail));
+    }
+    refused
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`, from a Unix second count. Only used for log lines and `/certs`, so the

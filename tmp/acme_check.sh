@@ -248,6 +248,32 @@ grep -q "auto_tls: ordering" "$D/orbweb.log" &&
   ok "a site that never asked for a certificate is a 404" ||
   no "a site that never asked for a certificate is a 404 (got $(cat "$D/issue"))"
 
+# --- one name that cannot validate kills the whole order ----------------------
+# An order is atomic, and `status Invalid` on its own says nothing about which name the CA gave up
+# on; the common cause is a name with no A record at all. Done before the first successful order
+# because a CA reuses an authorization it validated recently: with `www.acme.test` already valid,
+# pebble would not look it up again and the order would simply succeed.
+# 这个版本的 challtestsrv 没有 clear-default-ipv4(404),把默认地址设成空串就是清掉
+curl -s -o /dev/null -d '{"ip":""}' http://127.0.0.1:8055/set-default-ipv4
+curl -s -o /dev/null -d '{"ip":""}' http://127.0.0.1:8055/set-default-ipv6
+curl -s -o /dev/null -d '{"host":"acme.test","ip":"127.0.0.1"}' http://127.0.0.1:8055/set-hosts
+# `force` so the order is started even when a certificate survived from an earlier run
+code=$(issue '{"site":"acme","force":true}')
+[ "$code" = "502" ] &&
+  ok "an order with a name the CA cannot resolve fails" ||
+  no "an order with a name the CA cannot resolve fails (got $code: $(cat "$D/issue"))"
+# 名字必须在。LE 那种(order 自己不带原因)还得由 orbweb 从 authorization 上把它挖出来,
+# 所以断言只看名字有没有出现,不认 CA 的具体写法。
+grep -q "www.acme.test" "$D/issue" &&
+  ok "and the failure names the identifier the CA refused" ||
+  no "and the failure names the identifier the CA refused (got $(cat "$D/issue"))"
+curl -s http://127.0.0.1:8088/certs |
+  jq -e '.pending["acme.test"].error | test("www.acme.test")' >/dev/null &&
+  ok "GET /certs keeps the named failure for the next retry" ||
+  no "GET /certs keeps the named failure for the next retry: $(curl -s http://127.0.0.1:8088/certs)"
+curl -s -o /dev/null -d '{"ip":"127.0.0.1"}' http://127.0.0.1:8055/set-default-ipv4
+curl -s -o /dev/null -d '{"ip":"::1"}' http://127.0.0.1:8055/set-default-ipv6
+
 code=$(issue '{"site":"acme"}')
 [ "$code" = "200" ] &&
   ok "POST /certs/issue orders the first certificate" ||

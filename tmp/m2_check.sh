@@ -130,8 +130,54 @@ YAML
 # a copy-pasted `listen` entry is a typo, not a second default site
 sed 's/^    listen: \[web\]$/    listen: [web, web]/' $CFG > tmp/dup.yaml
 [ "$($BIN check -c tmp/dup.yaml >/dev/null 2>&1; echo $?)" = 0 ] && ok "check accepts a repeated listen id" || bad "check accepts a repeated listen id" "non-zero exit"
+# A static root that is not there is a whole location of 404s that the request log blames on
+# missing files; `ProtectHome=true` under systemd does it to every site under /home at once.
+# Paths are absolutized against the file that names them, so the fixture spells them out.
+cat > tmp/bad9.yaml <<YAML
+listen: [{id: web, addr: "127.0.0.1:18099"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /gone, root: $PWD/tmp/definitely-not-here}
+      - {path: /file, root: $PWD/tmp/m2_check.sh}
+YAML
+$BIN check -c tmp/bad9.yaml 2>&1 | grep -q 'location #0.*definitely-not-here` cannot be read' \
+  && ok "check warns about a static root that is not there" || bad "check warns about a static root that is not there" "$($BIN check -c tmp/bad9.yaml 2>&1 | grep -i 'root\|directory' | head -3)"
+$BIN check -c tmp/bad9.yaml 2>&1 | grep -q 'location #1.*m2_check.sh` is not a directory' \
+  && ok "check warns when the static root is a file" || bad "check warns when the static root is a file" "$($BIN check -c tmp/bad9.yaml 2>&1 | grep -i 'root\|directory' | head -3)"
+# ...and says nothing when it is there (`tmp` itself: it holds the fixtures)
+cat > tmp/good9.yaml <<YAML
+listen: [{id: web, addr: "127.0.0.1:18099"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /, root: $PWD/tmp}
+YAML
+$BIN check -c tmp/good9.yaml 2>&1 | grep -q 'is not a directory\|cannot be read' \
+  && bad "a present root is not warned about" "$($BIN check -c tmp/good9.yaml 2>&1 | grep -i 'directory\|read' | head -2)" \
+  || ok "a present root is not warned about"
+# A configuration directory the service cannot write rejects every reload (the candidate is
+# validated by a probe file written next to the entry file) — while `orbweb reload` still exited 0,
+# because that exit code only ever meant the signal arrived. Root ignores the mode bits, so the
+# check only runs as an unprivileged user.
+if [ "$(id -u)" != 0 ]; then
+  rm -rf tmp/ro-conf && mkdir -p tmp/ro-conf
+  cp $CFG tmp/ro-conf/orbweb.yaml
+  chmod 555 tmp/ro-conf
+  $BIN check -c tmp/ro-conf/orbweb.yaml 2>&1 | grep -q 'cannot be written' \
+    && ok "check warns when the configuration directory is read-only" || bad "check warns when the configuration directory is read-only" "$($BIN check -c tmp/ro-conf/orbweb.yaml 2>&1 | head -3)"
+  want "reload refuses up front when the configuration directory is read-only" \
+    "$($BIN reload -c tmp/ro-conf/orbweb.yaml >/dev/null 2>&1; echo $?)" "1"
+  chmod 755 tmp/ro-conf
+  rm -rf tmp/ro-conf
+fi
 rm -f tmp/bad.yaml tmp/bad2.yaml tmp/bad3.yaml tmp/bad4.yaml tmp/bad5.yaml tmp/bad6.yaml \
-      tmp/bad7.yaml tmp/bad8.yaml tmp/dup.yaml tmp/htpasswd-bad tmp/htpasswd-ok
+      tmp/bad7.yaml tmp/bad8.yaml tmp/bad9.yaml tmp/good9.yaml tmp/dup.yaml \
+      tmp/htpasswd-bad tmp/htpasswd-ok
 
 # --- servers ----------------------------------------------------------------
 want "run --test preflights and exits" "$($BIN run -c $CFG --test >/dev/null 2>&1; echo $?)" "0"

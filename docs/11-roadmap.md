@@ -9,7 +9,7 @@
 | M1 | 静态配置多站点反向代理 | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 TODO.md 1.1 验证记录 |
 | M2 | nginx 基础功能补齐 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 TODO.md 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
 | M3 | 动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复、按 URL/前缀 purge 已过 `tmp/m3_check.sh`(214 项)与 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade`,见 [07-admin-api.md](07-admin-api.md) |
-| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项:首次签发要人点一下、续期自动、CA 挂掉后从磁盘恢复);真实域名签发 + 自动续期待验,见 [08-tls-acme.md](08-tls-acme.md) |
+| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项:首次签发要人点一下、续期自动、CA 挂掉后从磁盘恢复);**真实域名签发也已过**(生产 Let's Encrypt,HTTP-01 穿过 Cloudflare,下单到装好 8 秒);自动续期只能等窗口打开(预置进来的那张到期前 30 天),见 TODO.md 6.3 与 [08-tls-acme.md](08-tls-acme.md) |
 | M5 | Web UI + 可观测性 | 浏览器完成建站 → 签发 → 看指标全流程 | **已完成**:页面挂在 admin 口的 `/ui/`(内嵌),浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读;`/metrics`、`/healthz`、`/readyz`、运行期日志级别已过 `tmp/metrics_check.sh`(55 项)。日志实时流与指标图后置,见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md) |
 
 M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API 上。M4 与 M5 之间没有硬依赖,但 SNI 逐连接选证是证书页能看到东西的前提,所以顺序上 M4 先。
@@ -56,7 +56,12 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 限制 | 说明与绕过 |
 | --- | --- |
 | 零停机升级只在 Linux | pingora 的 fd 继承只在 Linux 实现;非 Linux 上 `orbweb run --upgrade` 在启动前就报错退出,不会拖到 bootstrap 里冒 `ECONNREFUSED` |
-| 不走 ACME 的域名没有放证入口 | SNI 逐连接选证与 ACME 签发已实现,但仓库的条目只来自 ACME;自购证书只能当 listener 默认证书,通配符要 DNS-01 |
+| 不走 ACME 的域名没有放证入口 | SNI 逐连接选证与 ACME 签发已实现,但**配置里**没有「按名字给一张证」的字段,自购证书只能当 listener 默认证书。绕过:把证拷进 `server.auto_tls.dir/certs/<名字>/`,启动时 `restore()` 一样装进仓库(续期责任随之过来),见 [08-tls-acme.md](08-tls-acme.md) 的预置已有证书;通配符要 DNS-01 |
+| 配置目录必须对服务用户可写 | 热加载校验要在入口文件旁边写 probe,Admin API 要写回文件;systemd 下 `ReadWritePaths` 少了这个目录就是每一次 reload 都被拒(退出码仍是 0),见 [05-operations.md](05-operations.md) |
+| 没有 `try_files` | 一个 location 只有一个动作,「文件在不在」是运行期的事。SPA 回退用「无点号路径 rewrite 到入口文件」近似,代价是根目录下没有扩展名的真实文件会被当前端路由,见 [04-features.md](04-features.md) |
+| 没有 scheme 条件 | 整站 HTTP→HTTPS 跳转不能与内容写在同一个站点里(在 443 上会自己跳自己),要拆成明文/TLS 两个站点各挂一个 listener,见 [04-features.md](04-features.md) |
+| 超时只有 upstream 级 | 同一批后端要两套超时(典型:WebSocket 隧道要大于 ping 间隔的 `read_timeout`)只能再挂一个 upstream 名字,见 [04-features.md](04-features.md) |
+| 一个名字验证不了,整张 order 作废 | `auto_tls` 站点里放一个没有 A 记录(或还指着旧机器)的名字,同单里其他名字也签不下来,见 [08-tls-acme.md](08-tls-acme.md) |
 | 结构性变更必须换进程 | 线程数、listener 地址/增删、TLS 材料、upstream 拓扑、`server.cache` 由 `reload.rs::structural_parts` 判定,`reload` 会整次拒绝并点名是哪几项,要 `orbweb run --upgrade` |
 | `least_conn` 缺失 | pingora 0.9 未提供,先用加权 `random` 近似;要精确得自实现 `BackendSelection` |
 | 缓存只在内存,整存整取 | 响应要等最后一个字节才写入存储,第一个读者承担一次完整回源;没有磁盘后端,重启即空;淘汰是插入前扫一遍找最冷条目,预算打满时才成热点 |

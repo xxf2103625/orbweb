@@ -105,6 +105,13 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 全局校验另有两条:`server.auto_tls` 配了却没有任何站点 `auto_tls: true` → warn `nothing will be issued`;`contact` 为空不报错,但 Let's Encrypt 到期提醒就没地方发。
 
+`check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe、`PUT /config` 要写回这里。两条都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
+
+两件 `check` 看不出来的事:
+
+- **`dir` 不要求里面的证是 orbweb 自己签的**。`restore()` 只认 `dir/certs/<名字>/{fullchain,privkey}.pem` 这个形态,所以自购证书、从 certbot 迁来的旧证都能拷进去按 SAN 生效(续期责任随之过来;拷副本,别软链接到 certbot 的 `live/`)。上面那条 `nothing will be issued` 的 warn 正是「配了 ACME 但只把 orbweb 当 SNI 选证用」这种用法。
+- **`check` 不查 DNS**。`auto_tls: true` 的站点里放一个解析不了的名字(没有 A 记录、或还指着旧机器),`check` 一声不响,要等下单之后被 CA 判 `order never became ready (status Invalid)` —— 而且 order 是原子的,同单里其他名字也一起签不下来。见 [08-tls-acme.md](08-tls-acme.md)。
+
 ## `listen:`
 
 一个监听端点;站点用 `listen: [<id>]` 挂上去。结构指纹只含 `(addr, tls)` 加上条目本身的增删 —— 换地址、换证书、增删 listener 要 `--upgrade`,其余字段(如 `real_ip_from`)热加载就生效。

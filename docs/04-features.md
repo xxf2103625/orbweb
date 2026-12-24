@@ -159,6 +159,30 @@ query 的三条规则(`set_path`):
 
 访问日志记的是**重写前**的 `path?query`(nginx 记 `$request`,同样在 rewrite 之前取),`location` 字段则是最终生效的那个 location 的 `path`。
 
+### 没有 scheme 条件:HTTP→HTTPS 跳转要两个站点
+
+`$scheme` 按**当前连接**是否 TLS 展开,location 上没有任何「只在明文连接上做这件事」的条件。所以一个同时挂明文与 TLS 两个 listener 的站点,写 `rewrite: {to: "https://$host$request_uri", status: 301}` 会在 443 上把自己跳自己(浏览器拿到 `https://host/...`,再命中同一条规则,再拿一个 301)。
+
+标准做法是拆成两套站点:明文 listener 上只做跳转,TLS listener 上放内容,`server_names` 写两遍。
+
+```yaml
+sites:
+  - name: app-http          # 只在 80:整站跳 https
+    server_names: [app.example.com]
+    listen: [web]
+    locations:
+      - path: /
+        rewrite: {to: "https://$host$request_uri", status: 301}
+  - name: app-https         # 只在 443:真正的内容
+    server_names: [app.example.com]
+    listen: [web-tls]
+    locations:
+      - path: /
+        upstream: app
+```
+
+同一个名字在不同 listener 上由两个站点各自声明,`check` 不判冲突(冲突只在**同一 listener** 内算,见虚拟主机匹配一节)。一个连带后果:`auto_tls` 要求领证的站点必须挂一个明文 listener(全是 TLS listener 是 error,见 [08-tls-acme.md](08-tls-acme.md)),所以 `auto_tls: true` 只能写在 `app-http` 上 —— challenge 的处理先于站点查找,跳转挡不住签发。
+
 ## 请求头改写
 
 发给上游前,按这个顺序执行(`upstream_request_filter`):
@@ -181,7 +205,7 @@ query 的三条规则(`set_path`):
 
 1. percent-decode(`+` 是字面加号;`%zz` 这类非法转义原样保留)。解码结果是**字节序列**,不要求是合法 UTF-8:磁盘上的文件名本来就不必是,`/%FFx.html` 要的就是名字以 `0xFF` 开头的那个文件(APFS 不允许这样的名字存在,Linux 上才会遇到)。
 2. 含 NUL 字节 → 404。
-3. 逐段拼接,**任何 `.` 或 `..` 段直接 404**(不做规范化),所以 `/a/../b` 与 `%2e%2e%2f` 都拒绝。
+3. 逐段拼接,**任何 `.` 或 `..` 段直接 404**(不做规范化),所以 `/a/../b` 与 `%2e%2e%2f` 都拒绝。与 nginx 不一致:它先把 `..` 规范化再找文件,同一个请求那边可能是 200。这里宁可拒绝也不规范化,是为了让「包含性检查走过的路径」与「真正 open 的路径」始终是同一个字符串;浏览器与 curl 默认自己规范化,所以只有直连客户端和爬虫会撞上(`curl --path-as-is` 能复现)。
 4. 包含性:先 `symlink_metadata` 证明路径存在,再 `canonicalize` 解析全部软链接,解析结果必须等于或位于**已规范化的基目录**之内。指向根外的链接、悬空链接、基目录本身不存在 → 404。
 5. 命中软链接时,大小与 mtime 取**目标文件**(链接自身的 size/mtime 不是要发送的字节)。
 
@@ -195,6 +219,26 @@ query 的三条规则(`set_path`):
 - 带斜杠 → 依次试 `index`(默认 `index.html`、`index.htm`),第一个「存在且是普通文件」的胜出;`index` 条目含 `.`/`..` 或指向目录的跳过。
 - 没有 index 且 `autoindex: true` → 目录列表(见下)。
 - 都没有 → 404。
+
+### 没有 `try_files`:SPA 回退怎么表达
+
+nginx 的 `try_files $uri $uri/ /index.html` 没有对应物 —— location 的动作是**静态**决定的(一个 location 只有一个动作),而「文件在不在」要等到运行期才知道。近似写法是拿 location 优先级补那一刀:把「看起来像前端路由」的路径先内部重写到入口文件,让它落回静态 location。
+
+```yaml
+locations:
+  - match: regex
+    path: "^[^.]*$"        # 没有点号的路径 = 前端路由
+    rewrite: /index.html
+  - path: /
+    root: /srv/app/dist
+```
+
+`rewrite` 之后会重做整个站点的 location 匹配(`index.html` 有点号,不再命中上面那条),于是落到静态 location,`/index.html` 被真正读出来。代价两条,都要认:
+
+- **根目录下没有扩展名的真实文件会被当成路由**(比如 `/LICENSE`、`/nginx`),拿不到文件本体 —— 静态 location 是 `prefix`,优先级低于 `regex`,没法「先试文件、找不到再回退」。
+- `/foo/` 命中不了 `/foo/index.html`:重写把路径整个换掉了,不像 `try_files` 那样逐级试。目录本身仍然能开(请求带斜杠会先走 `index` 查找,见上),丢掉的是「路由路径恰好也是个目录」那种结构。
+
+`rewrite` 不带 `?` 时客户端的 query 原样保留,所以 `/a/b?x=1` 回退之后 `?x=1` 还在。
 
 文件:先 `open`,再从**同一个 fd** 取 metadata,所以大小、校验码与实际字节来自同一个文件。`open` 的 `NotFound` → 404,`PermissionDenied` → **403**(能看目录名不能读文件是禁止,不是坏了),其它 IO 错误 → 500。
 
@@ -499,7 +543,10 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 多区间 `Range` | 未排期 | 不生成 `multipart/byteranges`,多区间回整包 200 |
 | `If-Match` / `If-Unmodified-Since` | 未排期 | 只实现 `If-None-Match` / `If-Modified-Since` / `If-Range` |
 | 缓存磁盘后端、`Vary` 变体键 | 未排期 | 重启即空;带 `Vary` 的响应不存(变体键要做成用户/压缩等维度的键空间才行)。立即失效已可用:`POST /cache/purge` |
-| 同端口多证书(SNI 逐连接选证) | M4 | 当前一个 listener 一张证书 |
+| 按站点配证书路径 | M4 | 逐连接选证已实现(`tls.rs`),但站点级没有 TLS 字段:仓库的条目只来自 ACME,`listen.tls.cert/key` 是整个 listener 一张。已有证书(自购、certbot 签过的)只能按 `server.auto_tls.dir` 的目录形态预置,见 [08-tls-acme.md](08-tls-acme.md) |
+| `try_files` | 未排期 | 一个 location 只有一个动作,「文件在不在」是运行期的事。SPA 回退用「无点号路径 rewrite 到入口文件」近似,代价见静态文件一节 |
+| location 级超时 | 未排期 | `connect/read/write_timeout` 只有 upstream 级。要给同一后端的某个前缀单独放宽(典型是 WebSocket 隧道要大于 ping 间隔的 `read_timeout`),只能再挂一个指向同一批后端的 upstream |
+| scheme / 协议条件 | 未排期 | location 上没有「仅明文连接」这种条件,整站跳 https 因此不能与内容同站,见 rewrite 一节 |
 | OCSP stapling | M4 | 取决于 TLS 后端能力 |
 | HTTP/3 | 未开始 | |
 
