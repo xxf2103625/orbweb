@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
@@ -366,6 +366,7 @@ fn build_static(lc: &LocationConfig) -> Option<StaticSite> {
         alias: lc.alias.clone(),
         autoindex: lc.autoindex,
         index: lc.index.clone(),
+        base_canon: OnceLock::new(),
     })
 }
 

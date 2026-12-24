@@ -254,7 +254,7 @@
 ### 6.1 M5 可观测性与本轮复审验证(已执行)
 
 - 单元:`cargo test` 138 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染、`access::tests` 的 `real_ip_from` 链判定)
-- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 110 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
+- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 37 项、`tmp/m2_check.sh` 115 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
 - 只能在 Linux 跑的两条(fd 继承与基准)见 6.2
 - `cargo clippy --all-targets -- -D warnings` 与 `rustfmt --edition 2024 --check src/*.rs` 干净
 - 本轮复审修掉并复验的四件事,每件都带上了能挡住回归的断言:
@@ -279,7 +279,7 @@
   - 那个 pid 必须还活着且 `/proc/<pid>/exe` 的名字对得上:pid 会被回收,对着一个复用了同一数字的数据库发 `SIGQUIT` 是拿别人的服务换自己一次重启(单测两条)
   - `--test --upgrade` 不发信号(它是文档里合法的组合,只校验配置),否则一次语法检查就把在跑的代理停了
   - 没有旧进程时 warn 一句然后自己 bind,不再卡在等 fd 上(原先是等 5 秒退出 1,看起来像启动失败)
-- **基准**(`tmp/bench_linux.sh`,同一容器里 nginx 1.22.1 与 orbweb release 各起两个口:静态文件 / 反代到同一个 nginx 后端;`ab -n 20000 -c 50`,3 轮取中位;两边都是 2 worker/线程):
+- **基准**(`tmp/bench_linux.sh`,同一容器里 nginx 1.22.1 与 orbweb release 各起两个口:静态文件 / 反代到同一个 nginx 后端;`ab -n 20000 -c 50`,3 轮取中位;两边都是 2 worker/线程)。第一轮:
 
 | server | job | 连接方式 | RPS | 每请求均值 ms | RSS MiB | 线程 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -292,20 +292,36 @@
 | nginx | 反代 | keepalive | 53352 | 0.944 | 14.2 | 3 |
 | orbweb | 反代 | keepalive | 47052 | 1.067 | 32.7 | 10 |
 
-- 读数:**反代路径可用**,比 nginx 低 12–20%,RSS 高(32 MiB vs 14 MiB,线程数一样)。**静态路径是个待查的性能问题**:比 nginx 慢 3 倍(新建连接)到 12 倍(keepalive),而且比 orbweb 自己的反代路径还慢 —— 反代多绕了一整跳网络,静态只多一次 `open`。两条线索:keepalive 对 orbweb 几乎没收益(14.4k → 15.2k,nginx 是 40.6k → 179.8k),说明瓶颈不在建连;静态那一格线程数从 10 涨到 54(反代那一格是 10),像是每个请求都过一次 tokio 阻塞线程池。未定位到具体行,列在 [docs/11-roadmap.md](docs/11-roadmap.md) 的已知限制。
+修完静态路径之后第二轮(同一容器、同一 fixture、同一口径;nginx 那几格是重新测的,没实质变化):
+
+| server | job | 连接方式 | RPS | 每请求均值 ms | RSS MiB | 线程 |
+| --- | --- | --- | --- | --- | --- | --- |
+| nginx | 静态 | 每请求新建 | 40211 | 1.251 | 13.7 | 3 |
+| orbweb | 静态 | 每请求新建 | **45325** | 1.135 | 22.2 | 10 |
+| nginx | 静态 | keepalive | 184093 | 0.285 | 13.7 | 3 |
+| orbweb | 静态 | keepalive | **73501** | 0.680 | 22.8 | 10 |
+| nginx | 反代 | 每请求新建 | 48085 | 1.040 | 14.0 | 3 |
+| orbweb | 反代 | 每请求新建 | 36205 | 1.403 | 28.7 | 10 |
+| nginx | 反代 | keepalive | 53072 | 1.011 | 14.1 | 3 |
+| orbweb | 反代 | keepalive | 46484 | 1.076 | 28.9 | 10 |
+
+- 第一轮读数:**反代路径可用**,比 nginx 低 12–20%,RSS 高(32 MiB vs 14 MiB,线程数一样)。静态那一格是问题:14.4k / 15.2k RPS(新建连接 / keepalive)对 nginx 的 40.6k / 179.8k,而且比 orbweb 自己的反代还慢 —— 反代多绕一整跳网络,静态只多一次 `open`。两条线索都指向 tokio 的阻塞线程池:keepalive 几乎没收益(瓶颈不在建连),而静态那一格进程线程数从 10 涨到 54(反代那一格是 10)。
+- 查到底了,而且是三处叠在一起(`strace -c` 对着 2000 个请求数系统调用):`serve_file` 用 `tokio::fs` 的 `open`/`metadata`/`read`,**每个调用各自排一次阻塞池**并各要一次唤醒(futex 占系统调用时间的 93%,18 次/请求);`StaticSite::decide` 每请求把基目录 `canonicalize` 一遍(逐段 `readlinkat`,一棵没有软链接的树全是 ENOENT,连同候选路径的 canonicalize 共 10 次/请求);包含性检查还多花一次 `statx`。
+- 改法:`src/proxy.rs::open_static` 把 open + 取 metadata + 读**合成一次**,而且不超过一块(64 KiB)的文件干脆**就在 worker 上读**,不进阻塞池(nginx 默认也是在 worker 上同步 `pread`;更大的文件仍从阻塞池分块流出去,慢设备不会为一个下载按住 worker)。基目录的 canonical 形式解析一次留下,被它拒掉的查找换新解析的结果再试一次才判 404(部署软链接换向不用 reload)。
+- 第二轮读数:静态 **45.3k / 73.5k**(nginx 40.2k / 184.1k),静态 RSS 从 26.1 降到 22.2 MiB,线程数从 42/54 降到 10。新建连接那格已经反超 nginx,keepalive 那格还差 2.5 倍,剩下的在每请求 2 次 `epoll_ctl` 与 3–4 次 futex 唤醒上,以及用户态拷贝而不是 `sendfile`。反代那一格没动(36.2k / 46.5k,nginx 48.1k / 53.1k),RSS 仍是它的 2 倍。
 - 口径的诚实边界:容器在笔记本上,负载生成器也在同一个容器里;`ab` 是每请求一次 HTTP 往返的老工具,百分位表只有 1ms 分辨率(所以表里只有均值毫秒);`wrk`/`hey` 本机没有,没用上。这组数字能用来发现回归,不能用来宣称「比 nginx 快多少」。
 
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 76 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态),`pnpm lint` 与 `pnpm build` 干净
 - [x] 单元:`cargo test` 138 项(location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果(`tmp/m2_check.sh` 110 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 115 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [ ] WebSocket 往返:首版承诺里有它(`docs/01-overview.md`),但 6 套 harness 里 0 条断言,`src/proxy.rs` 也没有 upgrade 处理(全靠 pingora 默认)。要补的是「101 之后字节还能来回、访问日志在流结束时写一条、`limits.concurrent` 什么时候放手」
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,37 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
 - [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 21 项,Linux 容器),见 6.2
-- [~] 基准:与 nginx 同容器对比跑过一轮(`tmp/bench_linux.sh`,数字见 6.2)。反代可用,静态待查;`wrk`/`hey` 未用,真机 Linux 上的数字待补
+- [~] 基准:与 nginx 同容器对比跑过两轮(`tmp/bench_linux.sh`,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 仍差 2.5 倍;反代比 nginx 低 12–25%。`wrk`/`hey` 未用,真机 Linux 上的数字待补
 
 ## 待决策(需拍板)
 
@@ -369,7 +385,7 @@ orbweb/
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh                                 # 110 项断言,约 30s
+./tmp/m2_check.sh                                 # 115 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
 ./tmp/m3_check.sh                                 # Admin API 与站点启停 214 项断言,约 45s

@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -34,6 +35,16 @@ pub struct StaticSite {
     pub autoindex: bool,
     /// Files to try, in order, for a directory request.
     pub index: Vec<String>,
+    /// `canonicalize` of the base directory, resolved on the first request that needs it and kept.
+    ///
+    /// The containment check has to compare against the *resolved* base on every request, and
+    /// `canonicalize` walks the path component by component -- one `readlinkat` each, every one of
+    /// them `ENOENT` on a tree with no symlinks in it. Resolved lazily because a doc root that
+    /// does not exist yet is not a configuration error (it may be created before the first
+    /// request); a lookup the cached base refuses is retried against a freshly resolved one before
+    /// it becomes a 404, so repointing a `current -> release-2` symlink between deploys costs the
+    /// walk again, not the files.
+    pub base_canon: OnceLock<PathBuf>,
 }
 
 /// The part of a request the file decisions depend on.
@@ -132,8 +143,16 @@ impl StaticSite {
         };
         // The configured base may itself be relative or symlinked; the containment check needs
         // the resolved form, while the path we hand back keeps the configured spelling.
-        let Ok(base_canon) = std::fs::canonicalize(base) else {
-            return Decision::NotFound;
+        let base_canon: &Path = match self.base_canon.get() {
+            Some(canon) => canon,
+            None => {
+                let Ok(canon) = std::fs::canonicalize(base) else {
+                    return Decision::NotFound;
+                };
+                // A concurrent first request resolves it again; either answer is the same path.
+                let _ = self.base_canon.set(canon);
+                self.base_canon.get().expect("just resolved")
+            }
         };
 
         // `alias` drops the matched location prefix, `root` keeps the whole path. A request the
@@ -156,7 +175,15 @@ impl StaticSite {
             path.push(OsStr::from_bytes(comp));
         }
 
-        let Some(meta) = inside(&base_canon, &path) else {
+        let Some(meta) = inside(base_canon, &path).or_else(|| {
+            // The cached base can be behind the filesystem: the root itself, or a directory above
+            // it, was swapped for another symlink target. Resolve again before refusing.
+            let fresh = std::fs::canonicalize(base).ok()?;
+            if fresh == *base_canon {
+                return None;
+            }
+            inside(&fresh, &path)
+        }) else {
             return Decision::NotFound;
         };
         if !meta.is_dir {
@@ -169,7 +196,7 @@ impl StaticSite {
                 location: with_trailing_slash(req.path),
             };
         }
-        if let Some(index) = self.index_file(&base_canon, &path) {
+        if let Some(index) = self.index_file(base_canon, &path) {
             return Decision::Serve { path: index };
         }
         if self.autoindex {
@@ -735,6 +762,7 @@ mod tests {
             alias: None,
             autoindex,
             index: indexed(index),
+            base_canon: OnceLock::new(),
         }
     }
 
@@ -846,6 +874,7 @@ mod tests {
             alias: Some(sandbox.dir.clone()),
             autoindex: false,
             index: Vec::new(),
+            base_canon: OnceLock::new(),
         };
         // The location prefix is replaced by the base, not looked for inside it.
         let decision = alias.decide("/static", &request("/static/a.txt", &none));
@@ -906,6 +935,7 @@ mod tests {
             alias: None,
             autoindex: true,
             index: Vec::new(),
+            base_canon: OnceLock::new(),
         };
         assert!(matches!(
             no_base.decide("/x", &request("/a.txt", &none)),
@@ -977,6 +1007,7 @@ mod tests {
             alias: Some(sandbox.dir.clone()),
             autoindex: true,
             index: indexed(&index),
+            base_canon: OnceLock::new(),
         };
         let decision = aliased.decide("/static", &request("/static/empty", &none));
         assert!(
