@@ -33,7 +33,7 @@ use crate::metrics::{self, ActiveGuard, RejectKind, StatusClass};
 use crate::pool::{InflightGuard, Pools, UpstreamGroup};
 use crate::reload::ReloadableTable;
 use crate::router::{Location, Site, match_location, normalize_host};
-use crate::staticfile::{self, Decision, FileMeta, RangeOutcome, RequestInfo, StaticSite};
+use crate::staticfile::{self, Decision, FileMeta, Range, RangeOutcome, RequestInfo, StaticSite};
 
 /// The token in `/.well-known/acme-challenge/<token>`, if this is that path.
 ///
@@ -1429,6 +1429,115 @@ async fn serve_static(
     }
 }
 
+/// Several ranges from one file, out as `multipart/byteranges`: each part carries its own
+/// `Content-Type` and `Content-Range`, and they go out in the order the client listed them.
+async fn serve_multipart(
+    session: &mut Session,
+    mut header: ResponseHeader,
+    path: &Path,
+    meta: &FileMeta,
+    ranges: Vec<Range>,
+    location: &Location,
+    opened: Opened,
+) -> Result<u16> {
+    // The file's own type, before the envelope replaces it: inside the multipart each part is a
+    // piece of *that* representation, which is what a client stitching them together expects.
+    let content_type = header
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let boundary = staticfile::MULTIPART_BOUNDARY;
+    let part_prefix = |range: &Range| {
+        format!(
+            "--{boundary}\r\nContent-Type: {content_type}\r\nContent-Range: bytes {}-{}/{}\r\n\r\n",
+            range.start, range.end, meta.len
+        )
+    };
+    let closing = format!("--{boundary}--\r\n");
+    let total: u64 = ranges
+        .iter()
+        .map(|range| {
+            part_prefix(range).len() as u64 + (range.end - range.start + 1) + b"\r\n".len() as u64
+        })
+        .sum::<u64>()
+        + closing.len() as u64;
+
+    header.set_status(StatusCode::PARTIAL_CONTENT).ok();
+    header
+        .insert_header(
+            http::header::CONTENT_TYPE,
+            format!("multipart/byteranges; boundary={boundary}"),
+        )
+        .ok();
+    header
+        .insert_header(http::header::CONTENT_LENGTH, total.to_string())
+        .ok();
+    let head = session.req_header().method == http::method::Method::HEAD;
+    apply_location_headers(&mut header, location);
+    session
+        .write_response_header(Box::new(header), head || total == 0)
+        .await?;
+    if head {
+        return Ok(206);
+    }
+
+    // The bytes read along with the descriptor cover the front of the file: a part inside them
+    // never goes back to the pool for a second read.
+    let head_bytes = Bytes::from(opened.head);
+    let mut file = tokio::fs::File::from_std(opened.file);
+    for range in &ranges {
+        session
+            .write_response_body(Some(Bytes::from(part_prefix(range))), false)
+            .await?;
+        let want = (range.end - range.start + 1) as usize;
+        let from = range.start as usize;
+        let mut left = want;
+        if from < head_bytes.len() {
+            let take = (head_bytes.len() - from).min(want);
+            session
+                .write_response_body(Some(head_bytes.slice(from..from + take)), false)
+                .await?;
+            left -= take;
+        }
+        if left > 0 {
+            let resume = (range.start as usize) + (want - left);
+            file.seek(SeekFrom::Start(resume as u64))
+                .await
+                .map_err(|e| {
+                    Error::new_str("static file seek failed")
+                        .more_context(format!("{}: {e}", path.display()))
+                })?;
+            while left > 0 {
+                let want_now = left.min(READ_CHUNK);
+                let mut buf = vec![0u8; want_now];
+                let read = file.read(&mut buf).await.map_err(|e| {
+                    Error::new_str("static file read failed")
+                        .more_context(format!("{}: {e}", path.display()))
+                })?;
+                if read == 0 {
+                    // Truncated while the parts were being cut: send what there is rather than
+                    // invent bytes, which is what the single-range path does too.
+                    break;
+                }
+                buf.truncate(read);
+                left -= read;
+                session
+                    .write_response_body(Some(Bytes::from(buf)), false)
+                    .await?;
+            }
+        }
+        session
+            .write_response_body(Some(Bytes::from_static(b"\r\n")), false)
+            .await?;
+    }
+    session
+        .write_response_body(Some(Bytes::from(closing)), true)
+        .await?;
+    Ok(206)
+}
+
 /// A file's metadata, the descriptor it came from, and the bytes that came with opening it.
 struct Opened {
     meta: FileMeta,
@@ -1527,7 +1636,14 @@ async fn serve_file(
             .await?;
         return Ok(304);
     }
-
+    // A failed precondition has no body and no validators left to argue about.
+    if header.status == StatusCode::PRECONDITION_FAILED {
+        apply_location_headers(&mut header, location);
+        session
+            .write_response_header(Box::new(header), true)
+            .await?;
+        return Ok(412);
+    }
     // `response_header` describes the whole file; turning it into a partial response is ours.
     let (start, end) = match outcome {
         RangeOutcome::Unsatisfiable => {
@@ -1540,6 +1656,11 @@ async fn serve_file(
                 .write_response_header(Box::new(header), true)
                 .await?;
             return Ok(416);
+        }
+        // Several ranges at once are one multipart body, not one range: the envelope replaces
+        // the header this one was built with.
+        RangeOutcome::Multiple(ranges) => {
+            return serve_multipart(session, header, path, &meta, ranges, location, opened).await;
         }
         RangeOutcome::Full => (0, meta.len.saturating_sub(1)),
         RangeOutcome::Partial(range) => {

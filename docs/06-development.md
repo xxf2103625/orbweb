@@ -46,7 +46,7 @@ cd web && pnpm lint              # oxlint
 | 层 | 位置 | 覆盖什么 |
 | --- | --- | --- |
 | 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,83 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性、日志流的 SSE 帧解析与断线续传 |
-| 单元 | 各 `src/*.rs` 的 `mod tests`(145 项) | 纯函数语义:路径解码与包含性、条件请求与 Range、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断) |
+| 单元 | 各 `src/*.rs` 的 `mod tests`(175 项) | 纯函数语义:路径解码与包含性、条件请求(含 412 前置条件)与 Range(含多区间)、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断) |
 | 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
 | 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限、淘汰与按 URL/前缀清理;缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
 | 端到端 | `tmp/watch_check.sh` | 起真进程 + `watch_config: 1s`,断言 fragment 改动无信号生效、坏文件被拒一次且不重复刷、修好后继续应用;另有五轮「被 API 拒掉的写入」,断言那笔写入的还原不会被 watcher 当成「没人做的一次改动」再应用一遍(版本、审计、回滚槽都不该为一次空改动花掉) |
