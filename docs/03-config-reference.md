@@ -286,6 +286,9 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `connect_timeout` | 时长 | 未配 = 用 upstream 值 | `humantime_serde`(`300ms`、`5s`);`0s` → error;本条 location 不接后端(是 `return`/静态)→ warn(写了也不会被花掉) | 热加载 |
 | `read_timeout` | 时长 | 未配 = 用 upstream 值 | 同上。等后端下一个字节 —— WebSocket 隧道上「空闲」就是一次不来的读,所以这一项对隧道要大于 ping 间隔 | 热加载 |
 | `write_timeout` | 时长 | 未配 = 用 upstream 值 | 同上。等把请求交给后端 | 热加载 |
+| `access` | 规则列表 | 未配 = 用站点名单 | 校验与站点级同一条(错误信息里带 `location #N`);写了就是**整份替换**站点那份名单,不与它合并 | 热加载 |
+| `basic_auth` | 映射 | 未配 = 用站点那份 | 校验同站点级;`file` 相对配置文件定位 | 热加载 |
+| `limits` | 映射 | 未配 = 用站点那份 | 校验同站点级;自己的 `limits` 用自己的桶(桶名 = `站点名 路径`),不花站点那份预算 | 热加载 |
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
 
 头名的合法定义(`valid_header_name`):非空、长度 < 200、只含字母数字与 `-` `_` `.` `!`、不以 `:` 开头。头值在**建表时**解析成 `HeaderValue`,非法值是 `check`/启动错误而不是运行期丢头。
@@ -474,6 +477,7 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | 站点 `max_body_size` 解析失败 | ``site `app`: `max_body_size` unknown size unit `x` in `10x` `` |
 | location `max_body_size` 解析失败 | ``site `app` location #3: `max_body_size` `1.5m` is not a size`` |
 | `access` 条目不是恰好一个 `allow`/`deny` | ``site `app`: each `access` entry needs exactly one of `allow` or `deny` `` |
+| 上面三条写在 location 上 | 同一条消息,前缀变成 ``site `app` location #0: `` |
 | `access` 值不是 IP/CIDR/`all`/`any` | ``site `app`: `access` value `10.0.0/8` is not an IP, a CIDR like 10.0.0.0/8, or `all` `` |
 | `basic_auth.realm` 为空 | ``site `app`: `basic_auth.realm` is required`` |
 | `basic_auth.realm` 含控制字符 | ``site `app`: `basic_auth.realm` must not contain control characters`` |

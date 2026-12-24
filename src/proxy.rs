@@ -178,6 +178,130 @@ impl Default for Ctx {
     }
 }
 
+/// Whether the gates let a request through or answered it themselves.
+enum GateOutcome {
+    Passed,
+    Answered,
+}
+
+impl Orbweb {
+    /// The three gates, in nginx's phase order: `limit_req`/`limit_conn` (preaccess), then
+    /// `auth_basic`, then `allow`/`deny` (access). Keeping that order is what makes the rate limit
+    /// a limit on credential checking too: a spray of bad passwords is capped before each request
+    /// gets a bcrypt verification.
+    ///
+    /// `location` is the location the request landed in, or `None` when it landed nowhere and is
+    /// on its way to a 404; either way the settings that apply come from one place -- the
+    /// location's, which `router` already filled in with the site's for every gate the location
+    /// did not write.
+    async fn run_gates(
+        &self,
+        session: &mut Session,
+        ctx: &mut Ctx,
+        site: &Site,
+        location: Option<&Location>,
+    ) -> Result<GateOutcome> {
+        let (limits, auth, acl, ns) = match location {
+            Some(l) => (
+                l.limits.as_ref(),
+                l.basic_auth.as_ref(),
+                l.acl.as_ref(),
+                &*l.limit_ns,
+            ),
+            None => (
+                site.limits.as_ref(),
+                site.basic_auth.as_ref(),
+                site.acl.as_ref(),
+                &*site.name,
+            ),
+        };
+        if let Some(limits) = limits {
+            let key = limit_key(limits.key, ctx.client_ip, ns);
+            let status = limits.status.unwrap_or(429);
+            // `retry_after` is honoured by both refusals; only the rate path has a refill
+            // estimate to offer, the concurrency path falls back to the configured wait.
+            let configured = limits
+                .retry_after
+                .unwrap_or(Duration::from_secs(1))
+                .as_secs()
+                .max(1);
+            if let Some(rate) = limits.rate {
+                if !self
+                    .limits
+                    .rate
+                    .check(&key, rate, limits.burst.unwrap_or(rate))
+                {
+                    let after = limits
+                        .retry_after
+                        .or_else(|| self.limits.rate.retry_after(&key))
+                        .unwrap_or(Duration::from_secs(1))
+                        .as_secs()
+                        .max(1);
+                    ctx.status = status;
+                    site.metrics.rejected(RejectKind::Rate);
+                    respond_with(
+                        session,
+                        status,
+                        &[("retry-after", after.to_string())],
+                        "rate limit exceeded\n",
+                        None,
+                    )
+                    .await?;
+                    return Ok(GateOutcome::Answered);
+                }
+            }
+            if let Some(max) = limits.concurrent {
+                match self.limits.concurrent.try_acquire(&key, max) {
+                    Some(permit) => ctx.permit = Some(permit),
+                    None => {
+                        ctx.status = status;
+                        site.metrics.rejected(RejectKind::Concurrent);
+                        respond_with(
+                            session,
+                            status,
+                            &[("retry-after", configured.to_string())],
+                            "too many concurrent requests\n",
+                            None,
+                        )
+                        .await?;
+                        return Ok(GateOutcome::Answered);
+                    }
+                }
+            }
+        }
+        if let Some(auth) = auth {
+            let header = session
+                .req_header()
+                .headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            match auth.authenticate(header) {
+                Some(user) => ctx.user = Some(user.to_string()),
+                None => {
+                    ctx.status = 401;
+                    respond_with(
+                        session,
+                        401,
+                        &[("www-authenticate", auth.challenge())],
+                        "authentication required\n",
+                        None,
+                    )
+                    .await?;
+                    return Ok(GateOutcome::Answered);
+                }
+            }
+        }
+        // Last, as in nginx's access phase. A client orbweb cannot see an address for (a unix
+        // socket) matches no rule, which is how nginx treats `allow`/`deny` against `unix:`.
+        if ctx.client_ip.is_some_and(|ip| !acl.allows(ip)) {
+            ctx.status = 403;
+            session.respond_error(403).await?;
+            return Ok(GateOutcome::Answered);
+        }
+        Ok(GateOutcome::Passed)
+    }
+}
+
 #[async_trait]
 impl ProxyHttp for Orbweb {
     type CTX = Ctx;
@@ -234,67 +358,8 @@ impl ProxyHttp for Orbweb {
             .real_ip
             .resolve(client_ip(session), &session.req_header().headers);
 
-        // nginx's phases in order: `limit_req`/`limit_conn` run in preaccess, ahead of the
-        // access phase where `auth_basic` and `allow`/`deny` live. Keeping that order is what
-        // makes the rate limit a limit on credential checking too: a spray of bad passwords
-        // is capped before each request gets a bcrypt verification.
-        if let Some(limits) = &site.limits {
-            let key = limit_key(limits.key, ctx.client_ip, &site.name);
-            let status = limits.status.unwrap_or(429);
-            // `retry_after` is honoured by both refusals; only the rate path has a refill
-            // estimate to offer, the concurrency path falls back to the configured wait.
-            let configured = limits
-                .retry_after
-                .unwrap_or(Duration::from_secs(1))
-                .as_secs()
-                .max(1);
-            if let Some(rate) = limits.rate {
-                if !self
-                    .limits
-                    .rate
-                    .check(&key, rate, limits.burst.unwrap_or(rate))
-                {
-                    let after = limits
-                        .retry_after
-                        .or_else(|| self.limits.rate.retry_after(&key))
-                        .unwrap_or(Duration::from_secs(1))
-                        .as_secs()
-                        .max(1);
-                    ctx.status = status;
-                    site.metrics.rejected(RejectKind::Rate);
-                    respond_with(
-                        session,
-                        status,
-                        &[("retry-after", after.to_string())],
-                        "rate limit exceeded\n",
-                        None,
-                    )
-                    .await?;
-                    return Ok(true);
-                }
-            }
-            if let Some(max) = limits.concurrent {
-                match self.limits.concurrent.try_acquire(&key, max) {
-                    Some(permit) => ctx.permit = Some(permit),
-                    None => {
-                        ctx.status = status;
-                        site.metrics.rejected(RejectKind::Concurrent);
-                        respond_with(
-                            session,
-                            status,
-                            &[("retry-after", configured.to_string())],
-                            "too many concurrent requests\n",
-                            None,
-                        )
-                        .await?;
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-
         // The whole-site `return 301 https://$host$request_uri`, and like nginx's `return` it runs
-        // ahead of the access phase: a plaintext request to a site that wants TLS has no business
+        // ahead of the gates: a plaintext request to a site that wants TLS has no business
         // authenticating over http. The ACME challenge is answered before site lookup, so this
         // never stands in front of a validation request.
         if site.redirect_https && !is_tls(session) {
@@ -303,90 +368,74 @@ impl ProxyHttp for Orbweb {
             respond_with(session, 301, &[("location", target)], "redirecting\n", None).await?;
             return Ok(true);
         }
-        if let Some(auth) = &site.basic_auth {
-            let header = session
-                .req_header()
-                .headers
-                .get(http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok());
-            match auth.authenticate(header) {
-                Some(user) => ctx.user = Some(user.to_string()),
-                None => {
-                    ctx.status = 401;
-                    respond_with(
-                        session,
-                        401,
-                        &[("www-authenticate", auth.challenge())],
-                        "authentication required\n",
-                        None,
-                    )
-                    .await?;
-                    return Ok(true);
-                }
-            }
-        }
 
-        // Last, as in nginx's access phase. A client orbweb cannot see an address for (a unix
-        // socket) matches no rule, which is how nginx treats `allow`/`deny` against `unix:`.
-        if ctx.client_ip.is_some_and(|ip| !site.acl.allows(ip)) {
-            ctx.status = 403;
-            session.respond_error(403).await?;
-            return Ok(true);
-        }
-
-        let mut index = match match_location(&site, &routing_path(session)) {
-            Some(index) => index,
-            None => {
-                ctx.status = 404;
-                session.respond_error(404).await?;
-                return Ok(true);
-            }
-        };
+        let mut matched = match_location(&site, &routing_path(session));
 
         // An internal `rewrite` re-enters location matching with the new path (nginx's
         // `last`); landing back in the same location stops the chain (nginx's `break`).
         let mut redirect: Option<(u16, String)> = None;
         let mut hops = 0usize;
-        loop {
-            ctx.location = Some(index);
-            let rewrite = match &site.locations[index].rewrite {
-                Some(rewrite) => rewrite,
-                None => break,
-            };
-            let target = expand_vars(&rewrite.target, session);
-            match rewrite.status {
-                Some(status) => {
-                    redirect = Some((status, target));
-                    break;
-                }
-                None => {
-                    if ctx.orig_target.is_none() {
-                        ctx.orig_target = Some(request_target(session).into_boxed_str());
+        if let Some(first) = matched {
+            let mut index = first;
+            loop {
+                ctx.location = Some(index);
+                let rewrite = match &site.locations[index].rewrite {
+                    Some(rewrite) => rewrite,
+                    None => break,
+                };
+                let target = expand_vars(&rewrite.target, session);
+                match rewrite.status {
+                    Some(status) => {
+                        redirect = Some((status, target));
+                        break;
                     }
-                    set_path(session, &target);
-                    match match_location(&site, &routing_path(session)) {
-                        Some(next) if next != index => {
-                            index = next;
-                            hops += 1;
-                            // nginx answers 500 for a rewrite cycle. Serving the request with
-                            // the previous location and the new path would be a silent
-                            // misroute, and the pairing is exactly what the loop just proved
-                            // it cannot resolve.
-                            if hops >= MAX_REWRITES {
-                                ctx.status = 500;
-                                log::warn!(
-                                    "site `{}`: rewrite chain did not settle after {MAX_REWRITES} hops",
-                                    site.name
-                                );
-                                session.respond_error(500).await?;
-                                return Ok(true);
-                            }
+                    None => {
+                        if ctx.orig_target.is_none() {
+                            ctx.orig_target = Some(request_target(session).into_boxed_str());
                         }
-                        _ => break,
+                        set_path(session, &target);
+                        match match_location(&site, &routing_path(session)) {
+                            Some(next) if next != index => {
+                                index = next;
+                                hops += 1;
+                                // nginx answers 500 for a rewrite cycle. Serving the request with
+                                // the previous location and the new path would be a silent
+                                // misroute, and the pairing is exactly what the loop just proved
+                                // it cannot resolve.
+                                if hops >= MAX_REWRITES {
+                                    ctx.status = 500;
+                                    log::warn!(
+                                        "site `{}`: rewrite chain did not settle after {MAX_REWRITES} hops",
+                                        site.name
+                                    );
+                                    session.respond_error(500).await?;
+                                    return Ok(true);
+                                }
+                            }
+                            _ => break,
+                        }
                     }
                 }
             }
+            matched = Some(index);
         }
+
+        // The gates run on the location the request ended up in, which is why they come after the
+        // rewrite loop: `rewrite: /private/x` from an open location must not escape the auth that
+        // location was given. A request that matched no location runs the site's own gates before
+        // its 404, so a site behind `basic_auth` never hands out which paths exist.
+        if let GateOutcome::Answered = self
+            .run_gates(session, ctx, &site, matched.map(|i| &site.locations[i]))
+            .await?
+        {
+            return Ok(true);
+        }
+        let Some(index) = matched else {
+            ctx.status = 404;
+            session.respond_error(404).await?;
+            return Ok(true);
+        };
+
         if let Some((status, location)) = redirect {
             ctx.status = status;
             respond_with(

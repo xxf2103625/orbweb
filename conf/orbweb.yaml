@@ -138,3 +138,12 @@ sites:
     #   - path: /api
     #     upstream: app-a
     #     read_timeout: 2s
+
+    # The three gates may be written here too, and a location that writes one *replaces* the
+    # site's version of it -- `access:` replaces the whole list, `limits:` spends its own buckets:
+    #   - path: /metrics
+    #     upstream: app-a
+    #     basic_auth: {realm: "metrics", file: /etc/orbweb/metrics-htpasswd}
+    #   - path: /api
+    #     upstream: app-a
+    #     limits: {rate: 20, burst: 40}

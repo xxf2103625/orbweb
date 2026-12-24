@@ -27,16 +27,21 @@ const MAX_ELAPSED: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Pick the identity a limit bucket is keyed by.
 ///
-/// With [`LimitKey::ClientIp`] and no client address (a listener that did not resolve one), the
-/// site name is used instead so those requests share one per-site bucket rather than one bucket
-/// for the whole process.
-pub fn limit_key(key: LimitKey, client_ip: Option<IpAddr>, server_name: &str) -> String {
+/// `ns` names the *limit*, not the client: the site name, plus the location's path when the
+/// location wrote its own `limits`. It is part of the key because two limits are two counters --
+/// without it every `key: client_ip` limit in the process, on every site and every location, would
+/// spend one shared budget per address, and a strict prefix would quietly drain the site's.
+///
+/// With [`LimitKey::ClientIp`] and no client address (a listener that did not resolve one), `ns`
+/// alone is used so those requests share one bucket per limit rather than one for the whole
+/// process.
+pub fn limit_key(key: LimitKey, client_ip: Option<IpAddr>, ns: &str) -> String {
     match key {
         LimitKey::ClientIp => match client_ip {
-            Some(ip) => ip.to_string(),
-            None => server_name.to_owned(),
+            Some(ip) => format!("{ns}:{ip}"),
+            None => ns.to_owned(),
         },
-        LimitKey::ServerName => server_name.to_owned(),
+        LimitKey::ServerName => ns.to_owned(),
     }
 }
 
@@ -296,16 +301,21 @@ mod tests {
         let ip: IpAddr = "203.0.113.7".parse().expect("test address");
         assert_eq!(
             limit_key(LimitKey::ClientIp, Some(ip), "example.com"),
-            "203.0.113.7"
+            "example.com:203.0.113.7"
         );
         assert_eq!(
             limit_key(LimitKey::ServerName, Some(ip), "example.com"),
             "example.com"
         );
-        // No client address to key on: fall back to the site, not to one global bucket.
+        // No client address to key on: fall back to the limit's own name, not to one global bucket.
         assert_eq!(
             limit_key(LimitKey::ClientIp, None, "example.com"),
             "example.com"
+        );
+        // The whole point of the namespace: the same address on two limits is two buckets.
+        assert_ne!(
+            limit_key(LimitKey::ClientIp, Some(ip), "example.com"),
+            limit_key(LimitKey::ClientIp, Some(ip), "example.com /strict")
         );
     }
 

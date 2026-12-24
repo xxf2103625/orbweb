@@ -57,6 +57,9 @@ cp tmp/m2.yaml tmp/m2.yaml.start
 # written before the first `check`, which validates that the file exists and parses. `alice` is
 # the plain entry, `bob` the bcrypt one (cost 04, so hashing costs the suite nothing).
 printf 'alice:secret\nbob:$2b$04$6y2SKI/OzxfM2q054vzPTOGiQAhX8OB.4O6PkZvB.1DPKZouBcGEi\n' > tmp/htpasswd
+# `gate.test` 的一条 location 用自己的这一份:里面的用户站点的文件里没有,反之亦然。
+# 它是 fixture 的一部分(整轮运行都要用到),不像 bad/ok 那两份只是 check 的临时材料。
+printf 'carol:loc\n' > tmp/htpasswd-loc
 # The self-signed pair the TLS listener points at, same reason: `check` loads and validates it.
 mkdir -p tmp/tls
 # Regenerated when it is missing, will not outlive the run, or does not carry every name the
@@ -290,6 +293,27 @@ has "challenge names the realm" "$(hdrs auth.test /)" 'www-authenticate: basic r
 want "wrong password -> 401" "$(status auth.test / 'Authorization: Basic YWxpY2U6YmFk')" "401"
 want "plain entry -> 200" "$(status auth.test / 'Authorization: Basic YWxpY2U6c2VjcmV0')" "200"
 want "bcrypt entry -> 200" "$(status auth.test / 'Authorization: Basic Ym9iOmh1bnRlcjI=')" "200"
+
+# --- 门禁写在 location 上 -----------------------------------------------------
+CAROL=$(printf 'carol:loc' | base64 | tr -d '\n')
+ALICE=$(printf 'alice:secret' | base64 | tr -d '\n')
+# 站点把回环 deny 了,这条 location 自己的名单把门开回来 —— 整份替换,不是合并。
+want "站点名单管到的路径 -> 403" "$(status gate.test /inherited "Authorization: Basic $ALICE")" "403"
+has "realm 用的是 location 自己那一份" "$(hdrs gate.test /open)" 'www-authenticate: basic realm="location gate"'
+want "站点的用户在 location 自己的文件里不算数" "$(status gate.test /open "Authorization: Basic $ALICE")" "401"
+want "location 文件里的用户 -> 200" "$(status gate.test /open "Authorization: Basic $CAROL")" "200"
+# 落点说了算:`/via` 自己写的证词不作数,它落在 `/strict`,问的是站点那份。
+want "rewrite 落点的门禁才作数" "$(status gate.test /via "Authorization: Basic $CAROL")" "401"
+want "落点认的是站点的用户" "$(status gate.test /via "Authorization: Basic $ALICE")" "200"
+# 自己的 limits 用自己的桶:这里打爆,站点那份 1000/s 原封不动。
+codes=""
+for _ in 1 2 3 4 5 6; do
+  codes="$codes$(status gate.test /strict "Authorization: Basic $ALICE") "
+done
+case "$codes" in *429*) ok "location 自己的 limits 会打爆";; *) bad "location 自己的 limits 会打爆" "$codes";; esac
+want "同一时刻站点那份桶没被拖下水" "$(status gate.test /open "Authorization: Basic $CAROL")" "200"
+# 什么 location 都没落上的路径先过站点的门禁再 404:藏在 auth 后面的站点不会把「哪些路径存在」说出去。
+want "没落上 location 的路径先要证词" "$(status gate.test /nothing)" "401"
 # the limiter is in front of the password check, so an unauthenticated flood is capped
 codes=""
 for _ in $(seq 6); do codes="$codes$(status both.test /)"; done

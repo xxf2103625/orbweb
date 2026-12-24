@@ -53,6 +53,16 @@ pub struct Location {
     pub write_timeout: Option<Duration>,
     /// Response cache limits; `None` for locations that store nothing (`return`, static files).
     pub cache: Option<CachePolicy>,
+    /// The gates as they apply *here*: the location's own `access:`/`basic_auth:`/`limits:` if it
+    /// wrote them, the site's if it did not. Resolved at compile time so the request path reads
+    /// one place and cannot disagree with itself about which of the two applied.
+    pub acl: Arc<Acl>,
+    pub basic_auth: Option<Arc<BasicAuth>>,
+    pub limits: Option<Arc<LimitsConfig>>,
+    /// Namespace for this location's limiter buckets: the site name, plus the location's path when
+    /// the location wrote its own `limits` -- a strict prefix must not drain the site's budget, and
+    /// the site's must not drain the prefix's.
+    pub limit_ns: Box<str>,
     /// Parsed once so a bad header name or value is a configuration error, not a runtime one.
     /// `wire` keeps the spelling from the file so responses look the way they were written.
     pub request_headers: Vec<HeaderEdit>,
@@ -76,8 +86,9 @@ pub struct Site {
     pub locations: Vec<Location>,
     /// Site setting already merged with the `server.access_log` default.
     pub access_log: AccessLog,
-    /// Compiled `access:` list; empty allows everything.
-    pub acl: Acl,
+    /// Compiled `access:` list; empty allows everything. Shared with every location that did not
+    /// write its own list.
+    pub acl: Arc<Acl>,
     /// The listener's `real_ip_from`, merged in like `server.access_log` is: the trust decision
     /// is about the socket, but every rule that consumes it is a site rule.
     pub real_ip: Arc<RealIp>,
@@ -296,12 +307,9 @@ fn build_site(
             patterns.push(NamePattern::Exact(normalize_host(name)));
         }
     }
-    let mut locations = Vec::with_capacity(sc.locations.len());
-    for lc in &sc.locations {
-        locations.push(build_location(lc).map_err(|e| format!("site `{}`: {e}", sc.name))?);
-    }
     let acl = Acl::compile(&sc.access)
-        .map_err(|errs| format!("site `{}`: {}", sc.name, errs.join("; ")))?;
+        .map_err(|errs| format!("site `{}`: {}", sc.name, errs.join("; ")))
+        .map(Arc::new)?;
     // The htpasswd file is read here, so `orbweb reload` also picks up password changes.
     let basic_auth = sc
         .basic_auth
@@ -324,14 +332,22 @@ fn build_site(
         acl,
         real_ip,
         basic_auth,
-        limits: sc.limits.clone().map(Arc::new),
+        limits,
         max_body_size,
         redirect_https: sc.redirect_https,
         metrics: crate::metrics::site(listen_id, &sc.name),
     })
 }
 
-fn build_location(lc: &LocationConfig) -> Result<Location, String> {
+/// The gates a location falls back to when it wrote none of its own.
+struct Inherited<'a> {
+    acl: &'a Arc<Acl>,
+    basic_auth: &'a Option<Arc<BasicAuth>>,
+    limits: &'a Option<Arc<LimitsConfig>>,
+    name: &'a str,
+}
+
+fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Location, String> {
     let regex = if lc.matching == MatchKind::Regex {
         Some(Regex::new(&lc.path).map_err(|e| format!("location `{}`: bad regex: {e}", lc.path))?)
     } else {
@@ -341,6 +357,10 @@ fn build_location(lc: &LocationConfig) -> Result<Location, String> {
         matching: lc.matching,
         path: lc.path.clone(),
         regex,
+        acl,
+        basic_auth,
+        limits,
+        limit_ns,
         upstream: lc.upstream.as_deref().map(Arc::from),
         ret: lc.r#return.clone(),
         request_headers: header_pairs(&lc.request_headers, "request_headers")?,

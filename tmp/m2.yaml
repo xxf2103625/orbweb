@@ -125,6 +125,50 @@ sites:
           status: 200
           body: "secret\n"
 
+  # 门禁写在 location 上:站点三份都写了,某条 location 用自己的那一份回答。`access:` 是整份替换
+  # (不是跟站点的名单合并),`basic_auth:` 换一份 htpasswd,`limits:` 花自己的桶。
+  - name: gate
+    server_names: [gate.test]
+    listen: [web]
+    access:
+      - deny: 127.0.0.0/8
+      - allow: all
+    basic_auth:
+      realm: "site gate"
+      file: /Users/xxf/work/orbweb/tmp/htpasswd
+    limits:
+      rate: 1000
+      burst: 1000
+    locations:
+      - path: /open
+        return: {status: 200, body: "open\n"}
+        access:
+          - allow: all
+        basic_auth:
+          realm: "location gate"
+          file: /Users/xxf/work/orbweb/tmp/htpasswd-loc
+      # 自己的钟:这里 2 req/s 就会打爆,站点那 1000/s 一点没被拖下水。
+      - path: /strict
+        return: {status: 200, body: "strict\n"}
+        access:
+          - allow: all
+        limits:
+          rate: 2
+          burst: 2
+          status: 429
+      # rewrite 的落点决定门禁:这条 location 自己写的证词一次也不会被问出口。
+      - path: /via
+        rewrite: /strict
+        return: {status: 200, body: "via\n"}
+        access:
+          - allow: all
+        basic_auth:
+          realm: "via gate"
+          file: /Users/xxf/work/orbweb/tmp/htpasswd-loc
+      # 三份全是继承的:站点的 `deny` 抢在别的东西前面回答。
+      - path: /inherited
+        return: {status: 200, body: "inherited\n"}
+
   # redirect_https: one site hanging on the plain listener and the TLS one. The plaintext half is
   # a 301 that runs before `basic_auth`; the TLS half serves `locations` -- which is why the
   # credentials below are asked for on 18443 and never on 18080.
