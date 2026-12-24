@@ -293,13 +293,13 @@ htpasswd 在**启动与 reload 时**读进内存,所以 `orbweb reload` 也会�
 | 状态不在 `200 203 301 302 304 307 308 404 410` | 不存(RFC 9111 可启发缓存的集合,去掉 204/206,加上常用重定向) |
 | 有 `Vary` | 不存(orbweb 不建变体键) |
 | `Cache-Control: no-store` 或 `private` | 不存 |
-| `s-maxage`/`max-age`/`default_ttl` 三者皆无 | 不存(`OriginNotCache`)。**只带 `Expires` 也不存**:新鲜度要先由前两者之一给出 |
+| `s-maxage`/`max-age`/`Expires`/`default_ttl` 四者皆无 | 不存(`OriginNotCache`):没有任何东西说过这份响应能放多久 |
 | `no-cache` 或 `must-revalidate` | **存**,但新鲜期为 0,每次复用都回源校验(校验命中就是 304,省的是 body 不是往返) |
 | 有 `s-maxage` | 用 `s-maxage`(共享缓存的生命期,压过 `max-age`) |
 | 只有 `max-age` | 用 `max-age` |
-| `max-age`/`s-maxage` 都没说,但有 `Expires` | `Expires` 只能把 `default_ttl` **抬高**(取较长者),不能压低;`Cache-Control` 说过话时 `Expires` 完全不参与(RFC 9111 的优先级) |
+| `max-age`/`s-maxage` 都没说,但有 `Expires` | `Expires` **单独**决定新鲜度,`default_ttl` 不参与 —— 所以它既能抬高也能压低。已过期或解析不出来按 RFC 9111 当「已过期」→ 不存。`Cache-Control` 说过话时 `Expires` 完全不参与 |
 
-新鲜度取 `s-maxage` → `max-age` → `default_ttl` 的第一个存在者,最终新鲜期 = `min(ttl, max_ttl)`;`no-cache`/`must-revalidate` 时强制为 0。`stale-while-revalidate` 优先取上游的,否则取 location 的,再 `min(max_ttl)`。
+新鲜度取 `s-maxage` → `max-age` → `Expires` → `default_ttl` 的第一个存在者,最终新鲜期 = `min(ttl, max_ttl)`;`no-cache`/`must-revalidate` 时强制为 0。`stale-while-revalidate` 优先取上游的,否则取 location 的,再 `min(max_ttl)`。
 
 大小与淘汰:body 超过 `server.cache.max_object_size`(`4m`)→ 照常流给客户端但不存(每次都 MISS);单条超过 `server.cache.max_bytes` → 拒收;预算满 → 插入**之前**淘汰最久未用的条目(所以刚写进去的那条不会立刻被自己挤掉)。整存整取:最后一个字节到齐才可见,第一个读者承担完整回源。
 

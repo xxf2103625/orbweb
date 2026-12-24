@@ -526,14 +526,22 @@ struct Entry {
 ///
 /// `request_path` is only used for the title and to decide whether the `../` row belongs there
 /// (not at the site root). A directory that cannot be read returns its `io::Error` for the
-/// caller to map onto a status; an entry that vanishes while the listing is built is skipped.
+/// caller to map onto a status; only an entry that vanishes while the listing is built is
+/// skipped.
 pub fn render_autoindex(dir: &Path, request_path: &str) -> std::io::Result<Vec<u8>> {
     let mut entries: Vec<Entry> = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let raw = entry.file_name();
-        let Ok(meta) = std::fs::metadata(entry.path()) else {
-            continue;
+        // A link whose target is gone still belongs in the listing: it is the only visible clue
+        // that a deploy left a dead link in the doc root, so fall back to the link's own
+        // metadata rather than hiding it.
+        let meta = match std::fs::metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(_) => match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            },
         };
         let is_dir = meta.is_dir();
         // The link has to name the bytes the file is really made of; the display name may only
@@ -1266,6 +1274,25 @@ mod tests {
             range_for(&empty, &request("/f", &headers)),
             RangeOutcome::Unsatisfiable
         );
+    }
+
+    /// A link to a target that is gone is the only visible sign that a deploy left a dead link in
+    /// the doc root, so the listing has to show it; hiding it makes the breakage invisible until
+    /// someone wonders where the file went.
+    #[test]
+    fn a_dangling_symlink_is_listed_not_hidden() {
+        use std::os::unix::fs::symlink;
+        let sandbox = Sandbox::new("dangling");
+        sandbox.write("real.txt", "x");
+        symlink("gone.txt", sandbox.dir.join("broken.txt")).expect("symlink");
+
+        let listing = String::from_utf8(render_autoindex(&sandbox.dir, "/f/").expect("list"))
+            .expect("utf-8 listing");
+        assert!(
+            listing.contains("broken.txt"),
+            "the dead link is listed: {listing}"
+        );
+        assert!(listing.contains("real.txt"), "and so is the file beside it");
     }
 
     #[test]
