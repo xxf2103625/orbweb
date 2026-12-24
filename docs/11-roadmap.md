@@ -31,12 +31,12 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 
 | 层 | 要验什么 | 现状 |
 | --- | --- | --- |
-| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 138 项(见 TODO.md 6.1) |
-| 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态 | **已过**:`cd web && pnpm test` 76 项(见 [09-web-ui.md](09-web-ui.md)) |
+| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 145 项(见 TODO.md 6.1) |
+| 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态、日志流的帧解析与续传 | **已过**:`cd web && pnpm test` 83 项(见 [09-web-ui.md](09-web-ui.md)) |
 | 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应 | **已过**:`tmp/m2_check.sh` 115 项断言 |
 | 集成 | WebSocket:101 之后字节还能来回、日志在隧道结束时写一条、`limits.concurrent` 什么时候放手 | **已过**:`tmp/ws_check.sh` 43 项断言(裸 socket 自己写帧的编解码)。原先这条记在上一行下面,实际 0 断言 |
 | ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 37 项全绿(pebble 配 8080 验证端口、120 秒证书) |
-| 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | **已测两轮**(Linux 容器,arm64,10 核,`ab -n 20000 -c 50`,3 轮取中位,数字见 [TODO.md](../TODO.md) 的 6.2)。第一轮静态那一格比 nginx 慢 3–12 倍,查出来是每请求三次阻塞线程池往返,修完之后**静态 45.3k 对 nginx 40.2k(新建连接)、73.5k 对 184.1k(keepalive)**,静态 RSS 22.2 vs 13.7 MiB;反代仍比 nginx 低 12–25%,RSS 是它的 2 倍。`wrk`/`hey` 没用上(本机没有),`ab` 的百分位表只有 1ms 分辨率,所以延迟只报均值 |
+| 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | **测了三轮,三条里达成一条**(Linux 容器,arm64,10 核,`ab -n 20000 -c 50` 取三轮中位,`wrk -t4 -c 50 -d 5s` 量百分位,数字见 [TODO.md](../TODO.md) 的 6.2)。静态:新建连接 45.3k 对 nginx 40.2k(反超),keepalive 73.5k 对 184.1k。反代:第二轮的「低 12–25%」查到根因是分配器(on-cpu 早就齐平),换 mimalloc 后 2 worker keepalive 54.7k 对 56.7k、新建连接 40.9k 对 48.5k;同机加到 4 worker 则新建连接 46.1k 对 37.6k(反超)、keepalive 79.3k 对 106.3k。**P99 更低没达成**(1.66ms 对 1.26ms);**内存显著更小没达成**(启动 31.6 MiB 对 13.4 MiB,其中 9.6 MiB 是二进制 text、10 MiB 线程栈、10 MiB mimalloc 缓存),但 nginx 每加一个 worker 是一个进程,8 worker 时两边都是 ~51 MiB |
 | 升级 | fd 继承期间持续打流,断言 0 连接错误 | **已过**(`tmp/upgrade_check.sh` 21 项,连跑三遍):在途请求拿到完整响应、升级期间 0 连接错误、旧进程退出、reload 拒掉的 listener 在新进程上起来。顺带修了一个真 bug:`--upgrade` 原先没人给旧进程发 `SIGQUIT`,两个进程互相等到天黑,见 [05-operations.md](05-operations.md) 的零停机升级 |
 
 ## 明确不做的
@@ -68,7 +68,8 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 上游 H2 / gRPC 未验证 | h2 上游透传没有测试覆盖 |
 | 部分行为只能在 macOS 开发机上单测 | APFS 拒绝非法 UTF-8 文件名(`EILSEQ`),这类用例(如 autoindex 的非 UTF-8 文件名)只能单元验 |
 | 浏览器里没有「用户」这个凭据 | 页面用的是长期 token(存 sessionStorage)。口令登录、登录限速、CSRF 未做,做的时候三条一起上,见 [09-web-ui.md](09-web-ui.md) 的认证与角色 |
-| 页面没有日志实时流与指标图 | `GET /logs/stream` 未实现,指标只有 `/metrics` 原文;两项都后置,概览页报的是当下快照 |
+| 页面没有指标图 | 日志实时流已做(`GET /logs` + `GET /logs/stream`,见 [09-web-ui.md](09-web-ui.md));指标仍只有 `/metrics` 原文,概览页报的是当下快照 |
+| 反代新建连接每 worker 不如 nginx | 2 worker 时 40.9k 对 nginx 48.5k(−15%),pingora 的 accept→task 交接比 nginx 的每 worker 独立 epoll 贵;但 nginx 加 worker 是倒贴(49.4k → 37.6k → 27.2k,共享 listen socket 惊群),4 worker 起 orbweb 反超。要再快得少 per-connection 的注册与唤醒,见 6.2 第三轮 |
 | 静态文件的 keepalive 收益只有 nginx 的四成 | 修掉「每个请求过三次阻塞线程池」之后(`src/proxy.rs::open_static`:不超过一块的文件在 worker 上直接 open+stat+read),静态已经是 45.3k RPS 对 nginx 的 40.2k(新建连接),但 keepalive 那格是 73.5k 对 184.1k。剩下的差距在建连与拷贝的每请求固定开销上:每请求仍有 2 次 `epoll_ctl` 与 3–4 次 `futex` 唤醒,而 nginx 用 `sendfile` 不经过用户态。要再近一步得少 per-connection 的注册与唤醒,或走 `sendfile` |
 
 ## 已拍板的选型

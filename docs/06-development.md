@@ -25,12 +25,13 @@ cd web && pnpm lint              # oxlint
 #   docker run -d --name owlinux --platform linux/arm64 -v "$PWD":/src:ro \
 #     -e CARGO_TARGET_DIR=/target-linux rust:1-bookworm sleep infinity
 #   docker exec owlinux bash -c 'apt-get update -qq && apt-get install -y -qq \
-#     libssl-dev pkg-config cmake clang nginx apache2-utils python3'
+#     libssl-dev pkg-config cmake clang nginx apache2-utils wrk strace python3'
 #   docker exec owlinux bash -c 'cd /src && cargo build --locked'          # 基准用 --release
 #   docker exec owlinux bash -c 'mkdir -p /work/tmp && cp /src/tmp/*.sh /src/tmp/echo.py /work/tmp/ && \
 #     cd /work && BIN=/target-linux/debug/orbweb RUN=/work/upgrade ./tmp/upgrade_check.sh'
 ./tmp/upgrade_check.sh           # 零停机升级:21 项断言,约 45 秒(要 Linux)
 ./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存,约 1 分钟(要 Linux + nginx + ab)
+./tmp/proxy_profile.sh           # 反代剖析:吞吐 + wrk 百分位 + /proc 计时 + RSS 三时刻 + syscall,约 1 分钟(要 Linux + nginx + ab + wrk + strace)
 ```
 
 没有 node 也能 `cargo build`:`build.rs` 先把空的 `web/dist` 建出来,`include_dir!` 展开时就看得到目录,`/ui/` 于是回答一句「这个二进制里没有管理页面」而不是编译失败。改过 `web/dist` 会自动重编二进制(`cargo::rerun-if-changed=web/dist`)。前端产物不入库(`web/.gitignore`),所以要带页面的构建必须先 `cd web && pnpm build`;`--no-default-features` 那条路不碰 node。
@@ -41,8 +42,8 @@ cd web && pnpm lint              # oxlint
 
 | 层 | 位置 | 覆盖什么 |
 | --- | --- | --- |
-| 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,76 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性 |
-| 单元 | 各 `src/*.rs` 的 `mod tests`(138 项) | 纯函数语义:路径解码与包含性、条件请求与 Range、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积 |
+| 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,83 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性、日志流的 SSE 帧解析与断线续传 |
+| 单元 | 各 `src/*.rs` 的 `mod tests`(145 项) | 纯函数语义:路径解码与包含性、条件请求与 Range、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断) |
 | 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
 | 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限、淘汰与按 URL/前缀清理;缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
 | 端到端 | `tmp/watch_check.sh` | 起真进程 + `watch_config: 1s`,断言 fragment 改动无信号生效、坏文件被拒一次且不重复刷、修好后继续应用;另有五轮「被 API 拒掉的写入」,断言那笔写入的还原不会被 watcher 当成「没人做的一次改动」再应用一遍(版本、审计、回滚槽都不该为一次空改动花掉) |
@@ -51,6 +52,7 @@ cd web && pnpm lint              # oxlint
 | 端到端 | `tmp/metrics_check.sh` | 起真进程 + 可计数后端,断言一次抓取与真实流量自洽(请求计数 = 发出的请求数、直方图 `_count` 同数、缓存命中记成 HIT、限速拒绝记成拒绝、后端全挂时 `/readyz` 下去而 `/healthz` 不动)、`cert_expiry_days`、`PUT /log/level` 之后 debug 行真的出现 |
 | 端到端 | `tmp/upgrade_check.sh`(Linux) | 起真进程 + 打流,断言升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应、期间短请求全 200、旧进程退出、`listen:` 里 reload 拒掉的那一项在新进程上起来、旧进程日志里是 `SIGQUIT received` 而不是 terminate、冷启动的 `--upgrade` warn 之后自己 bind |
 | 基准 | `tmp/bench_linux.sh`(Linux) | 同一容器里 nginx 与 orbweb 各起两个口(静态 / 反代到同一个 nginx 后端),`ab` 打流,报 RPS 中位、每请求均值毫秒、RSS 与线程数。数字是容器口径,只用来发现回归 |
+| 反代剖析 | `tmp/proxy_profile.sh`(Linux) | 反代专用:同一个后端起 nginx 与 orbweb 两个口,再加第三个 orbweb 口 `proxy_headers: false` 做对照。报三轮中位 RPS(新建连接 / keepalive)、`wrk` 的 P50/P99、`/proc` 的 on-cpu 与 runqueue 毫秒、上下文切换、三个时刻的 RSS(启动、压完、静置 2 秒)、以及两种连接方式下的 syscall 计数。`ORB_THREADS` / `NGINX_WORKERS` 一起改就是扩容测试。它拒绝在容器里还有上一轮残留进程时读数 |
 | 端到端 | `tmp/acme_check.sh` | pebble(本地 CA,配成签 120 秒证)+ challtestsrv,断言首次签发**不自动发生**、`POST /certs/issue` 之后 order → HTTP-01 → 安装 → 握手验证通过、续期窗口打开后自动换证、challenge 路径不被站点限速挡住、CA 不可达时从磁盘恢复 |
 
 约定:

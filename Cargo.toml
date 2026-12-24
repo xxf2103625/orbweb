@@ -41,7 +41,6 @@ tokio-stream = "0.1"
 instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
 openssl = "0.10"
 mimalloc = "0.1"
-libmimalloc-sys = { version = "0.1", features = ["extended"] }
 
 [dev-dependencies]
 # `rcgen` and `time` are what the tests sign throwaway certificates with; `instant-acme`
