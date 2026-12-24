@@ -189,12 +189,15 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 
 ## 零停机升级
 
-`orbweb run --upgrade` 起新进程,它通过 `server.upgrade_sock` 向旧进程要监听 fd;旧进程收到 pingora 的升级信号后停止接受新连接、移交 fd、退出。
+`orbweb run --upgrade` 起新进程:新进程先绑住 `server.upgrade_sock`,再给旧进程发 `SIGQUIT`;旧进程停止接受新连接、把监听 fd 顺着那个 socket 交过来、排空存量请求(上限 `server.grace_period`)后退出。
 
 ```sh
 orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
 ```
 
+- **交接是旧进程「推」过来的**:pingora 只在收到 `SIGQUIT` 时才发送 fd —— `SIGTERM` 是普通优雅停机,不发 fd。这一枪由新进程自己开:它在 `server.pid_file` 里找到旧进程,等自己开始监听之后把它 `SIGQUIT` 掉。少了这一枪,新进程等几秒拿不到 fd 就退出 1,旧进程完全不知道有人在等 —— 配置改了、新二进制也起了,流量一步没挪。
+- **`pid_file` 里那个 pid 必须还活着,而且还得是个 orbweb**:`/proc/<pid>/exe` 的名字对不上就当没有旧进程。pid 会被回收,对着一个复用了同一个数字的数据库发 `SIGQUIT`,是拿别人的服务换自己一次重启。
+- 没有旧进程时 `--upgrade` 退化成普通启动(warn 一句 `holds no running orbweb`,然后自己 bind),不再卡在等 fd 上。`--test --upgrade` 只校验配置、不发信号,否则一次语法检查就把在跑的代理停了。
 - **fd 继承只在 Linux**(pingora 的实现限制)。非 Linux 上 orbweb 在启动前就退出 1 并说明原因,而不是等 `bootstrap()` 里冒出一个没有上下文的 `ECONNREFUSED`:
 
   ```text
@@ -202,8 +205,8 @@ orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
   ```
 
 - 两个进程可以短暂同时持有监听口;`server.upgrade_sock`(默认 `/tmp/orbweb.sock`)必须对两者可见。
-- 打流验证(升级期间 0 连接错误)只能在 Linux 上做,见 [TODO.md](../TODO.md) 的 M2 记录。
-- 停旧进程用 `SIGQUIT`:停止接受新连接 → 等在存量请求(上限 `server.grace_period`)→ 退出。
+- 手工停旧进程也是发 `SIGQUIT`(不是 `SIGTERM`):停止接受新连接 → 等在存量请求(上限 `server.grace_period`)→ 退出。
+- 验证:`tmp/upgrade_check.sh`(21 项)只能在 Linux 跑,容器口径见 [06-development.md](06-development.md)。断言的是升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那一项在新进程上开始监听;另外断言冷启动的 `--upgrade` 会 warn 并自己 bind。
 
 ## systemd
 
@@ -225,11 +228,11 @@ TimeoutStopSec=45s
 - `Type=simple` + 配置里 `daemon: false`:systemd 保持 supervisor 身份。
 - `ExecReload=/bin/kill -HUP $MAINPID`:`systemctl reload orbweb` 直接给主进程发 `SIGHUP`,**不读 pid 文件**,因此不受 pid 文件路径影响。unit 的注释也说明:等价的 `orbweb reload -c ...` 会先校验文件再发信号,所以 `ExecStartPre` 不需要为 reload 兜底。
 - `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
-- `KillSignal=SIGQUIT` 触发优雅停机;`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
+- `KillSignal=SIGQUIT` 是优雅停机,也正是 pingora 的交接信号:如果这时有一个带 `--upgrade` 的新进程在等 fd,fd 会先交出去再退出。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
 - `ProtectSystem=strict` 下只有 `ReadWritePaths=/var/lib/orbweb /var/log/orbweb /run` 可写:证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
-- 二进制升级(unit 注释里的两种做法):`systemctl stop orbweb` 后手工 `orbweb run ... --upgrade` 接管,或者在停旧进程之前先用新二进制带 `--upgrade` 启动。
+- 二进制升级(unit 注释里的两种做法):手工 `orbweb run ... --upgrade` 一条命令就够(新进程自己 `SIGQUIT` 旧进程);交给 unit 管时顺序反过来 —— 先用新二进制带 `--upgrade` 起(它在等 fd),再 `systemctl stop`,unit 的 `KillSignal=SIGQUIT` 完成交接。`systemctl stop` 若被改成发 `SIGTERM`,fd 就不发了,交接退化成「旧的走了、新的重新 bind」,那一瞬间会掉连接。
 
 ## Docker
 
