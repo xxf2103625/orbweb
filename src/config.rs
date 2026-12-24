@@ -1740,50 +1740,13 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
         {
             errors.push(format!("{at}: `max_body_size` {e}"));
         }
-        for rule in &site.access {
-            let value = match (&rule.allow, &rule.deny) {
-                (Some(v), None) | (None, Some(v)) => v.clone(),
-                _ => {
-                    errors.push(format!(
-                        "{at}: each `access` entry needs exactly one of `allow` or `deny`"
-                    ));
-                    continue;
-                }
-            };
-            if !matches!(value.as_str(), "all" | "any")
-                && value.parse::<ipnet::IpNet>().is_err()
-                && value.parse::<std::net::IpAddr>().is_err()
-            {
-                errors.push(format!(
-                    "{at}: `access` value `{value}` is not an IP, a CIDR like 10.0.0.0/8, or `all`"
-                ));
-            }
-        }
-        if let Some(auth) = &site.basic_auth {
-            if auth.realm.trim().is_empty() {
-                errors.push(format!("{at}: `basic_auth.realm` is required"));
-            } else if auth
-                .realm
-                .chars()
-                .any(|ch| (ch.is_ascii_control() && ch != '\t') || ch == '\u{7f}')
-            {
-                // The realm goes out verbatim inside `WWW-Authenticate`; a control character
-                // (a YAML block scalar will do it) makes the header illegal and the challenge
-                // would simply vanish from every 401.
-                errors.push(format!(
-                    "{at}: `basic_auth.realm` must not contain control characters"
-                ));
-            }
-            if auth.file.as_os_str().is_empty() || !auth.file.exists() {
-                errors.push(format!(
-                    "{at}: `basic_auth.file` not found: {}",
-                    auth.file.display()
-                ));
-            }
-        }
-        if let Some(limits) = &site.limits {
-            validate_limits(limits, &at, errors);
-        }
+        validate_gates(
+            &at,
+            &site.access,
+            site.basic_auth.as_ref(),
+            &site.limits,
+            errors,
+        );
         for (i, loc) in site.locations.iter().enumerate() {
             let at = format!("{at} location #{i}");
             validate_gates(
