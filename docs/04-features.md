@@ -187,6 +187,8 @@ query 的三条规则(`set_path`):
 
 已知窗口:包含性检查与 `open` 之间若有人把子目录换成指向根外的软链接,链接会被跟随 —— nginx 同样如此。
 
+第 4 步那趟逐段 `readlinkat`(一棵没有软链接的树里每一段都是 `ENOENT`)加上 `index` 候选的逐个试探,对同一个请求路径**一秒只做一次**:解析结果进 `staticfile::TtlTable`,键是解码后的请求路径。缓存的是**这一步的走法**,不是文件内容 —— 每个请求仍然自己 `open` 并从那个 fd 取 metadata,所以文件改了内容、被删掉、被换成另一个文件,下一个请求就跟着变,`ETag` 与 `Last-Modified` 也永远来自这一次请求;没落上的解析不进表,新建的文件立刻看得见。留窗口的只有软链接换向与改名:把 `current -> release-1` 换成 `release-2`,最多 1 秒里还有请求走旧目标(nginx `open_file_cache` 是同一笔交易,默认有效期 60s)。同一张表还存这个文件的 `ETag`/`Last-Modified`/`Content-Length`/`Content-Type` 排版,用之前先与这一次的 metadata 比对,对不上就重排。
+
 目录:
 
 - 请求**不带尾斜杠**的目录 → **301** 到带斜杠形式,且这一步在找 index 之前。`Location` 用客户端发送的原样路径(保留其中的 percent-escape)加一个斜杠,并保留 query。不这么做,页面里的相对链接会解析到上一层。
