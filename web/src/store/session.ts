@@ -3,9 +3,14 @@ import { api, registerAuthHooks } from "../api/http";
 import type { Whoami } from "../api/types";
 
 /**
- * 凭据就是 `server.admin` 里配的 token(docs/07-admin-api.md),orbweb 现在没有登录接口,
- * 所以这里只有「填 token」这一条路。存 sessionStorage 而不是 localStorage:管理端口上
- * 借来的 token 不该在自己关掉标签之后还留在这台机器上。
+ * 两条路都能用(docs/07-admin-api.md 的「认证」):
+ *
+ * - **登录**:`POST /login` 拿 `server.admin` 里的一个 token 换本进程的会话 cookie。cookie 是
+ *   HttpOnly 的,页面上的脚本读不到它,关掉标签或服务重启就没了 —— 浏览器里不留凭据。
+ * - **手填 token**:存 sessionStorage 的 `orbweb.token`,每次请求带 `Authorization: Bearer`。
+ *   给 curl 那种用法留的门,也是服务端没配 `server.admin.token` 时唯一的路。
+ *
+ * 存 sessionStorage 而不是 localStorage:管理端口上借来的凭据不该在自己关掉标签之后还留在这台机器上。
  */
 const TOKEN_KEY = "orbweb.token";
 
@@ -24,6 +29,14 @@ interface Session {
   who: Whoami | null;
   setToken: (token: string) => void;
   clear: () => void;
+  /**
+   * `POST /login`:用 `server.admin` 里的一个 token 换会话。成功就把手填的 token 让位掉(否则
+   * 拦截器会一直带 `Authorization`,把会话盖住),然后问一次 `/whoami` 拿权威身份。
+   * 失败抛 `ApiError`,401 是「不是这里的 token」,429 的正文里有还要等多久。
+   */
+  login: (token: string) => Promise<Whoami | null>;
+  /** `POST /logout`:服务端忘掉这个会话,两个 cookie 一起过期 */
+  logout: () => Promise<void>;
   /** 问一次 /whoami。失败不抛,返回 null:没 token 的页面要先能渲染出来 */
   probe: () => Promise<Whoami | null>;
   /** 能不能开始问别的接口(见 `useApiReady`) */
@@ -49,6 +62,20 @@ export const useSession = create<Session>((set, get) => ({
       // 同上
     }
     set({ token: null, who: null });
+  },
+  login: async (token) => {
+    await api.post("/login", { token }, { silent: true });
+    // 会话在 cookie 里,`clear()` 顺手把这次会话的旧身份与手填 token 都清掉
+    get().clear();
+    return await get().probe();
+  },
+  logout: async () => {
+    try {
+      await api.post("/logout", undefined, { silent: true });
+    } finally {
+      // 服务端拒了(比如会话已经先过期)也要把本地清干净
+      get().clear();
+    }
   },
   ready: () => {
     const { token, who } = get();

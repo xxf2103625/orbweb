@@ -17,6 +17,7 @@ mod pool;
 mod proxy;
 mod reload;
 mod router;
+mod session;
 mod staticfile;
 mod tls;
 mod ui;

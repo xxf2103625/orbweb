@@ -16,7 +16,7 @@ cd web && pnpm lint              # oxlint
 ./tmp/m2_check.sh # 端到端:142 项 curl 断言,约 40 秒
 ./tmp/cache_check.sh             # 响应缓存:77 项断言,约 20 秒
 ./tmp/watch_check.sh             # 配置 watcher:25 项断言,约 45 秒
-./tmp/m3_check.sh                # Admin API、运行时改后端与站点启停:214 项断言,约 45 秒
+./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端与站点启停:238 项断言,约 45 秒
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/ws_check.sh                # WebSocket 隧道:43 项断言,约 40 秒
 ./tmp/acme_check.sh              # ACME 首次签发与续期,要 pebble + challtestsrv:40 项断言,约 100 秒
