@@ -44,13 +44,18 @@ orbweb run    -c /etc/orbweb/orbweb.yaml --test     # 再加证书解析 + 端�
 
 两条独立的通道。
 
-**error log**(运行日志,`log::info!/warn!/error!`)由 `src/logger.rs` 里那个自建 logger 决定,默认 `info`。`RUST_LOG` 仍然认,但只认「级别」与「`target=级别`」这一种指令(`env-filter` 的语法子集,`orbweb` 与 `pingora` 的 target 前缀都归到 `orbweb`),写在启动命令里:
+**error log**(运行日志,`log::info!/warn!/error!`)由 `src/logger.rs` 里那个自建 logger 决定,默认 `info`。`RUST_LOG` 仍然认,但只认「级别」与「`target=级别`」这一种指令(`env-filter` 的语法子集):target 要么逐字相等、要么按 `前缀::` 匹配(`logger.rs::matches_target`),而它判的是 `record.target()` —— 所以 pingora 那几个 target 是能单独关掉的,日志行首方括号里那个名字就是可以填进去的 target:
 
 ```sh
 RUST_LOG=warn  orbweb run -c ...   # 只剩运行日志,访问日志(信息级)一起被关掉
 RUST_LOG=warn,access=info orbweb run -c ...   # 只放开访问日志
 RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 debug 细节
+RUST_LOG='info,pingora_proxy=off' orbweb run -c ...   # 只关掉扫描器噪音那一路,其它照打
 ```
+
+实测(2026-12-25,`tmp/m2.yaml`,一次启停):默认级别下 `pingora_core::server` 51 行、其它 21 行;
+换成 `RUST_LOG='info,pingora_core::server=off'` 之后那一路 0 行,其它 21 行一字不少。`PUT /log/level`
+吃同样的 target(`{"level":"off","target":"pingora_core::server"}`),`GET /log/level` 能看回当前阈值。
 
 级别存在一个原子里,每条日志读它,所以**运行中就能调**、不需要重启也不需要 `RUST_LOG` 重来一遍:
 
@@ -214,7 +219,7 @@ orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
   ```
 
 - 两个进程可以短暂同时持有监听口;`server.upgrade_sock`(默认 `/tmp/orbweb.sock`)必须对两者可见。
-- 手工停旧进程也是发 `SIGQUIT`(不是 `SIGTERM`):停止接受新连接 → 等在存量请求(上限 `server.grace_period`)→ 退出。
+- 交接要发 fd,所以手工停旧进程时发 `SIGQUIT`。排空本身两个信号都做 —— pingora 0.9.1 的语义是 `SIGQUIT` = graceful **upgrade**(停接受 → 发 fd → 排空),`SIGTERM` = graceful **terminate**(停接受 → 排空,不发 fd),见 `pingora-core/src/server/mod.rs` 的 `init_signals` 注释。
 - 验证:`tmp/upgrade_check.sh`(21 项)只能在 Linux 跑,容器口径见 [06-development.md](06-development.md)。断言的是升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那一项在新进程上开始监听;另外断言冷启动的 `--upgrade` 会 warn 并自己 bind。
 
 ## systemd
@@ -230,28 +235,29 @@ ExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
-KillSignal=SIGQUIT
+KillSignal=SIGTERM
 TimeoutStopSec=45s
 ```
 
 - `Type=simple` + 配置里 `daemon: false`:systemd 保持 supervisor 身份。
 - `ExecReload=/bin/kill -HUP $MAINPID`:`systemctl reload orbweb` 直接给主进程发 `SIGHUP`,**不读 pid 文件**,因此不受 pid 文件路径影响。unit 的注释也说明:等价的 `orbweb reload -c ...` 会先校验文件再发信号,所以 `ExecStartPre` 不需要为 reload 兜底。
 - `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
-- `KillSignal=SIGQUIT` 是优雅停机,也正是 pingora 的交接信号:如果这时有一个带 `--upgrade` 的新进程在等 fd,fd 会先交出去再退出。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
+- `KillSignal=SIGTERM` 是优雅停机:pingora 收到 SIGTERM 就停止接受新连接、排空存量请求(上限 `server.grace_period`)再退出,只是**不发监听 fd** —— 发 fd 是 SIGQUIT 独有的 graceful upgrade。要让 unit 完成交接就显式发一枪 `systemctl kill -s QUIT orbweb`。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
 - `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
 - **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin token,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。
 - **`ProtectHome=true` 会吃掉 `/home` 下的静态根**:静态 `root`/`alias` 指到 `/home/...` 时(把站点放在用户家目录是很常见的临时做法),`ProtectHome=true` 给服务看到的是空的 `/home`,那些站点**全部 404**。`check` 与启动现在会 warn `site … location #N: /home/… cannot be read (No such file or directory), every request here will 404; under systemd, ProtectHome=true shows the service an empty /home`(根是一个文件时换成 `is not a directory`),但仍然是 warn 不是 error —— 部署还没落文件是合法状态。用 `ProtectHome=read-only`(仓库 unit 已改)。
-- **`KillSignal=SIGQUIT` 在普通停机时会留下两行 ERROR**:SIGQUIT 同时也是 fd 交接信号,于是停机时进程会试着把监听 fd 发给「等它的新进程」,没人等就重试到上限:
+- **`KillSignal=SIGQUIT` 时普通停机会留下两行 ERROR**(仓库 unit 默认 `SIGTERM`,不会有;显式 `systemctl kill -s QUIT` 才会有):SIGQUIT 同时也是 fd 交接信号,于是停机时进程会试着把监听 fd 发给「等它的新进程」,没人等就重试到上限:
 
   ```text
-  ERROR pingora_core::services::listening] Max retry: 5 reached. Giving up sending socket to: /run/orbweb/orbweb.sock, error: ENOENT
+  ERROR pingora_core::server::transfer_fd] Max retry: 5 reached. Giving up sending socket to: /run/orbweb/orbweb.sock, error: ENOENT
   ERROR pingora_core::server] Unable to send listener sockets to new process: ENOENT: No such file or directory
   ```
 
-  无害 —— 只有 `orbweb run --upgrade` 才需要这批 fd。别为了消掉它把 `KillSignal` 改回 `SIGTERM`,那会同时改掉优雅停机的语义。
-- 二进制升级(unit 注释里的两种做法):手工 `orbweb run ... --upgrade` 一条命令就够(新进程自己 `SIGQUIT` 旧进程);交给 unit 管时顺序反过来 —— 先用新二进制带 `--upgrade` 起(它在等 fd),再 `systemctl stop`,unit 的 `KillSignal=SIGQUIT` 完成交接。`systemctl stop` 若被改成发 `SIGTERM`,fd 就不发了,交接退化成「旧的走了、新的重新 bind」,那一瞬间会掉连接。
+  无害 —— 只有 `orbweb run --upgrade` 才需要这批 fd。这就是 unit 默认 `KillSignal=SIGTERM` 的理由:排空语义一模一样,而停机不会平白多出五秒重试和两行没人认领的 ERROR。
+- 部署机上的对照(`grace_period: 15s`,前面是 Cloudflare 这种会长期挂着空闲 keepalive 连接的代理):`KillSignal=SIGQUIT` 的停机先打 `SIGQUIT received, sending socks and gracefully exiting`,五秒之后交不出去,留下上面那两行;换成 SIGTERM 只有 `SIGTERM received, gracefully exiting`,一行 ERROR 都没有。两种信号都要等存量连接排空,所以 `systemctl restart` 实测 16 秒 —— 那 15 秒是排空上限而不是卡住:前置代理的空闲长连接不会自己先走,要快就调小 `server.grace_period`。
+- 二进制升级(unit 注释里的两种做法):手工 `orbweb run ... --upgrade` 一条命令就够(新进程自己 `SIGQUIT` 旧进程);交给 unit 管时顺序反过来 —— 先用新二进制带 `--upgrade` 起(它在等 fd),再 `systemctl kill -s QUIT orbweb` 把 fd 发出去。这一步别用 `systemctl stop`:默认信号是 SIGTERM,fd 不发,交接退化成「旧的走了、新的重新 bind」,那一瞬间会掉连接。
 
 ## Docker
 
@@ -297,7 +303,7 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | reload 被拒 `cannot write <入口文件>.probe: Read-only file system` 或 `Permission denied` | 配置目录对服务用户不可写:`ProtectSystem=strict` 把 `/etc` 挂成只读,或者目录属主是 root 而进程跑在 `User=orbweb` 下 | 把配置目录加进 `ReadWritePaths` 并让它对服务账号可写(见 systemd 一节)。`check`、启动日志与 `orbweb reload` 的退出码现在都会说出这件事,但测的是**跑这条命令的那个用户**:root 手跑通过,不代表 `User=orbweb` 的服务写得进去 |
 | 静态站点全 404,`root` 指向 `/home/...` | unit 的 `ProtectHome=true` 给服务看到的是空的 `/home` | 改 `ProtectHome=read-only`;`check` 会先 warn(见 systemd 一节),确认方式是 `systemctl edit` 加一行 `ProtectHome=false` 再请求一次 |
 | 带 `.`/`..` 段的路径 404,而 nginx 回 200 | orbweb 不规范化点段,逐段拼接时直接拒绝 | 让客户端或前面那层代理先规范化;复现方式 `curl --path-as-is`,见 [04-features.md](04-features.md) 的静态文件 |
-| journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话。pingora 把这些报成 ERROR | 客户端侧行为,与业务无关。`RUST_LOG` 分不开它们(`pingora*` 的 target 都归到 `orbweb`),要清静就在 journald 侧过滤;别调级别,调级别会连真错误一起丢 |
+| journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话。pingora 把这些报成 ERROR | 客户端侧行为,与业务无关。按 target 关掉那几路就清静了:`RUST_LOG='info,pingora_proxy=off'`;`H2 handshake error` 在 `pingora_core::apps`、`Downstream handshake error` 在 `pingora_core::services::listening`,写法同理。运行中也能关:`PUT /log/level {"level":"off","target":"pingora_proxy"}`(不写回配置,重启失效)。别调全局级别,那会连真错误一起丢 |
 | `cargo` 打印 `failed to auto-clean cache data … Permission denied` | 全局 registry 里有 root 属主的旧目录挡住 cargo 的缓存 GC | 与 orbweb 运行无关,只是构建期告警。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。 |
 | 启动就一条 `server.error_log only takes effect …` | 前景模式跑,配了 `error_log` | 预期告警。systemd 下让 journald/stderr 收日志,或改 `daemon: true`。 |
 | 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |

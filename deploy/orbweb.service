@@ -18,10 +18,12 @@
 #     # listening there itself, takes the sockets, and the old one drains and exits
 #
 #   orbweb run -c /etc/orbweb/orbweb.yaml --upgrade &   # waits for the sockets
-#   systemctl stop orbweb                               # KillSignal=SIGQUIT sends them
+#   systemctl kill -s QUIT orbweb                       # SIGQUIT is what sends them
 #
 # `systemctl stop` *first* is not an upgrade: the old process is gone, so the new one binds
-# fresh and whatever was connecting in between is refused.
+# fresh and whatever was connecting in between is refused. And `systemctl stop` *second* is
+# not a handover either -- the default signal below is SIGTERM, which drains but does not
+# send the sockets; use `systemctl kill -s QUIT` when the unit is meant to hand over.
 
 [Unit]
 Description=orbweb reverse proxy
@@ -38,8 +40,12 @@ ExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
-# pingora shuts down gracefully on SIGQUIT: stop accepting, drain, then exit.
-KillSignal=SIGQUIT
+# pingora drains on both signals: SIGQUIT is a graceful *upgrade* (stop accepting, hand the
+# listening sockets to the process waiting on server.upgrade_sock, drain), SIGTERM is a
+# graceful *terminate* (stop accepting, drain, no sockets sent). Terminate is what an
+# ordinary `systemctl stop` wants: quitting here would spend five retries trying to hand the
+# sockets to an upgrade that is not coming, and log two ERROR lines about it.
+KillSignal=SIGTERM
 TimeoutStopSec=45s
 # Must be longer than `server.grace_period`, or systemd sends SIGKILL mid-drain.
 LimitNOFILE=1048576
