@@ -155,6 +155,10 @@ pub struct Ctx {
     /// request URI: the access log has to report what was asked for, not the internal target
     /// it turned into (nginx logs `$request`, taken before any rewrite).
     orig_target: Option<Box<str>>,
+    /// The origin failed and the answer going out is a stored body that has expired. pingora's
+    /// phase says `Expired` either way -- a refetch that succeeded looks the same -- so this is what
+    /// keeps `X-Cache: STALE` true on the path where the store, not the origin, answered.
+    stale_on_error: bool,
     /// The listener's in-flight slot. Never read: the guard's `Drop` is the whole point, and it
     /// runs when this request's state is dropped, wherever that happens.
     _active: Option<ActiveGuard>,
@@ -178,6 +182,7 @@ impl Default for Ctx {
             permit: None,
             inflight: None,
             orig_target: None,
+            stale_on_error: false,
             _active: None,
         }
     }
@@ -655,10 +660,13 @@ impl ProxyHttp for Orbweb {
             // `clear_response_headers` drop it: it exists to make cache behaviour visible in a
             // curl, not to be a contract.
             if location.cache.is_some() {
-                let verdict = if cache_eligible(session.req_header()) {
-                    cache::verdict(&session.cache.phase())
-                } else {
+                let verdict = if !cache_eligible(session.req_header()) {
                     "BYPASS"
+                } else if ctx.stale_on_error {
+                    // The origin is failing; the body going out is the one already in the store.
+                    "STALE"
+                } else {
+                    cache::verdict(&session.cache.phase())
                 };
                 metrics::cache_verdict(verdict);
                 upstream_response
@@ -749,13 +757,17 @@ impl ProxyHttp for Orbweb {
     fn should_serve_stale(
         &self,
         _session: &mut Session,
-        _ctx: &mut Self::CTX,
+        ctx: &mut Self::CTX,
         error: Option<&Error>,
     ) -> bool {
-        match error {
+        let serve = match error {
             None => true,
             Some(e) => e.esource() == &ErrorSource::Upstream,
+        };
+        if serve && error.is_some() {
+            ctx.stale_on_error = true;
         }
+        serve
     }
 
     /// What the origin allows, inside what the location allows.

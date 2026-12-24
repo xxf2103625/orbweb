@@ -46,6 +46,13 @@ sites:
         cache:
           default_ttl: 60s
           vary: [origin]
+      # A failing origin does not have to take the answer with it: `stale_if_error` is the window in
+      # which a stored-but-expired body may answer when the upstream errors out.
+      - path: /sie
+        upstream: echo
+        cache:
+          default_ttl: 60s
+          stale_if_error: 600s
       # No cache at all: the response must not carry X-Cache.
       - path: /nocache
         upstream: echo

@@ -61,6 +61,9 @@ pub struct CachePolicy {
     /// Request headers this location's responses are keyed by, so a response that says `Vary:
     /// origin` can be stored at all. Lower-cased, in the order the configuration listed them.
     pub vary: Vec<http::HeaderName>,
+    /// How old a stored body may be and still answer when the origin is failing, for responses
+    /// that do not say their own `stale-if-error`.
+    pub stale_if_error: Duration,
 }
 
 impl Default for CachePolicy {
@@ -70,6 +73,7 @@ impl Default for CachePolicy {
             max_ttl: Duration::from_secs(86_400),
             stale_while_revalidate: Duration::ZERO,
             vary: Vec::new(),
+            stale_if_error: Duration::ZERO,
         }
     }
 }
@@ -116,7 +120,9 @@ pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> Stri
 /// when the location keys on every field the origin names (`cache.vary`); otherwise the entry
 /// would be handed to a client whose answer was supposed to differ. A request carrying
 /// `Authorization` is never stored: the entry would be served to clients that never sent those
-/// credentials.
+/// credentials. The two stale windows (`stale-while-revalidate`, `stale-if-error`) are stored with
+/// the entry: the origin's number, or the location's when the origin gave none, and nothing at all
+/// when an override in the response forbids serving it stale.
 pub fn decide(
     policy: &CachePolicy,
     resp: &ResponseHeader,
@@ -207,26 +213,42 @@ pub fn decide(
     } else {
         ttl.min(policy.max_ttl)
     };
-    // `must-revalidate` says the entry may not be reused without checking with the origin, and
-    // serving it while revalidating in the background *is* reusing it without checking: RFC 9111
-    // §4.2.4 lets `must-revalidate` win over `stale-while-revalidate`.
-    let stale_while_revalidate = if must_revalidate {
-        Duration::ZERO
-    } else {
-        control
-            .as_ref()
-            .and_then(|c| c.stale_while_revalidate().ok().flatten())
-            .map(|secs| Duration::from_secs(secs as u64))
-            .unwrap_or(policy.stale_while_revalidate)
-            .min(policy.max_ttl)
+    // RFC 9111 §4.2.4 lets an override in the stored response forbid serving it stale at all.
+    // `must-revalidate` and `proxy-revalidate` demand a check with the origin, and serving a body
+    // while refetching it -- or instead of refetching it, because the origin is failing -- is
+    // exactly a reuse without that check. §5.2.2.9 adds `s-maxage`: a shared cache that was given
+    // its own lifetime for this response is told not to use either extension.
+    let stale_forbidden = control.as_ref().is_some_and(|c| {
+        must_revalidate || c.proxy_revalidate() || c.s_maxage().ok().flatten().is_some()
+    });
+    // The two windows mean different things: `stale-while-revalidate` answers now and refetches in
+    // the background because the origin is merely slow, `stale-if-error` answers only when the
+    // origin is failing outright. Each takes the origin's number when it gave one and the
+    // location's when it did not.
+    let window = |named: fn(&CacheControl) -> Result<Option<u32>>, fallback: Duration| {
+        if stale_forbidden {
+            Duration::ZERO
+        } else {
+            control
+                .as_ref()
+                .and_then(|c| named(c).ok().flatten())
+                .map(|secs| Duration::from_secs(secs as u64))
+                .unwrap_or(fallback)
+                .min(policy.max_ttl)
+        }
     };
+    let stale_while_revalidate = window(
+        CacheControl::stale_while_revalidate,
+        policy.stale_while_revalidate,
+    );
+    let stale_if_error = window(CacheControl::stale_if_error, policy.stale_if_error);
 
     let now = SystemTime::now();
     RespCacheable::Cacheable(CacheMeta::new(
         now + fresh_for,
         now,
         stale_while_revalidate.as_secs() as u32,
-        0,
+        stale_if_error.as_secs() as u32,
         strip_listed_headers(resp, control.as_ref()),
     ))
 }
@@ -1242,6 +1264,112 @@ mod tests {
             meta.stale_while_revalidate_sec(),
             30,
             "without must-revalidate the origin's window is kept"
+        );
+    }
+
+    /// `stale-if-error` is the other half of RFC 5861: the origin is failing rather than slow, and
+    /// the number stored in the meta is what decides whether the client gets the old body or the
+    /// error.
+    #[test]
+    fn stale_if_error_comes_from_the_origin_or_from_the_location() {
+        let meta = meta_of(decide_with(
+            &CachePolicy::default(),
+            &response(200, &[("cache-control", "max-age=60, stale-if-error=120")]),
+        ));
+        assert_eq!(
+            meta.stale_if_error_sec(),
+            120,
+            "the origin's number is kept"
+        );
+        assert_eq!(
+            meta.stale_while_revalidate_sec(),
+            0,
+            "and it does not open the other window on its own"
+        );
+
+        let by_location = CachePolicy {
+            stale_if_error: Duration::from_secs(300),
+            ..CachePolicy::default()
+        };
+        let meta = meta_of(decide_with(
+            &by_location,
+            &response(200, &[("cache-control", "max-age=60")]),
+        ));
+        assert_eq!(
+            meta.stale_if_error_sec(),
+            300,
+            "the location fills in when the origin says nothing"
+        );
+        let meta = meta_of(decide_with(
+            &by_location,
+            &response(200, &[("cache-control", "max-age=60, stale-if-error=30")]),
+        ));
+        assert_eq!(
+            meta.stale_if_error_sec(),
+            30,
+            "the origin's smaller number wins over the location's"
+        );
+
+        let bounded = CachePolicy {
+            stale_if_error: Duration::from_secs(7200),
+            max_ttl: Duration::from_secs(600),
+            ..CachePolicy::default()
+        };
+        let meta = meta_of(decide_with(
+            &bounded,
+            &response(200, &[("cache-control", "max-age=60, stale-if-error=3600")]),
+        ));
+        assert_eq!(
+            meta.stale_if_error_sec(),
+            600,
+            "an entry is never older than `max_ttl`, so neither number outranks it"
+        );
+    }
+
+    /// RFC 9111 §4.2.4 lets an override in the stored response forbid serving it stale at all, and
+    /// §5.2.2.9 tells a shared cache given `s-maxage` not to use either extension.
+    #[test]
+    fn an_override_closes_both_stale_windows() {
+        let by_location = CachePolicy {
+            stale_while_revalidate: Duration::from_secs(60),
+            stale_if_error: Duration::from_secs(60),
+            ..CachePolicy::default()
+        };
+        for control in [
+            "max-age=60, must-revalidate",
+            "max-age=60, proxy-revalidate",
+            "s-maxage=60",
+        ] {
+            let meta = meta_of(decide_with(
+                &by_location,
+                &response(200, &[("cache-control", control)]),
+            ));
+            assert_eq!(
+                meta.stale_while_revalidate_sec(),
+                0,
+                "`{control}` closes the revalidation window"
+            );
+            assert_eq!(
+                meta.stale_if_error_sec(),
+                0,
+                "`{control}` closes the error window"
+            );
+        }
+        // The origin's own numbers do not survive the override either.
+        let meta = meta_of(decide_with(
+            &CachePolicy::default(),
+            &response(
+                200,
+                &[(
+                    "cache-control",
+                    "max-age=60, s-maxage=120, stale-if-error=300",
+                )],
+            ),
+        ));
+        assert_eq!(
+            meta.stale_if_error_sec(),
+            0,
+            "`s-maxage` forbids the extension for a shared cache"
         );
     }
 

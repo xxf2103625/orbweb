@@ -304,7 +304,10 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `default_ttl` | 时长 | 未配 = 源站没说新鲜度就**不存** | 大于 `max_ttl` → error | 热加载 |
 | `max_ttl` | 时长 | `86400s`(一天) | 无 | 热加载 |
 | `stale_while_revalidate` | 时长 | 未配 = 0(不开这个窗口) | 大于 `max_ttl` → warn(会被压到 `max_ttl`) | 热加载 |
+| `stale_if_error` | 时长 | 未配 = 0(上游报错不发过期体) | 大于 `max_ttl` → warn(会被压到 `max_ttl`) | 热加载 |
 | `vary` | 字符串列表 | 未配 = 空 | 每一项按上面的头名合法性校验,非法 → error;空列表与不写等价 | 热加载 |
+
+两个 stale 窗口各自独立:`stale_while_revalidate` 是过期之后照发旧体、后台刷新;`stale_if_error` 是上游报错(连不上、5xx)时发旧体而不是把故障转给客户端。上游自己说了就听上游的,没说才用这里的值;响应里带 `must-revalidate`/`proxy-revalidate`/`s-maxage` 时两个窗口一起关(见 [04-features.md](04-features.md) 的响应缓存)。
 
 `vary` 决定带 `Vary` 的响应能不能存:源站说 `Vary: origin`,这个 location 的键里就必须有 `origin`,不然这份响应干脆不存(见 [04-features.md](04-features.md) 的响应缓存)。
 
@@ -360,7 +363,7 @@ YAML 里 IPv6 记得加引号:裸 `::1/128` 会被解析成隐式键(`mapping va
 orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expected a duration at line 2 column 17
 ```
 
-带时长字段(全部):`server.grace_period`、`server.watch_config`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`。
+带时长字段(全部):`server.grace_period`、`server.watch_config`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`/`stale_if_error`。
 
 ### 字节大小
 
@@ -551,6 +554,7 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | 某个 upstream 没有主动检查 | ``upstream `app`: no active health check, only passive connect-failure marking`` |
 | **所有** upstream 都没有主动检查 | `no upstream has an active health check: a dead backend keeps receiving traffic until a request fails` |
 | `stale_while_revalidate` > `max_ttl` | ``site `app` location #0: `cache.stale_while_revalidate` 10800s exceeds `cache.max_ttl` 3600s: a stored entry is never older than `max_ttl`, so the window is effectively the shorter of the two`` |
+| `stale_if_error` > `max_ttl` | ``site `app` location #0: `cache.stale_if_error` 7200s exceeds `cache.max_ttl` 3600s: a stored entry is never older than `max_ttl`, so the window is effectively the shorter of the two`` |
 | 非 upstream location 上开了 `cache` | ``site `app` location #1: `cache` has no effect here, only `upstream` responses are stored`` |
 | `index` 清空且 `autoindex` 关 | ``site `app` location #5: no `index` file and `autoindex` off, directory requests will 404`` |
 | 跳转目标是相对路径 | ``site `app` location #4: redirect target `/new` is relative, some clients require an absolute URL`` |

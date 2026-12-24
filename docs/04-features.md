@@ -453,7 +453,14 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 | 只有 `max-age` | 用 `max-age` |
 | `max-age`/`s-maxage` 都没说,但有 `Expires` | `Expires` **单独**决定新鲜度,`default_ttl` 不参与 —— 所以它既能抬高也能压低。已过期或解析不出来按 RFC 9111 当「已过期」→ 不存。`Cache-Control` 说过话时 `Expires` 完全不参与 |
 
-新鲜度取 `s-maxage` → `max-age` → `Expires` → `default_ttl` 的第一个存在者,最终新鲜期 = `min(ttl, max_ttl)`;`no-cache`/`must-revalidate` 时强制为 0。`stale-while-revalidate` 优先取上游的,否则取 location 的,再 `min(max_ttl)`。
+新鲜度取 `s-maxage` → `max-age` → `Expires` → `default_ttl` 的第一个存在者,最终新鲜期 = `min(ttl, max_ttl)`;`no-cache`/`must-revalidate` 时强制为 0。
+
+两个过期窗口分开算,数值都是「上游说了听上游的,没说用 location 的」,再 `min(max_ttl)`(条目本来就不会比 `max_ttl` 更老):
+
+- `stale-while-revalidate`:过期之后照发旧体,同时有一个请求在后台重新拉。上游慢,客户端不等。
+- `stale-if-error`:上游报错(连不上、超时、5xx)时发旧体,而不是把故障转给客户端。窗口从**过期那一刻**起算,不是从写入那一刻(两个窗口都是),所以 `max-age=1h, stale-if-error=1d` 的对象在写进去 25 小时之内都还能替一个挂掉的上游答话。
+
+响应里的 `must-revalidate`、`proxy-revalidate`、`s-maxage` 是覆盖指令,两个窗口一起关(RFC 9111 §4.2.4:发过期体就是没跟上游核对过;§5.2.2.9:给了 `s-maxage` 的共享缓存不许用这两个扩展)。
 
 大小与淘汰:body 超过 `server.cache.max_object_size`(`4m`)→ 照常流给客户端但不存(每次都 MISS);单条超过 `server.cache.max_bytes` → 拒收;预算满 → 插入**之前**淘汰最久未用的条目(所以刚写进去的那条不会立刻被自己挤掉)。整存整取:最后一个字节到齐才可见,第一个读者承担完整回源。
 
@@ -463,7 +470,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 | --- | --- |
 | `HIT` | 命中且新鲜,直接发存量 |
 | `MISS` | 查了没有;或上游在回程把它判成不可缓存;或条目过期后重新取到全量 |
-| `STALE` | 命中的是过期条目,直接把过期体发给客户端(在 stale-while-revalidate 窗口内,或后台正在刷新) |
+| `STALE` | 命中的是过期条目,直接把过期体发给客户端:在 stale-while-revalidate 窗口内、后台正在刷新,或上游报错而条目还在 stale-if-error 窗口里 |
 | `REVALIDATED` | 命中的是过期条目,回源校验拿到 304 |
 | `BYPASS` | location 开了缓存,但这个请求没资格用:方法不是 GET/HEAD,带了 `Authorization`,或请求自己说 `Cache-Control: no-cache` / `max-age=0`(浏览器刷新就是后者,RFC 9111 要求回源确认) |
 
@@ -473,6 +480,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 - `no-store` / `private` / `max-age=0`(无 `default_ttl`)/ 带 location 没覆盖的 `Vary` / 状态 500:每次都 `MISS`。
 - 上游回 `Vary: Origin`、location 写 `cache: {vary: [origin]}`:`https://a.test`、`https://b.test`、不带 `Origin` 三档各自 `MISS` 一次再各自 `HIT`,后端一共只被取了三次,每档 HIT 时拿到的是自己那份 body。同一个响应换成 location 没写的 `Accept-Encoding`,或换成 `Vary: *`:每次都 `MISS`。
 - 上游回 `no-cache` + `ETag`:第二次 `X-Cache: REVALIDATED`,后端计数 +1 但 `fetches` 不变(证明是 304 而非重新取体)。
+- 上游回 `max-age=2`、随后整个进程停掉:location 写了 `cache: {stale_if_error: 600s}` 的那条得到 `X-Cache: STALE`(旧 body、带 `Age`);上游自己说 `stale-if-error=600` 的那条,即使所在 location 没配窗口也得到 `STALE`;同一条响应再加 `proxy-revalidate` 就变 502,两个窗口都没配的 location 也是 502,没存过东西的 URL 同样是 502。
 - 带 `Authorization` 或 `POST`:每次都 `BYPASS`,且不会污染缓存(随后匿名请求仍 `MISS`)。
 - 请求带 `Cache-Control: no-cache` 或 `max-age=0`:即使有新鲜条目也 `BYPASS` 回源,条目本身留着,下一个普通请求照样 `HIT`。
 - 没开 `cache` 的 location、`return` location、静态文件响应:根本没有 `X-Cache` 头。
@@ -480,7 +488,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 命中响应由 pingora 生成:插入 `Age`,响应版本按存储时的 h1.1 处理,缺 `Content-Length` 时补 `Transfer-Encoding: chunked`。`response_headers` / `clear_response_headers` 对命中响应同样生效(`response_filter` 在命中路径上也会跑)。
 
-未实现:磁盘后端(重启即空)、`stale-if-error`(上游报错时不发过期体,只有 stale-while-revalidate 窗口会)。主动失效有:`POST /cache/purge` 按完整 URL 或前缀清,见 [07-admin-api.md](07-admin-api.md)。
+未实现:磁盘后端(重启即空)。主动失效有:`POST /cache/purge` 按完整 URL 或前缀清,见 [07-admin-api.md](07-admin-api.md)。
 
 ## 响应头改写与 `clear_*`
 
@@ -612,6 +620,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 多区间 `Range` | 已实现 | `206` + `multipart/byteranges`,见「静态文件」 |
 | `If-Match` / `If-Unmodified-Since` | 已实现 | 前置条件失败回 412,排在 304 判定之前,见「静态文件」 |
 | 缓存磁盘后端 | 未排期 | 重启即空。立即失效已可用:`POST /cache/purge` |
+| `stale-if-error` | 已实现 | 上游报错时按窗口发过期体,`X-Cache: STALE`;上游的 `Cache-Control` 优先,location 的 `cache.stale_if_error` 兜底,`must-revalidate`/`proxy-revalidate`/`s-maxage` 关掉它。见响应缓存一节 |
 | `Vary` 变体键 | 已实现 | location 用 `cache.vary` 声明它按哪些请求头分档:声明齐了才存带 `Vary` 的响应,键里带上这些头的取值,同一 URL 的各变体互不覆盖;`Vary: *` 与没覆盖到的字段仍不存。见响应缓存一节 |
 | 按站点配证书路径 | 已实现 | `sites[].tls: {cert, key}` 把一个站点自己的证按 `server_names` 装进 SNI 仓库,热加载跟着换、撤掉就收回;`listen.tls.cert/key` 退回它该有的角色(这个地址的默认那一份)。已有证书也可以按 `server.auto_tls.dir` 的目录形态预置,区别是续期归谁,见 [08-tls-acme.md](08-tls-acme.md) |
 | `try_files` | 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件(顺序 `index` → `autoindex` → `fallback`)。不是完整的 `try_files` —— 没有「按列表逐级试多个候选」,见静态文件一节 |
