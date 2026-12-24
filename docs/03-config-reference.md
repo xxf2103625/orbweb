@@ -99,7 +99,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | --- | --- | --- | --- | --- |
 | `ca` | 字符串 | `letsencrypt` | `letsencrypt` / `letsencrypt-prod` / `letsencrypt-staging` 三个别名,或 `http(s)://` 开头的 ACME 目录 URL;其它 → error | 启动 |
 | `contact` | 字符串列表 | `[]` | 每项必须含 `@`,否则 error `contact \`x\` is not an address`;注册时自动补 `mailto:` 前缀 | 启动 |
-| `dir` | 路径 | `/var/lib/orbweb/acme` | 非空;启动时 `create_dir_all`,建不出来就直接启动失败(消息里有路径)。里面长 `account.json` 与 `certs/<domain>/{fullchain,privkey}.pem`(0600) | 启动 |
+| `dir` | 路径 | `/var/lib/orbweb/acme` | 非空;启动时 `create_dir_all`,建不出来就直接启动失败(消息里有路径)。里面长 `account.json`、`certs/<domain>/{fullchain,privkey}.pem`(0600)与 `acme.lock` —— 多个进程共用一个目录时,下单前先 `flock` 它,见 [08-tls-acme.md](08-tls-acme.md)「多个实例共用一个状态目录」。锁文件也在启动时打开一次,所以目录只读、或文件系统不认 advisory lock,当场失败并带上路径 | 启动 |
 | `renew_before` | 时长 | `30d` | `> 0`;`> 45d` → error(比 CA 签发的 90 天整条生命周期还长,等于每次扫都判定该续,先撞上 CA 的速率限制) | 启动 |
 | `ca_root` | 路径 | 未配 = 只信系统根 | `check` 会真读一次,读不到 → error;pebble 或私有 ACME 服务器要配 | 启动 |
 | `challenge` | `http01` \| `alpn01` \| `dns01` | `http01` | 只有这三个值。`alpn01` 让 CA 在 443 的 TLS 握手裡读答案(RFC 8737):站点不需要明文口,但签不了 `*.example.com`。`dns01` 用 TXT 记录证明域名是你的:唯一能签 `*.example.com` 的办法,也是主机在 80 端口上打不通时唯一的办法 | 启动 |
