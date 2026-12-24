@@ -11,9 +11,9 @@ cargo clippy --all-targets -- -D warnings
 rustfmt --edition 2024 --check src/*.rs
 cd web && pnpm install           # 前端依赖(只有 `web/` 需要 node)
 cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
-cd web && pnpm test              # 前端单元(vitest,76 项)
+cd web && pnpm test              # 前端单元(vitest,117 项)
 cd web && pnpm lint              # oxlint
-./tmp/m2_check.sh # 端到端:142 项 curl 断言,约 40 秒
+./tmp/m2_check.sh                # 端到端:190 项 curl 断言,约 40 秒
 ./tmp/cache_check.sh             # 响应缓存:77 项断言,约 20 秒
 ./tmp/watch_check.sh             # 配置 watcher:25 项断言,约 45 秒
 ./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点启停、页面挂在自己的站点后面:257 项断言,约 60 秒
@@ -34,6 +34,8 @@ cd web && pnpm lint              # oxlint
 ./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存,约 1 分钟(要 Linux + nginx + ab)
 ./tmp/proxy_profile.sh           # 反代剖析:吞吐 + wrk 百分位 + /proc 计时 + RSS 三时刻 + syscall,约 1 分钟(要 Linux + nginx + ab + wrk + strace)
 ```
+
+每套脚本都绑一批固定端口(`180xx`/`181xx`,acme 用 8080/8443/14000),所以跑之前确认没有别的实例或 ssh 隧道占着:`lsof -nP -iTCP -sTCP:LISTEN | grep -E "18[0-9]{3}|8443"`。端口被占时脚本不会把 bind 失败报给你看 —— 那台实例没起来,你看到的是一条 `run --test` 红加某一段整片的 404。
 
 没有 node 也能 `cargo build`:`build.rs` 先把空的 `web/dist` 建出来,`include_dir!` 展开时就看得到目录,`/ui/` 于是回答一句「这个二进制里没有管理页面」而不是编译失败。改过 `web/dist` 会自动重编二进制(`cargo::rerun-if-changed=web/dist`)。前端产物不入库(`web/.gitignore`),所以要带页面的构建必须先 `cd web && pnpm build`;`--no-default-features` 那条路不碰 node。
 

@@ -407,6 +407,25 @@
 - `real_ip_from` 上真链路:`book`/`mj`/`ws`/`rust-doc.com` 走 Cloudflare,对端永远是 CF 边缘,`book.log` 里改之前全是 `162.158.179.174`、`104.23.168.54` 这类地址;把 CF 的 22 段(取自 `https://api.cloudflare.com/client/v4/ips`)写进 `web` 与 `web-tls` 两个 listener,`PUT /config` 热加载 —— `version` 1 → 2、12 站点不变、进程没换(`listen` 的结构指纹只含 `addr`/`tls` 与条目增删,所以这个字段不需要 `--upgrade`)。之后同一份日志里就是真客户端 `103.150.181.145`;直连的 `backrun.cn` 不在这张表里,照旧按对端记 —— 只裁得动可信对端,说的就是这个。
 - 找日志时绕了一下,不是 bug:`book`/`backrun` 这些站点自己写了 `access_log.file`,访问行只进各自的文件,全局 `access.log` 里当然找不到(口径见 docs/05「access log 有两种落点」)。
 
+### 6.4 全套回归(2026-12-25 05:40,HEAD 4e94f55,已执行)
+
+| 套件 | 结果 |
+| --- | --- |
+| `cargo test` | 182 项全绿 |
+| `cd web && pnpm test` | 117 项全绿 |
+| `tmp/m2_check.sh` | 190 项全绿 |
+| `tmp/ws_check.sh` | 43 项全绿 |
+| `tmp/cache_check.sh` | 77 项全绿 |
+| `tmp/watch_check.sh` | 25 项全绿 |
+| `tmp/metrics_check.sh` | 55 项全绿 |
+| `tmp/logs_check.sh` | 35 项全绿 |
+| `tmp/m3_check.sh` | 257 项全绿 |
+| `tmp/acme_check.sh` | 66 项全绿 |
+| `tmp/dns01_check.sh` | 32 项全绿 |
+| `tmp/upgrade_check.sh` | 23 项全绿 —— 在部署机上拿**部署产物** `/usr/local/bin/orbweb` 跑的(Linux only:fd 交接是 pingora 的 Linux 实现) |
+
+一次假失败值得记下来:m2 头一轮红了 10 条,根因是本地一条 ssh 隧道占着 `127.0.0.1:18088` —— m2 的 `listen: behind-proxy` 正是这个口,绑不上那台实例就没起来,于是那一段 9 条断言全收到主实例的 404,而先红的是 `run --test preflights and exits`(它要绑同一批口)。也就是说端口冲突的样子是「一条 preflight 红 + 某一段整片 404」,而不是脚本自己报 bind 失败;跑端到端之前 `lsof -nP -iTCP -sTCP:LISTEN | grep 18` 看一眼,或者先把隧道停掉。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
