@@ -399,6 +399,12 @@
 - 03:05 在 xg 上把「每个配置里的名字都拿自己的证」逐个名字过了一遍(公网打源站,`-sigalgs` 用偏向 RSA 的那一整套):`backrun.cn`/`www.backrun.cn` → `DNS:backrun.cn DNS:www.backrun.cn`,`www.rust-doc.com`/`book.rust-doc.com`/`mj.rust-doc.com`/`ws.rust-doc.com` → 各自那张,六个全 200;`rust-doc.com`(apex,没有 A 记录所以从没签成过)与随手编的 `nope.example` 握手失败 —— 与启动 warn 点名的那份名单一字不差。没有 SNI 的握手仍拿 listener 自己的 `CN=www.rust-doc.com`。新开的 Chromium 里 `https://www.backrun.cn/` 直接渲染出页面,不再报 `ERR_CERT_COMMON_NAME_INVALID`(用户那个 Chrome 之前看到的是复用 socket 上的旧证)。
 - pebble 那两条(`the failure names the identifier the CA refused`、`GET /certs keeps the named failure for the next retry`)在本地红过一次,原因是 pebble 的 VA 在 challtestsrv 的 DNS 记录生效之前就去解析 `acme.test`,报的是 `could not resolve URL http://acme.test:8080/…`;整脚本重跑全绿。记为环境竞态,不是代码问题 —— 但脚本可以改成先等 challtestsrv 的名字可解析再进签发段。
 
+05:10 用新二进制(79250eb)在 xg 上把管理页在真浏览器里走了一遍,并把 `real_ip_from` 放到了它做出来要解决的那个场景里(CF 挡在前面)。
+
+- 走查(headless Chromium 打 `http://127.0.0.1:8088/ui/`,经 ssh 端口转发):口令登录换到会话 cookie,页头变成 `token·可写` + 退出;概览报 12 站点 / 8 启用 / 2 监听口 / 6 张证与各自剩余天数、3 个 upstream 全绿、缓存 0 B / 64.0 MiB;站点表把「定义在哪个文件」列出来,`backrun.yaml` 与 `xg.yaml` 混排正确,`catchall` 带兜底标;后端页 3/3 可用并列出地址;证书页的 issuer 与 SAN 与 `openssl s_client` 看到的一致;配置页拿到 `/etc/orbweb/orbweb.yaml` 全文可编辑;日志页实时收到真访问行(带 `listener=`/`site=`/`rt=` 那些字段);指标页四张图,三张有曲线(请求速率、P50 1.00ms / P99 1.98ms、5xx 0% + 4xx 6%),缓存那张在无可缓存请求时写「这段时间没有可缓存的请求」而不是画一条 0 —— 空态是对的。
+- `real_ip_from` 上真链路:`book`/`mj`/`ws`/`rust-doc.com` 走 Cloudflare,对端永远是 CF 边缘,`book.log` 里改之前全是 `162.158.179.174`、`104.23.168.54` 这类地址;把 CF 的 22 段(取自 `https://api.cloudflare.com/client/v4/ips`)写进 `web` 与 `web-tls` 两个 listener,`PUT /config` 热加载 —— `version` 1 → 2、12 站点不变、进程没换(`listen` 的结构指纹只含 `addr`/`tls` 与条目增删,所以这个字段不需要 `--upgrade`)。之后同一份日志里就是真客户端 `103.150.181.145`;直连的 `backrun.cn` 不在这张表里,照旧按对端记 —— 只裁得动可信对端,说的就是这个。
+- 找日志时绕了一下,不是 bug:`book`/`backrun` 这些站点自己写了 `access_log.file`,访问行只进各自的文件,全局 `access.log` 里当然找不到(口径见 docs/05「access log 有两种落点」)。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
