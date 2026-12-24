@@ -180,7 +180,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,213 项断言):
+已验的(`tmp/m3_check.sh`,214 项断言):
 
 - 没有 `server.admin` 就没有端口。
 - 缺 token / 错 token / 少了 `Bearer ` 前缀都 401;`/healthz` 不要 token。

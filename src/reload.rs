@@ -542,6 +542,16 @@ impl Applier {
         text: &str,
         actor: &str,
     ) -> Result<Applied, EditError> {
+        // Write, apply, and -- when the apply refuses -- restore and re-baseline: one critical
+        // section. The watcher polls without the lock, so a poll landing between the restore and the
+        // re-baseline sees the restored file's fresh mtime, calls that a change, and applies text
+        // identical to what is already serving -- a version, an audit line and a rollback slot spent
+        // on nothing, and every client's `ETag` invalidated for it.
+        let _one_at_a_time = self
+            .apply_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         let previous = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) => return Err(EditError::Io(format!("{}: {e}", path.display()))),
@@ -560,7 +570,7 @@ impl Applier {
         if let Err(e) = write_atomic(path, text) {
             return Err(EditError::Io(e));
         }
-        match self.apply(Source::ApiEdit, actor) {
+        match self.apply_locked(Source::ApiEdit, actor) {
             Ok(applied) => Ok(applied),
             Err(reject) => {
                 // Back to what was there: the running configuration never moved, so the file
@@ -600,6 +610,29 @@ impl Applier {
         outcome
     }
 
+    /// Apply a change the watcher thinks it saw, or nothing if it no longer exists.
+    ///
+    /// The poll that brought the watcher here ran without the apply lock, and an Admin API write can
+    /// land in between. A write the configuration refused has by then written the old text back and
+    /// taken the files as seen, so there is nothing left to apply -- and applying anyway spends a
+    /// version, an audit line and a rollback slot on text identical to what is already serving,
+    /// which is the phantom this watcher's own contract promises not to make.
+    pub fn apply_watched(&self, actor: &str) -> Result<Option<Applied>, Reject> {
+        crate::logging::files().reopen();
+
+        let _one_at_a_time = self
+            .apply_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if !self.config_changed() {
+            return Ok(None);
+        }
+        let outcome = self.apply_locked(Source::File, actor);
+        self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
+        outcome.map(Some)
+    }
+
     fn apply_inner(&self, source: Source<'_>, actor: &str) -> Result<Applied, Reject> {
         // Reopen the log files first, before anything can bail out: logrotate's `postrotate`
         // step only sends `orbweb reload`, and the moved-away file keeps the old fd until this
@@ -611,6 +644,11 @@ impl Applier {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        self.apply_locked(source, actor)
+    }
+
+    /// The apply itself. The caller holds `apply_lock`.
+    fn apply_locked(&self, source: Source<'_>, actor: &str) -> Result<Applied, Reject> {
         let mut text = match source {
             // An `ApiEdit` already put its text in the file, so from here it is a file read like
             // any other; what it is stored in the audit log as differs, not what gets applied.
@@ -911,14 +949,17 @@ impl BackgroundService for ConfigWatcher {
                     if !self.applier.config_changed() {
                         continue;
                     }
-                    match self.applier.apply(Source::File, "watch") {
-                        Ok(applied) => log::info!(
+                    match self.applier.apply_watched("watch") {
+                        // The change was ours after all: an API write that was refused put the old
+                        // text back while this poll was on its way to the lock.
+                        Ok(None) => {}
+                        Ok(Some(applied)) => log::info!(
                             "configuration changed on disk, applied version {}",
                             applied.version
                         ),
                         Err(reject) => {
-                            // `apply` already took the file as seen, so this error is printed once
-                            // and the next edit is noticed like any other.
+                            // The refusal path already took the file as seen, so this error is
+                            // printed once and the next edit is noticed like any other.
                             log::error!(
                                 "watched configuration change refused: {}",
                                 reject.message()

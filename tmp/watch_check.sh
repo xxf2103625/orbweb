@@ -106,6 +106,23 @@ want "the site still serves what it did" "$(served)" "third"
 settled
 want "the rollback is not applied as a change nobody made" \
   "$(logs | grep -c 'configuration changed on disk, applied version')" "2"
+# The window is the poll that starts while an API write is in flight: it sees the refused text,
+# waits for the apply lock behind that write, and then finds the rollback already back in place.
+# Applying what it holds would be a phantom version, so the check is repeated under the lock. A
+# few rounds raise the chance of landing in that window; the text differs each round so the write
+# is never a no-op against the file.
+for round in 2 3 4 5; do
+  ver=$(curl -sS -m 5 "http://127.0.0.1:18099/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+  body=$(python3 -c "import json,sys; print(json.dumps({'name':'one','server_names':['watch.test'],'listen':['nosuch'],'locations':[{'path':'/','return':{'status':200,'body':'no $round\\\\n'}}]}))")
+  code=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X PUT \
+    -H "If-Match: \"$ver\"" -H 'Content-Type: application/json' \
+    -d "$body" "http://127.0.0.1:18099/sites/one")
+  want "round $round: the refused write is refused" "$code" "422"
+  want "round $round: nothing of it is left in the file" "$(grep -c 'nosuch' "$FRAG")" "0"
+  settled
+done
+want "and no round left a phantom version behind" \
+  "$(logs | grep -c 'configuration changed on disk, applied version')" "2"
 
 # --- an entry-file edit works the same way ----------------------------------
 python3 - <<'PY'
