@@ -17,9 +17,10 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Extension, Path, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
+use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -29,12 +30,16 @@ use pingora::services::background::BackgroundService;
 use serde::Deserialize;
 use serde_json::json;
 use serde_yaml_ng::Value as Yaml;
+use std::convert::Infallible;
 use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::acme::Acme;
 use crate::config::{AdminConfig, AdminRole, Config, ServerEntry};
 use crate::edit;
 use crate::limits::Limiters;
+use crate::live;
 use crate::metrics;
 use crate::pool::Pools;
 use crate::reload::{Applier, EditError, Reject, Source};
@@ -302,6 +307,10 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/certs", get(list_certs))
         .route("/certs/issue", post(issue_cert))
         .route("/log/level", get(get_log_level).put(put_log_level))
+        // Both read the lines the process still holds in memory; `/logs/stream` keeps sending them
+        // as they are written. A read, so a `viewer` token can watch a deploy.
+        .route("/logs", get(logs))
+        .route("/logs/stream", get(logs_stream))
         // A scrape is a monitor too, but one that reads which sites and backends exist, so it is
         // not open the way `/healthz` is: metrics should not face the public internet.
         .route("/metrics", get(scrape))
@@ -440,6 +449,207 @@ async fn readyz(State(state): State<Arc<AdminState>>) -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         format!("no healthy backend behind: {}\n", dead.join(", ")),
     )
+        .into_response()
+}
+
+/// What `/logs` and `/logs/stream` are asked for.
+#[derive(Debug, Deserialize)]
+struct LogQuery {
+    /// `access`, `error`, or `both`. `access` when nothing is said.
+    #[serde(default)]
+    kind: Option<String>,
+    /// How many lines to start from, **per kind**. The ring's capacity is the ceiling.
+    #[serde(default)]
+    tail: Option<usize>,
+    /// `0` sends the tail and stops; the default keeps the connection open and follows.
+    #[serde(default)]
+    follow: Option<String>,
+}
+
+/// Is this query value telling the stream not to follow? Spelled as text because a query string is
+/// text, and `?follow=0` is what a shell or a URL bar produces.
+fn switched_off(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0") | Some("false") | Some("no")
+    )
+}
+
+/// Which kinds a `kind=` asks for, or the answer to give a value that names no log.
+fn log_kinds(wanted: Option<&str>) -> Result<&'static [&'static str], Response> {
+    match wanted.unwrap_or(live::ACCESS) {
+        live::ACCESS => Ok(&[live::ACCESS][..]),
+        live::ERROR => Ok(&[live::ERROR][..]),
+        "both" => Ok(&[live::ACCESS, live::ERROR][..]),
+        other => Err(err(
+            StatusCode::BAD_REQUEST,
+            &format!("`{other}` is not a log; `kind` is `access`, `error`, or `both`"),
+        )),
+    }
+}
+
+fn line_json(line: &live::Line) -> serde_json::Value {
+    json!({"seq": line.seq, "kind": line.kind, "text": line.text})
+}
+
+/// The event's name is the kind (`access` / `error`), so a viewer that asked for `both` knows which
+/// log a line came from without guessing at the text — an access line is not always the
+/// IP-address-prefixed shape (`access_log.format: json` starts one with `{`).
+fn line_event(line: &live::Line) -> Event {
+    Event::default()
+        .event(line.kind)
+        .id(line.seq.to_string())
+        .data(line.text.clone())
+}
+
+fn json_event(name: &str, body: &serde_json::Value) -> Event {
+    Event::default()
+        .event(name)
+        .json_data(body)
+        .expect("an object of strings and numbers always serialises")
+}
+
+/// `GET /logs` — the newest lines this process still holds, oldest first.
+///
+/// The file is the history; this is what the process remembers, which is also the only answer
+/// there is for an access log with no `file` and for the error log (both go to stderr). Lines
+/// written before this process started, or by the process a `--upgrade` replaced, are not here —
+/// `docs/07-admin-api.md` says how big the ring is.
+async fn logs(Query(query): Query<LogQuery>) -> Response {
+    let kinds = match log_kinds(query.kind.as_deref()) {
+        Ok(kinds) => kinds,
+        Err(response) => return response,
+    };
+    let want = query.tail.unwrap_or(100).clamp(1, live::CAPACITY);
+    let mut lines = Vec::new();
+    for kind in kinds {
+        lines.extend(live::tail(kind, want));
+    }
+    lines.sort_by_key(|line| line.seq);
+    let body = json!({
+        "kinds": kinds,
+        "capacity": live::CAPACITY,
+        "held": {
+            "access": live::held(live::ACCESS),
+            "error": live::held(live::ERROR),
+        },
+        "lines": lines.iter().map(|line| line_json(line)).collect::<Vec<_>>(),
+    });
+    Json(body).into_response()
+}
+
+/// `GET /logs/stream` — the same lines, pushed as server-sent events.
+///
+/// Three things make it usable rather than merely live: it starts from the tail instead of from
+/// now, `Last-Event-ID` resumes from the sequence the client stopped at, and a viewer that falls
+/// behind is told how many lines it missed instead of quietly reading a log with holes in it.
+/// The fan-out is lossy on purpose — nobody watching a log gets to slow one down.
+async fn logs_stream(headers: HeaderMap, Query(query): Query<LogQuery>) -> Response {
+    let kinds = match log_kinds(query.kind.as_deref()) {
+        Ok(kinds) => kinds,
+        Err(response) => return response,
+    };
+    let want = query.tail.unwrap_or(100).clamp(1, live::CAPACITY);
+    let follow = !switched_off(query.follow.as_deref());
+    // A reconnect names the line it stopped at; a first open asks for the tail.
+    let after = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    // Listen before reading the ring: a line published in between waits in the receiver's queue
+    // and is filtered out by sequence below, so the seam between history and live loses nothing.
+    let mut receiver = live::subscribe();
+    let (replay, dropped) = match after {
+        Some(seq) => {
+            let mut lines = Vec::new();
+            let mut dropped = 0;
+            for kind in kinds {
+                let replay = live::since(kind, seq);
+                lines.extend(replay.lines);
+                dropped += replay.dropped;
+            }
+            lines.sort_by_key(|line| line.seq);
+            (lines, Some(dropped))
+        }
+        None => {
+            let mut lines = Vec::new();
+            for kind in kinds {
+                lines.extend(live::tail(kind, want));
+            }
+            lines.sort_by_key(|line| line.seq);
+            (lines, None)
+        }
+    };
+    let (sender, body) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    let hello = json!({
+        "kinds": kinds,
+        "capacity": live::CAPACITY,
+        "held": {
+            "access": live::held(live::ACCESS),
+            "error": live::held(live::ERROR),
+        },
+        "follow": follow,
+        "resumed": after.is_some(),
+    });
+    tokio::spawn(async move {
+        // The client hanging up closes the receiver, and every `send` below then fails: that is
+        // how this task learns the browser is gone, without a watch channel for it.
+        let mut last = after.unwrap_or(0);
+        if sender.send(Ok(json_event("hello", &hello))).await.is_err() {
+            return;
+        }
+        if dropped.is_some_and(|lost| lost > 0) {
+            let gap = json!({"dropped": dropped, "since": after});
+            if sender.send(Ok(json_event("gap", &gap))).await.is_err() {
+                return;
+            }
+        }
+        for line in replay {
+            if line.seq <= last {
+                continue;
+            }
+            last = line.seq;
+            if sender.send(Ok(line_event(&line))).await.is_err() {
+                return;
+            }
+        }
+        if !follow {
+            return;
+        }
+        loop {
+            match receiver.recv().await {
+                Ok(line) => {
+                    // Sequence, not identity: the ring and the queue both carry a line the client
+                    // may already have.
+                    if line.seq <= last {
+                        continue;
+                    }
+                    last = line.seq;
+                    if !kinds.contains(&line.kind) {
+                        continue;
+                    }
+                    if sender.send(Ok(line_event(&line))).await.is_err() {
+                        return;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(lost)) => {
+                    let gap = json!({"dropped": lost, "since": last});
+                    if sender.send(Ok(json_event("gap", &gap))).await.is_err() {
+                        return;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+    axum::response::sse::Sse::new(ReceiverStream::new(body))
+        // A comment every 15s: a browser cannot tell a dead stream from a quiet one, and neither
+        // can anything in between that decides an idle connection may go.
+        .keep_alive(
+            KeepAlive::new()
+                .interval(std::time::Duration::from_secs(15))
+                .text("ping"),
+        )
         .into_response()
 }
 

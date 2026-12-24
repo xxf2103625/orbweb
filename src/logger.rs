@@ -117,13 +117,26 @@ impl log::Log for Logger {
         }
         // The shape `env_logger`'s default wrote, so log files and the greps in the end-to-end
         // scripts keep looking the same.
-        eprintln!(
+        let line = format!(
             "[{} {:5} {}] {}",
             Local::now().format("%Y-%m-%dT%H:%M:%S%:z"),
             record.level(),
             record.target(),
             record.args()
         );
+        // The error log has no file of its own (stderr, or whatever `server.error_log` is
+        // redirected to when daemonised), so this is the one place its lines can be counted and
+        // streamed from. An access line with no `file` arrives here too, and stays an access line:
+        // the stream follows the log a line belongs to, not the stream it was printed on.
+        crate::live::publish(
+            if record.target() == "access" {
+                crate::live::ACCESS
+            } else {
+                crate::live::ERROR
+            },
+            &line,
+        );
+        eprintln!("{line}");
     }
 
     fn flush(&self) {}
