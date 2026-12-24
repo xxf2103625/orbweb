@@ -293,6 +293,25 @@ want "the pool is still the one that applied" \
   "$(api GET /status '' | field '[.upstreams[]|select(.name=="app-a").backends[].addr]|join(",")')" \
   "127.0.0.1:19101,127.0.0.1:19102"
 
+# --- who the audit log blames -------------------------------------------------
+# The last accepted change was `PUT /upstreams/app-a/servers`: it went through the file, but a
+# person made it over the API. `from_file` is the field that separates that from an edit someone
+# made in an editor, so it has to say false.
+has "an API edit of a file is audited as an API edit" "$(tail -1 tmp/m3-audit.log)" '"from_file":false'
+
+# --- rotating the admin token over the API ------------------------------------
+# The address, the token and the audit path are read once when the admin service is built: the
+# write has to be refused and name what needs a new process, not answered with a 200 that leaves
+# the old token in place.
+rotated=$(api GET /config '' | body_of | sed 's/token: m3token/token: rotatedtoken/')
+want "PUT /config with a new admin token is refused" \
+  "$(api PUT /config "$rotated" "If-Match: $ver" | code_of)" "409"
+has "and the refusal names server.admin" \
+  "$(api PUT /config "$rotated" "If-Match: $ver" | body_of)" 'server.admin'
+want "the old token still authenticates" "$(api GET /status '' | code_of)" "200"
+want "and the refused write left no version behind" \
+  "$(api GET /status '' | field .version)" "$ver"
+
 kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
 grep -q 'admin api on http://127.0.0.1:18088' tmp/m3-run.log \
   && ok "start-up logs the admin address" || bad "start-up logs the admin address" "$(grep -c admin tmp/m3-run.log)"

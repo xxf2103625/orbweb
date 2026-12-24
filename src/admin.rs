@@ -487,7 +487,7 @@ async fn put_site(
         Ok(None) => return not_found(&state, "site", &name),
         Err(response) => return response,
     };
-    let block = edit::site_block(&site, span.item_indent);
+    let block = edit::site_block(&site, span.item_indent, span.anchor.as_deref());
     let edited = edit::splice(&text, &span.span, &block);
     let what = format!("PUT /sites/{name}");
     let response = if path == state.applier.path() {

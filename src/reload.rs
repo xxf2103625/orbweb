@@ -96,6 +96,10 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
     // it in a tuple of `server:` settings: the account, contact and state directory are resolved
     // when the `acme` service is built, and a reload cannot move them.
     parts.push(("server.auto_tls".to_string(), format!("{:?}", s.auto_tls)));
+    // Same reason, named separately for the same reason: `AdminService` takes the address, the
+    // token and the audit path once when the service is built, so rotating the admin token over
+    // the API has to be refused rather than answered with a `200` that changes nothing.
+    parts.push(("server.admin".to_string(), format!("{:?}", s.admin)));
     for l in &cfg.listen {
         parts.push((
             format!("listen `{}`", l.id),
@@ -183,6 +187,12 @@ fn changed_parts(old: &[(String, String)], new: &[(String, String)]) -> Vec<Stri
             changed.push(format!("{name} (removed)"));
         }
     }
+    if changed.is_empty() && old != new {
+        // Same entries with the same contents, in a different order. Only `listen:` is a list, and
+        // the order is load-bearing there (the tables are zipped against it), so name it rather
+        // than refuse with nothing to point at.
+        changed.push("listen: order".to_string());
+    }
     changed
 }
 
@@ -225,8 +235,14 @@ pub struct Applied {
 /// Where a change comes from: the file on disk, or text the Admin API is about to write to it.
 #[derive(Debug)]
 pub enum Source<'a> {
+    /// Whatever the entry file and its fragments hold now: `SIGHUP`, `POST /reload`, the watcher.
     File,
+    /// A configuration text that came in the request body: `PUT /config`, `POST /config/rollback`.
     Text(&'a str),
+    /// An Admin API edit of one of the configuration's own files (`PUT /sites/{name}`,
+    /// `PUT /upstreams/{name}/servers`). The text goes through the file, but a person made the
+    /// change over the API, and the audit log has to be able to tell that from an out-of-band edit.
+    ApiEdit,
 }
 
 /// Everything a configuration change goes through: parse, validate, refuse structural changes,
@@ -253,6 +269,12 @@ pub struct Applier {
     /// applied. The watcher compares against this, which is also what stops a change the Admin API
     /// wrote itself from triggering a second reload.
     watch: Mutex<WatchState>,
+    /// One `apply` at a time. `SIGHUP`, the watcher and the Admin API each get their own runtime,
+    /// and an apply that read the file just before another one wrote it would otherwise swap its
+    /// older tables in *after* the newer ones: the file ahead of the tables, the version advanced
+    /// twice, both applies logged as a success, and with `watch_config: 0` nothing left to settle
+    /// it. Nothing here takes long enough for the queue to matter.
+    apply_lock: Mutex<()>,
 }
 
 /// How many past configurations to keep for `POST /config/rollback`.
@@ -283,6 +305,7 @@ impl Applier {
                 paths: watched,
                 key,
             }),
+            apply_lock: Mutex::new(()),
         })
     }
 
@@ -457,12 +480,19 @@ impl Applier {
         if let Err(e) = write_atomic(path, text) {
             return Err(EditError::Io(e));
         }
-        match self.apply(Source::File, actor) {
+        match self.apply(Source::ApiEdit, actor) {
             Ok(applied) => Ok(applied),
             Err(reject) => {
                 // Back to what was there: the running configuration never moved, so the file
                 // must not have either.
                 let restored = write_atomic(path, &previous).is_ok();
+                if restored {
+                    // `rejected` re-baselined the watcher while the refused text was on disk; the
+                    // file no longer holds it. Left alone, the next poll would see a change, apply
+                    // the rollback as a brand-new version, bump the `ETag` every client holds, and
+                    // fill the audit log and the rollback history with a change nobody made.
+                    self.forgive_change();
+                }
                 Err(EditError::Refused { reject, restored })
             }
         }
@@ -474,8 +504,10 @@ impl Applier {
     fn rejected(&self, reject: Reject, source: &Source<'_>) -> Reject {
         // Only a change that came off disk has been seen. A refused `Source::Text` never read the
         // file, and re-baselining there would mark an edit that is still pending as seen and drop
-        // it without a word: the file and the running configuration would part ways for good.
-        if matches!(source, Source::File) {
+        // it without a word: the file and the running configuration would part ways for good. An
+        // `ApiEdit` did put its text on disk, so it counts as seen even though the write is about
+        // to be undone.
+        if matches!(source, Source::File | Source::ApiEdit) {
             self.forgive_change();
         }
         reject
@@ -488,8 +520,15 @@ impl Applier {
         // runs. A refused change or a broken configuration must not stop the rotation.
         crate::logging::files().reopen();
 
+        let _one_at_a_time = self
+            .apply_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         let mut text = match source {
-            Source::File => self.file_text().map_err(|e| Reject::Invalid(vec![e]))?,
+            // An `ApiEdit` already put its text in the file, so from here it is a file read like
+            // any other; what it is stored in the audit log as differs, not what gets applied.
+            Source::File | Source::ApiEdit => self.file_text().map_err(|e| Reject::Invalid(vec![e]))?,
             Source::Text(text) => text.to_string(),
         };
         let cfg = match self.parse_text(&text) {
@@ -831,6 +870,50 @@ sites:
             &cfg,
             None,
         )
+    }
+
+    #[test]
+    fn a_reorder_of_listen_is_refused_by_name_too() {
+        // `apply` compares the whole fingerprint vector, which is order-sensitive on purpose (the
+        // tables are zipped against `listen:`), but `changed_parts` matches entries by name and so
+        // finds nothing when only the order moved. The refusal still has to point at something.
+        let before = vec![
+            ("listen `a`".to_string(), "x".to_string()),
+            ("listen `b`".to_string(), "y".to_string()),
+        ];
+        let after = before.iter().rev().cloned().collect::<Vec<_>>();
+        assert_eq!(
+            changed_parts(&before, &after),
+            vec!["listen: order".to_string()]
+        );
+        assert!(changed_parts(&before, &before).is_empty());
+    }
+
+    /// The admin address, token and audit path are read once when the service is built, so a write
+    /// that changes them has to be refused by name rather than answered with a `200` that leaves
+    /// the old token serving.
+    #[test]
+    fn rotating_the_admin_token_is_refused_by_name() {
+        let dir = Dir::new("admintoken");
+        let path = dir.0.join("orbweb.yaml");
+        let with_admin = BASE.replace(
+            "  daemon: false\n",
+            "  daemon: false\n  admin:\n    listen: 127.0.0.1:18088\n",
+        );
+        std::fs::write(&path, &with_admin).expect("write");
+        let applier = applier(&path);
+        let rotated = with_admin.replace(
+            "    listen: 127.0.0.1:18088\n",
+            "    listen: 127.0.0.1:18088\n    token: rotated\n",
+        );
+        match applier.apply(Source::Text(&rotated), "admin") {
+            Err(Reject::Structural(changed)) => assert!(
+                changed.iter().any(|part| part == "server.admin"),
+                "{changed:?} should name server.admin"
+            ),
+            Err(other) => panic!("expected a structural refusal, got {other:?}"),
+            Ok(applied) => panic!("a token the running service cannot adopt applied anyway: {applied:?}"),
+        }
     }
 
     /// The watcher must not chase the process's own writes: an Admin API change rewrites the entry

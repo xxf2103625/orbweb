@@ -84,7 +84,7 @@ server:
 2. 只替换那一个条目占的那几行,文件其余部分一字不动 —— 包括注释。`src/edit.rs` 干这件事:定位 `sites:` 里 `name:` 匹配的那一项、或 `upstreams.<name>.servers` 的值块,连缩进一起按原文件的写法写回。整文件 `serde_yaml` 往返也能改,但那会把操作员写的注释全抹掉,diff 变成「整个文件变了」。
 3. 走同一条 `apply`:入口文件被改 → `Source::Text`(探针文件先验后写);fragment 被改 → 先写文件再 `apply`,被拒就把原文写回去(fragment 没法做探针校验:同名的探针会被同一个 `include:` 通配符收进去,配置里就会多出两份那个站点)。写失败与回滚失败都如实报:回滚没成时正文会点名那个文件现在留着被拒的文本。
 
-`PUT /sites/{name}` 的正文会被重新序列化(键顺序与值保留,正文里的注释不保留);`GET /sites/{name}` 返回的是文件里原本那几行,所以带注释读、改完写回去,只有那一项的注释会丢。`PUT /upstreams/{name}/servers` 空数组直接 `422`(空池子等于每个请求 502),地址写错由配置校验拒绝,被拒的文本不会留在磁盘上。
+`PUT /sites/{name}` 找得到任何写法的条目 —— `- name: one`、单独一个 `-` 把键写在下面、`- name: one  # 注释`、单行 flow 风格 `- {name: one, …}`(跨行的 flow 除外);条目原本带的 `&anchor` 会写回去,指向它的 `*anchor` 不会因此断掉。正文会被重新序列化(键顺序与值保留,正文里的注释不保留);`GET /sites/{name}` 返回的是文件里原本那几行,所以带注释读、改完写回去,只有那一项的注释会丢。`PUT /upstreams/{name}/servers` 空数组直接 `422`(空池子等于每个请求 502),地址写错由配置校验拒绝,被拒的文本不会留在磁盘上,watcher 也不会把它当成一次新的外部改动再应用一遍。`servers:` 列表两种合法缩进(`- ` 比键深,或与键同列 —— 后者是 YAML 库自己会写出来的形状)都认。
 
 改名不是 `PUT /sites/{name}` 的职责:正文里的 `name` 与路径不一致就是 `422`,改名 = 写一个新站点 + 删掉旧的。
 
@@ -129,6 +129,8 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 ```json
 {"ts":"2026-12-24T03:47:52Z","actor":"alice","version":2,"from_file":false}
 ```
+
+`from_file` 分的是「谁动的手」:`true` = 从磁盘上看到的(`SIGHUP`、`POST /reload`、watcher 轮询到的外部编辑),`false` = 有人通过 API 写的。`PUT /sites/{name}` 与 `PUT /upstreams/{name}/servers` 虽然也落到文件里,但它们是 API 写的,记 `false`。
 
 回滚用的历史配置存在内存里:最近 8 版 `(version, 入口文件全文)`,进程启动时把当时磁盘上的那份记为版本 1,所以「回到启动时的样子」总做得到。写盘而不是写内存这件事已经由第 5 步保证,回滚就是把历史文本再走一遍完整应用 —— 因此它同样受结构指纹约束,也同样推进版本。
 
