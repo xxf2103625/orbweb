@@ -488,7 +488,26 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 命中响应由 pingora 生成:插入 `Age`,响应版本按存储时的 h1.1 处理,缺 `Content-Length` 时补 `Transfer-Encoding: chunked`。`response_headers` / `clear_response_headers` 对命中响应同样生效(`response_filter` 在命中路径上也会跑)。
 
-未实现:磁盘后端(重启即空)。主动失效有:`POST /cache/purge` 按完整 URL 或前缀清,见 [07-admin-api.md](07-admin-api.md)。
+未实现:磁盘后端(重启即空)。主动失效有:`POST /cache/purge` 按完整 URL、前缀或站点名清,见 [07-admin-api.md](07-admin-api.md)。
+
+## 响应压缩
+
+`locations[].gzip` 打开后,回源的响应在发给客户端之前被 gzip。压缩发生在**写缓存之前**,所以存进去的就是第一个读者拿到的那份字节:第二个 gzip 客户端拿到已经压好的 body,不会再压一遍,也不会把压缩体塞给没要压缩的客户端 —— 缓存键里多了一个 `accept-encoding` 维度。
+
+- 压不压由压缩器自己的规则定:Content-Type 得是文本类(`text/*`、`application/*`、`font/*`、`image/svg+xml`、`binary/octet-stream`,名字里带 `zip` 的不压)、body 至少 20 字节、并且客户端 `Accept-Encoding` 里**第一个**压缩器认识的编码是 gzip。`q` 值不被理会(压缩器不看,orbweb 算键时也不看),所以 `br, gzip` 这种请求从只压 gzip 的 orbweb 拿到的就是不压的体,而且它有自己的条目。`deflate`、`identity` 是压缩器不认识的名字,会被跳过,`deflate, gzip` 就是要 gzip。
+- 压过的响应去掉 `Content-Length` 与 `Accept-Ranges`、加 `Transfer-Encoding: chunked`,强 `ETag` 削弱成 `W/"..."`(RFC 9110 §8.8.1,nginx 同样做法),`Vary: Accept-Encoding` 由压缩器加上。
+- 因此开了 `gzip` 的 location 认得 `Accept-Encoding` 这个 `Vary` 字段:键里本来就有这一维。否则压缩器给每份可压响应都加上这个 `Vary`,会让压缩 location 一份响应都存不下。
+- `HEAD` 不压(没有 body 可压),`204`/`304` 同理;后端已经压过的响应原样透传。
+- 只有回源的 location 有效:`return`、`root`/`alias` 的响应由 orbweb 自己写出,不走这条流水线,写在它们上面是 warning 并在建表时丢掉。**静态文件因此目前不压缩。**
+
+可验证的表述(`tmp/cache_check.sh` 的 gzip 一节):
+
+- `Accept-Encoding: gzip` 拿到 `Content-Encoding: gzip`、`Vary: Accept-Encoding`、`Transfer-Encoding: chunked`,没有 `Content-Length`;`curl --compressed` 解出来就是后端写的 JSON(页脚没写完的 gzip 流 curl 会直接报错)。
+- 同一 URL 第二次带 gzip 请求 → `X-Cache: HIT`,后端计数不动,解出来还是那份 body。
+- `Accept-Encoding: br` → 没有 `Content-Encoding`,而且 `X-Cache: MISS`(它有自己的条目)。
+- `deflate, gzip;q=1.0` → `Content-Encoding: gzip`。
+- 上游给强 `ETag` → 压缩响应里是 `etag: W/"..."`。
+- `gzip: {level: 0}` → `check` error;`return` location 上写 `gzip: true` → warn。
 
 ## 响应头改写与 `clear_*`
 

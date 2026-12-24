@@ -140,8 +140,11 @@ for directive in private no-cache,max-age=0 max-age=0; do
   want "origin refusal '$directive' misses twice" "$(cache_state "/hit?cc=$directive")" "MISS"
 done
 
-want "Vary is refused without variance keys" "$(cache_state '/hit?cc=max-age=60&vary=Accept-Encoding')" "MISS"
-want "Vary is refused every time" "$(cache_state '/hit?cc=max-age=60&vary=Accept-Encoding')" "MISS"
+# `/vary` rather than `/hit`: that location's key covers `Origin` and nothing else, so a `Vary`
+# naming Accept-Encoding is genuinely uncovered. The `/` location now compresses, and a compressing
+# location covers that field by definition -- see the gzip section at the end.
+want "Vary is refused without variance keys" "$(cache_state '/vary?cc=max-age=60&vary=Accept-Encoding')" "MISS"
+want "Vary is refused every time" "$(cache_state '/vary?cc=max-age=60&vary=Accept-Encoding')" "MISS"
 
 want "a 500 is not stored" "$(cache_state /dead)" "MISS"
 want "a 500 misses again" "$(cache_state /dead)" "MISS"
@@ -366,6 +369,87 @@ sites:
         cache: {default_ttl: 60s, max_ttl: 1h, stale_if_error: 2h}
 YAML
 has 'check warns that a `stale_if_error` over `max_ttl` is clamped' "$($BIN check -c tmp/cache_bad8.yaml 2>&1)" 'stale_if_error'
+
+# --- gzip: what the first reader gets is what the store keeps ----------------
+# The compressor's own rules (a text-ish content type, at least 20 bytes, and the first coding the
+# client names has to be one it produces) are pingora's business. What is orbweb's promise, and
+# what these check: the stored entry belongs to one coding, a client that asked for another never
+# sees it, and a body that came back through `--compressed` is a stream whose footer arrived.
+# The stale-if-error section above took the backend down on purpose and left it down; the checks
+# here need one, and nothing after them looks at the store again.
+python3 tmp/echo.py 19101 echo & E1=$!
+for _ in $(seq 40); do
+  curl -sS -m 2 -o /dev/null "$BASE/hit?slot=gzipwake" 2>/dev/null && break
+  sleep 0.25
+done
+GZ="/hit?cc=max-age=60&slot=gzip1"
+hasnt() { case "$2" in *"$3"*) bad "$1" "unexpected '$3' in: $2";; *) ok "$1";; esac; }
+get_gz() { # get_gz PATH -> leave the decompressed body in /tmp/orb_cache_body
+  curl -sS -m 10 --compressed -o /tmp/orb_cache_body -H 'Host: cache.test' \
+    -H 'Accept-Encoding: gzip' "$BASE$1" 2>/dev/null
+}
+head_gz() { # head_gz PATH -> response headers of a HEAD request that asks for gzip
+  curl -sSI -m 10 -H 'Host: cache.test' -H 'Accept-Encoding: gzip' "$BASE$1" 2>/dev/null \
+    | tr -d '\r' | tr '[:upper:]' '[:lower:]'
+}
+has "a gzip client is told the body is gzip" "$(hdrs "$GZ" 'Accept-Encoding: gzip')" "content-encoding: gzip"
+has "and that the answer depends on Accept-Encoding" "$(hdrs "$GZ" 'Accept-Encoding: gzip')" "vary: accept-encoding"
+has "and it is streamed, not measured" "$(hdrs "$GZ" 'Accept-Encoding: gzip')" "transfer-encoding: chunked"
+hasnt "the length the backend promised is gone" "$(hdrs "$GZ" 'Accept-Encoding: gzip')" "content-length:"
+get_gz "$GZ"
+FIRST_GZ=$(fetches)
+has "the compressed body decodes back to what the backend wrote" "$(cat /tmp/orb_cache_body)" '"backend": "echo"'
+want "a second gzip reader is served from the store" "$(cache_state "$GZ" 'Accept-Encoding: gzip')" "HIT"
+get_gz "$GZ"
+want "and the stored bytes are the compressed ones, decoded by the same client" "$(fetches)" "$FIRST_GZ"
+has "which still decode" "$(cat /tmp/orb_cache_body)" '"backend": "echo"'
+want "a client that cannot take gzip gets its own entry" "$(cache_state "$GZ" 'Accept-Encoding: br')" "MISS"
+hasnt "and is never handed gzip bytes" "$(hdrs "$GZ" 'Accept-Encoding: br')" "content-encoding: gzip"
+hasnt "and neither is a client that names no coding at all" "$(hdrs "$GZ")" "content-encoding:"
+has "naming gzip after a coding the compressor does not know still asks for gzip" \
+  "$(hdrs "$GZ" 'Accept-Encoding: deflate, gzip;q=1.0')" "content-encoding: gzip"
+has "a strong ETag is weakened by the transformation" \
+  "$(hdrs '/hit?cc=max-age=60&slot=gzetag&etag=1' 'Accept-Encoding: gzip')" 'etag: w/"'
+has "the mapping form of gzip compresses too" \
+  "$(hdrs '/gz9/hit?slot=gz9' 'Accept-Encoding: gzip')" "content-encoding: gzip"
+hasnt "and compressing where nothing is stored says nothing about X-Cache" \
+  "$(hdrs '/gz9/hit?slot=gz9' 'Accept-Encoding: gzip')" "x-cache:"
+# `/gz9` stores nothing, so this is the encoder's own answer and not a stored entry's headers
+# being replayed: a HEAD has no body, and `Content-Encoding` over bytes that never arrive is a
+# promise the response cannot keep.
+hasnt "a HEAD gets no Content-Encoding over a body that never arrives" \
+  "$(head_gz '/gz9/hit?slot=gz9head')" "content-encoding:"
+
+cat > tmp/cache_bad9.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+        gzip: {level: 0}
+YAML
+out=$($BIN check -c tmp/cache_bad9.yaml 2>&1)
+[ "$?" != 0 ] && has "check rejects gzip.level 0" "$out" '`gzip.level` must be 1..=9' \
+  || bad "check rejects gzip.level 0" "exit 0: $out"
+
+cat > tmp/cache_warn1.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        return: {status: 200, body: "x\n"}
+        gzip: true
+YAML
+has 'check warns that gzip on a self-answering location compresses nothing' \
+  "$($BIN check -c tmp/cache_warn1.yaml 2>&1)" 'answers by itself, so nothing here is ever compressed'
 
 # --- the budget is a start-up setting ---------------------------------------
 # Changing it must be refused by name, not silently applied to a live store.

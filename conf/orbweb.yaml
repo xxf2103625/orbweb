@@ -155,3 +155,12 @@ sites:
     #   - path: /api
     #     upstream: app-a
     #     limits: {rate: 20, burst: 40}
+
+    # `gzip` compresses a proxied response on the way out; the mapping form sets the level
+    # (`gzip: {level: 9}`, 1..=9, default 6). It pairs with `cache:` -- what the first reader gets
+    # is what gets stored, and the stored key carries which coding that was, so a client that asked
+    # for something else is never handed these bytes.
+    #   - path: /
+    #     upstream: app-a
+    #     cache: true
+    #     gzip: true
