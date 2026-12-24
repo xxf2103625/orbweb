@@ -5,16 +5,23 @@
 ```sh
 cargo build                      # debug,端到端脚本用的就是这个二进制
 cargo build --release            # lto=thin, codegen-units=1
+cargo build --no-default-features # 不带内嵌页面的二进制(只有 API,少 ~3 MB)
 cargo test                       # 单元测试(全在 src/ 内的 mod tests)
 cargo clippy --all-targets -- -D warnings
 rustfmt --edition 2024 --check src/*.rs
+cd web && pnpm install           # 前端依赖(只有 `web/` 需要 node)
+cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
+cd web && pnpm test              # 前端单元(vitest,76 项)
+cd web && pnpm lint              # oxlint
 ./tmp/m2_check.sh                # 端到端:97 项 curl 断言,约 30 秒
 ./tmp/cache_check.sh             # 响应缓存:77 项断言,约 20 秒
 ./tmp/watch_check.sh             # 配置 watcher:16 项断言,约 30 秒
-./tmp/m3_check.sh                # Admin API 与运行时改后端:163 项断言,约 20 秒
+./tmp/m3_check.sh                # Admin API、运行时改后端与站点启停:213 项断言,约 45 秒
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/acme_check.sh              # ACME 首次签发与续期,要 pebble + challtestsrv:37 项断言,约 100 秒
 ```
+
+没有 node 也能 `cargo build`:`build.rs` 先把空的 `web/dist` 建出来,`include_dir!` 展开时就看得到目录,`/ui/` 于是回答一句「这个二进制里没有管理页面」而不是编译失败。改过 `web/dist` 会自动重编二进制(`cargo::rerun-if-changed=web/dist`)。前端产物不入库(`web/.gitignore`),所以要带页面的构建必须先 `cd web && pnpm build`;`--no-default-features` 那条路不碰 node。
 
 `cargo` 每次都会打印 `failed to auto-clean cache data … Permission denied`:全局 registry 里有几个 root 属主的旧目录挡住 cargo 的缓存 GC,与本项目无关。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。
 
@@ -22,11 +29,12 @@ rustfmt --edition 2024 --check src/*.rs
 
 | 层 | 位置 | 覆盖什么 |
 | --- | --- | --- |
-| 单元 | 各 `src/*.rs` 的 `mod tests`(117 项) | 纯函数语义:路径解码与包含性、条件请求与 Range、限速桶、日志行格式、htpasswd 解析、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积 |
+| 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,76 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性 |
+| 单元 | 各 `src/*.rs` 的 `mod tests`(126 项) | 纯函数语义:路径解码与包含性、条件请求与 Range、限速桶、日志行格式、htpasswd 解析、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积 |
 | 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
 | 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限、淘汰与按 URL/前缀清理;缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
 | 端到端 | `tmp/watch_check.sh` | 起真进程 + `watch_config: 1s`,断言 fragment 改动无信号生效、坏文件被拒一次且不重复刷、修好后继续应用 |
-| 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API(另有 `allow: []` 与 `unix:` 两个小实例),断言鉴权、`ETag`/`If-Match`(含「磁盘上有一次没应用的编辑」那道闸)、先验后写、API 与 `SIGHUP` 共用一条应用路径、回滚、审计行、状态视图、条目级写入(只改那一个条目,注释与邻居不动;换行写的 flow 序列也认;站点定义在 `tmp/m3-live.d/10-site.yaml` 这个 fragment 里时也走一遍,含被拒编辑的还原、以及 fragment 写入与 `SIGHUP` 并发六轮)、写入穿过符号链接且不洗掉 `0600`;配置写在 `tmp/m3-live.yaml` 与 `tmp/m3-live.d/`(每次从 `tmp/m3.yaml` 与 `tmp/m3.d/` 复制,API 只改副本) |
+| 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API(另有 `allow: []` 与 `unix:` 两个小实例),断言鉴权、`ETag`/`If-Match`(含「磁盘上有一次没应用的编辑」那道闸)、先验后写、API 与 `SIGHUP` 共用一条应用路径、回滚、审计行、状态视图、行级视图与启停(`GET /sites` 的 `live`/`file`、`PUT /sites/{name}/enabled` 的只改一行与 `unchanged`、`POST /check/site` 拼回运行配置校验、`GET /whoami` 的角色与地址)、条目级写入(只改那一个条目,注释与邻居不动;换行写的 flow 序列也认;站点定义在 `tmp/m3-live.d/10-site.yaml` 这个 fragment 里时也走一遍,含被拒编辑的还原、以及 fragment 写入与 `SIGHUP` 并发六轮)、写入穿过符号链接且不洗掉 `0600`、`ui: false` 的实例上页面路由不存在而 API 照答、兜底站点被关掉时 `check` 的 warn;配置写在 `tmp/m3-live.yaml` 与 `tmp/m3-live.d/`(每次从 `tmp/m3.yaml` 与 `tmp/m3.d/` 复制,API 只改副本) |
 | 端到端 | `tmp/metrics_check.sh` | 起真进程 + 可计数后端,断言一次抓取与真实流量自洽(请求计数 = 发出的请求数、直方图 `_count` 同数、缓存命中记成 HIT、限速拒绝记成拒绝、后端全挂时 `/readyz` 下去而 `/healthz` 不动)、`cert_expiry_days`、`PUT /log/level` 之后 debug 行真的出现 |
 | 端到端 | `tmp/acme_check.sh` | pebble(本地 CA,配成签 120 秒证)+ challtestsrv,断言首次签发**不自动发生**、`POST /certs/issue` 之后 order → HTTP-01 → 安装 → 握手验证通过、续期窗口打开后自动换证、challenge 路径不被站点限速挡住、CA 不可达时从磁盘恢复 |
 
@@ -46,8 +54,9 @@ rustfmt --edition 2024 --check src/*.rs
 3. `router.rs::build_site` / `build_location`:解析成运行期形态(数值、`HeaderName`、`Regex`),放进 `Site`/`Location`。请求路径只读这个形态,不再解析字符串。
 4. `proxy.rs` / `staticfile.rs` / 相应模块:实现行为。
 5. `conf/conf.d/example.yaml`:给一个能跑的示例;`docs/03-config-reference.md` 与 `docs/04-features.md` 补字段与语义;`TODO.md` 第 2/3/4/5 节勾掉对应项。
-6. 测试:单元一条(边界值)+ 端到端一条(真 HTTP 行为)。
-7. `cargo clippy --all-targets -- -D warnings`、`rustfmt --edition 2024 --check src/*.rs`、`cargo test`、`./tmp/m2_check.sh` 全绿再提交。
+6. 页面要显示或编辑它:`web/src/api/types.ts` 加字段,再到对应页面(`web/src/pages/`)接线。真源是 YAML,所以「不加也不坏」是常态 —— 只有运维真的要在浏览器里改它才值得动前端。
+7. 测试:单元一条(边界值)+ 端到端一条(真 HTTP 行为)。
+8. `cargo clippy --all-targets -- -D warnings`、`rustfmt --edition 2024 --check src/*.rs`、`cargo test`、`./tmp/m2_check.sh` 全绿再提交;动过 `web/` 就再加 `pnpm lint`、`pnpm test`、`pnpm build`。
 
 ## 约定
 

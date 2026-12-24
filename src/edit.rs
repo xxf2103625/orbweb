@@ -345,30 +345,109 @@ pub fn servers_span(text: &str, upstream: &str) -> Result<ServersSpan, String> {
     ))
 }
 
-/// One site, rendered as a `sites:` entry at `item_indent`.
+/// The text to splice in for a site block: the caller's own text, moved to the file's indentation.
 ///
-/// The document comes back re-serialized: key order and scalars are preserved, but a comment the
-/// caller put in the request body does not survive. Comments already in the file, outside the
-/// entry being replaced, are untouched — only this entry's lines move.
-pub fn site_block(site: &serde_yaml_ng::Value, item_indent: usize, anchor: Option<&str>) -> String {
-    let pad = " ".repeat(item_indent);
-    let rendered = serde_yaml_ng::to_string(site).unwrap_or_default();
-    let mut out = String::new();
-    let mut lines = rendered.lines();
-    let first = lines.next().unwrap_or_default();
-    match anchor {
-        // The anchor goes back on the dash line, with the entry's keys underneath it -- the shape
-        // it was written in, and unambiguous, where `- &shared name: base` is not.
-        Some(anchor) => {
-            out.push_str(&format!("{pad}- {anchor}\n"));
-            out.push_str(&format!("{pad}  {first}\n"));
-        }
-        None => out.push_str(&format!("{pad}- {first}\n")),
+/// The editor sends back the lines it read, so the normal case is a shift of zero and every
+/// comment and formatting choice in them is written out exactly as typed. Rendering the parsed
+/// value instead — which is what this used to do — silently dropped the comments an operator left
+/// inside the entry, and reflowed `server_names: [a.test]` into a block sequence: a save that
+/// loses half the file's explanation is not the "only this line changed" behaviour the whole
+/// module exists to give.
+///
+/// A body without the leading dash (a bare mapping, as a script or `GET /sites/{name}`-less tool
+/// would send) gets one. The block moves as a unit, so nested lists and block scalars keep their
+/// relative indentation.
+///
+/// `anchor` is the `&anchor` the entry's dash carried in the file: a body that does not repeat it
+/// gets it put back, because the file may refer to the entry as `*anchor` and a save that drops the
+/// anchor breaks that reference without saying so. A body carrying its own anchor wins -- the
+/// caller's text is the source of what the entry now is.
+pub fn site_text(body: &str, item_indent: usize, anchor: Option<&str>) -> String {
+    let mut lines: Vec<&str> = body.lines().collect();
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
     }
-    for line in lines {
-        out.push_str(&format!("{pad}  {line}\n"));
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let indent_of = |line: &str| line.len() - line.trim_start().len();
+    let base = lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| indent_of(line))
+        .min()
+        .unwrap_or(0);
+    let first = lines[0].trim_start();
+    let has_dash = first == "-" || first.starts_with("- ");
+    // A bare mapping's first key sits where the entry's *fields* sit, one step inside the dash.
+    let target = if has_dash {
+        item_indent
+    } else {
+        item_indent + 2
+    };
+    let delta = target as isize - base as isize;
+    let mut out = String::new();
+    for (number, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            out.push('\n');
+            continue;
+        }
+        let shifted = if delta >= 0 {
+            format!("{}{line}", " ".repeat(delta as usize))
+        } else {
+            let drop = (-delta) as usize;
+            let given = indent_of(line);
+            format!(
+                "{}{}",
+                " ".repeat(given - drop.min(given)),
+                line.trim_start()
+            )
+        };
+        if number == 0 {
+            // The dash line is the one line that can carry the anchor; the rest go back as they came.
+            let dash_line = if has_dash {
+                shifted
+            } else {
+                format!("{}- {}", " ".repeat(item_indent), shifted.trim_start())
+            };
+            out.push_str(&carry_anchor(&dash_line, anchor));
+            out.push('\n');
+        } else {
+            out.push_str(&shifted);
+            out.push('\n');
+        }
     }
     out
+}
+
+/// Put an entry's `&anchor` back on its dash line. The anchor names the whole mapping, so losing it
+/// silently breaks every `*anchor` elsewhere in the file -- and a body written as a bare mapping
+/// never had it to begin with.
+fn carry_anchor(dash_line: &str, anchor: Option<&str>) -> String {
+    let Some(anchor) = anchor else {
+        return dash_line.to_string();
+    };
+    let pad = dash_line.len() - dash_line.trim_start().len();
+    // A bare `-` has nothing after the dash to anchor to; there the anchor, if the file had one,
+    // sits on a line of its own below and is part of the body.
+    let Some(after_dash) = dash_line[pad..].strip_prefix("- ") else {
+        return dash_line.to_string();
+    };
+    if after_dash.starts_with('&') {
+        return dash_line.to_string();
+    }
+    let spaces = " ".repeat(pad);
+    if after_dash.is_empty() {
+        return format!("{spaces}- {anchor}");
+    }
+    // The anchor goes on the dash line alone with the entry's first key under it -- the shape a YAML
+    // library writes for an anchored entry. `- &shared name: base` is not read the same way
+    // everywhere: serde_yaml_ng anchors the key scalar there, so `*shared` would come back as the
+    // string `name` instead of the entry.
+    format!("{spaces}- {anchor}\n{spaces}  {after_dash}")
 }
 
 /// The `servers:` key line plus its list, rendered at `item_indent` for the item lines.
@@ -394,10 +473,129 @@ pub fn servers_block(servers: &[ServerEntry], key_indent: usize, item_indent: us
     out
 }
 
+/// Point one site block's `enabled:` key at `true`/`false` and change nothing else.
+///
+/// A block that never said `enabled` gets the key written right after its `name:` -- that is where
+/// a reader looks, and it keeps a UI toggle to the one line it claims to be. A block written as a
+/// flow mapping (`- {name: app, …}`) is refused instead of rewritten: regenerating it from parsed
+/// YAML would drop the comments of everyone who annotated that file, which is the whole thing this
+/// module exists to avoid.
+pub fn set_enabled(block: &str, enabled: bool) -> Result<String, String> {
+    let lines: Vec<&str> = block.lines().collect();
+    let Some(first) = lines.first() else {
+        return Err("the site block is empty".into());
+    };
+    let dash = indent(first);
+    let field = dash + 2;
+    let written = format!("{}enabled: {enabled}", " ".repeat(field));
+    // The entry's first field, which is on the dash line (`- name: app`, possibly after an
+    // `&anchor`) or on the line under a bare dash.
+    let first_field = |line: &str| -> String {
+        let Some(rest) = line.trim_start().strip_prefix("- ") else {
+            return line.trim_start().to_string();
+        };
+        match rest.split_once(char::is_whitespace) {
+            Some((token, after)) if token.starts_with('&') => after.trim_start().to_string(),
+            _ => rest.trim_start().to_string(),
+        }
+    };
+    let mut name_line = None;
+    let mut existing = None;
+    for (i, line) in lines.iter().enumerate() {
+        if skippable(line) {
+            continue;
+        }
+        let depth = indent(line);
+        if i > 0 && depth <= dash {
+            break; // the next entry has started
+        }
+        let text = if i == 0 {
+            first_field(line)
+        } else {
+            line.trim_start().to_string()
+        };
+        if text.starts_with('{') {
+            return Err(
+                "this site is written as a one-line flow mapping, so there is no `enabled:` line \
+                 to change; edit the file"
+                    .into(),
+            );
+        }
+        if name_line.is_none() {
+            if text.starts_with("name:") {
+                name_line = Some(i);
+            }
+            continue;
+        }
+        if depth == field && text.starts_with("enabled:") {
+            existing = Some(i);
+            break;
+        }
+    }
+    let name_line =
+        name_line.ok_or("this site block has no `name:` line, so `enabled` has nowhere to go")?;
+    let mut out: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    match existing {
+        // A trailing comment belongs to the line, not to the old value: keep it.
+        Some(i) => match lines[i].split_once(" #") {
+            Some((_, comment)) => out[i] = format!("{written} # {}", comment.trim()),
+            None => out[i] = written,
+        },
+        None => out.insert(name_line + 1, written),
+    }
+    let mut text = out.join("\n");
+    if block.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(text)
+}
+
 /// Quote a scalar the way the rest of the configuration files do it: double quotes, always, so
 /// `127.0.0.1:80` and `example.com` look the same in the file.
 fn quote(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(test)]
+mod enabled_tests {
+    use super::*;
+
+    const SITE: &str = "  - name: app\n    server_names: [app.test]\n    locations:\n      - path: /\n        return:\n          status: 200\n";
+
+    #[test]
+    fn a_site_that_never_said_enabled_gets_the_key_after_its_name() {
+        let edited = set_enabled(SITE, false).expect("the block has a name to anchor to");
+        assert_eq!(
+            edited,
+            "  - name: app\n    enabled: false\n    server_names: [app.test]\n    locations:\n      - path: /\n        return:\n          status: 200\n"
+        );
+    }
+
+    #[test]
+    fn an_existing_key_is_changed_in_place_and_the_rest_is_untouched() {
+        let block = "  - name: app\n    enabled: true   # take it out to drain\n    locations:\n      - path: /\n";
+        let edited = set_enabled(block, false).expect("the key is there");
+        assert_eq!(
+            edited,
+            "  - name: app\n    enabled: false # take it out to drain\n    locations:\n      - path: /\n"
+        );
+    }
+
+    #[test]
+    fn a_bare_dash_entry_still_gets_its_key_at_the_field_indent() {
+        let block = "  -\n    name: app\n    locations: []\n";
+        assert_eq!(
+            set_enabled(block, true).expect("the name is on the line under the dash"),
+            "  -\n    name: app\n    enabled: true\n    locations: []\n"
+        );
+    }
+
+    #[test]
+    fn a_flow_mapping_is_refused_rather_than_regenerated() {
+        let block = "  - {name: app, locations: []}\n";
+        let error = set_enabled(block, false).expect_err("one line has no key to change");
+        assert!(error.contains("flow mapping"), "{error}");
+    }
 }
 
 #[cfg(test)]
@@ -526,13 +724,15 @@ sites:
     }
 
     #[test]
-    fn a_rendered_site_is_a_valid_entry_at_the_files_indentation() {
-        let site: serde_yaml_ng::Value = serde_yaml_ng::from_str(
-            "name: two\nserver_names: [two.test]\nlisten: [web]\nlocations:\n  - path: /\n    return: {status: 204, body: \"ok\\n\"}\n",
-        )
-        .expect("a site mapping");
-        let block = site_block(&site, 2, None);
+    fn a_bare_mapping_body_lands_as_an_entry_at_the_files_indentation() {
+        // A script posts the mapping with no dash and no indentation of its own; the file's list
+        // items sit at column 2, so that is where the entry has to end up.
+        let body = "name: two\nserver_names: [two.test]\nlisten: [web]\nlocations:\n  - path: /\n    return: {status: 204, body: \"ok\\n\"}\n";
+        let block = site_text(body, 2, None);
         assert!(block.starts_with("  - name: two\n"), "{block}");
+        // 字段落在 dash 里一格(item_indent 2 → 字段 4),整块一起移动,嵌套的 `locations:` 跟着走
+        assert!(block.contains("    server_names: [two.test]\n"), "{block}");
+        assert!(block.contains("      - path: /\n"), "{block}");
         let text = "sites:\n  - name: one\n    listen: [web]\n";
         let span = site_span(text, "one").expect("one is there");
         let edited = splice(text, &span.span, &block);
@@ -541,6 +741,79 @@ sites:
         assert_eq!(sites.len(), 1, "the replacement is one entry, not two");
         assert_eq!(sites[0]["name"], "two");
         assert_eq!(sites[0]["locations"][0]["return"]["status"], 204);
+    }
+
+    #[test]
+    fn a_bare_body_written_over_an_anchored_entry_keeps_the_anchor() {
+        // A script PUTs the mapping without the dash and without the anchor. Writing that text back
+        // verbatim deletes the anchor, and every `*shared` elsewhere in the file then fails to
+        // resolve -- at load time, with the previous configuration still in place.
+        let text = "\
+sites:
+  - &shared
+    name: base
+    listen: [web]
+  - name: other
+    listen: [web]
+";
+        let found = site_span(text, "base").expect("base is there");
+        let body = "name: base\nlisten: [web, internal]\n";
+        let edited = splice(
+            text,
+            &found.span,
+            &site_text(body, found.item_indent, found.anchor.as_deref()),
+        );
+        // 锚点回到它原来那一行,正文的第一个键跟在下面:它锚的是整个 mapping
+        assert!(edited.contains("  - &shared\n    name: base\n"), "{edited}");
+        let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&edited).expect("parses");
+        assert_eq!(doc["sites"].as_sequence().expect("a list").len(), 2);
+        assert_eq!(
+            doc["sites"][0]["listen"]
+                .as_sequence()
+                .expect("a list")
+                .len(),
+            2
+        );
+        // The point of keeping it: something else in the file refers to the entry by name.
+        let with_alias: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&format!("{edited}\nprobe: *shared\n"))
+                .expect("the anchor still resolves");
+        assert_eq!(with_alias["probe"]["name"], "base", "{with_alias:?}");
+    }
+
+    #[test]
+    fn a_body_naming_its_own_anchor_is_not_rewritten() {
+        // The caller's text decides what the entry is; the file's old anchor is not stamped over it.
+        let text = "sites:\n  - &shared\n    name: base\n    listen: [web]\n";
+        let found = site_span(text, "base").expect("base is there");
+        let body = "  - &renamed\n    name: base\n    listen: [web]\n";
+        let block = site_text(body, found.item_indent, found.anchor.as_deref());
+        assert!(block.contains("- &renamed"), "{block}");
+        assert!(!block.contains("shared"), "{block}");
+    }
+
+    #[test]
+    fn a_comment_typed_into_the_body_comes_back_out_of_the_file() {
+        // The regression this exists for: the editor sends the entry's own lines plus a comment,
+        // and rendering the parsed value instead of writing that text dropped the comment and
+        // reflowed every flow sequence in the entry.
+        let text = "\
+sites:
+  - name: docs
+    server_names: [docs.test]
+    listen: [web]
+";
+        let span = site_span(text, "docs").expect("docs is there");
+        let body = "  - name: docs\n    # 为什么只挂一个后端:见 ops 手册\n    server_names: [docs.test]\n    listen: [web]\n";
+        let edited = splice(text, &span.span, &site_text(body, span.item_indent, None));
+        assert!(
+            edited.contains("# 为什么只挂一个后端:见 ops 手册"),
+            "{edited}"
+        );
+        assert!(
+            edited.contains("server_names: [docs.test]"),
+            "flow style kept: {edited}"
+        );
     }
 
     #[test]
@@ -583,18 +856,21 @@ sites:
   - name: noted  # keep this note
     listen: [web]
 ";
-        let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).expect("parses");
         for name in ["flowy", "dashed", "noted"] {
             let found = site_span(text, name).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let entry = doc["sites"]
-                .as_sequence()
-                .expect("a list")
-                .iter()
-                .find(|entry| entry["name"].as_str() == Some(name))
-                .cloned()
-                .unwrap_or_else(|| panic!("{name} is in the file"));
-            let block = site_block(&entry, found.item_indent, found.anchor.as_deref());
-            let edited = splice(text, &found.span, &block);
+            // 发回去的就是文件里的那几行,这也是编辑器实际做的事
+            let body = text
+                .lines()
+                .skip(found.span.start)
+                .take(found.span.end - found.span.start)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            let edited = splice(
+                text,
+                &found.span,
+                &site_text(&body, found.item_indent, None),
+            );
             let after: serde_yaml_ng::Value = serde_yaml_ng::from_str(&edited)
                 .unwrap_or_else(|e| panic!("{name}: the rewrite does not parse: {e}\n{edited}"));
             let names = after["sites"]
@@ -604,20 +880,12 @@ sites:
                 .map(|entry| entry["name"].as_str().unwrap_or_default().to_string())
                 .collect::<Vec<_>>();
             assert_eq!(names, ["flowy", "dashed", "noted"], "{name}: {edited}");
+            // 原样发回去就该一字不动:形状、注释、键顺序都是别人的
+            assert_eq!(
+                edited, text,
+                "{name}: rewriting an entry with its own text moved something: {edited}"
+            );
         }
-        // The comment that was not on the replaced entry survives.
-        let found = site_span(text, "flowy").expect("flowy is there");
-        let entry = serde_yaml_ng::from_str::<serde_yaml_ng::Value>("name: flowy\nlisten: [web]\n")
-            .expect("a site mapping");
-        let edited = splice(
-            text,
-            &found.span,
-            &site_block(&entry, found.item_indent, None),
-        );
-        assert!(
-            edited.contains("# keep this note"),
-            "the third entry's comment is not ours to move: {edited}"
-        );
     }
 
     #[test]
@@ -640,12 +908,12 @@ sites:
 ";
         let found = site_span(text, "base").expect("base is there");
         assert_eq!(found.anchor.as_deref(), Some("&shared"));
-        let entry = serde_yaml_ng::from_str::<serde_yaml_ng::Value>("name: base\nlisten: [web]\n")
-            .expect("a site mapping");
+        // 锚点在正文里,所以它跟着回去;丢掉它,文件里任何 `*shared` 都会断
+        let body = "  - &shared\n    name: base\n    listen: [web]\n";
         let edited = splice(
             text,
             &found.span,
-            &site_block(&entry, found.item_indent, found.anchor.as_deref()),
+            &site_text(body, found.item_indent, found.anchor.as_deref()),
         );
         assert!(edited.contains("  - &shared\n"), "{edited}");
         let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&edited).expect("parses");

@@ -1,0 +1,153 @@
+// 与 docs/07-admin-api.md 的接口表严格同步。orbweb 没有响应信封:成功就是那个对象本身,
+// 失败是「HTTP 状态码 + `{"error":"…"}`」,句子是写给人看的,前端原样显示,不改写。
+
+/** 凭据能做什么:`server.admin.tokens[].role`,`role` 省略就是 admin */
+export type AdminRole = "admin" | "viewer";
+
+/** GET /whoami —— 这把 token 是谁、能不能写 */
+export interface Whoami {
+  role: AdminRole;
+  /** 审计里出现的名字:`tokens[].name`,没起名是 `tokens#2` 这种位置名 */
+  name: string;
+  /** 来源地址;`listen: unix:/path` 时没有地址,为 null */
+  address: string | null;
+}
+
+export interface BackendRow {
+  addr: string;
+  weight: number;
+  /** 主动健康检查的结论;没配主动检查时恒为 true */
+  healthy: boolean;
+  /** 被动摘除中(连续连接失败累计到 passive.fall) */
+  marked_down: boolean;
+  /** 距离下次被摘除还差几次失败(成功一次或到达 passive.fall 都清零) */
+  passive_fails: number;
+  /** 被动摘除的冷却剩余秒数;在轮换里就是 null */
+  passive_down_secs_left: number | null;
+}
+
+export interface UpstreamRow {
+  name: string;
+  algorithm: string;
+  backends: BackendRow[];
+}
+
+export interface ListenerRow {
+  listen: string;
+  sites: number;
+}
+
+export interface CacheStatus {
+  entries: number;
+  bytes_held: number;
+  budget: number;
+}
+
+/** GET /status */
+export interface Status {
+  version: number;
+  pid: number;
+  uptime_secs: number;
+  config: string;
+  listeners: ListenerRow[];
+  upstreams: UpstreamRow[];
+  cache: CacheStatus | null;
+}
+
+/** GET /sites 的一行。`live: false` = 文件里有、运行中的配置里没有 */
+export interface SiteRow {
+  name: string;
+  server_names: string[];
+  listen: string[];
+  default_site: boolean;
+  enabled: boolean;
+  live: boolean;
+  locations: number;
+  upstreams: string[];
+  auto_tls: boolean;
+  max_body_size: string | null;
+  /** 定义它的那个文件(入口文件或 conf.d 片段) */
+  file: string;
+}
+
+export interface SitesList {
+  sites: SiteRow[];
+}
+
+export interface Certificate {
+  name: string;
+  names: string[];
+  issuer: string;
+  serial: string;
+  /** 到期时刻:unix 秒(后端 `not_after_unix()`),不是 ISO 串 */
+  not_after: number;
+  seconds_left: number;
+}
+
+/** GET /certs 里 `server.auto_tls` 打开才有的三块 */
+export interface PlannedCert {
+  site: string;
+  names: string[];
+  issued: boolean;
+  /** 有证但没下过单:首次签发要人按按钮,见 docs/08-tls-acme.md */
+  awaiting_first_order: boolean;
+  /** 正在续期时后端给的原因(「30d 内到期」这类);没在续期是 null */
+  renewing: string | null;
+}
+
+export interface PendingCert {
+  failures: number;
+  error: string;
+  retry_in_secs: number;
+}
+
+export interface CertsStatus {
+  sni_unmatched: number;
+  certificates: Certificate[];
+  renew_before_secs?: number;
+  pending?: Record<string, PendingCert>;
+  planned?: PlannedCert[];
+}
+
+/** GET /log/level */
+export interface LogLevel {
+  level: string;
+  targets: Record<string, string>;
+}
+
+/** 各写接口成功后的公共部分 */
+export interface ApplyResult {
+  ok: true;
+  version: number;
+  /** 文件里已经是这个内容:什么都没写、版本也没动,页面必须说出来而不是报「已生效」 */
+  unchanged?: boolean;
+  note?: string;
+  site?: string;
+  file?: string;
+  upstream?: string;
+  servers?: unknown[];
+  enabled?: boolean;
+  sites_before?: string[];
+  sites_after?: string[];
+}
+
+/** POST /check 与 POST /check/site 失败时的正文(422) */
+export interface CheckFailure {
+  ok: false;
+  errors: string[];
+}
+
+/** GET /config/history */
+export interface ConfigHistory {
+  current: number;
+  available: number[];
+}
+
+/** POST /cache/purge */
+export interface PurgeResult {
+  ok: true;
+  purged: number;
+  bytes_freed: number;
+  entries_left: number;
+  bytes_held: number;
+}

@@ -50,6 +50,10 @@ server:
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
 | PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}` |
 | PUT | `/upstreams/{name}/servers` | `{"servers":["127.0.0.1:9001",{"addr":"…","weight":2}]}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"upstream":…,"servers":[…]}` |
+| GET | `/sites` | — | `200 {"sites":[{"name","server_names","listen","default_site","enabled","live","locations","upstreams","auto_tls","max_body_size","file"}]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件 |
+| PUT | `/sites/{name}/enabled` | `{"enabled":true}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"enabled":true,"file":…}`;文件里本来就是这个值 → 同一个 `200` 但 `"unchanged":true`、版本不动 | 只把那一行的 `enabled:` 键指过去,注释与其余字段原样(`edit::set_enabled`);写成单行 flow 的条目(`- {name: …}`)没有那一行可改 → `422` |
+| POST | `/check/site` | `{"name":"…","text":"<一个站点的 YAML>"}` | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` | 把这块拼回**运行中的那份配置**再校验,所以 `upstream:` 指不存在的后端、`listen:` 写了没有的监听口都会被抓住;正文里的 `name` 与路径不一致 → `422` |
+| GET | `/whoami` | — | `200 {"name","role","address"}` —— 这把凭据在审计里叫什么、能不能写;`unix:` 监听没有来源地址,`address` 是 `null` | 页面据此决定写按钮给不给。它答的是鉴权中间件已经做出的判断,不是对 token 的猜测 |
 | POST | `/check` | 候选 YAML 全文 | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` |
 | PUT | `/config` | 候选 YAML 全文,`If-Match` 必填 | `200 {"ok":true,"version":N,"sites_before":…,"sites_after":…}` |
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
@@ -61,6 +65,8 @@ server:
 | PUT | `/log/level` | `{"level":"debug"}`,可选 `"target":"access"` | `200` 与 `GET` 同形状(改完立刻读到的就是这个),不需要 `If-Match`(不改配置),非法级别 `422` |
 | GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
 | POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}` 或 `{"prefix":"https://one.test/img/"}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;两个键都给或都不给、或目标不像 URL → `422` |
+
+`GET /certs` 的两个时间量是同一个来源:`not_after` 是 unix 秒(不是 RFC3339 串),`seconds_left` 是它减现在;`planned[].renewing` 是「为什么要续期」那句话,没在续期就是 `null`。页面把 `renewing` 当布尔用会丢掉这台机器唯一说得出口的续期理由。
 
 表里 `POST`/`PUT` 那几行都要 admin 角色:`viewer` 凭据问它们得到 `403`。`POST /cache/purge` 算写:它改的是运行状态,虽然不进审计也不推进版本。
 
@@ -107,7 +113,7 @@ server:
 2. 只替换那一个条目占的那几行,文件其余部分一字不动 —— 包括注释。`src/edit.rs` 干这件事:定位 `sites:` 里 `name:` 匹配的那一项、或 `upstreams.<name>.servers` 的值块,连缩进一起按原文件的写法写回。整文件 `serde_yaml` 往返也能改,但那会把操作员写的注释全抹掉,diff 变成「整个文件变了」。
 3. 走同一条 `apply`:入口文件被改 → `Source::Text`(探针文件先验后写);fragment 被改 → 先写文件再 `apply`,被拒就把原文写回去(fragment 没法做探针校验:同名的探针会被同一个 `include:` 通配符收进去,配置里就会多出两份那个站点)。写失败与回滚失败都如实报:回滚没成时正文会点名那个文件现在留着被拒的文本。
 
-`PUT /sites/{name}` 找得到任何写法的条目 —— `- name: one`、单独一个 `-` 把键写在下面、`- name: one  # 注释`、单行 flow 风格 `- {name: one, …}`(跨行的 flow 除外);条目原本带的 `&anchor` 会写回去,指向它的 `*anchor` 不会因此断掉。正文会被重新序列化(键顺序与值保留,正文里的注释不保留);`GET /sites/{name}` 返回的是文件里原本那几行,所以带注释读、改完写回去,只有那一项的注释会丢。`PUT /upstreams/{name}/servers` 空数组直接 `422`(空池子等于每个请求 502),地址写错由配置校验拒绝,被拒的文本不会留在磁盘上,watcher 也不会把它当成一次新的外部改动再应用一遍。`servers:` 列表两种合法缩进(`- ` 比键深,或与键同列 —— 后者是 YAML 库自己会写出来的形状)都认,换行写的 flow 序列(`servers: [` 起、`]` 单独收口,`yq -i` 把列表写长了就是这个形状)也认:替换的是整个值,不会只吃掉首行再把剩下的 `]` 和几行地址留在原地把文件弄成解析不了。
+`PUT /sites/{name}` 找得到任何写法的条目 —— `- name: one`、单独一个 `-` 把键写在下面、`- name: one  # 注释`、单行 flow 风格 `- {name: one, …}`(跨行的 flow 除外);条目原本带的 `&anchor` 会写回去,指向它的 `*anchor` 不会因此断掉。正文**原样写回**:写出去的就是调用方发来的那几行,只按文件的缩进整体平移(正文没有开头的 `-` 时补一个),所以编辑器里加的注释、`[a.test]` 这种 flow 写法、键顺序都留在文件里 —— 早先这里会把正文解析后重新序列化,结果一次保存把操作员写的注释和紧凑写法一起抹掉,而「只改这一项」的意义就在于别的行不动。`GET /sites/{name}` 返回的也正是文件里那几行,读—改—写一个来回,只有你动过的那几行变。`PUT /upstreams/{name}/servers` 空数组直接 `422`(空池子等于每个请求 502),地址写错由配置校验拒绝,被拒的文本不会留在磁盘上,watcher 也不会把它当成一次新的外部改动再应用一遍。`servers:` 列表两种合法缩进(`- ` 比键深,或与键同列 —— 后者是 YAML 库自己会写出来的形状)都认,换行写的 flow 序列(`servers: [` 起、`]` 单独收口,`yq -i` 把列表写长了就是这个形状)也认:替换的是整个值,不会只吃掉首行再把剩下的 `]` 和几行地址留在原地把文件弄成解析不了。
 
 改名不是 `PUT /sites/{name}` 的职责:正文里的 `name` 与路径不一致就是 `422`,改名 = 写一个新站点 + 删掉旧的。
 
@@ -170,11 +176,11 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | 浏览器登录:session cookie、口令、CSRF | 未实现 | 凭据与角色已经有了,缺的是「浏览器用户」这一类凭据:`state/ui/credentials.json` 的 bcrypt 口令、登录接口套限速、`SameSite=Lax` 加 `Origin` 校验,见 [09-web-ui.md](09-web-ui.md) |
 | unix socket 的对端身份 | 未实现 | 现在靠文件权限(`0600`)。要区分「哪个用户」得读 `LOCAL_PEERCRED`(macOS)/ `SO_PEERCRED`(Linux)再决定放行,并回答「同一个 uid 里的哪个进程」这种没人问的问题 |
 | 文件事件驱动的 watcher | 未实现 | `server.watch_config` 是轮询 size+mtime(见 [05-operations.md](05-operations.md));换成 kqueue/inotify 事件只是省掉周期,行为不变 |
-| diff 预览 | 未实现 | `POST /check` 只回错误;Web UI 需要「改了哪几行」时在前端自己算,或在这里加一段 unified diff |
+| diff 预览 | 前端已实现 | `POST /check` 只回错误;「改了哪几行」由页面自己按原文算(`web/src/components/diff.ts`,行级 LCS + 上下文折叠),后端不需要知道。要后端给 diff 的话得在这里加,目前没有调用方 |
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,163 项断言):
+已验的(`tmp/m3_check.sh`,213 项断言):
 
 - 没有 `server.admin` 就没有端口。
 - 缺 token / 错 token / 少了 `Bearer ` 前缀都 401;`/healthz` 不要 token。
@@ -196,5 +202,11 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - `check`:`unix:/path` 通过;`unix:` 后面没路径、`allow` 项不像地址、同一个 token 配两遍、`role: editor` 都被拒绝。
 - 审计的 `actor` 取凭据的 `name`(测试里是 `ci-deploy`),不带 `X-Orbweb-Actor` 也分得清是谁。
 - 后端集合运行期增删:`GET /status` 里池子跟着 `PUT` 变,新池子立刻接流量。
+- `GET /sites`:文件里定义的每一行都在(`name`/`server_names`/`listen`/`enabled`/`live`/`locations`/`upstreams`/`file`),定义在 fragment 里的那一行点名那个 fragment;有人改了 fragment 还没应用 → 那几行 `live: false`,`POST /reload` 之后回到 `true`。
+- `PUT /sites/{name}/enabled`:不带 `If-Match` → 412,`viewer` → 403,未知站点 → 404,正文缺 `enabled` → 422;关掉站点 → 版本 +1、文件里多出 `enabled: false` 那一行(邻居的注释不动)、那个名字得到 orbweb 自己的 404;再关一次 → `200` 但 `unchanged: true` 且版本不动;关一个单行 flow 写法的站点 → 422 并说明「没有那一行可改」,文件保持原样。
+- `POST /check/site`:合法的块 `200`;`upstream:` 指不存在的后端、`listen:` 写了没有的监听口都是 `422` 并点名;正文的 `name` 与路径不一致 → 422;站点不存在 → 404;校验完运行状态没动(那个站点还在服务原来那个后端)。
+- `GET /whoami`:速记 token 是 `admin`/`token` 并带来源地址;`viewer` 凭据是 `viewer` 加它配置的 `name`,而且是 `200` 不是 `401`(它已经证明了自己,缺的是权限);不带 token 是 `401`;unix socket 上没有来源地址可报,`address` 是 `null`。
+- 页面路由:`ui: false` 的实例上 `/ui/` 与它下面的任何路径都是 `404` 而 `/status` 仍 `200`,启动日志写「page off (server.admin.ui: false)」;`ui` 开着的实例上 `/ui/` 要么给 HTML(带 `script-src 'self'`),要么给一句「这个二进制没带页面」的 404 —— 取决于构建,两种都算对。
+- `check`:某个 listener 唯一的兜底站点被 `enabled: false` 关掉 → warn 并点名那些站点,退出码仍是 0;被关掉的是普通站点则不 warn。
 
 未验的:跨重启的配置历史(内存里 8 版,重启后 `available` 只剩 1)、unix socket 上按对端 uid 放行(功能未做)。

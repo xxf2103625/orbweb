@@ -346,6 +346,70 @@ impl Applier {
         stat_key(&state.paths) != state.key
     }
 
+    /// Which of those files changed, named individually. `GET /sites` answers with this per site:
+    /// a block that is on disk but not in the live tables is a thing the operator has to see, not
+    /// discover when a request still gets the old behaviour.
+    pub fn stale_files(&self) -> Vec<PathBuf> {
+        let state = self.watch_state();
+        let now = stat_key(&state.paths);
+        state
+            .paths
+            .iter()
+            .filter(|path| {
+                let applied = state.key.iter().find(|(at, _, _)| at == *path);
+                let current = now.iter().find(|(at, _, _)| at == *path);
+                match (applied, current) {
+                    (Some(applied), Some(current)) => applied != current,
+                    // Unstatable now (deleted between the two stats): treat it as changed.
+                    _ => true,
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Validate "this file would hold this text" without applying anything: the candidate goes to
+    /// the file, the whole configuration is parsed, the original goes back. That is the swap
+    /// [`Self::apply_file_edit`] makes, minus the apply, and it is why this takes the apply lock —
+    /// a watcher or a `SIGHUP` that read the file while the candidate was in place would apply a
+    /// configuration nobody asked for.
+    pub fn check_file_edit(&self, path: &Path, text: &str) -> Vec<String> {
+        if path == self.path {
+            return self.check_text(text);
+        }
+        let _guard = self
+            .apply_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => return vec![format!("{}: {e}", path.display())],
+        };
+        if let Err(e) = write_atomic(path, text) {
+            return vec![e];
+        }
+        let mut errors = match Config::load(&self.path) {
+            Ok(cfg) => match SiteTable::build_all(&cfg) {
+                Ok(_) => Vec::new(),
+                Err(errors) => errors,
+            },
+            Err(errors) => errors,
+        };
+        match write_atomic(path, &previous) {
+            Ok(()) => {
+                // The file is back where the running configuration says it is. Without this the
+                // watcher would see the new mtime and reload a change nobody made, bumping the
+                // version for a `POST /check`.
+                self.forgive_change();
+            }
+            Err(e) => errors.push(format!(
+                "{} could not be put back after the check and now holds the candidate: {e}",
+                path.display()
+            )),
+        }
+        errors
+    }
+
     /// Take what is on disk as seen, without applying it. A file the parser dislikes is not worth
     /// another error every poll: it will be picked up again when it changes next.
     pub fn forgive_change(&self) {

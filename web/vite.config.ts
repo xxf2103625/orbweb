@@ -1,0 +1,58 @@
+import { defineConfig, loadEnv } from "vite";
+import react from "@vitejs/plugin-react";
+
+/**
+ * orbweb 的 Admin API 挂在监听口的根路径上(`/status`、`/sites/{name}`……,没有 `/api` 前缀,
+ * 见 docs/07-admin-api.md),而这套页面编出来是给 orbweb 内嵌在 `/ui/` 下的。所以:
+ * `base` 用 `/ui/`(产物里的资源引用直接带上它),API 路径按白名单代理 —— 不能整段代理,
+ * 否则 `/ui/` 自己也被转发走了。
+ */
+const API_PATHS = [
+  "status",
+  "config",
+  "check",
+  "reload",
+  "sites",
+  "upstreams",
+  "certs",
+  "log",
+  "metrics",
+  "cache",
+  "whoami",
+  "healthz",
+  "readyz",
+];
+
+export default defineConfig(({ mode }) => ({
+  plugins: [react()],
+  base: "/ui/",
+  server: {
+    proxy: {
+      // orbweb 不发 CORS 头,所以开发期必须同源代理;默认端口是 server.admin.listen 的 8088,
+      // 换端口写进 web/.env 的 ORBWEB_ADMIN
+      [`^(?:/${API_PATHS.join("|")})(?:/|\\?|$)`]: {
+        target: loadEnv(mode, ".").ORBWEB_ADMIN ?? "http://127.0.0.1:8088",
+        changeOrigin: true,
+      },
+    },
+  },
+  build: {
+    outDir: "dist",
+    rollupOptions: {
+      output: {
+        // react 核单独成 chunk：应用代码改动不会连带失效它的浏览器缓存。
+        // antd 故意不并进来——留在各路由 chunk 里,首屏才不必下表格/表单。
+        manualChunks: (id) =>
+          /node_modules[/\\](react|react-dom|react-router|scheduler)[/\\]/.test(id)
+            ? "react-core"
+            : undefined,
+      },
+    },
+  },
+  test: {
+    // jsdom：http.ts 拦截器读写 window.location
+    environment: "jsdom",
+    // 显式 import { describe, it, expect } —— 不开 globals(与 verbatimModuleSyntax 一致)
+    include: ["src/**/*.test.{ts,tsx}"],
+  },
+}));

@@ -178,6 +178,11 @@ pub struct AdminConfig {
     pub allow: Option<Vec<String>>,
     /// Append-only JSON-lines record of every accepted change.
     pub audit_log: Option<PathBuf>,
+    /// Serve the embedded management page at `/ui/` on this listener. On by default -- the page is
+    /// in the binary, so there is nothing to set up -- and `false` is for a box that wants the API
+    /// and nothing else. It is not a security boundary: the page is readable by anyone the port is
+    /// reachable from, which is why the API behind it authenticates every call.
+    pub ui: bool,
 }
 
 impl Default for AdminConfig {
@@ -188,6 +193,7 @@ impl Default for AdminConfig {
             tokens: Vec::new(),
             allow: None,
             audit_log: None,
+            ui: true,
         }
     }
 }
@@ -809,7 +815,7 @@ pub fn parse_byte_size(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("`{text}` is too large"))
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SiteConfig {
     pub name: String,
@@ -819,6 +825,10 @@ pub struct SiteConfig {
     pub listen: Vec<String>,
     /// Fallback when no site on this listener matches the Host.
     pub default_site: bool,
+    /// `false` takes the site out of the routing table without deleting it: its names stop
+    /// answering and the listener's fallback answers instead. A reload honours it, so this is how
+    /// a site comes out of service while its configuration stays where it was written.
+    pub enabled: bool,
     pub locations: Vec<LocationConfig>,
     pub access_log: Option<AccessLogSetting>,
     /// Top to bottom, first match wins. Empty means "allow everything".
@@ -829,6 +839,28 @@ pub struct SiteConfig {
     pub max_body_size: Option<String>,
     /// Ask `server.auto_tls` for a certificate covering this site's names, renew it forever.
     pub auto_tls: bool,
+}
+
+/// A site that says nothing is routed: `enabled` is the one field whose absent value is `true`,
+/// which is why this is written out instead of derived. `serde`'s container `default` reads it, so
+/// a missing key and a `Default::default()` site agree.
+impl Default for SiteConfig {
+    fn default() -> Self {
+        SiteConfig {
+            name: String::new(),
+            server_names: Vec::new(),
+            listen: Vec::new(),
+            default_site: false,
+            enabled: true,
+            locations: Vec::new(),
+            access_log: None,
+            access: Vec::new(),
+            basic_auth: None,
+            limits: None,
+            max_body_size: None,
+            auto_tls: false,
+        }
+    }
 }
 
 impl SiteConfig {
@@ -1217,6 +1249,7 @@ impl Config {
 
         let mut site_names: HashSet<&str> = HashSet::new();
         let mut defaults: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut switched_off: HashMap<&str, Vec<String>> = HashMap::new();
         for s in &self.sites {
             if s.name.is_empty() {
                 err("a `sites` entry needs a `name`".into());
@@ -1239,7 +1272,13 @@ impl Config {
                 if !listen_ids.contains(id.as_str()) {
                     err(format!("site `{}`: unknown listen id `{id}`", s.name));
                 } else if s.default_site {
-                    let names = defaults.entry(id.as_str()).or_default();
+                    // A switched-off site does not claim the fallback slot, so it cannot conflict
+                    // for it either; it is remembered only to warn about the hole it leaves.
+                    let names = if s.enabled {
+                        defaults.entry(id.as_str()).or_default()
+                    } else {
+                        switched_off.entry(id.as_str()).or_default()
+                    };
                     // `listen: [web, web]` must not make one site its own conflict.
                     if !names.iter().any(|n| n == &s.name) {
                         names.push(s.name.clone());
@@ -1342,10 +1381,19 @@ impl Config {
                 }
             }
         }
-        for (id, names) in defaults {
+        for (id, names) in &defaults {
             if names.len() > 1 {
                 errors.push(format!(
                     "listener `{id}` has more than one default site: {}",
+                    names.join(", ")
+                ));
+            }
+        }
+        for (id, names) in &switched_off {
+            if !defaults.contains_key(id) {
+                warnings.push(format!(
+                    "listener `{id}`: its default site(s) {} are `enabled: false`, so hosts that \
+                     match no name get orbweb's own 404",
                     names.join(", ")
                 ));
             }
@@ -1694,6 +1742,16 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 );
                 break;
             }
+        }
+        // The page is a build-time thing: a binary built `--no-default-features` has no assets to
+        // serve, and `ui: true` there is a switch pointing at nothing.
+        #[cfg(not(feature = "ui"))]
+        if admin.ui {
+            warnings.push(
+                "server.admin: `ui` is on, but this binary was built without the embedded page \
+                 (cargo build --no-default-features); /ui/ will answer 404"
+                    .into(),
+            );
         }
         if admin.token.is_none() && admin.tokens.is_empty() {
             warnings.push(

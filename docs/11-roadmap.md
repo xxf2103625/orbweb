@@ -8,9 +8,9 @@
 | --- | --- | --- | --- |
 | M1 | 静态配置多站点反向代理 | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 TODO.md 1.1 验证记录 |
 | M2 | nginx 基础功能补齐 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 TODO.md 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
-| M3 | 动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **进行中**:站点级改动、乐观锁、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(102 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,见 [07-admin-api.md](07-admin-api.md) |
-| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 25 项:签发 7s、续期 52s、CA 挂掉后从磁盘恢复);真实域名签发 + 自动续期待验,见 [08-tls-acme.md](08-tls-acme.md) |
-| M5 | Web UI + 可观测性 | 浏览器完成建站 → 签发 → 看指标全流程 | 未开始,设计见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md) |
+| M3 | 动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复、按 URL/前缀 purge 已过 `tmp/m3_check.sh`(213 项)与 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade`,见 [07-admin-api.md](07-admin-api.md) |
+| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 37 项:首次签发要人点一下、续期自动、CA 挂掉后从磁盘恢复);真实域名签发 + 自动续期待验,见 [08-tls-acme.md](08-tls-acme.md) |
+| M5 | Web UI + 可观测性 | 浏览器完成建站 → 签发 → 看指标全流程 | **已完成**:页面挂在 admin 口的 `/ui/`(内嵌),浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读;`/metrics`、`/healthz`、`/readyz`、运行期日志级别已过 `tmp/metrics_check.sh`(55 项)。日志实时流与指标图后置,见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md) |
 
 M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API 上。M4 与 M5 之间没有硬依赖,但 SNI 逐连接选证是证书页能看到东西的前提,所以顺序上 M4 先。
 
@@ -20,20 +20,21 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 
 | 节 | 内容 | 状态 | 设计文档 |
 | --- | --- | --- | --- |
-| 3 | 配置分层与内存快照、后端池运行时增删、路由表原子替换、配置 watcher、Admin API、审计与回滚、乐观锁 | 部分完成:除后端增删与 watcher 外都已落地 | [07-admin-api.md](07-admin-api.md) |
+| 3 | 配置分层与内存快照、后端池运行时增删、路由表原子替换、配置 watcher、Admin API、审计与回滚、乐观锁 | 已完成:后端集合运行时换(`PUT /upstreams/{name}/servers`)、watcher 走轮询;换成 kqueue/inotify 事件只是省掉周期,列为后续 | [07-admin-api.md](07-admin-api.md) |
 | 4 | ACME 选型定案、账户管理、`auto_tls`、challenge 共存、证书仓库、热替换、续期与退避、SAN/通配符、异常兜底、OCSP | 大部分完成:HTTP-01 签发、账户持久化、challenge 先于站点规则、仓库与热替换、续期与退避、多 SAN 单证、失败兜底、`/certs` 诊断已落地;TLS-ALPN-01、DNS-01/通配符、OCSP stapling 未做 | [08-tls-acme.md](08-tls-acme.md) |
-| 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证与角色、UI 自身证书 | 未开始 | [09-web-ui.md](09-web-ui.md) |
-| 6 | `/metrics`、`/healthz`、`/readyz`、运行时调日志级别、优雅停机核对 | 未开始 | [10-metrics.md](10-metrics.md) |
+| 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证与角色、UI 自身证书 | 除日志页与指标页(后置)外都已落地。还缺两类:浏览器口令登录(session/CSRF/登录限速,现在用长期 token)、UI 自身走 orbweb 的证书体系(内置站点) | [09-web-ui.md](09-web-ui.md) |
+| 6 | `/metrics`、`/healthz`、`/readyz`、运行时调日志级别、优雅停机核对 | 已完成 | [10-metrics.md](10-metrics.md) |
 
 第 2 节还剩两项:压缩(见下,决定不做)、缓存的磁盘后端与 `Vary` 变体键(列为后续,不属于任何里程碑)。
 
-## 验证方案(TODO.md 第 7 节,均未勾选)
+## 验证方案(TODO.md 第 7 节)
 
 | 层 | 要验什么 | 现状 |
 | --- | --- | --- |
-| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶 | 已有 59 项单元测试覆盖其中大部分(见 TODO.md 2.1),但没按第 7 节口径逐项核对过,勾掉之前要补齐缺口 |
+| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、配置解析与默认值、限速令牌桶 | **已过**:`cargo test` 126 项(见 TODO.md 6.1) |
+| 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态 | **已过**:`cd web && pnpm test` 76 项(见 [09-web-ui.md](09-web-ui.md)) |
 | 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、WebSocket 往返、热加载期间请求不失败 | `tmp/m2_check.sh` 97 项断言已覆盖前几项 |
-| ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 25 项全绿(pebble 配 8080 验证端口、120 秒证书) |
+| ACME | 本地 pebble CA 跑通「申请 → HTTP-01 验证 → 安装 → 续期 → 热替换」 | **已过**:`tmp/acme_check.sh` 37 项全绿(pebble 配 8080 验证端口、120 秒证书) |
 | 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | 未跑过;没有实测数据前不宣称「比 nginx 快多少」 |
 | 升级 | fd 继承期间持续打流,断言 0 连接错误 | 只在 Linux 可验,待 Linux CI |
 
@@ -65,7 +66,8 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 静态文件的软链接窗口 | 包含性检查与 `open` 之间若有人把子目录换成指向根外的软链接,链接会被跟随;nginx 同样如此,没有 `openat2` 级保护前不假装更严格 |
 | 上游 H2 / gRPC 未验证 | h2 上游透传没有测试覆盖 |
 | 部分行为只能在 macOS 开发机上单测 | APFS 拒绝非法 UTF-8 文件名(`EILSEQ`),这类用例(如 autoindex 的非 UTF-8 文件名)只能单元验 |
-| Web UI / `/metrics` 未实现 | M5;改配置已有 Admin API(`server.admin`),但后端集合与 purge 还不能从 API 动 |
+| 浏览器里没有「用户」这个凭据 | 页面用的是长期 token(存 sessionStorage)。口令登录、登录限速、CSRF 未做,做的时候三条一起上,见 [09-web-ui.md](09-web-ui.md) 的认证与角色 |
+| 页面没有日志实时流与指标图 | `GET /logs/stream` 未实现,指标只有 `/metrics` 原文;两项都后置,概览页报的是当下快照 |
 
 ## 已拍板的选型
 

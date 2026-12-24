@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>orbweb 管理</title>
+    <!--
+      主题首帧：React 挂载前把 data-theme 定下来，否则暗色用户刷新会闪一帧亮底
+      （global.css 里 html/body 的底色是写死的亮色）。orbweb 给 /ui/ 的响应带
+      `script-src 'self'`，内联脚本会被静默拦掉，所以这段必须是同源文件。
+      路径要和 vite.config.ts 的 base 一致：产物内嵌在 /ui/ 下，dev 服务器也挂在 /ui/ 上。
+    -->
+    <script src="/ui/theme-boot.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

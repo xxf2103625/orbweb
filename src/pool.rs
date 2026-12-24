@@ -228,6 +228,11 @@ impl UpstreamGroup {
         self.balancer.pick(key, max_iterations, |_, _| true)
     }
 
+    /// What the passive counters say about one backend, for the status view.
+    pub fn passive_snapshot(&self, backend: &Backend) -> PassiveSnapshot {
+        self.passive.snapshot(backend)
+    }
+
     pub fn passive_available(&self, backend: &Backend) -> bool {
         let opts = self.opts.load_full();
         self.passive.available(backend, &opts.passive)
@@ -302,6 +307,12 @@ pub struct BackendStatus {
     /// Kept apart from `marked_down` because the two have different fixes: one is the backend
     /// failing its check, the other is our own bookkeeping after live requests failed.
     pub healthy: bool,
+    /// Connect failures counted since this backend last served a request successfully. It resets
+    /// on success and on reaching `passive.fall`, so it is the count *towards* the next marking.
+    pub passive_fails: usize,
+    /// Seconds left before a passively marked backend is tried again; `None` when it is in
+    /// rotation. The status page counts this down rather than guessing at `fail_timeout`.
+    pub passive_down_secs_left: Option<u64>,
 }
 
 /// One `upstreams:` entry as the Admin API reports it.
@@ -420,6 +431,8 @@ impl Pools {
                         weight: backend.weight,
                         marked_down: !group.passive_available(backend),
                         healthy: group.balancer.ready(backend),
+                        passive_fails: group.passive_snapshot(backend).fails,
+                        passive_down_secs_left: group.passive_snapshot(backend).down_secs_left,
                     })
                     .collect(),
             })
@@ -628,6 +641,13 @@ struct PassiveState {
     down_until: Option<Instant>,
 }
 
+/// What `passive:` currently thinks of one backend, for `GET /status`.
+#[derive(Debug, Default)]
+pub struct PassiveSnapshot {
+    pub fails: usize,
+    pub down_secs_left: Option<u64>,
+}
+
 impl Passive {
     /// Forget every backend the pool no longer has. Only a successful request clears a counter, so
     /// an address that left the pool keeps its entry for the life of the process, and one that
@@ -639,6 +659,27 @@ impl Passive {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.retain(|backend, _| keep.contains(backend));
+    }
+
+    /// The counters for one backend, with the cooldown already turned into "seconds left".
+    fn snapshot(&self, backend: &Backend) -> PassiveSnapshot {
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return PassiveSnapshot::default(),
+        };
+        let Some(entry) = state.get(backend) else {
+            return PassiveSnapshot::default();
+        };
+        // An expired cooldown is not a marked-down backend: `available` already let it back in, so
+        // reporting `Some(0)` here would show a countdown that has nothing left to count.
+        let left = entry
+            .down_until
+            .map(|until| until.saturating_duration_since(Instant::now()).as_secs())
+            .filter(|secs| *secs > 0);
+        PassiveSnapshot {
+            fails: entry.fails,
+            down_secs_left: left,
+        }
     }
 
     fn available(&self, backend: &Backend, cfg: &PassiveConfig) -> bool {

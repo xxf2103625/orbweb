@@ -203,6 +203,7 @@ servers:
 | `server_names` | 字符串列表 | `[]` | 空且非 `default_site` → error;精确名、`*.example.com`(后缀必须含 `.`)、`~^api\.`(必须能编译)、字面量 `*` 四类;同一 listener 上两个站点抢同一个名字 → error | 热加载 |
 | `listen` | listener id 列表 | `[]` | 非空;每个都必须指向已定义的 listener | 热加载 |
 | `default_site` | bool | `false` | 同一 listener 上最多一个 | 热加载 |
+| `enabled` | bool | `true` | `false` 把站点从路由表里摘掉但不删定义:它的名字不再应答,该 listener 的兜底站点接手(所以它也不再抢兜底位)。被关掉的是某个 listener **唯一**的 `default_site` → warn:未匹配的 Host 从此得到 orbweb 自己的 404。单行 flow 写法(`- {name: …}`)没有这一行可改,启停接口会拒绝并要求改文件 | 热加载 |
 | `locations` | 列表 | `[]` | 空 → error | 热加载 |
 | `access_log` | `false`/`true` 或映射 | 未配 = 整体继承 `server.access_log` | 见下 | 热加载 |
 | `access` | 规则列表 | `[]` = 全允许 | 每条恰好一个 `allow` 或 `deny`;值是 IP、CIDR 或 `all`/`any` | 热加载 |
@@ -307,7 +308,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 ## `server.admin`
 
-控制 API。整块不写 = 一个监听口都不开。`listen`/`token`/`tokens`/`allow`/`audit_log` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),所以 `server.admin` 在结构指纹里:改它 reload 会 `409` 并点名 `server.admin`,而不是回一个 `200` 却继续用旧 token —— 要换得 `orbweb run --upgrade` 或重启。鉴权顺序是**来源地址 → 凭据 → 角色**,语义与端点见 [07-admin-api.md](07-admin-api.md)。
+控制 API。整块不写 = 一个监听口都不开。`listen`/`token`/`tokens`/`allow`/`audit_log`/`ui` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),所以 `server.admin` 在结构指纹里:改它 reload 会 `409` 并点名 `server.admin`,而不是回一个 `200` 却继续用旧 token —— 要换得 `orbweb run --upgrade` 或重启。鉴权顺序是**来源地址 → 凭据 → 角色**,语义与端点见 [07-admin-api.md](07-admin-api.md)。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
@@ -316,6 +317,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `tokens` | 列表 | 空 | 每项:`token` 必填(空串 → error)、`role` 取 `admin`(默认)或 `viewer`(只读,写请求 `403`)、`name` 写进审计(空串 → error;省略则记 `tokens#N`) | 启动 |
 | `allow` | 字符串列表 | 未配 = 只允许本机回环(`127.0.0.0/8`、`::1/128`) | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。空列表 = 谁都拒,`/healthz` 除外(warn)。`listen` 是 unix 时 warn:socket 没有来源地址可查,访问控制是文件权限 | 启动 |
 | `audit_log` | 路径 | 未配 = 不记 | 不校验存在性;追加写,交给日志轮转归档 | 启动 |
+| `ui` | bool | `true` | 在同一个监听口的 `/ui/` 挂内嵌管理页面,见 [09-web-ui.md](09-web-ui.md)。`false` 时那几条路由根本不注册(`/ui/` 与 `/ui/` 下任何路径都是 404),这台机器只有 API。它不是访问控制:页面本身不含配置,摸得到这个端口的人都能读它,拦事的是每个 API 调用都要凭据。`ui: true` 而这个二进制是 `cargo build --no-default-features` 编的(没把资源编进去)→ warn | 启动 |
 
 YAML 里 IPv6 记得加引号:裸 `::1/128` 会被解析成隐式键(`mapping values are not allowed in this context`),`allow: ["127.0.0.1/32", "::1/128"]` 才是两个地址。
 
@@ -518,6 +520,8 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `admin` 没配任何凭据 | ``server.admin: no `token`, anyone who can reach the port can change the configuration`` |
 | `admin.allow` 写成空列表 | ``server.admin: `allow` is empty, so every request but `/healthz` is refused`` |
 | `admin.allow` 配在 unix socket 上 | ``server.admin: `allow` checks source addresses and a unix socket has none; the socket's own permissions are the access control`` |
+| 某个 listener 的兜底站点被 `enabled: false` 关掉,且它没有别的兜底 | ``listener `web`: its default site(s) app are `enabled: false`, so hosts that match no name get orbweb's own 404`` |
+| `ui: true` 而这个二进制没有页面(只在 `--no-default-features` 的构建里出现) | ``server.admin: `ui` is on, but this binary was built without the embedded page (cargo build --no-default-features); /ui/ will answer 404`` |
 
 另外两条与配置有关但只在**运行时**出现(`server.error_log`、`server.user`/`group` 在前景模式下不生效),原文与原因见 [05-operations.md](05-operations.md) 的前台与 daemon。
 

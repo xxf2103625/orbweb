@@ -6,6 +6,12 @@ description = "A pingora-based, nginx-like high performance reverse proxy with d
 license = "Apache-2.0"
 rust-version = "1.85"
 
+[features]
+default = ["ui"]
+# The management page, compiled in from `web/dist` and served at `/ui/`. `--no-default-features`
+# builds a binary that answers the API and nothing else.
+ui = ["dep:include_dir"]
+
 [dependencies]
 pingora = { version = "0.9", default-features = false, features = ["lb", "openssl", "time", "cache"] }
 
@@ -19,6 +25,7 @@ bcrypt = "0.17"
 chrono = "0.4"
 http = "1"
 humantime-serde = "1"
+include_dir = { version = "0.7", optional = true }
 ipnet = { version = "2", features = ["serde"] }
 libc = "0.2"
 mime_guess = "2"
