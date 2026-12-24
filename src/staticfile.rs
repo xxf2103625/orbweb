@@ -36,6 +36,11 @@ pub struct StaticSite {
     pub autoindex: bool,
     /// Files to try, in order, for a directory request.
     pub index: Vec<String>,
+    /// Served when the request names no file: the SPA answer to `/deep/route`.
+    ///
+    /// Relative to the same base as `index` and already stripped of its leading `/` (the router
+    /// does that from the configured `/index.html`). Tried once, after `index` and `autoindex`.
+    pub fallback: Option<PathBuf>,
     /// `canonicalize` of the base directory, resolved on the first request that needs it and kept.
     ///
     /// The containment check has to compare against the *resolved* base on every request, and
@@ -251,8 +256,12 @@ impl StaticSite {
     /// name on disk, and an `autoindex` that lists it has to be able to serve the click.
     ///
     /// A directory asked for without its trailing slash is always redirected to the slash form
-    /// first; with the slash, `index` candidates are tried, then `autoindex`, then `NotFound`.
-    /// Only `GET` and `HEAD` are served.
+    /// first; with the slash, `index` candidates are tried, then `autoindex`, then [`fallback`]
+    /// (a directory with no index and a missing file both end up there), then `NotFound`.
+    /// A path that tried to escape the base is a `NotFound` even with a `fallback`: it is refused,
+    /// not missing. Only `GET` and `HEAD` are served.
+    ///
+    /// [`fallback`]: StaticSite::fallback
     pub fn decide(&self, location_path: &str, req: &RequestInfo) -> Decision {
         if req.method != "GET" && req.method != "HEAD" {
             return Decision::MethodNotAllowed;
@@ -312,7 +321,7 @@ impl StaticSite {
             }
             inside(&fresh, &path)
         }) else {
-            return Decision::NotFound;
+            return self.fallback_decision(base, base_canon);
         };
         let resolved = if !meta.is_dir {
             Resolved::Serve(path)
@@ -325,11 +334,28 @@ impl StaticSite {
         } else if self.autoindex {
             Resolved::Autoindex(path)
         } else {
-            // 没落上的解析不进缓存:新建出来的文件要立刻看得见。
-            return Decision::NotFound;
+            // 目录里没有 index、也没开 autoindex,或者干脆没有这个路径:能回落就回落。
+            // 两种答案都不进缓存 —— 新建出来的文件或 index.html 要立刻看得见,
+            // 而「回落到的那个文件」记在请求路径名下就会把它盖住。
+            return self.fallback_decision(base, base_canon);
         };
         self.resolve_cache.put(tail.to_vec(), resolved.clone());
         resolved.into_decision(req.path)
+    }
+
+    /// `fallback` 的那一次尝试:根目录下的入口文件在,就拿它当这个请求的答复。
+    ///
+    /// 只试一次,不递归(入口文件自己不会又回落一次)。逃出门外(`.`/`..`)与不是 GET/HEAD
+    /// 的请求不走这里:前者是 orbweb 明确拒绝的路径,后者 nginx 也一样回 405。
+    fn fallback_decision(&self, base: &Path, base_canon: &Path) -> Decision {
+        let Some(rel) = &self.fallback else {
+            return Decision::NotFound;
+        };
+        let path = base.join(rel);
+        match inside(base_canon, &path) {
+            Some(meta) if !meta.is_dir => Decision::Serve { path },
+            _ => Decision::NotFound,
+        }
     }
 
     /// 这个文件的响应头排版:命中就用,对不上(文件换了)就重排并顶掉旧的。
@@ -909,6 +935,7 @@ mod tests {
             alias: None,
             autoindex,
             index: indexed(index),
+            fallback: None,
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
@@ -1023,6 +1050,7 @@ mod tests {
             alias: Some(sandbox.dir.clone()),
             autoindex: false,
             index: Vec::new(),
+            fallback: None,
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
@@ -1086,6 +1114,7 @@ mod tests {
             alias: None,
             autoindex: true,
             index: Vec::new(),
+            fallback: None,
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
@@ -1160,6 +1189,7 @@ mod tests {
             alias: Some(sandbox.dir.clone()),
             autoindex: true,
             index: indexed(&index),
+            fallback: None,
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
@@ -1198,6 +1228,80 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn fallback_answers_a_miss_with_the_entry_file() {
+        let sandbox = Sandbox::new("fallback");
+        sandbox.write("index.html", "<html>shell</html>");
+        sandbox.write("real.css", "body{}");
+        fs::create_dir_all(sandbox.dir.join("empty")).expect("create directory");
+        let none = HeaderMap::new();
+        let entry = sandbox.dir.join("index.html");
+        let site = StaticSite {
+            fallback: Some(PathBuf::from("index.html")),
+            ..site_at(&sandbox.dir, false, &["index.html"])
+        };
+        // 深链与缺掉的文件都落到入口文件,存在的文件仍然优先。
+        for path in ["/deep/route", "/assets/missing.css", "/empty/"] {
+            assert!(
+                matches!(&site.decide("/x", &request(path, &none)), Decision::Serve { path: hit } if *hit == entry),
+                "{path}"
+            );
+        }
+        assert!(matches!(
+            &site.decide("/x", &request("/real.css", &none)),
+            Decision::Serve { path } if *path == sandbox.dir.join("real.css")
+        ));
+        // 入口文件自己不在就是原来的 404,回落不递归。
+        let gone = StaticSite {
+            fallback: Some(PathBuf::from("nope.html")),
+            ..site_at(&sandbox.dir, false, &["index.html"])
+        };
+        assert!(matches!(
+            gone.decide("/x", &request("/deep/route", &none)),
+            Decision::NotFound
+        ));
+        // 被拒绝的路径不回落:`.`/`..` 是明确不要的,POST 与目录缺斜杠各有自己的答复。
+        assert!(matches!(
+            site.decide("/x", &request("/../index.html", &none)),
+            Decision::NotFound
+        ));
+        let post = RequestInfo {
+            path: "/deep/route",
+            method: "POST",
+            headers: &none,
+        };
+        assert!(matches!(
+            site.decide("/x", &post),
+            Decision::MethodNotAllowed
+        ));
+        assert!(matches!(
+            &site.decide("/x", &request("/empty", &none)),
+            Decision::Redirect { .. }
+        ));
+    }
+
+    #[test]
+    fn fallback_never_shadows_a_file_that_shows_up_later() {
+        let sandbox = Sandbox::new("fallback-late");
+        sandbox.write("index.html", "<html>shell</html>");
+        let none = HeaderMap::new();
+        let site = StaticSite {
+            fallback: Some(PathBuf::from("index.html")),
+            ..site_at(&sandbox.dir, false, &["index.html"])
+        };
+        let entry = sandbox.dir.join("index.html");
+        assert!(matches!(
+            &site.decide("/x", &request("/app.js", &none)),
+            Decision::Serve { path: hit } if *hit == entry
+        ));
+        // 回落的答案不进 resolve_cache:文件落盘之后同一个路径要立刻是自己的。
+        sandbox.write("app.js", "console.log(1)");
+        assert!(matches!(
+            &site.decide("/x", &request("/app.js", &none)),
+            Decision::Serve { path } if *path == sandbox.dir.join("app.js")
+        ));
     }
 
     #[cfg(unix)]

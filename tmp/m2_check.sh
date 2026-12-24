@@ -175,9 +175,39 @@ if [ "$(id -u)" != 0 ]; then
   chmod 755 tmp/ro-conf
   rm -rf tmp/ro-conf
 fi
+cat > tmp/bad10.yaml <<YAML
+listen: [{id: web, addr: "127.0.0.1:18099"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /up, root: $PWD/tmp, fallback: ../outside.html}
+      - {path: /bare, fallback: /index.html}
+YAML
+$BIN check -c tmp/bad10.yaml 2>&1 | grep -q 'fallback` must be an absolute path' \
+  && ok "check rejects a fallback that walks out of the base" || bad "check rejects a fallback that walks out of the base" "$($BIN check -c tmp/bad10.yaml 2>&1 | grep -i fallback | head -2)"
+$BIN check -c tmp/bad10.yaml 2>&1 | grep -q 'fallback` needs `root` or `alias`' \
+  && ok "check rejects a fallback on a location that serves no files" || bad "check rejects a fallback on a location that serves no files" "$($BIN check -c tmp/bad10.yaml 2>&1 | grep -i fallback | head -2)"
+# 入口文件不在是 warn 不是 error:配置常常先于构建产物落地(和静态根同一条理由)。
+cat > tmp/good10.yaml <<YAML
+listen: [{id: web, addr: "127.0.0.1:18099"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /gone, root: $PWD/tmp, fallback: /definitely-not-here.html}
+      - {path: /here, root: $PWD/tmp, fallback: /m2_check.sh}
+YAML
+$BIN check -c tmp/good10.yaml 2>&1 | grep -q 'location #0.*definitely-not-here.html` is not a file' \
+  && ok "check warns when the fallback file is not there" || bad "check warns when the fallback file is not there" "$($BIN check -c tmp/good10.yaml 2>&1 | grep -i fallback | head -2)"
+$BIN check -c tmp/good10.yaml 2>&1 | grep -q 'location #1.*is not a file' \
+  && bad "a present fallback file is not warned about" "$($BIN check -c tmp/good10.yaml 2>&1 | grep -i fallback | head -2)" \
+  || ok "a present fallback file is not warned about"
 rm -f tmp/bad.yaml tmp/bad2.yaml tmp/bad3.yaml tmp/bad4.yaml tmp/bad5.yaml tmp/bad6.yaml \
-      tmp/bad7.yaml tmp/bad8.yaml tmp/bad9.yaml tmp/good9.yaml tmp/dup.yaml \
-      tmp/htpasswd-bad tmp/htpasswd-ok
+      tmp/bad7.yaml tmp/bad8.yaml tmp/bad9.yaml tmp/good9.yaml tmp/bad10.yaml tmp/good10.yaml \
+      tmp/dup.yaml tmp/htpasswd-bad tmp/htpasswd-ok
 
 # --- servers ----------------------------------------------------------------
 want "run --test preflights and exits" "$($BIN run -c $CFG --test >/dev/null 2>&1; echo $?)" "0"
@@ -307,6 +337,23 @@ want "unreadable file -> 403" "$(status static.test /unreadable.txt)" "403"
 want "If-Range that matches keeps the 206" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H "If-Range: $etag" -H 'Range: bytes=5-' "$BASE/data.txt")" "206 95"
 want "If-Range from an older file -> full 200" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H 'If-Range: "1-1"' -H 'Range: bytes=5-9' "$BASE/data.txt")" "200 100"
 want "non-ascii directory keeps its Location" "$(hdrs static.test /café | grep '^location:')" 'location: /caf%c3%a9/'
+
+# --- static fallback (SPA 要的 try_files) -------------------------------------
+want "fallback answers a deep link with the entry file" \
+  "$(req spa.test /deep/route | tail -n +2)" '<h1>root index</h1>'
+want "a real file is never shadowed by the fallback" "$(status spa.test /data.txt)" "200"
+want "a real file keeps its own body" "$(req spa.test /data.txt | tail -n +2)" "$(cat tmp/web/data.txt)"
+want "a missing file falls back too (nginx try_files 的同一条代价)" \
+  "$(req spa.test /theme.css | tail -n +2)" '<h1>root index</h1>'
+want "a location without fallback still 404s" "$(status spa.test /assets/nope.css)" "404"
+want "fallback does not swallow POST" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Host: spa.test' "$BASE/deep/route")" "405"
+want "fallback does not swallow a refused path" "$(status spa.test /%2e%2e%2fetc/passwd)" "404"
+want "a directory without its slash still redirects" \
+  "$(hdrs spa.test /sub | grep '^location:')" 'location: /sub/'
+want "the fallback answer carries the entry file's own etag" \
+  "$(hdrs spa.test /deep/route | grep '^etag:')" "$(hdrs spa.test / | grep '^etag:')"
+want "the fallback answer is a 200, not a 404 with a body" "$(status spa.test /deep/route)" "200"
 
 # --- decoded-path guard ------------------------------------------------------
 want "guard location matches the encoded path" "$(status guard.test /%61dmin/secret.txt)" "403"

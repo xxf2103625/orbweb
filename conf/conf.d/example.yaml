@@ -140,6 +140,15 @@ sites:
         alias: htdocs
         autoindex: true
 
+      # SPA: a path under this prefix that names no file gets the entry file, so
+      # a deep link like /app/users/42 renders the app instead of 404ing. Real
+      # files still win, and a missing file falls back too -- that is why the
+      # asset prefix above has its own location without a `fallback`, so a
+      # missing .css stays a 404 instead of returning HTML with a 200.
+      - path: /app/
+        root: htdocs
+        fallback: /index.html
+
       - path: /upload
         upstream: uploads
         max_body_size: 64m

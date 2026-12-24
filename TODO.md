@@ -92,6 +92,7 @@
 - [x] 访问日志:格式可配(text / JSON)、慢请求阈值、按站点分文件、1s 定时 flush;站点只写 `file` 时其余字段沿用 `server.access_log`
 - [x] `rewrite`(`rewrite: /to` 内部重写并重匹配,保留客户端 query,目标以 `?` 结尾则丢弃;`{to, status}` 外部跳转,默认 302;目标里的 `$host` 是规范化主机名(小写、去端口);链路上限 10 跳,超出按 nginx 回 500)
 - [x] 静态文件服务:`root`/`alias`、`index`、`autoindex`、`ETag`/`Last-Modified`/`If-None-Match`/`If-Modified-Since`/`If-Range`、`Range`(206/416)、目录先补斜杠 301;location 匹配与文件查找都走解码后的路径;能看不能读的文件回 403
+- [x] `fallback: /index.html`(`try_files` 的 SPA 那一格):路径没落上任何文件(或目录里没有 `index`)就改发根目录下的入口文件,200 加外壳自己的 `ETag`。排在 `index`/`autoindex` 之后,只试一次不递归;`.`/`..` 那种被拒绝的路径不回落,`POST` 仍 405,目录仍先 301;回落答案不进解析缓存。`check` 校验形状(必须 `/` 开头、不含 `.`/`..`,没有 `root`/`alias` → error)并在入口文件不在时 warn
 - [x] 限速:令牌桶 `rate`+`burst`、并发数 `concurrent`,超限状态码与 `Retry-After` 可配;闲置键由后台服务回收
 - [x] 访问控制:IP/CIDR `allow`/`deny`(自上而下首次命中)、Basic Auth(htpasswd,明文 + bcrypt)
 - [x] 客户端地址:`listen[].real_ip_from` 点名「哪些代理可以替客户端报名」,名单里的对端送来的 `X-Forwarded-For` 从右往左取**第一个不在名单里**的地址;默认空 = 只认套接字对端,客户端自己写的头一概不信。判定一次,`access:`、`key: client_ip` 的桶、`ip_hash` 的键、追加给后端的 XFF、访问日志的 `client` 五处共用
@@ -112,7 +113,7 @@
   - 访问控制:`deny 127.0.0.0/8` → 403
   - Basic Auth:无凭据 401 且 `WWW-Authenticate` 带 realm、错密码 401、明文与 bcrypt 口令各 200
   - 限速:8 连发出现 429 且带 `Retry-After`、2s 后恢复 200;`concurrent: 2` 时第 3 个并发请求 503
-  - 静态:`Content-Type`、`ETag`、`If-None-Match` → 304、`Range` → 206 带 `Content-Range`、越界 → 416、`If-Range` 匹配续 206 / 不匹配回整包 200、目录 301 且 Location 保留 query(非 ASCII 目录名编码后仍带上)、`index`、`autoindex` 列表、缺失 404、`%2e%2e%2f` 穿越 404、不可读文件 403、POST → 405
+  - 静态:`Content-Type`、`ETag`、`If-None-Match` → 304、`Range` → 206 带 `Content-Range`、越界 → 416、`If-Range` 匹配续 206 / 不匹配回整包 200、目录 301 且 Location 保留 query(非 ASCII 目录名编码后仍带上)、`index`、`autoindex` 列表、缺失 404、`%2e%2e%2f` 穿越 404、不可读文件 403、POST → 405、`fallback` 深链拿入口文件且真实文件不被顶替、没配 `fallback` 的 location 照样 404、回落不吞 POST/穿越/目录 301、回落答复带入口文件的 ETag
   - 解码路径:`/%61dmin/secret.txt` 命中 `/admin/` 的 403 守卫,而不是绕过它拿到文件
   - 响应头映射:`response_headers` 对上游、`return`、静态三种响应都生效
   - 访问日志:JSON 行含 site/status/真实耗时(1.2s 上游请求 `total_ms >= 1000`)、403 与静态请求都落盘、站点单独指定的 `file` 仍按全局 `format: json` 落盘、前台模式下 `error_log` 给出「只在 daemon 模式生效」告警
@@ -256,8 +257,8 @@
 
 ### 6.1 M5 可观测性与本轮复审验证(已执行)
 
-- 单元:`cargo test` 148 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染、`access::tests` 的 `real_ip_from` 链判定)
-- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 40 项、`tmp/m2_check.sh` 120 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
+- 单元:`cargo test` 150 项全绿(新增 `logger::tests` 的 `RUST_LOG` 指令解析、`metrics::tests` 的直方图累积与文本渲染、`access::tests` 的 `real_ip_from` 链判定)
+- 端到端:`tmp/metrics_check.sh` 55 项、`tmp/m3_check.sh` 214 项、`tmp/acme_check.sh` 40 项、`tmp/m2_check.sh` 134 项、`tmp/cache_check.sh` 77 项、`tmp/watch_check.sh` 25 项全绿
 - 端到端:`tmp/ws_check.sh` 43 项全绿。补这条的时候撞到两处「WebSocket 会话在可观测性上是个洞」:
   - 隧道没有响应体,`logging` 里那句「取已写出的非 1xx 响应头」拿不到东西,退回 `ctx.status` = 0 —— 日志写 `status: 0`,而 `StatusClass::of(0)` 是 `err`,于是一条跑了一小时干净关闭的连接在 `/metrics` 上是一次失败请求。改成:没有最终响应但这次会话完成了协议切换(`was_upgraded()`),状态就是 101,并新增 `status_class="upgrade"`(101 既不是 2xx 也不是错误)
   - 加第六个类的时候 `SiteMetrics::requests` 还是 `[AtomicU64; 5]`,`StatusClass::index()` 又用 `unwrap_or(4)` 兜底,于是 `upgrade` 那次 `fetch_add` 越界 —— 单元测试没碰它(没有测试往新类上记数),`metrics_check` 也没碰(它不产生 101),是 `ws_check` 抓到的:`/metrics` 抓取直接 panic,admin 服务整个下线。数组改成按 `CLASSES.len()` 定长,并补了「每个类都有槽位且标签如声明」的断言
@@ -362,7 +363,7 @@
 | `systemctl stop nginx` 不等于 disable:nginx 单元还是 `enabled`,一重启就回来抢 80/443 | `systemctl disable nginx` | `systemctl is-enabled nginx` → `disabled` |
 | WebSocket 隧道在真机上拿不到 101:后端 `/api/room/join/<token>` 恒 401,直连后端 9080 也一样,nginx 历史 access.log 里这条路径从来没有一条 101 | 不是代理的问题,记为「未能在真机验」;隧道行为仍由 `tmp/ws_check.sh`(43 项)覆盖 | orbweb 侧与直连后端的响应逐字一致,日志 `location=/api/room/ upstream=rust-ws-room backend=127.0.0.1:9080` |
 
-与 nginx 的口径差(能力差,不是 bug,已逐条写进文档):没有 `try_files`(SPA 回退用 rewrite 近似,代价是根目录无扩展名文件被当路由)、没有 scheme 条件、超时只有 upstream 级、不压缩、请求体上限默认不限(nginx 默认 1m)、`.`/`..` 段直接 404、Cloudflare 这类前置代理后面要配 `real_ip_from` 才有真实客户端地址。
+与 nginx 的口径差(能力差,不是 bug,已逐条写进文档):`try_files` 只有 SPA 那一格(`fallback: /index.html`,缺掉的文件也拿外壳;资源想 404 就单独给一条不带 `fallback` 的 location)、没有 scheme 条件、超时只有 upstream 级、不压缩、请求体上限默认不限(nginx 默认 1m)、`.`/`..` 段直接 404、Cloudflare 这类前置代理后面要配 `real_ip_from` 才有真实客户端地址。
 
 待观察:`auto_tls` 的自动续期要等窗口打开(预置进来的那张到期前 30 天)。部署机上的完整记录:`/root/orbweb-xg-issues.md`。
 
@@ -375,8 +376,8 @@
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 114 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染),`pnpm lint` 与 `pnpm build` 干净
-- [x] 单元:`cargo test` 148 项(location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 120 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
+- [x] 单元:`cargo test` 150 项(静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 134 项 + `tmp/m3_check.sh` 214 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,40 项)
@@ -446,7 +447,7 @@ orbweb/
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh                                 # 120 项断言,约 30s
+./tmp/m2_check.sh                                 # 134 项断言,约 30s
 ./tmp/cache_check.sh                              # 响应缓存 77 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
 ./tmp/m3_check.sh                                 # Admin API 与站点启停 214 项断言,约 45s

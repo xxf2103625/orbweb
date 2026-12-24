@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
@@ -366,6 +367,11 @@ fn build_static(lc: &LocationConfig) -> Option<StaticSite> {
         alias: lc.alias.clone(),
         autoindex: lc.autoindex,
         index: lc.index.clone(),
+        // 配置里写的是 `/index.html`,这一层要的是相对 base 的名字。
+        fallback: lc
+            .fallback
+            .as_deref()
+            .map(|rel| PathBuf::from(rel.trim_start_matches('/'))),
         base_canon: OnceLock::new(),
         resolve_cache: ResolveCache::default(),
         header_cache: Default::default(),

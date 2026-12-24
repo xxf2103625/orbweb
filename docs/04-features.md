@@ -218,11 +218,30 @@ sites:
 - 请求**不带尾斜杠**的目录 → **301** 到带斜杠形式,且这一步在找 index 之前。`Location` 用客户端发送的原样路径(保留其中的 percent-escape)加一个斜杠,并保留 query。不这么做,页面里的相对链接会解析到上一层。
 - 带斜杠 → 依次试 `index`(默认 `index.html`、`index.htm`),第一个「存在且是普通文件」的胜出;`index` 条目含 `.`/`..` 或指向目录的跳过。
 - 没有 index 且 `autoindex: true` → 目录列表(见下)。
-- 都没有 → 404。
+- 都没有 → 配了 `fallback` 就试它一次(见下),否则 404。
 
-### 没有 `try_files`:SPA 回退怎么表达
+### SPA 回退:`fallback`
 
-nginx 的 `try_files $uri $uri/ /index.html` 没有对应物 —— location 的动作是**静态**决定的(一个 location 只有一个动作),而「文件在不在」要等到运行期才知道。近似写法是拿 location 优先级补那一刀:把「看起来像前端路由」的路径先内部重写到入口文件,让它落回静态 location。
+`fallback: /index.html` 就是 `try_files $uri $uri/ /index.html` 里 SPA 真正需要的那一格:静态 location 在运行期发现「这个路径没有落上任何文件」(文件不存在,或目录里没有 `index`),就改发根目录下的入口文件,答复是 **200** 加上入口文件自己的 `ETag`/`Content-Type`。
+
+```yaml
+locations:
+  - path: /assets/
+    root: /srv/app/dist          # 没有 fallback:缺掉的前端资源还是 404,不会被外壳顶替
+  - path: /
+    root: /srv/app/dist
+    fallback: /index.html
+```
+
+规则:相对同一个 `root`/`alias`,只试一次(入口文件自己不在就是原来的 404,不递归),排在 `index` 与 `autoindex` 之后;`index`/`autoindex` 给出的答复不会被它顶掉,真实文件永远优先。回落到哪个路径**不进解析缓存** —— 文件后来落盘,同一个请求路径要立刻是自己的。
+
+三条要认的:
+
+- **缺掉的文件也会回外壳**。`/theme.css` 没有这个文件 → 200 加 HTML,和 nginx `try_files` 一模一样;不想让资源吃外壳,就给资源单独一条没有 `fallback` 的 location(上面 `/assets/` 那条)。
+- **被拒绝的路径不回落**:`.`/`..` 段是明确拒绝(见上面的路径解析),不是「没找到」,照样 404;`POST` 照样 405;不带斜杠的目录照样先 301。
+- 深链拿到的是外壳的字节,搜索引擎与 `curl` 看到的都是同一份 HTML —— 要 SSR/预渲染得换别的办法。
+
+在此之前只能拿 location 优先级近似:把「看起来像前端路由」的路径先内部重写到入口文件,让它落回静态 location。
 
 ```yaml
 locations:
@@ -544,7 +563,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `If-Match` / `If-Unmodified-Since` | 未排期 | 只实现 `If-None-Match` / `If-Modified-Since` / `If-Range` |
 | 缓存磁盘后端、`Vary` 变体键 | 未排期 | 重启即空;带 `Vary` 的响应不存(变体键要做成用户/压缩等维度的键空间才行)。立即失效已可用:`POST /cache/purge` |
 | 按站点配证书路径 | M4 | 逐连接选证已实现(`tls.rs`),但站点级没有 TLS 字段:仓库的条目只来自 ACME,`listen.tls.cert/key` 是整个 listener 一张。已有证书(自购、certbot 签过的)只能按 `server.auto_tls.dir` 的目录形态预置,见 [08-tls-acme.md](08-tls-acme.md) |
-| `try_files` | 未排期 | 一个 location 只有一个动作,「文件在不在」是运行期的事。SPA 回退用「无点号路径 rewrite 到入口文件」近似,代价见静态文件一节 |
+| `try_files` | 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件(顺序 `index` → `autoindex` → `fallback`)。不是完整的 `try_files` —— 没有「按列表逐级试多个候选」,见静态文件一节 |
 | location 级超时 | 未排期 | `connect/read/write_timeout` 只有 upstream 级。要给同一后端的某个前缀单独放宽(典型是 WebSocket 隧道要大于 ping 间隔的 `read_timeout`),只能再挂一个指向同一批后端的 upstream |
 | scheme / 协议条件 | 未排期 | location 上没有「仅明文连接」这种条件,整站跳 https 因此不能与内容同站,见 rewrite 一节 |
 | OCSP stapling | M4 | 取决于 TLS 后端能力 |
