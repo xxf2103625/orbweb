@@ -25,7 +25,7 @@
 | 零停机二进制升级 | 已实现(仅 Linux) | pingora 的 fd 继承,非 Linux 启动即说明原因 |
 | Admin API | 已实现 | 本机 HTTP 改配置:乐观锁 `ETag`/`If-Match`、`check`/`reload`/`status`、审计与回滚,见 [07-admin-api.md](07-admin-api.md) |
 | ACME 自动签发与续期 | 已实现 | HTTP-01;首次签发要人点一下(`POST /certs/issue`),续期自动;真实域名签发+续期待验,见 [08-tls-acme.md](08-tls-acme.md) |
-| Web 配置页面 | 已实现 | 内嵌单页挂在 admin 口的 `/ui/`:站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(SSE);指标图后置,见 [09-web-ui.md](09-web-ui.md) |
+| Web 配置页面 | 已实现 | 内嵌单页挂在 admin 口的 `/ui/`:站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(SSE)、指标图(QPS/延迟分位/错误率/命中率),见 [09-web-ui.md](09-web-ui.md) |
 | `/metrics` | 已实现 | Prometheus 文本 + `/healthz`、`/readyz`、运行期调日志级别,见 [10-metrics.md](10-metrics.md) |
 | 响应压缩 | 决定不做 | 见下 |
 | HTTP/3 (QUIC) | 预留 | 首版 HTTP/1.1 + H2 + WebSocket |
