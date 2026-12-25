@@ -1609,7 +1609,10 @@ async fn serve_static(
             };
             let end = body.is_empty() || session.req_header().method == http::method::Method::HEAD;
             if let Some(encoder) = compress.as_mut() {
-                encoder.response_header_filter(&mut header, end);
+                // `end` here would mean "no body follows", and the encoder takes that to mean there
+                // is nothing to describe: it moves past its header phase and stamps nothing. A
+                // `HEAD` has no body to feed it but still has to describe what a `GET` would send.
+                encoder.response_header_filter(&mut header, body.is_empty());
                 if !header.headers.contains_key(header::CONTENT_ENCODING) {
                     compress = None;
                 }
@@ -1823,7 +1826,16 @@ async fn serve_file(
     // the file the configuration actually names, and that one's errors are the ones worth
     // reporting.
     let gz_client = wants_gzip(location, session.req_header());
-    let sidecar = gz_client.then(|| staticfile::gz_sidecar(path));
+    // A sidecar is a convenience, so anything unusual about it means the configured file answers
+    // instead. The check is an `lstat`, which costs less than the failed `open` it replaces when
+    // there is no sidecar, and it settles two things at once: only a regular file's bytes can be
+    // handed over (a directory opens fine and then refuses to read, which after the header is on
+    // the wire means a promised length and no body), and it may not be a symlink -- the
+    // containment `decide` proved was about the file the configuration names, and nothing here has
+    // proven where this link points.
+    let sidecar = gz_client
+        .then(|| staticfile::gz_sidecar(path))
+        .filter(|found| std::fs::symlink_metadata(found).is_ok_and(|meta| meta.is_file()));
     let mut served = path;
     let mut precompressed = false;
     // Open before anything goes downstream: a file the worker can stat but not read is a 403,
@@ -1917,12 +1929,16 @@ async fn serve_file(
                 .await?;
             return Ok(416);
         }
-        // Several ranges at once are one multipart body, not one range: the envelope replaces
-        // the header this one was built with.
-        RangeOutcome::Multiple(ranges) => {
+        // Several ranges at once are one multipart body, not one range: the envelope replaces the
+        // header this one was built with.
+        RangeOutcome::Multiple(ranges) if !precompressed => {
             return serve_multipart(session, header, path, &meta, ranges, location, opened).await;
         }
-        RangeOutcome::Full => (0, meta.len.saturating_sub(1)),
+        // Whole bytes, which is also the answer to a multi-range request for a precompressed file:
+        // the envelope's framing is plain text around slices of a gzip stream that only decodes
+        // whole, so the coding the header carries would not describe the body. RFC 9110 lets a
+        // server answer a range set it will not serve with the whole representation.
+        RangeOutcome::Multiple(_) | RangeOutcome::Full => (0, meta.len.saturating_sub(1)),
         RangeOutcome::Partial(range) => {
             header.set_status(StatusCode::PARTIAL_CONTENT).ok();
             header

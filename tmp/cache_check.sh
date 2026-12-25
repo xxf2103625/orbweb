@@ -405,6 +405,17 @@ want "and the stored bytes are the compressed ones, decoded by the same client" 
 has "which still decode" "$(cat /tmp/orb_cache_body)" '"backend": "echo"'
 want "a client that cannot take gzip gets its own entry" "$(cache_state "$GZ" 'Accept-Encoding: br')" "MISS"
 hasnt "and is never handed gzip bytes" "$(hdrs "$GZ" 'Accept-Encoding: br')" "content-encoding: gzip"
+# 后端自己协商编码时,那层编码属于问它的那次请求,不属于下一个读条目的人:编码维度粗到只剩
+# gzip / 不 gzip,`Accept-Encoding: br` 存下的 br 体就会被发给一个连编码都没提的客户端。
+BE="/hit?cc=max-age=60&slot=backendce&ce=br"
+want "a backend's own coding is stored for the client that asked for it" \
+  "$(cache_state "$BE" 'Accept-Encoding: br')" "MISS"
+has "and stays on that response" "$(hdrs "$BE" 'Accept-Encoding: br')" "content-encoding: br"
+want "the same ask is a hit" "$(cache_state "$BE" 'Accept-Encoding: br')" "HIT"
+# 没提编码的客户端另起一条:它要是撞上上面那条,拿到的就是一身自己没要的 brotli
+want "and a client that named no coding is not the next reader of it" \
+  "$(cache_state "$BE" 'Accept-Encoding: ')" "MISS"
+want "which is then its own entry" "$(cache_state "$BE" 'Accept-Encoding: ')" "HIT"
 hasnt "and neither is a client that names no coding at all" "$(hdrs "$GZ")" "content-encoding:"
 has "naming gzip after a coding the compressor does not know still asks for gzip" \
   "$(hdrs "$GZ" 'Accept-Encoding: deflate, gzip;q=1.0')" "content-encoding: gzip"

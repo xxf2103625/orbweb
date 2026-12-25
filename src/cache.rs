@@ -122,9 +122,9 @@ pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> Stri
 }
 
 /// Which body a compressing location will hand this client, spelled the way [`variant_key`] spells
-/// its dimensions: `Some("gzip")` when the coding that decides the answer is gzip, `Some("identity")`
-/// when it is any other coding or none, and `None` when the location does not compress at all and
-/// the key needs no new dimension.
+/// its dimensions: the coding named first in `Accept-Encoding`, `"identity"` when nothing there is
+/// a coding at all, and `None` when the location does not compress and the key needs no new
+/// dimension.
 ///
 /// The rule is copied from the compressor rather than asked of it, because the key is built before
 /// the response exists: the coding that *first* appears in `Accept-Encoding` among the ones the
@@ -134,12 +134,26 @@ pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> Stri
 /// handed the entry stored for a gzip client. `deflate` and `identity` are not codings the
 /// compressor knows at all, so they are passed over like the whitespace around them: `deflate, gzip`
 /// asks for gzip and gets it.
+///
+/// Each coding keeps its own class instead of everything-but-gzip collapsing into `identity`,
+/// because the body is not only orbweb's to decide: a backend that negotiates codings itself answers
+/// `zstd, br, gzip` with zstd bytes, and one class shared with the client that sent no
+/// `Accept-Encoding` at all would hand those bytes to it -- undecodable, and self-consistent enough
+/// that nothing downstream would notice. The class is a function of the request header, and so is
+/// the body a well-behaved backend returns for it, which is what makes the entry safe to replay.
 pub fn encoding_class(headers: &http::HeaderMap, compresses: bool) -> Option<&'static str> {
     if !compresses {
         return None;
     }
+    // The names come back lower-cased from `first_coding`, which matches them case-insensitively
+    // against this list. `*` says "anything", which is not a coding anyone asked for, and nothing
+    // named is the same answer: both get the bytes as they came.
     Some(match first_coding(headers) {
         Some("gzip") => "gzip",
+        Some("br") => "br",
+        Some("zstd") => "zstd",
+        Some("dcb") => "dcb",
+        Some("dcz") => "dcz",
         _ => "identity",
     })
 }
@@ -1646,9 +1660,19 @@ mod tests {
         );
         assert_eq!(
             class("br, gzip"),
-            Some("identity"),
+            Some("br"),
             "brotli comes first, and a gzip-only proxy will not produce either, so this client \
              must not be handed the entry stored for a gzip one"
+        );
+        // A backend that negotiates codings itself answers these with its own bytes, so each
+        // family needs a shelf of its own -- `identity` is the client that asked for nothing.
+        assert_eq!(class("zstd, br, gzip"), Some("zstd"));
+        assert_eq!(class("dcb"), Some("dcb"));
+        assert_eq!(class("dcz;q=0.9, gzip"), Some("dcz"));
+        assert_ne!(
+            class("zstd, br, gzip"),
+            class("identity"),
+            "a zstd answer must not be the answer for a client that named no coding"
         );
         assert_eq!(
             class("deflate, gzip;q=1.0"),

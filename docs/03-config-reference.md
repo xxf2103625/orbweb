@@ -322,7 +322,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | --- | --- | --- | --- | --- |
 | `level` | 整数 | `6` | 必须 `1..=9`,否则 error(`gzip.level` must be 1..=9) | 热加载 |
 
-回源的响应与静态文件都吃这一条;只有 `return` 的正文不压(写在它上面是 warning 并在建表时丢掉:`gzip` compresses the bytes this proxy sends out -- a backend's response, or a file; a `return` location has neither…)。静态那一侧有两种形态:旁边有 `<文件>.gz` 就直接发那一份字节(校验符与 `Range` 按 `.gz` 算,`Content-Type` 说明文的文件),没有就当场压。压不压还要看响应本身与客户端的 `Accept-Encoding`,那套规则见 [04-features.md](04-features.md) 的响应压缩 —— 其中与缓存的交互是:存进去的是压缩后的字节,缓存键里多出一个 `accept-encoding` 维度。
+回源的响应与静态文件都吃这一条;只有 `return` 的正文不压(写在它上面是 warning 并在建表时丢掉:`gzip` compresses the bytes this proxy sends out -- a backend's response, or a file; a `return` location has neither…)。静态那一侧有两种形态:旁边有 `<文件>.gz`(必须是普通文件,软链接不算)就直接发那一份字节(校验符与 `Range` 按 `.gz` 算,`Content-Type` 说明文的文件),没有就当场压。压不压还要看响应本身与客户端的 `Accept-Encoding`,那套规则见 [04-features.md](04-features.md) 的响应压缩 —— 其中与缓存的交互是:存进去的是压缩后的字节,缓存键里多出一个 `accept-encoding` 维度,按编码分档(`gzip`/`br`/`zstd`/`dcb`/`dcz`/不编码各一档,见 [04-features.md](04-features.md) 的响应压缩)。
 
 ## `limits:`
 
