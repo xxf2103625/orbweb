@@ -862,6 +862,20 @@ pingora 那边的字段是 `HttpServerOptions.keepalive_request_limit`,它自己
 
 验证:`cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 208(+7:命中交出字节与元信息、窗口过去就是 miss、预算先淘汰过期的、全新鲜时整表重开、比预算大的不收、重写同一条不重复记账、非 UTF-8 文件名也是键)、`tmp/m2_check.sh` 286(+12:另起一个开了缓存的进程,断言第一份字节来自磁盘、窗口之内改写的字节还没进来、`ETag` 说的是发出去那份(答 304)、单区间与多区间都从缓存的字节里切、旁边有 `.gz` 时进表的是 gzip 那一份(两次都发 `Content-Encoding: gzip`,解开都是那个文件,`Vary` 也还在)、1.2 秒之后就是磁盘上那份、比整张表还大的文件照样流式发完)、`tmp/m3_check.sh` 274(+1:`server.file_cache` 是结构变化,`PUT /config` 回 409)。
 
+### 6.19 拆 `cmd_run`:386 行的组合根收成五段(已执行)
+
+`cmd_run` 是那种「读一遍装不下」的函数:pid 文件、fd 交接、响应缓存与字节缓存的预算、证书仓库、ACME、每个 listener 的服务、五个后台服务,全在一条直线上的 386 行里,而它的注释里散落着五条各自解释「为什么这一步必须在这里」。行为一个字没动,只是把它切成能单独读的块:
+
+- `warn_daemon_only` —— 那两条「这个键只在 `daemon: true` 下生效」的警告。
+- `plan_launch` → `Launch { opt, conf, previous, upgrade_sock }` —— pid 文件与 upgrade socket 的默认值、`ServerConf`、`upgrade_source` 与那条「没有可接管对象,直接新绑」的警告、`Opt`、`preflight`、写 pid 文件。整段仍在 `Server::new` 之前,因为 pingora 可能紧接着就 daemonize,`orbweb reload` 得先找得到人。
+- `Shared` + `Shared::build` —— 进程级的东西(pools、limits、日志句柄、响应缓存、字节缓存、证书仓库、HTTP-01 与 ALPN 的应答表、ACME)一次性分配的那一段。原来散在四五条注释里的同一句话 ——「它随进程分配,所以这个键是 `--upgrade` 而不是热加载」—— 收成结构体上的一段。
+- `build_listeners` —— 每个 listener 一段:站点表、`Orbweb`、`HttpServerOptions` 的请求数上限、`ListenerConfig` 的读缓冲与 TLS、缺证警告、`listen N: … site(s) on …` 日志;交出 reload 时要换的那些表。「哪些名字正在签发」的集合本来也只服务这里,跟着搬了进来。
+- `log_sni` + `add_background_services` —— reload / config watch / acme / admin / maintenance 五个后台服务。
+
+`cmd_run` 剩 **72 行**,读下来就是「加载 → 拒绝不能工作的 → 起 pingora → 建共享件 → 每 listener 一个服务 → 后台服务 → `run_forever`」。唯一的写法变化是 `match { Ok(_) => …, Err(e) => return fail(e) }` 换成 `?`(错误集合原样上交,`fail` 仍在 `cmd_run` 里);日志句子、错误句子、启动顺序、`--test`/`--upgrade` 的分支全在原处。
+
+验证:这是纯可读性改动,所以查的是「启动路径的每一条端到端都还是原样」—— `cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 208,加全套:`m2 286`、`m3 274`、`cache 145`、`metrics 55`、`logs 36`、`h2 20`、`watch 25`、`ws 44`、`acme 66`、`dns01 32`,全绿。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净

@@ -60,7 +60,7 @@ use crate::config::{
     byte_size,
 };
 use crate::limits::Limiters;
-use crate::pool::build_pools;
+use crate::pool::{Pools, build_pools};
 use crate::proxy::Orbweb;
 use crate::reload::{
     Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload, upgrade_source,
@@ -207,6 +207,15 @@ fn cmd_reload(path: &Path) -> ExitCode {
     }
 }
 
+/// Bring the configuration up: refuse what cannot work, bootstrap pingora, build one proxy service
+/// per listener plus the background services, then hand the process over.
+///
+/// The order is the order these things have to happen in, and each step is a function of its own
+/// because the list is long: the pid file has to exist before pingora may daemonize, the parts
+/// every service shares have to exist before any of them is built, and the site certificates have
+/// to be filed before the first handshake and before the warning that asks the store what is
+/// missing. Nothing here decides policy -- every step validates something and refuses to start the
+/// process rather than serve a configuration it cannot honour.
 fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     let cfg = match Config::load(path) {
         Ok(cfg) => Arc::new(cfg),
@@ -224,6 +233,65 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     }
 
     let daemon = cfg.server.daemon || daemon;
+    warn_daemon_only(&cfg, daemon);
+
+    let launch = match plan_launch(&cfg, daemon, upgrade, test) {
+        Ok(launch) => launch,
+        Err(errors) => return fail(errors),
+    };
+    let mut server = Server::new_with_opt_and_conf(Some(launch.opt), launch.conf);
+    if let Some(pid) = launch.previous {
+        spawn_upgrade_signal(pid, &launch.upgrade_sock);
+    }
+    // With `--test` pingora exits 0 right after bootstrap.
+    server.bootstrap();
+
+    log::info!(
+        "config {}: {} listener(s), {} site(s), {} upstream(s), {} thread(s)",
+        cfg.path.display(),
+        cfg.listen.len(),
+        cfg.sites.len(),
+        cfg.upstreams.len(),
+        server.configuration.threads
+    );
+
+    // Mutable because the renewal loop's service takes its half out of the inventory.
+    let mut shared = match Shared::build(&cfg, &mut server) {
+        Ok(shared) => shared,
+        Err(errors) => return fail(errors),
+    };
+    let reloadable = match build_listeners(&mut server, &cfg, &shared) {
+        Ok(reloadable) => reloadable,
+        Err(errors) => return fail(errors),
+    };
+    log_sni(&shared.certs);
+
+    // SIGHUP (or `orbweb reload`) swaps these tables and moves the backend pools in place;
+    // anything that a running service owns — threads, listeners, TLS material, the set of pools,
+    // a pool's algorithm or health check — still needs `orbweb run --upgrade`, which the reload
+    // service says when it refuses. The Admin API applies changes through the same `Applier`, so
+    // both paths accept exactly the same set of configurations and neither can leave the file and
+    // the running state disagreeing.
+    let applier = Applier::new(
+        cfg.path.clone(),
+        reloadable,
+        shared.pools.clone(),
+        Arc::clone(&shared.certs),
+        shared.logs.clone(),
+        &cfg,
+        cfg.server
+            .admin
+            .as_ref()
+            .and_then(|admin| admin.audit_log.clone()),
+    );
+    add_background_services(&mut server, &cfg, applier, &mut shared);
+
+    server.run_forever();
+}
+
+/// Keys that only take effect in one mode: saying so once at start-up beats a configuration that
+/// looks applied and is not.
+fn warn_daemon_only(cfg: &Config, daemon: bool) {
     if cfg.server.error_log.is_some() && !daemon {
         log::warn!(
             "server.error_log only takes effect with daemon: true; logs go to stderr in the foreground"
@@ -236,6 +304,24 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             "server.user/server.group only take effect with daemon: true; run under systemd with User=/Group=, or start orbweb as that account"
         );
     }
+}
+
+/// How this process comes up: pingora's own `Opt`, our `ServerConf`, the instance we would take
+/// listeners from, and the socket those descriptors arrive on.
+struct Launch {
+    opt: Opt,
+    conf: ServerConf,
+    /// The instance we are upgrading from, once we know there is one.
+    previous: Option<i32>,
+    upgrade_sock: String,
+}
+
+fn plan_launch(
+    cfg: &Config,
+    daemon: bool,
+    upgrade: bool,
+    test: bool,
+) -> Result<Launch, Vec<String>> {
     let pid_file = cfg
         .server
         .pid_file
@@ -291,9 +377,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     };
     // Pingora's own `--test` exits inside bootstrap before any socket is created, so the
     // preflight that actually catches an unparseable key or a busy port is ours.
-    if let Err(errors) = preflight(&cfg, test && !upgrade) {
-        return fail(errors);
-    }
+    preflight(cfg, test && !upgrade)?;
     // pingora only creates `pid_file` when it daemonizes, and `orbweb reload` has to find us
     // either way — under systemd the process stays in the foreground.
     if !daemon && let Err(e) = write_pid_file(&pid_file) {
@@ -302,90 +386,120 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             pid_file
         );
     }
+    Ok(Launch {
+        opt,
+        conf,
+        previous,
+        upgrade_sock,
+    })
+}
 
-    let mut server = Server::new_with_opt_and_conf(Some(opt), conf);
-    if let Some(pid) = previous {
-        spawn_upgrade_signal(pid, &upgrade_sock);
-    }
-    // With `--test` pingora exits 0 right after bootstrap.
-    server.bootstrap();
+/// The parts every service shares, allocated once before any of them is built.
+///
+/// This is what makes `server.cache`, `server.file_cache`, `server.auto_tls` and `server.admin`
+/// `--upgrade` settings instead of reload ones: they are sized, opened and bound here, with the
+/// process, and a reload cannot move them -- `structural_parts` refuses them by name rather than
+/// answering `200` and carrying on with the old ones.
+struct Shared {
+    pools: Arc<Pools>,
+    limits: Arc<Limiters>,
+    logs: Arc<logging::LogFiles>,
+    cache: Option<&'static cache::MemoryCache>,
+    certs: Arc<CertStore>,
+    /// Only `Some` when `server.auto_tls` is configured: the map a CA's validation request is
+    /// answered from, read by every listener because nothing in the configuration says which of
+    /// them the CA will be pointed at.
+    challenge_answers: Option<Arc<acme::Challenges>>,
+    alpn_answers: Arc<tlsalpn::Answers>,
+    /// The renewal loop's half: taken out of here when its service is built.
+    acme: Option<Arc<acme::Acme>>,
+}
 
-    log::info!(
-        "config {}: {} listener(s), {} site(s), {} upstream(s), {} thread(s)",
-        cfg.path.display(),
-        cfg.listen.len(),
-        cfg.sites.len(),
-        cfg.upstreams.len(),
-        server.configuration.threads
-    );
-
-    let pools = match build_pools(&cfg, &mut server) {
-        Ok(pools) => pools,
-        Err(errors) => return fail(errors),
-    };
-
-    let limits = Arc::new(Limiters::new());
-    // One set of open access-log handles for the process, handed to whoever writes to or rotates
-    // them: every listener's proxy, the reloader (logrotate) and the maintenance service (flush).
-    let logs = Arc::new(logging::LogFiles::new());
-    // One store for the whole process, sized by `server.cache`. Like the other `server:` settings
-    // it is read once: `structural_parts` refuses a reload that changes the budget.
-    let cache = match (
-        byte_size("server.cache", "max_bytes", &cfg.server.cache.max_bytes),
-        byte_size(
-            "server.cache",
-            "max_object_size",
-            &cfg.server.cache.max_object_size,
-        ),
-    ) {
-        (Ok(max_bytes), Ok(max_object)) => cache::global(max_bytes as usize, max_object as usize),
-        // `validate` rejects bad sizes before any service is built, so this arm only keeps the
-        // process alive on a configuration that was already reported.
-        _ => cache::handle(),
-    };
-    // The static path's byte cache, same shape and same reason: one process-wide allocation read
-    // when the services are built, so its budget is a `--upgrade` setting too. Absent means the
-    // static path keeps doing `open`+`fstat`+`read` per request, which is what it did before the
-    // key existed and what the freshness-obsessed get to keep.
-    if let Some(raw) = cfg.server.file_cache.as_deref()
-        && let Ok(max_bytes) = byte_size("server", "file_cache", raw)
-    {
-        // Building the table is the whole job: the static path finds it through `handle()`.
-        filecache::global(max_bytes as usize);
-    }
-    // One store for every TLS listener: certificates are selected per connection from here, and an
-    // ACME renewal that lands in it is serving new bytes on the next handshake without a reload.
-    let certs = Arc::new(CertStore::empty());
-    // Automatic certificates. The state directory is opened here, at start-up, so a `dir` that
-    // cannot be written is a start-up failure naming the path rather than a renewal that silently
-    // never happens. `challenges` goes to every listener: the validation request arrives on the
-    // plain one, but nothing in the configuration says which of them that is, and answering on a
-    // TLS listener too costs nothing.
-    let challenges = Arc::new(acme::Challenges::default());
-    // Same arrangement for TLS-ALPN-01: the CA dials the TLS listener, so that listener's
-    // callbacks read this map, and only the order that published an answer takes it away again.
-    let alpn_answers = Arc::new(tlsalpn::Answers::default());
-    let acme = match &cfg.server.auto_tls {
-        None => None,
-        Some(auto) => match acme::Acme::open(
-            auto.clone(),
-            Arc::clone(&certs),
-            Arc::clone(&challenges),
-            Arc::clone(&alpn_answers),
-            acme::plan(),
+impl Shared {
+    fn build(cfg: &Config, server: &mut Server) -> Result<Shared, Vec<String>> {
+        let pools = build_pools(cfg, server)?;
+        let limits = Arc::new(Limiters::new());
+        // One set of open access-log handles for the process, handed to whoever writes to or rotates
+        // them: every listener's proxy, the reloader (logrotate) and the maintenance service (flush).
+        let logs = Arc::new(logging::LogFiles::new());
+        // One store for the whole process, sized by `server.cache`. Like the other `server:` settings
+        // it is read once: `structural_parts` refuses a reload that changes the budget.
+        let cache = match (
+            byte_size("server.cache", "max_bytes", &cfg.server.cache.max_bytes),
+            byte_size(
+                "server.cache",
+                "max_object_size",
+                &cfg.server.cache.max_object_size,
+            ),
         ) {
-            Ok(acme) => Some(Arc::new(acme)),
-            Err(e) => return fail(vec![e]),
-        },
-    };
-    acme::publish_plan(&cfg);
-    let challenge_answers = acme.as_ref().map(|_| Arc::clone(&challenges));
-    // `sites[].tls`: certificates someone else issued, filed under the site's own names. Before the
-    // listeners are built, so the first handshake already resolves them, and before the "no
-    // certificate for ..." warning below, which asks this store what is missing.
-    if let Err(errors) = install_site_certs(&cfg, &certs) {
-        return fail(errors);
+            (Ok(max_bytes), Ok(max_object)) => {
+                cache::global(max_bytes as usize, max_object as usize)
+            }
+            // `validate` rejects bad sizes before any service is built, so this arm only keeps the
+            // process alive on a configuration that was already reported.
+            _ => cache::handle(),
+        };
+        // The static path's byte cache, same shape and same reason: one process-wide allocation read
+        // when the services are built, so its budget is a `--upgrade` setting too. Absent means the
+        // static path keeps doing `open`+`fstat`+`read` per request, which is what it did before the
+        // key existed and what the freshness-obsessed get to keep.
+        if let Some(raw) = cfg.server.file_cache.as_deref()
+            && let Ok(max_bytes) = byte_size("server", "file_cache", raw)
+        {
+            // Building the table is the whole job: the static path finds it through `handle()`.
+            filecache::global(max_bytes as usize);
+        }
+        // One store for every TLS listener: certificates are selected per connection from here, and an
+        // ACME renewal that lands in it is serving new bytes on the next handshake without a reload.
+        let certs = Arc::new(CertStore::empty());
+        // Automatic certificates. The state directory is opened here, at start-up, so a `dir` that
+        // cannot be written is a start-up failure naming the path rather than a renewal that silently
+        // never happens. `challenges` goes to every listener: the validation request arrives on the
+        // plain one, but nothing in the configuration says which of them that is, and answering on a
+        // TLS listener too costs nothing.
+        let challenges = Arc::new(acme::Challenges::default());
+        // Same arrangement for TLS-ALPN-01: the CA dials the TLS listener, so that listener's
+        // callbacks read this map, and only the order that published an answer takes it away again.
+        let alpn_answers = Arc::new(tlsalpn::Answers::default());
+        let acme = match &cfg.server.auto_tls {
+            None => None,
+            Some(auto) => match acme::Acme::open(
+                auto.clone(),
+                Arc::clone(&certs),
+                Arc::clone(&challenges),
+                Arc::clone(&alpn_answers),
+                acme::plan(),
+            ) {
+                Ok(acme) => Some(Arc::new(acme)),
+                Err(e) => return Err(vec![e]),
+            },
+        };
+        acme::publish_plan(cfg);
+        let challenge_answers = acme.as_ref().map(|_| Arc::clone(&challenges));
+        // `sites[].tls`: certificates someone else issued, filed under the site's own names. Before the
+        // listeners are built, so the first handshake already resolves them, and before the "no
+        // certificate for ..." warning below, which asks this store what is missing.
+        install_site_certs(cfg, &certs)?;
+        Ok(Shared {
+            pools,
+            limits,
+            logs,
+            cache,
+            certs,
+            challenge_answers,
+            alpn_answers,
+            acme,
+        })
     }
+}
+
+/// One pingora proxy service per configured listener, plus the tables those services read on every
+/// request and the reloader later swaps.
+fn build_listeners(
+    server: &mut Server,
+    cfg: &Config,
+    shared: &Shared,
+) -> Result<Vec<Arc<ReloadableTable>>, Vec<String>> {
     // Names on their way to being issued. `auto_tls` sits on whichever half of a split site answers
     // the CA -- often the plaintext one -- so judging by the site that owns *this* listener would
     // warn about names whose certificate is being ordered right now.
@@ -403,23 +517,22 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
                 .split_once('.')
                 .is_some_and(|(_, parent)| issuing.contains(&format!("*.{parent}")))
     };
-    let mut admin_acme: Option<Arc<acme::Acme>> = None;
     let mut reloadable: Vec<Arc<ReloadableTable>> = Vec::with_capacity(cfg.listen.len());
 
     for listen in &cfg.listen {
-        let table = match SiteTable::build(&cfg, &listen.id) {
-            Ok(table) => Arc::new(ReloadableTable::new(listen.id.clone(), table)),
-            Err(errors) => return fail(errors),
-        };
+        let table = Arc::new(ReloadableTable::new(
+            listen.id.clone(),
+            SiteTable::build(cfg, &listen.id)?,
+        ));
         let app = Orbweb::new(
             listen.id.clone(),
             table.clone(),
-            pools.clone(),
-            limits.clone(),
+            shared.pools.clone(),
+            shared.limits.clone(),
             cfg.server.access_log.clone(),
-            cache,
-            challenge_answers.clone(),
-            logs.clone(),
+            shared.cache,
+            shared.challenge_answers.clone(),
+            shared.logs.clone(),
         );
         let mut service = http_proxy_service(&server.configuration, app);
         // The request cap is per service, and pingora leaves it unset: without this a downstream
@@ -449,7 +562,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         let read_buffer = match &listen.connection_read_buffer {
             Some(raw) => match byte_size(&at, "connection_read_buffer", raw) {
                 Ok(bytes) => bytes,
-                Err(e) => return fail(vec![e]),
+                Err(e) => return Err(vec![e]),
             },
             None => DEFAULT_CONNECTION_READ_BUFFER as u64,
         };
@@ -459,11 +572,11 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             Some(tls) => match tls_listener(
                 &listen.id,
                 tls,
-                Arc::clone(&certs),
-                Arc::clone(&alpn_answers),
+                Arc::clone(&shared.certs),
+                Arc::clone(&shared.alpn_answers),
             ) {
                 Ok(settings) => service.add_listener(endpoint.tls(settings)),
-                Err(e) => return fail(vec![e]),
+                Err(e) => return Err(vec![e]),
             },
         }
         // On a TLS listener a name with no certificate is a handshake that fails, so say which
@@ -477,7 +590,9 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
                 .filter(|site| site.listen.iter().any(|l| l == &listen.id))
                 .flat_map(|site| site.server_names.iter().map(String::as_str))
                 .filter(|name| {
-                    !name.starts_with('~') && certs.lookup(name).is_none() && !being_issued(name)
+                    !name.starts_with('~')
+                        && shared.certs.lookup(name).is_none()
+                        && !being_issued(name)
                 })
                 .collect();
             if !bare.is_empty() {
@@ -499,9 +614,12 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         server.add_service(service);
         reloadable.push(table);
     }
+    Ok(reloadable)
+}
 
-    // What a handshake can be given, said once at start-up: a site whose name is missing from
-    // this count will answer with the listener's own certificate, and `GET /certs` shows it.
+/// What a handshake can be given, said once at start-up: a site whose name is missing from
+/// this count will answer with the listener's own certificate, and `GET /certs` shows it.
+fn log_sni(certs: &CertStore) {
     if !certs.is_empty() {
         let store = certs.snapshot();
         let names: Vec<&str> = store.keys().map(String::as_str).collect();
@@ -511,25 +629,16 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             names.join(", ")
         );
     }
+}
 
-    // SIGHUP (or `orbweb reload`) swaps these tables and moves the backend pools in place;
-    // anything that a running service owns — threads, listeners, TLS material, the set of pools,
-    // a pool's algorithm or health check — still needs `orbweb run --upgrade`, which the reload
-    // service says when it refuses. The Admin API applies changes through the same `Applier`, so
-    // both paths accept exactly the same set of configurations and neither can leave the file and
-    // the running state disagreeing.
-    let applier = Applier::new(
-        cfg.path.clone(),
-        reloadable,
-        pools.clone(),
-        Arc::clone(&certs),
-        logs.clone(),
-        &cfg,
-        cfg.server
-            .admin
-            .as_ref()
-            .and_then(|admin| admin.audit_log.clone()),
-    );
+/// The services that are not a listener: the reloader, the optional config watcher, the renewal
+/// loop, the control API and the maintenance tick.
+fn add_background_services(
+    server: &mut Server,
+    cfg: &Config,
+    applier: Arc<Applier>,
+    shared: &mut Shared,
+) {
     server.add_service(background_service(
         "reload",
         ReloadService::new(applier.clone()),
@@ -546,7 +655,8 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     // The renewal loop. A background service rather than a timer inside the proxy because it has
     // nothing to do with a request: it wakes, looks at what the plan asks for, and goes back to
     // sleep — and an order that takes two minutes holds no part of the data path while it waits.
-    if let Some(acme) = acme {
+    let mut admin_acme: Option<Arc<acme::Acme>> = None;
+    if let Some(acme) = shared.acme.take() {
         server.add_service(background_service(
             "acme",
             acme::AcmeService::new(Arc::clone(&acme)),
@@ -565,10 +675,10 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             AdminService::new(
                 admin,
                 applier,
-                pools,
-                Arc::clone(&certs),
+                shared.pools.clone(),
+                Arc::clone(&shared.certs),
                 admin_acme,
-                limits.clone(),
+                shared.limits.clone(),
                 bind_wait,
             ),
         ));
@@ -576,12 +686,10 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     server.add_service(background_service(
         "maintenance",
         Maintenance {
-            limits: limits.clone(),
-            logs: logs.clone(),
+            limits: shared.limits.clone(),
+            logs: shared.logs.clone(),
         },
     ));
-
-    server.run_forever();
 }
 
 /// Tell the process we are upgrading from that it may hand its listeners over.
