@@ -67,6 +67,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 缓存只在内存,整存整取 | 响应要等最后一个字节才写入存储,第一个读者承担一次完整回源;没有磁盘后端,重启即空;淘汰是插入前扫一遍找最冷条目,预算打满时才成热点 |
 | `Vary` 要人先声明 | location 用 `cache.vary` 点名的头才进缓存键;源站点名了没声明的头或 `Vary: *` 就不存。`Accept-Encoding` 是唯一的例外:开了 `gzip` 的 location 自动带这一维(见 [04-features.md](04-features.md) 的响应压缩),其余头仍要人声明 |
 | purge 只会问 URL 与前缀 | `POST /cache/purge` 认三种目标:一个 URL、一个前缀、一个站点名(按路由表把 host 归给站点)。没有「按内容标签清」或 dry-run,也没有通配路径 —— `/img/*.png` 这种要写成前缀加客户端过滤 |
+| 请求解析失败之前那两张 400 还是 `Server: Pingora` | 请求线不合法、或请求头大到没解析完时,pingora 在任何一个 orbweb 钩子跑起来之前就把响应写完了;它的 `SERVER_NAME` 是编译期常量,没有配置入口 |
 | `error_log` 只在 daemon 模式生效 | 前台运行时日志在 stderr,启动时会告警提示 |
 | `--test` 是自建预检 | pingora 的 `Opt.test` 在建 socket 之前就 `exit(0)`;orbweb 的 `preflight()` 才测端口占用与证书解析 |
 | 静态文件的软链接窗口 | 包含性检查与 `open` 之间若有人把子目录换成指向根外的软链接,链接会被跟随;nginx 同样如此,没有 `openat2` 级保护前不假装更严格 |

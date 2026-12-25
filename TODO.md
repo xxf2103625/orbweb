@@ -99,6 +99,7 @@
 - [x] 客户端地址:`listen[].real_ip_from` 点名「哪些代理可以替客户端报名」,名单里的对端送来的 `X-Forwarded-For` 从右往左取**第一个不在名单里**的地址;默认空 = 只认套接字对端,客户端自己写的头一概不信。判定一次,`access:`、`key: client_ip` 的桶、`ip_hash` 的键、追加给后端的 XFF、访问日志的 `client` 五处共用
 - [x] **响应压缩** `locations[].gzip`(`true`/`false` 或 `{level: 1..=9}`,默认 6):回源响应在发给客户端之前被 gzip,压缩发生在写缓存之前,所以存进去的就是第一个读者拿到的那份字节。缓存键因此多一个 `accept-encoding` 维度(`cache::encoding_class` 照压缩器的规则算「这个客户端会拿到哪一种体」:它认识的编码里排最前那个,不看 `q` 值),而压缩器自己写上的 `Vary: Accept-Encoding` 正是被这一维覆盖的字段 —— 不认它,开了 gzip 的 location 一份响应都存不下。`HEAD`/`204`/`304` 不压,后端已压的原样透传,`return` location 上写了是 warn 并在建表时丢掉
 - [x] **静态响应的压缩**:`root`/`alias` 的 location 也吃 `gzip:`。旁边有 `<文件>.gz` 就直接发那一份字节(校验符、`Content-Length`、`Range` 按 `.gz` 自己算,`Content-Type` 说明文的文件,零拷贝、不缓冲);没有就当场压 —— 同一个 `ResponseCompressionCtx`,所以头的变化与回源那条一致,`Range` 仍是明文的区间。`Vary: Accept-Encoding` 写在每一份上(包括没压的那一份),判据是 orbweb 自己那份 `staticfile::compressible`,与压缩器的私有门槛同一条线(同一份 MIME 名单、同样 20 字节、名字带 `zip` 不压);压缩器嫌短的片段原样发,不会被空转的编码器吞掉。`autoindex` 的列表也压
+- [x] **自查修订(压缩变体的三种形状一致)**:同一个变体的 `200`/`HEAD`/`304` 以前说法不一 —— `HEAD` 因为 `gzip_encoder` 里的方法判断拿不到压缩器,于是描述明文那一份(`Content-Length: 100`、强校验符、`Accept-Ranges`),而它的 `GET` 描述压缩那一份(chunked、`W/"..."`);`304` 更糟,压缩器根本不接它(门槛看 `Content-Length` 与 `Content-Type`,304 两个都没有),于是回一个强校验符、不写 `Content-Encoding`,而缓存会拿这些字段去更新存量 —— 等于给 gzip 的 body 换上一身明文的说明。改成:静态那条让 `HEAD` 也过压缩器(它只改头,body 本来就不发),`304` 由 `staticfile::describe_gzip_variant` 补上同样的 `Content-Encoding` 与弱校验符(不补 `Transfer-Encoding`,304 不许带);回源那条保持原样,那里的 `HEAD` 头是后端自己写的。顺带确认:压过的响应 `Accept-Ranges` 被去掉而 `.gz` 直发的留着(区间基准不同),`clear_response_headers: [server]` 与 `response_headers` 在静态 location 上同样说了算,一条连接上 HEAD→GET 框架不乱
 - [x] **`Server: orbweb`**:每一个响应都带,回源的响应由此盖掉后端写的(`gunicorn/21.2`),pingora 的错误页由此不再写 `Server: Pingora`(orbweb 侧的 `respond_error` 自己拼那份头),管理口的每个响应(含 `/ui/` 与未匹配的 404)由一层 axum 中间件带上。写在 `clear_response_headers`/`response_headers` **之前**,所以两者仍然说了算:`clear: [server]` 一个都不发,`response_headers: {server: x}` 换成 x
 - [x] 响应缓存(内存部分):location 级 `cache`,`pingora-cache` + 自带内存存储(`server.cache.max_bytes` 预算,满了按 LRU 淘汰);准入跟随上游 `Cache-Control`(`s-maxage` 优先、`no-store`/`private`/带 `Authorization` 的请求不存,带 `Vary` 的要 location 用 `cache.vary` 声明了同一批头才存,`no-cache`/`must-revalidate` 存下来但每次回源校验)与 `Expires`(只它一个也按它存,已过期或无法解析则不存),`max_ttl` 封顶,`default_ttl` 兜底,`stale-while-revalidate` 可配(上游 `must-revalidate` 时关闭);请求带 `Cache-Control: no-cache`/`max-age=0` 一律 BYPASS 回源;同键回源由 cache-key 锁合并,等锁上限 1s,过期条目在 stale 窗口内由一个请求后台刷新、其余吃旧 body;`X-Cache: HIT/MISS/STALE/REVALIDATED/BYPASS` 便于排查。未做:磁盘后端(当时 `purge` 接口与 `Vary` 变体键也还没做,现在都有了,见下面两条)
 - [x] `stale-if-error`:上游报错(连不上、超时、5xx)时,还在窗口里的过期条目自己顶上去,客户端拿到旧 body 加 `X-Cache: STALE`(带 `Age`)而不是 502。窗口从**过期那一刻**起算;数值是上游 `Cache-Control` 优先、location 的 `cache.stale_if_error` 兜底、再被 `max_ttl` 夹住。顺带补齐 RFC 9111 §4.2.4 与 §5.2.2.9 的覆盖判定:`must-revalidate`/`proxy-revalidate`/`s-maxage` 一起关掉两个窗口(以前 `stale-while-revalidate` 只看 `must-revalidate`,`s-maxage` 与 `proxy-revalidate` 漏了)。`X-Cache` 在这条路上不能看 pingora 的 phase —— 它说 `Expired`,而发出去的是存量 body,所以 `should_serve_stale` 在 `Ctx` 上记一笔,`response_filter` 按它报 `STALE`
@@ -421,7 +422,7 @@
 | --- | --- |
 | `cargo test` | 191 项全绿 |
 | `cd web && pnpm test` | 117 项全绿 |
-| `tmp/m2_check.sh` | 229 项全绿 |
+| `tmp/m2_check.sh` | 238 项全绿 |
 | `tmp/ws_check.sh` | 43 项全绿 |
 | `tmp/cache_check.sh` | 129 项全绿 |
 | `tmp/h2_check.sh` | 20 项全绿 |
