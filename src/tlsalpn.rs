@@ -65,20 +65,23 @@ impl Answers {
     /// answer, which is the right thing: the newer order is the one the CA is about to validate.
     pub fn publish(&self, name: &str, answer: Arc<Answer>) {
         let mut map: BTreeMap<String, Arc<Answer>> = (**self.inner.load()).clone();
-        map.insert(normalize_host(name), answer);
+        map.insert(normalize_host(name).into_owned(), answer);
         self.inner.store(Arc::new(map));
     }
 
     pub fn retract(&self, name: &str) {
         let key = normalize_host(name);
         let mut map: BTreeMap<String, Arc<Answer>> = (**self.inner.load()).clone();
-        if map.remove(&key).is_some() {
+        if map.remove(key.as_ref()).is_some() {
             self.inner.store(Arc::new(map));
         }
     }
 
     pub fn lookup(&self, name: &str) -> Option<Arc<Answer>> {
-        self.inner.load().get(&normalize_host(name)).cloned()
+        self.inner
+            .load()
+            .get(normalize_host(name).as_ref())
+            .cloned()
     }
 
     /// How many names are under validation right now, which is what the debug log says when an

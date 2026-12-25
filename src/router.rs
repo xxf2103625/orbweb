@@ -1,5 +1,6 @@
 //! Host → site and path → location resolution.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -222,7 +223,7 @@ impl SiteTable {
 
     pub fn find(&self, host: &str) -> Option<Arc<Site>> {
         let host = normalize_host(host);
-        if let Some(site) = self.exact.get(&host) {
+        if let Some(site) = self.exact.get(host.as_ref()) {
             return Some(site.clone());
         }
         for (suffix, site) in &self.wildcard {
@@ -307,7 +308,7 @@ fn build_site(
         } else if name == "*" {
             patterns.push(NamePattern::Exact("*".into()));
         } else {
-            patterns.push(NamePattern::Exact(normalize_host(name)));
+            patterns.push(NamePattern::Exact(normalize_host(name).into_owned()));
         }
     }
     let acl = Acl::compile(&sc.access)
@@ -571,7 +572,12 @@ pub fn match_location(site: &Site, path: &str) -> Option<usize> {
 }
 
 /// Lowercase, drop the port, drop the root dot: `API.Example.com:8443` → `api.example.com`.
-pub fn normalize_host(host: &str) -> String {
+///
+/// Borrows unless something actually has to change. Every request routes by this (`SiteTable::find`)
+/// and every handshake looks a certificate up by it, and the overwhelmingly common input -- already
+/// lowercase, no port, no root dot -- needs no work at all, so handing back an owned `String` there
+/// was one allocation per request for a copy of bytes the caller already had.
+pub fn normalize_host(host: &str) -> Cow<'_, str> {
     let host = host.trim();
     let without_port = if let Some(rest) = host.strip_prefix('[') {
         // IPv6 literal: [::1] or [::1]:8443
@@ -585,16 +591,37 @@ pub fn normalize_host(host: &str) -> String {
             _ => host,
         }
     };
-    let mut h = without_port.to_ascii_lowercase();
-    if h.ends_with('.') {
-        h.pop();
+    // The trailing dot is not a letter, so dropping it before or after the case fold is the same
+    // answer; dropping it first keeps the borrowed path a single pass over the bytes.
+    let bare = without_port.strip_suffix('.').unwrap_or(without_port);
+    if bare.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Cow::Borrowed(bare)
+    } else {
+        Cow::Owned(bare.to_ascii_lowercase())
     }
-    h
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The routing key is built from the `Host` header on every request, so the shape of the answer
+    /// is part of the contract: an ordinary host comes back borrowed (no copy of bytes the caller
+    /// already holds, once per request), and the three things this function exists to remove still
+    /// go -- case, the port, the root dot.
+    #[test]
+    fn normalizing_a_host_borrows_when_there_is_nothing_to_do() {
+        assert!(matches!(
+            normalize_host("api.example.com"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(normalize_host("API.Example.com:8443"), "api.example.com");
+        assert_eq!(normalize_host("  api.example.com.  "), "api.example.com");
+        assert_eq!(normalize_host("[::1]:8443"), "::1");
+        assert!(matches!(normalize_host("API.example.com"), Cow::Owned(_)));
+        // A colon that does not precede digits is not a port: `foo:bar` is an odd host, not a
+        // host:port, and cutting it to `foo` would route it to a site nobody named.
+        assert_eq!(normalize_host("foo:bar"), "foo:bar");
+    }
 
     /// Routing compares the lowercased host, so a pattern written with capitals has to match the
     /// lowercase spelling or it can never fire.

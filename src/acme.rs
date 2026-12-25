@@ -156,7 +156,7 @@ fn build_plan(cfg: &Config) -> Vec<SitePlan> {
         let mut names: Vec<String> = site
             .server_names
             .iter()
-            .map(|n| crate::router::normalize_host(n))
+            .map(|n| crate::router::normalize_host(n).into_owned())
             // The same predicate `validate_auto_tls` refuses a nameless site with: a `~` regex is
             // never issued for, a wildcard only under DNS-01.
             .filter(|n| crate::config::issuable_name(n, dns01))

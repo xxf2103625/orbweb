@@ -693,6 +693,27 @@ P2 清单里那条「ACME 不处理 `429`/`Retry-After`」查了 `instant-acme` 
 
 不加代码。真要处理得让 crate 把状态码带出来,那是上游的事。
 
+### 6.13 路由用的主机名不再复制(已执行)
+
+`normalize_host` 原来回 `String`:每个请求要它一次(`SiteTable::find` 拿它算路由键),每次握手要它一次(`CertStore::lookup`),而绝大多数输入本来就是小写、没端口、没根点 —— 那次 `to_ascii_lowercase()` 是把调用方已有的字节白抄一遍。改成 `Cow<'_, str>`:全小写且没尾点就 `Cow::Borrowed`,真要改写的才 `Cow::Owned`。尾点先摘再折大小写(点不是字母,先后同结果),借用路径就一遍扫描。
+
+波及 10 个调用点(`router.rs` 两处、`tls.rs` 三处、`main.rs` 两处、`acme.rs`/`tlsalpn.rs`/`proxy.rs` 各一处):要 `String` 的 `.into_owned()`;喂给 `BTreeMap<String, _>::get/remove` 的必须 `.as_ref()` —— 直接传 `&cow` 会把 `Q` 推成 `Cow<str>`,报 `String: Borrow<Cow<str>>` 不满足(`tlsalpn.rs` 那两处编译器抓的,`grep` 一遍调用点时漏了)。
+
+数出来的收益,不是推断:`tmp/x_alloc.sh` 把两版编进同一个容器,各压 200 000 个静态 keepalive 请求(日志关),`MIMALLOC_SHOW_STATS=1` 退出时打统计。对照那版是把借用分支临时换成 `to_string()`(签名不变,调用点不动,唯一区别就是那一次复制)。
+
+| 版 | 总分配次数 | 每请求 | 32 B 档 | ab RPS |
+| --- | --- | --- | --- | --- |
+| 借用 | 9 001 842 | 45.01 | 2.2 M / 67.1 MiB | 86 789 |
+| 强制复制 | 9 201 942 | 46.01 | 2.4 M / 73.2 MiB | 87 380 |
+
+差的正好 200 100 次 = 每请求一次,落点就是 32 B 那一档(`127.0.0.1` 的 `String`),200 000 请求少分配 6.1 MiB。吞吐两版在噪声里 —— 这一条买的是少一次 malloc,不是吞吐,别拿它当性能优化记账。
+
+新增断言 `normalizing_a_host_borrows_when_there_is_nothing_to_do`:普通主机名回 `Cow::Borrowed`;大写、端口、根点、`[::1]:8443` 仍旧都归一对;`foo:bar` 那种冒号后面不是数字的不许砍(`foo:bar` 是个怪主机名,不是 host:port,砍成 `foo` 就把它路由给了没人取过的站点)。
+
+`tmp/x_alloc.sh` 留在仓库里(`docs/06` 的覆盖表加了一行:要先手动给 `mimalloc` 开 `debug` feature,量完关回去)。
+
+回归:`cargo fmt --check` 干净、`cargo clippy --all-targets` 0 lint、`cargo test` 201(200 + 1)、`m2 268`、`m3 273`,全 0 失败。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
