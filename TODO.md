@@ -593,6 +593,33 @@
 
 留下的口子:`tmp/bench_linux.sh` 四格全是 `access_log.enabled: false`,日志路径的改动在这份基准里永远是隐形的 —— 要么加一格开着日志的,要么默认开着(它测的是「代理层相对 nginx 的差」,开着日志才像真机)。分配计数那套依赖给 `mimalloc` 加 feature 重编,不适合原样收成仓库脚本。
 
+### 6.8 部署到 xg:6.5/6.6 那批上真机 + 真机热升级(已执行)
+
+21:25-21:36,`adb1f6f`。流程照 docs/05:`rsync` 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ xg 上 `/root/orbweb-src` 里 `cargo build --release --locked` **3m36s**(缓存热的,与 6.3 记的那次同量级)→ `install -m 0755` + `mv -f` 覆盖 `/usr/local/bin/orbweb`(运行中的可执行文件不能就地覆盖)→ **新二进制先对线上配置跑 `check`**:`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` → docs/05:230-242 的两段交接。
+
+**真机热升级是这批最该在真机上跑的一条** —— 6.7 的 23 项是在容器里,组合根(`LogFiles` 注入、`logging::files()` 删掉)与启动顺序的改动走的就是「新进程建自己的组合根 + 接 fd」这条路,而真机这一侧还有 systemd、pid 文件、`ReadWritePaths`、管理口 `bind_waiting` 这几层容器里没有的东西。
+
+交接实测(四个真域名轮流打,整段交接期间不停):
+
+| 读数 | 结果 |
+| --- | --- |
+| 交接期间打到四个域名的请求 | **737 次,全部 200,0 次连不上**(没有一次 `000`) |
+| 交接次数 | 两次:在跑的 → 手工接棒进程(`runuser -u orbweb` 起)→ systemd 带 `--upgrade` 起的进程 |
+| 归位核对 | `MainPID` = pid 文件 = 3108296;80/443/8088 同一个 pid;`pgrep -a orbweb` 只剩这一个;drop-in 已删,unit 的 `ExecStart` 回原样 |
+| `bind_waiting` | `admin: 127.0.0.1:8088 is still held … waiting up to 20s` 第二次在真机出现 —— 等的是还没排空的旧进程,不是失败 |
+| RSS | 新进程 3.5 分钟时 59.7 MiB / 19 线程;改前那个跑了 6 小时的进程是 102.1 MiB。uptime 不同,这条只能当读数,不能当结论 |
+
+交接之后的核对:六个域名 http 301 / https 200,**字节数与改前逐格相同**(90 / 90 / 9318 / 29178 / 478 / 358);`mj` 的 `/v1/health/live` 200 且指标里 `orbweb_upstream_attempts_total{upstream="manju-api"}` 跟着加;入口文件仍 `HTTP/2 200` + `content-encoding: gzip` + `etag: W/"…"` + `vary: accept-encoding`;`/ui/` 与它的资源都 200,发的是新 bundle(`web/src` 自 `d68d03c` 之后没动,所以就是 6.3 在真浏览器里走过的那份);公网侧经 Cloudflare 四个域名 200(`server: cloudflare` + `cf-ray` 在);`orbweb reload` → `listener web: configuration 2 applied, 6 site(s)` 两个 listener 都到,退出码 0;新进程的日志里只剩两条已知 warn —— `no certificate for rust-doc.com`(apex 没 A 记录的那句真话)与上面那句 `bind_waiting`。
+
+`tmp/upgrade_check.sh` 拿**部署产物** `/usr/local/bin/orbweb` 在 xg 上重跑:**23 项全绿**。
+
+两个坑:
+
+- `ssh xg 'cargo build'` 的非交互 shell 里 `/root/.cargo/bin` 不在 PATH,只响一句 `cargo: command not found`(命令本身退 0 之外不报错),构建其实没跑 —— 先 `export PATH=/root/.cargo/bin:$PATH`。与 6.7 容器里 `bash -lc` 那一条是同一类。
+- `upgrade_check.sh` 按 `dirname $0/..` 找 `tmp/echo.py` 起上游。只把脚本单独拷到 `/root/` 跑,十个走反代的断言全红在 `502`(`the first process serves` 也红),看着像回归,其实是上游进程压根没起来。要么放进 `/root/tmp/upgrade_check.sh` + `/root/tmp/echo.py`,要么连着 `tmp/` 一起拷。
+
+部署机上的完整记录:`/root/orbweb-xg-issues.md`。待观察的还是那条:`auto_tls` 的自动续期等窗口打开(orbweb 自己签的那张 2027-02-22 进窗口)。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
@@ -604,8 +631,8 @@
 - [x] 浏览器登录:页面里填 token → `POST /login` → 顶栏出现身份与「退出登录」→ 写一次配置(带 `X-CSRF-Token`)→ 登出后同一 cookie 立刻 `401`;`document.cookie` 里只有 `orbweb_csrf`,凭据那条读不到
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,40 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
-- [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 23 项,Linux 容器 + 部署机各一遍),见 6.2 与 6.3
-- [~] 基准:与 nginx 同容器对比跑过四轮(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 当时仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。第四轮把静态 keepalive 从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒,`strace` 数出来的系统调用与 nginx 齐平),`hey` 仍未用,真机 Linux 上的数字待补
+- [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 23 项,Linux 容器 + 部署机各一遍),见 6.2、6.3、6.7 与 6.8
+- [~] 基准:与 nginx 同容器对比跑过四轮(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 当时仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。第四轮把静态 keepalive 从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒,`strace` 数出来的系统调用与 nginx 齐平),`hey` 仍未用,真机 Linux 上的数字待补。6.7 另有一轮**同容器 A/B**(改前 `ecebba5` 与改后各三遍、顺序交错):四格全在同一二进制自身的重复散布之内,nginx 对照自己摆 5.6% —— 吞吐读不出变化,能读出来的是每请求分配次数(访问日志开着时 102 → 66)
 
 ## 待决策(需拍板)
 
@@ -626,7 +653,7 @@
 | 里程碑 | 内容 | 退出标准 | 状态 |
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
-| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划先不做,后来补上了,见 2.1 末尾与 `tmp/m2_check.sh`);热加载已打流验证,零停机升级已在 Linux 容器与部署机上打流验证(`tmp/upgrade_check.sh` 23 项,见 6.2 与 6.3) |
+| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划先不做,后来补上了,见 2.1 末尾与 `tmp/m2_check.sh`);热加载已打流验证,零停机升级已在 Linux 容器与部署机上打流验证(`tmp/upgrade_check.sh` 23 项,见 6.2、6.3、6.7 与 6.8) |
 | M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(238 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 47 项,首次签发手动触发);**真实域名签发已过**两次(生产 LE,一次穿过 Cloudflare、一次 `backrun.cn` 直连,见 6.3);自动续期待窗口打开(预置进来的证到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口) |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流已做(`tmp/logs_check.sh` 35 项),指标图已做(浏览器里对着 127/s 的流量验过四张图与窗口/筛选/暂停),签发本身仍要人点第一次 |
