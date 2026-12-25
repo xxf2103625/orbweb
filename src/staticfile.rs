@@ -17,12 +17,13 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use http::{HeaderMap, StatusCode};
 use pingora::http::ResponseHeader;
+use regex::Regex;
 
 /// File serving settings of one location.
 #[derive(Debug)]
@@ -76,15 +77,47 @@ pub struct HeaderTemplate {
     length: String,
 }
 
+/// The bytes of a precompressed file sit beside the one they stand for, under this name:
+/// `index.html` -> `index.html.gz`. An extension appended to a path already proven to be inside
+/// the root, so it cannot leave it.
+pub fn gz_sidecar(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".gz");
+    PathBuf::from(name)
+}
+
+/// Whether these bytes are worth compressing -- pingora's gate, restated. Over there
+/// (`compression::compressible`) it is private and reads a `ResponseHeader`, and it is the same
+/// three rules: the MIME allow-list, a 20-byte floor under which a gzip header and footer cost
+/// more than the redundancy saves, and a type that mentions `zip` being taken as already
+/// compressed.
+///
+/// orbweb needs the answer for the response it did *not* compress: `Vary: Accept-Encoding` has to
+/// be on the uncompressed variant too, or a cache that never saw the header hands a gzip client the
+/// plain bytes it kept for someone else -- and the other way round is worse.
+pub fn compressible(content_type: &str, len: u64) -> bool {
+    const MIN_COMPRESS_LEN: u64 = 20;
+    len >= MIN_COMPRESS_LEN
+        && !content_type.contains("zip")
+        && COMPRESSIBLE_MIME.is_match(content_type)
+}
+
+/// The compressor's allow-list, verbatim: text, application, font, three image types, and
+/// `binary/octet-stream`. Anchored at the front only, so `text/html; charset=utf-8` is in.
+static COMPRESSIBLE_MIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:text/|application/|font/|image/(?:x-icon|svg\+xml|nd\.microsoft\.icon)|binary/octet-stream)",
+    )
+    .expect("the compressor's own allow-list compiles")
+});
+
 impl HeaderTemplate {
     fn of(path: &Path, meta: &FileMeta) -> Self {
         Self {
             meta: *meta,
             etag: etag(meta),
             last_modified: last_modified(meta),
-            content_type: mime_guess::from_path(path)
-                .first_raw()
-                .unwrap_or("application/octet-stream"),
+            content_type: content_type(path),
             length: meta.len.to_string(),
         }
     }
@@ -367,18 +400,28 @@ impl StaticSite {
         }
     }
 
-    /// 这个文件的响应头排版:命中就用,对不上(文件换了)就重排并顶掉旧的。
+    /// 这份字节的响应头排版:命中就用,对不上(文件换了)就重排并顶掉旧的。
     ///
     /// `meta` 来自调用方这一次 `open` 之后的 `fstat`,所以「命中」的意思是"这个字节数与这个
     /// mtime 已经排过版了",不是"缓存说文件没变"。
-    pub fn header_template(&self, path: &Path, meta: &FileMeta) -> Arc<HeaderTemplate> {
-        let key = path.as_os_str().as_bytes().to_vec();
+    ///
+    /// 预压缩的 `index.html.gz` 自带大小与 mtime —— 那才是真正发出去的字节,校验符得按它来;而它
+    /// 解开来是 `index.html`,`Content-Type` 说的得是后者。两个名字都要进键:同一个
+    /// `index.html.gz` 既可能作为 `index.html` 的替身被发出去,也可能被人直接下载(那时它自己就是
+    /// 那个文件,类型是 `application/gzip`)。
+    pub fn header_template_as(
+        &self,
+        served: &Path,
+        described_as: &Path,
+        meta: &FileMeta,
+    ) -> Arc<HeaderTemplate> {
+        let key = template_key(served, described_as);
         if let Some(hit) = self.header_cache.get(&key)
             && hit.meta == *meta
         {
             return hit;
         }
-        let fresh = Arc::new(HeaderTemplate::of(path, meta));
+        let fresh = Arc::new(HeaderTemplate::of(described_as, meta));
         self.header_cache.put(key, fresh.clone());
         fresh
     }
@@ -490,6 +533,28 @@ fn with_trailing_slash(raw_path: &str) -> String {
     location.push_str(trimmed);
     location.push('/');
     location
+}
+
+/// What a file at this name is: the extension's guess, `application/octet-stream` when nothing
+/// matches. Also the type a precompressed sidecar has to claim, since what the client decodes is
+/// the file it asked for, not the `.gz` it was served.
+pub fn content_type(path: &Path) -> &'static str {
+    mime_guess::from_path(path)
+        .first_raw()
+        .unwrap_or("application/octet-stream")
+}
+
+/// A template cache key: the bytes being sent and the name they are described by, either one of
+/// which can change the header on its own. A path separator cannot appear in an OS string, so the
+/// NUL between them cannot be mistaken for part of either name.
+fn template_key(served: &Path, described_as: &Path) -> Vec<u8> {
+    let served = served.as_os_str().as_bytes();
+    let described = described_as.as_os_str().as_bytes();
+    let mut key = Vec::with_capacity(served.len() + described.len() + 1);
+    key.extend_from_slice(served);
+    key.push(0);
+    key.extend_from_slice(described);
+    key
 }
 
 /// Strong `ETag` for a file: `"<size>-<mtime-seconds>"`.
@@ -1893,6 +1958,65 @@ mod tests {
         ));
     }
 
+    /// 压缩门槛要跟压缩器自己那一份一模一样:它压的东西 orbweb 没标 `Vary`,或者 orbweb 标了
+    /// `Vary` 而它压根不压,缓存都会把一种字节发给要另一种的人。
+    #[test]
+    fn compressible_matches_the_compressor_s_own_gate() {
+        // 类型在名单上,长度过线
+        assert!(compressible("text/html", 20));
+        assert!(compressible("text/html; charset=utf-8", 4096));
+        assert!(compressible("application/json", 20));
+        assert!(compressible("font/woff", 20));
+        assert!(compressible("image/svg+xml", 20));
+        assert!(compressible("binary/octet-stream", 20));
+        // 太短:gzip 的头与尾比省下来的还多
+        assert!(!compressible("text/html", 19));
+        // 名单外
+        assert!(!compressible("image/png", 4096));
+        assert!(!compressible("", 4096));
+        // 名字里带 zip 就当它已经是压好的
+        assert!(!compressible("application/zip", 4096));
+        assert!(!compressible("text/html+zip", 4096));
+    }
+
+    /// 替身文件带的是自己的大小与 mtime(那才是真发出去的字节),类型得说它代表的那个文件。
+    /// 而同一个 `.gz` 被人直接下载时,它自己就是那个文件 —— 两次排版不能共用表里一行。
+    #[test]
+    fn a_sidecar_is_described_by_the_file_it_stands_for() {
+        let sandbox = Sandbox::new("sidecar-template");
+        let site = site_at(&sandbox.dir, false, &["index.html"]);
+        let none = HeaderMap::new();
+
+        let html = sandbox.write("page.html", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let gz = sandbox.write(
+            "page.html.gz",
+            "not really gzipped, just the bytes beside it",
+        );
+        assert_eq!(gz_sidecar(&html), gz);
+
+        let gz_meta = meta_of(&gz);
+        let as_html = site.header_template_as(&gz, &html, &gz_meta);
+        assert_eq!(as_html.content_type, "text/html");
+        assert_eq!(as_html.length, gz_meta.len.to_string());
+        // 校验符来自 sidecar:发出去的就是这些字节
+        let resp = response_header(
+            &html,
+            &gz_meta,
+            &request("/page.html", &none),
+            Some(&as_html),
+        );
+        assert_eq!(header_of(&resp, "ETag"), Some(etag(&gz_meta).as_str()));
+        assert_eq!(
+            header_of(&resp, "Content-Length"),
+            Some(gz_meta.len.to_string().as_str())
+        );
+
+        // 直接下载 `/page.html.gz`:同一个键的另一半换了,类型也就不能是上一份的
+        let as_self = site.header_template_as(&gz, &gz, &gz_meta);
+        assert_eq!(as_self.content_type, "application/gzip");
+        assert_ne!(as_html.content_type, as_self.content_type);
+    }
+
     /// 排好的版对不上文件就必须重排:校验符不能来自上一次排版。
     #[test]
     fn a_rewritten_file_gets_new_validators_within_the_window() {
@@ -1902,7 +2026,7 @@ mod tests {
 
         let path = sandbox.write("page.html", "one");
         let first = meta_of(&path);
-        let stale = site.header_template(&path, &first);
+        let stale = site.header_template_as(&path, &path, &first);
         let resp = response_header(&path, &first, &request("/page.html", &none), Some(&stale));
         assert_eq!(header_of(&resp, "ETag"), Some(etag(&first).as_str()));
         assert_eq!(header_of(&resp, "Content-Length"), Some("3"));
@@ -1915,12 +2039,12 @@ mod tests {
         assert_eq!(header_of(&resp, "Content-Length"), Some("16"));
 
         // 而文件没变时,拿到的就是表里那份排版,没有重新格式化
-        let fresh = site.header_template(&path, &second);
+        let fresh = site.header_template_as(&path, &path, &second);
         assert_eq!(fresh.etag, etag(&second));
         assert_eq!(fresh.length, "16");
         assert!(std::ptr::eq(
             &*fresh,
-            &*site.header_template(&path, &second)
+            &*site.header_template_as(&path, &path, &second)
         ));
     }
 

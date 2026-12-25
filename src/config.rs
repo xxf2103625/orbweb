@@ -1643,11 +1643,15 @@ impl Config {
                         "{where_id}: `gzip.level` must be 1..=9, got {level}"
                     ));
                 }
-                if loc.gzip.as_ref().is_some_and(|g| g.level().is_some()) && loc.upstream.is_none()
+                if loc.gzip.as_ref().is_some_and(|g| g.level().is_some())
+                    && loc.upstream.is_none()
+                    && loc.root.is_none()
+                    && loc.alias.is_none()
                 {
                     warnings.push(format!(
-                        "{where_id}: `gzip` compresses what comes back from an upstream; this \
-                         location answers by itself, so nothing here is ever compressed"
+                        "{where_id}: `gzip` compresses the bytes this proxy sends out -- a \
+                         backend's response, or a file; a `return` location has neither, so \
+                         nothing here is ever compressed"
                     ));
                 }
                 if loc.upstream.is_none()

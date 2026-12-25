@@ -131,6 +131,11 @@ has "proxy serves the baseline site" "$(req one.test /)" '"backend": "a1"'
 
 # --- authentication ----------------------------------------------------------
 want "GET /healthz needs no token" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/healthz" 2>/dev/null)" "200"
+hdr_have() { # hdr_have URL HEADER-VALUE -> the response headers, folded to lower case
+  curl -sS -m 5 -D - -o /dev/null "$1" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]'
+}
+has "the management port says who answers" "$(hdr_have "$ADMIN/healthz")" 'server: orbweb'
+has "an unmatched path there says it too" "$(hdr_have "$ADMIN/no-such-endpoint")" 'server: orbweb'
 want "GET /status without a token is 401" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/status" 2>/dev/null)" "401"
 want "a wrong token is 401" "$(api GET /status '' 'Authorization: Bearer nope' | code_of)" "401"
 want "the bare token without the scheme is 401" "$(api GET /status '' 'Authorization: m3token' | code_of)" "401"
@@ -327,7 +332,7 @@ want "a read-only credential cannot flip it" \
   "403"
 want "an unknown site is 404" \
   "$(api PUT /sites/nosuch/enabled '{"enabled":false}' 'Content-Type: application/json' 'If-Match: *' | code_of)" "404"
-want "a body without `enabled` is refused" \
+want 'a body without `enabled` is refused' \
   "$(api PUT /sites/gone/enabled '{}' 'Content-Type: application/json' 'If-Match: *' | code_of)" "422"
 r=$(api PUT /sites/gone/enabled '{"enabled":false}' 'Content-Type: application/json' "If-Match: $ver")
 want "PUT /sites/{name}/enabled switches the site off" "$(printf '%s' "$r" | code_of)" "200"

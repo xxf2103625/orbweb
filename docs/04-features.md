@@ -498,9 +498,12 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 - 压过的响应去掉 `Content-Length` 与 `Accept-Ranges`、加 `Transfer-Encoding: chunked`,强 `ETag` 削弱成 `W/"..."`(RFC 9110 §8.8.1,nginx 同样做法),`Vary: Accept-Encoding` 由压缩器加上。
 - 因此开了 `gzip` 的 location 认得 `Accept-Encoding` 这个 `Vary` 字段:键里本来就有这一维。否则压缩器给每份可压响应都加上这个 `Vary`,会让压缩 location 一份响应都存不下。
 - `HEAD` 不压(没有 body 可压),`204`/`304` 同理;后端已经压过的响应原样透传。
-- 只有回源的 location 有效:`return`、`root`/`alias` 的响应由 orbweb 自己写出,不走这条流水线,写在它们上面是 warning 并在建表时丢掉。**静态文件因此目前不压缩。**
+- 静态文件(`root`/`alias`)吃同一条 `gzip:`,形态有两种。旁边有 `.gz` 就直接发那一份字节:`index.html.gz` 代表 `index.html`,校验符、`Content-Length`、`Range` 全按 `.gz` 自己算(区间是 `.gz` 的字节区间,总数也是它的大小),`Content-Type` 说的却是解开来的那个文件,另加 `Content-Encoding: gzip` —— 这条路不压也不缓冲,构建产物里带上 `.gz` 就够了。`.gz` 是运维自己生成的,orbweb 不比对它和明文谁新:明文换了而 `.gz` 没重生成,发出去的还是旧的。
+- 没有 `.gz` 就当场压:同一个压缩器,所以头的变化与回源那条一模一样(chunked、强 `ETag` 削弱成 `W/"..."`、`Vary`),`Range` 仍是明文的区间,压的是那一段。压缩器自己嫌短的片段(那条 20 字节的线在两边是同一条)原样发出去,不为压而压。
+- `Vary: Accept-Encoding` 在每一份响应上,包括没压的那一份:缓存看不见这个头,就会把压过的字节发给没要的人。
+- `autoindex` 生成的目录列表也压。`return` 的正文不压:那是配置里写的几十字节,压它省不出什么,写在它上面是 warning 并在建表时丢掉。
 
-可验证的表述(`tmp/cache_check.sh` 的 gzip 一节):
+可验证的表述(`tmp/cache_check.sh` 的 gzip 一节是回源那条,`tmp/m2_check.sh` 的静态压缩一节是文件这条):
 
 - `Accept-Encoding: gzip` 拿到 `Content-Encoding: gzip`、`Vary: Accept-Encoding`、`Transfer-Encoding: chunked`,没有 `Content-Length`;`curl --compressed` 解出来就是后端写的 JSON(页脚没写完的 gzip 流 curl 会直接报错)。
 - 同一 URL 第二次带 gzip 请求 → `X-Cache: HIT`,后端计数不动,解出来还是那份 body。
@@ -508,8 +511,12 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 - `deflate, gzip;q=1.0` → `Content-Encoding: gzip`。
 - 上游给强 `ETag` → 压缩响应里是 `etag: W/"..."`。
 - `gzip: {level: 0}` → `check` error;`return` location 上写 `gzip: true` → warn。
+- 静态文件:`Accept-Encoding: gzip` 的 `text/plain` 得到压缩体,解开就是文件本身;`Accept-Encoding: br` 拿到明文的 100 字节,两份都带 `Vary`;旁边有 `side.txt.gz` 时 `/side.txt` 直发那一份(`content-type: text/plain`、`Content-Length` 是 `.gz` 的、`Range: bytes=0-1` 是 `.gz` 的头两字节),两份变体的 `ETag` 互不顶替(明文那份的 tag 换不来 gzip 的 304);直接下载 `/side.txt.gz` 不会被压第二次;2 字节的文件不压也不带 `Vary`;目录列表压;压缩器嫌短的那一段原样到达。
+- 没配 `gzip` 的静态 location 一个 `Vary` 都不写。
 
 ## 响应头改写与 `clear_*`
+
+所有响应先带上 `Server: orbweb` —— 回源的响应本来带的是后端的名字(`gunicorn/21.2`,后端爱写什么写什么),pingora 自己那几张错误页本来写 `Server: Pingora`,orbweb 生成的那些本来一个字都不写。写在头改写**之前**,所以 `clear_response_headers: [server]` 能把它整个去掉,`response_headers: {server: ...}` 能换成别的名字。管理口的每一个响应(包括 `/ui/` 与没匹配上的 404)带同一个头。
 
 上游响应(`response_filter`,1xx 响应头不参与):
 
@@ -517,7 +524,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 2. `clear_response_headers`:按名字删除。
 3. `response_headers`:按名字替换。
 
-所以 `clear_response_headers: [server]` 与 `response_headers: {server: orbweb}` 同时写,结果是 `server: orbweb`;只写 `clear` 就是删掉。
+所以 `clear_response_headers: [server]` 与 `response_headers: {server: "edge-1"}` 同时写,结果是 `server: edge-1`;只写 `clear` 就是一个 `Server` 都不发。
 
 orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜杠 301、rewrite 跳转)走 `apply_location_headers`,因为 `response_filter` 只看得到上游响应。它带 nginx 的状态过滤:只在 `200 201 204 206 301 302 303 304 307 308` 上应用,其它状态一个都不加。
 
