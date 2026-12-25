@@ -10,7 +10,7 @@
 | 后端池后台服务 | 每个 `upstream` 至少一个 | `pool.rs::build_pools` | pingora `LoadBalancer` 的后端集合首次 `update()`、之后按 `update_frequency` 重跑 discovery(热加载换后端就是靠它)+ 主动健康检查循环 |
 | `Maintenance` | 一个 | `main.rs` | 每秒把缓冲的访问日志落盘、每分钟回收十分钟没动过的限速桶 |
 | `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,把入口文件交给 `Applier`:换路由表 + 原地更新后端池 |
-| `ConfigWatcher` | 零或一个 | `reload.rs` | 配了 `server.watch_config` 才有:按周期比对该配置来源文件的 size+mtime,变了交给同一个 `Applier` |
+| `ConfigWatcher` | 零或一个 | `reload.rs` | 配了 `server.watch_config` 才有:按周期比对该配置来源文件的 size+mtime,变了交给同一个 `Applier`;Linux 上目录的 `inotify` 事件(`fswatch.rs`)会提前触发同一次比对 |
 | `AdminService` | 零或一个 | `admin.rs` | 配了 `server.admin` 才有的控制 API:读写配置、状态视图、回滚 |
 
 `listen` 与 `http_proxy_service` 一一对应,站点靠 `listen: [id]` 绑到某个 listener;**每个 listener 有自己独立的路由表**(`SiteTable::build(&cfg, &listen.id)` 只收该 listener 的站点),所以 listener A 的站点不可能从 listener B 命中。
@@ -88,6 +88,8 @@ flowchart LR
 `server.access_log` 不在结构指纹里:它被 `SiteTable::build` 合并进每个站点,所以热加载就能生效。`server.*` 其余字段喂给 `ServerConf`,pingora 只在启动读一次,改了必须 `--upgrade`。
 
 带外的文件编辑不必记得发信号:`server.watch_config: 5s` 多起一个 `ConfigWatcher`,对「当前配置来自哪些文件」取 size+mtime 指纹(入口文件 + 它 include 到的每个 fragment,列表在每次成功应用后按新配置重建),变了就走同一条 `apply(Source::File)`。比内容哈希便宜,而 reload 本来就要重读这些文件。默认关:Ansible 这类配置管理器持有文件时,不该有第二个写入者来抢。
+
+周期是**正确性**的来源:一次 `stat` 不会漏掉编辑、覆盖、或某个没人听说过的目录里新出现的 fragment。周期唯一做不到的是又快又省 —— `watch_config: 30s` 意味着手工存一次文件平均等十五秒。所以 Linux 上还盯住这些文件所在的目录(`fswatch.rs`,`inotify`,盯目录而不是盯文件:编辑器改名覆盖会把 inode 从文件级 watch 底下换走),事件到了立刻做同一次比对:等待变成毫秒,而事件丢了只丢一个周期,不丢一次编辑。非 Linux 平台没有事件源(tokio 在那种平台上的驱动本身就是 kqueue,注册 kqueue 描述符返回 `EINVAL`,实测),就是纯轮询。
 
 两个刷新点决定了它不会自己咬自己:成功应用后立刻按新配置重取指纹,所以 Admin API 写文件那一下不算带外编辑;被拒绝的改动(文件写坏、结构改动)也记一次「已见」,同一份坏文件不会每秒报一次错,直到它再变。
 

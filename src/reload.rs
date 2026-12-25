@@ -996,11 +996,19 @@ impl BackgroundService for ReloadService {
 /// Background service that reloads when the configuration files change on disk
 /// (`server.watch_config: 5s`; off by default).
 ///
-/// A poll rather than `inotify`: an operator editing files by hand is a rare event, and a poll
-/// needs no platform-specific watcher, no extra fd budget and no recursive watch over `conf.d/`.
-/// `orbweb reload` keeps working and keeps meaning the same thing — the watcher only removes the
-/// need to remember it. Changes the process made itself are not seen, because every applied
-/// change records what the files look like afterwards.
+/// The poll is the mechanism that is *correct*: [`Applier::config_changed`] stats the very files
+/// the running configuration was built from, and a stat cannot miss an edit, an overwrite, or a
+/// fragment that appeared in a directory nobody had heard of. What a poll cannot do is be quick and
+/// cheap at the same time -- `watch_config: 30s` makes an operator wait an average of fifteen
+/// seconds for a save to land. So the directories those files live in are also watched
+/// ([`crate::fswatch`]), and an event runs the same stat check immediately: the wait becomes
+/// milliseconds, and a missed or never-arrived event costs one interval instead of a lost edit.
+///
+/// `orbweb reload` keeps working and keeps meaning the same thing -- the watcher only removes the
+/// need to remember it. Changes the process made itself are not seen, because every applied change
+/// records what the files look like afterwards.
+///
+/// [`Applier::config_changed`]: Applier::config_changed
 pub struct ConfigWatcher {
     applier: Arc<Applier>,
     interval: Duration,
@@ -1019,35 +1027,79 @@ impl BackgroundService for ConfigWatcher {
             "watching the configuration every {:?} for changes",
             self.interval
         );
+        let mut events = crate::fswatch::FileEvents::default();
+        let mut armed = Vec::new();
+        enum Wake {
+            Shutdown,
+            Poll,
+            Event,
+        }
         loop {
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                _ = tokio::time::sleep(self.interval) => {
-                    if !self.applier.config_changed() {
-                        continue;
-                    }
-                    // Same reason as `ReloadService::reload_once`: the poll is cheap, the apply it
-                    // triggers is not, and this runtime also owns the interval timer that decides
-                    // when the next poll happens.
-                    let applier = self.applier.clone();
-                    match crate::admin::blocking(move || applier.apply_watched("watch")).await {
-                        // The change was ours after all: an API write that was refused put the old
-                        // text back while this poll was on its way to the lock.
-                        Ok(None) => {}
-                        Ok(Some(applied)) => log::info!(
-                            "configuration changed on disk, applied version {}",
-                            applied.version
-                        ),
-                        Err(reject) => {
-                            // The refusal path already took the file as seen, so this error is
-                            // printed once and the next edit is noticed like any other.
-                            log::error!(
-                                "watched configuration change refused: {}",
-                                reject.message()
+            let wake = {
+                let events = &events;
+                tokio::select! {
+                    _ = shutdown.changed() => Wake::Shutdown,
+                    _ = tokio::time::sleep(self.interval) => Wake::Poll,
+                    _ = events.changed() => Wake::Event,
+                }
+            };
+            match wake {
+                Wake::Shutdown => break,
+                // The interval is the fallback: it catches what an event could not deliver, and on
+                // a platform with no event source it is the whole mechanism.
+                Wake::Poll | Wake::Event => {
+                    self.check_and_apply().await;
+                    // Re-arm whenever the directories behind the configuration are not the ones the
+                    // watch covers. Three ways that happens, and the first is the common one: a
+                    // process that starts has not applied anything yet, so `files()` is empty and
+                    // the watch can only go up after the first poll has recorded the list. The
+                    // others are a fragment that arrived from a directory nobody was watching (its
+                    // apply put it in `files()`), and a watch the kernel dropped -- an overflowed
+                    // queue or a replaced directory returns from `changed()` instead of sleeping.
+                    let dirs = crate::fswatch::directories(&self.applier.files());
+                    if dirs != armed {
+                        armed = dirs;
+                        events = crate::fswatch::FileEvents::for_paths(&self.applier.files());
+                        // Only when it actually went up: on a platform with no event source the
+                        // right message is the poll interval printed above, not a claim.
+                        if events.watching() {
+                            log::info!(
+                                "watching {} configuration director{} for changes",
+                                armed.len(),
+                                if armed.len() == 1 { "y" } else { "ies" }
                             );
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+impl ConfigWatcher {
+    /// Did the configuration on disk change since it was applied, and if so: apply it. Both the
+    /// timer and the event source run this, which is the point -- an event is only ever a reason to
+    /// look, never a substitute for looking.
+    async fn check_and_apply(&self) {
+        if !self.applier.config_changed() {
+            return;
+        }
+        // Same reason as `ReloadService::reload_once`: the check is cheap, the apply it triggers is
+        // not, and this runtime also owns the interval timer that decides when the next check
+        // happens.
+        let applier = self.applier.clone();
+        match crate::admin::blocking(move || applier.apply_watched("watch")).await {
+            // The change was ours after all: an API write that was refused put the old text back
+            // while this check was on its way to the lock.
+            Ok(None) => {}
+            Ok(Some(applied)) => log::info!(
+                "configuration changed on disk, applied version {}",
+                applied.version
+            ),
+            Err(reject) => {
+                // The refusal path already took the file as seen, so this error is printed once and
+                // the next edit is noticed like any other.
+                log::error!("watched configuration change refused: {}", reject.message());
             }
         }
     }

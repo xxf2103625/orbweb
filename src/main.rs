@@ -9,6 +9,7 @@ mod cache;
 mod config;
 mod edit;
 mod filecache;
+mod fswatch;
 mod limits;
 mod live;
 mod logger;

@@ -5,7 +5,9 @@ server:
   daemon: false
   pid_file: /tmp/orbweb_watch.pid
   upgrade_sock: /tmp/orbweb_watch.sock
-  error_log: /Users/xxf/work/orbweb/tmp/watch-error.log
+  # Relative to the process, which the harness starts from the project root -- so the same fixture
+  # runs on a Linux box that has this repository somewhere else.
+  error_log: tmp/watch-error.log
   # The whole point: notice an edit without a signal, and without a second writer racing it.
   watch_config: 1s
   # One write in the harness comes over the API rather than from an editor, to check that a
