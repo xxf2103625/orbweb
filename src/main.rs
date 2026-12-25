@@ -8,6 +8,7 @@ mod admin;
 mod cache;
 mod config;
 mod edit;
+mod filecache;
 mod limits;
 mod live;
 mod logger;
@@ -342,6 +343,16 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         // process alive on a configuration that was already reported.
         _ => cache::handle(),
     };
+    // The static path's byte cache, same shape and same reason: one process-wide allocation read
+    // when the services are built, so its budget is a `--upgrade` setting too. Absent means the
+    // static path keeps doing `open`+`fstat`+`read` per request, which is what it did before the
+    // key existed and what the freshness-obsessed get to keep.
+    if let Some(raw) = cfg.server.file_cache.as_deref()
+        && let Ok(max_bytes) = byte_size("server", "file_cache", raw)
+    {
+        // Building the table is the whole job: the static path finds it through `handle()`.
+        filecache::global(max_bytes as usize);
+    }
     // One store for every TLS listener: certificates are selected per connection from here, and an
     // ACME renewal that lands in it is serving new bytes on the next handshake without a reload.
     let certs = Arc::new(CertStore::empty());

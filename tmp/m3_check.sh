@@ -267,6 +267,13 @@ print(s.replace('  app-a:', '  app-a:\n    health_check:\n      path: /', 1), en
 ")
 want "adding a health check is structural too" \
   "$(api PUT /config "$probe" 'If-Match: "6"' | code_of)" "409"
+# The byte cache is allocated with the services, so its budget is a restart key too.
+fcache=$(python3 -c "
+s = open('tmp/m3-live.yaml').read()
+print(s.replace('  threads: 2', '  threads: 2\n  file_cache: 1m', 1), end='')
+")
+want "adding server.file_cache is structural" \
+  "$(api PUT /config "$fcache" 'If-Match: "6"' | code_of)" "409"
 has "the refused pool is untouched" "$(req one.test /)" '"backend": "a2"'
 
 # --- one site, read and written on its own -----------------------------------

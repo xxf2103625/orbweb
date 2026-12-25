@@ -1783,8 +1783,10 @@ async fn serve_multipart(
 
     // The bytes read along with the descriptor cover the front of the file: a part inside them
     // never goes back to the pool for a second read.
-    let head_bytes = Bytes::from(opened.head);
-    let mut file = tokio::fs::File::from_std(opened.file);
+    let head_bytes = opened.head;
+    // A cached entry has no descriptor behind it: every part is a slice of the bytes that came with
+    // it, which is also why the handle is only taken up when a part runs past `head`.
+    let mut file = opened.file.map(tokio::fs::File::from_std);
     for range in &ranges {
         session
             .write_response_body(Some(Bytes::from(part_prefix(range))), false)
@@ -1800,6 +1802,9 @@ async fn serve_multipart(
             left -= take;
         }
         if left > 0 {
+            let file = file
+                .as_mut()
+                .expect("bytes past `head` come from a descriptor, and a cache entry only covers a whole read");
             let resume = (range.start as usize) + (want - left);
             file.seek(SeekFrom::Start(resume as u64))
                 .await
@@ -1869,10 +1874,13 @@ async fn write_body(
 /// A file's metadata, the descriptor it came from, and the bytes that came with opening it.
 struct Opened {
     meta: FileMeta,
-    file: std::fs::File,
+    /// `None` exactly when `head` holds the whole file: a cached entry has no descriptor behind it,
+    /// and a file that fits in one read is served without ever going back to the pool.
+    file: Option<std::fs::File>,
     /// The whole file when it is no bigger than one `READ_CHUNK`; empty for anything larger, which
-    /// is streamed instead.
-    head: Vec<u8>,
+    /// is streamed instead. A `Bytes` because a cache hit hands over a reference count instead of
+    /// the buffer a read filled.
+    head: Bytes,
 }
 
 /// Open a file, take its metadata off the descriptor, and read it when it is small.
@@ -1906,8 +1914,8 @@ fn open_static(path: &Path) -> std::io::Result<Opened> {
             mtime: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
             is_dir: meta.is_dir(),
         },
-        file,
-        head,
+        file: Some(file),
+        head: Bytes::from(head),
     })
 }
 
@@ -1941,31 +1949,60 @@ async fn serve_file(
         .filter(|found| std::fs::symlink_metadata(found).is_ok_and(|meta| meta.is_file()));
     let mut served = path;
     let mut precompressed = false;
+    let cache = crate::filecache::handle();
+    let wanted = sidecar.as_deref().unwrap_or(path);
+    // The byte cache is asked for whichever file this request would open -- the sidecar when there
+    // is one -- because a hit answers it without a single filesystem call. That is what the window
+    // buys; what it costs is on the key: a file rewritten in place can be served, bytes and
+    // validators together, up to one window stale.
+    //
     // Open before anything goes downstream: a file the worker can stat but not read is a 403,
     // which a half-written 200 cannot say afterwards. The metadata then comes from the same
     // descriptor, so the size and validators describe the bytes actually being streamed.
-    let opened = match sidecar.as_deref().map(open_static) {
-        Some(Ok(found)) => {
-            served = sidecar.as_deref().unwrap_or(path);
-            precompressed = true;
-            found
+    let opened = match cache.and_then(|cache| cache.get(wanted)) {
+        Some((head, meta)) => {
+            if sidecar.is_some() {
+                served = wanted;
+                precompressed = true;
+            }
+            Opened {
+                meta,
+                file: None,
+                head,
+            }
         }
-        _ => match open_static(path) {
-            Ok(opened) => opened,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                respond_error(session, 404).await?;
-                return Ok(404);
+        None => match sidecar.as_deref().map(open_static) {
+            Some(Ok(found)) => {
+                served = sidecar.as_deref().unwrap_or(path);
+                precompressed = true;
+                found
             }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                respond_error(session, 403).await?;
-                return Ok(403);
-            }
-            Err(e) => {
-                return Err(Error::new_str("static file open failed")
-                    .more_context(format!("{}: {e}", path.display())));
-            }
+            _ => match open_static(path) {
+                Ok(opened) => opened,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    respond_error(session, 404).await?;
+                    return Ok(404);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    respond_error(session, 403).await?;
+                    return Ok(403);
+                }
+                Err(e) => {
+                    return Err(Error::new_str("static file open failed")
+                        .more_context(format!("{}: {e}", path.display())));
+                }
+            },
         },
     };
+    // A file that came off the disk in one read is worth remembering for a window: the next request
+    // for it does no filesystem call at all. Only whole reads are offered, so a file big enough to
+    // be streamed is never half-cached, and neither is a read that came up short.
+    if let Some(cache) = cache
+        && opened.file.is_some()
+        && opened.head.len() as u64 == opened.meta.len
+    {
+        cache.put(wanted, opened.head.clone(), opened.meta);
+    }
     let meta = opened.meta;
     // The answer depends on `Accept-Encoding` whenever this location compresses and these are the
     // kind of bytes it would compress. The header goes on the plain variant too: a cache that never
@@ -2093,7 +2130,7 @@ async fn serve_file(
     // The head came with the descriptor, so bytes it already covers never go back to the pool.
     // `Bytes::from` takes the buffer that read filled instead of copying it again, and the slice
     // below shares that buffer rather than handing the body out of a fresh one.
-    let head = Bytes::from(opened.head);
+    let head = opened.head;
     let from = start as usize;
     let mut from_head = 0usize;
     if from < head.len() {
@@ -2112,8 +2149,11 @@ async fn serve_file(
         return Ok(status);
     }
     // 整份文件都在 head 里的那些请求上面就返回了:剩下的字节才需要描述符,而把它交给 tokio 是
-    // 一次注册,不该为用不上它的请求付。
-    let mut file = tokio::fs::File::from_std(opened.file);
+    // 一次注册,不该为用不上它的请求付。走到这里却没有描述符,只能是缓存交出的字节比它自己
+    // 报的大小少。
+    let mut file = tokio::fs::File::from_std(opened.file.expect(
+        "bytes past `head` come from a descriptor, and a cache entry only covers a whole read",
+    ));
     let resume = start + from_head as u64;
     if resume > 0 {
         file.seek(SeekFrom::Start(resume)).await.map_err(|e| {
