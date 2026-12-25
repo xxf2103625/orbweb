@@ -1051,6 +1051,14 @@ pub fn parse_byte_size(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("`{text}` is too large"))
 }
 
+/// Parse a byte-size setting and phrase its failure the way every byte-size setting phrases it:
+/// `<where>: `<field>` <why>`. [`parse_byte_size`] owns the grammar, this owns the sentence, so the
+/// places that read a size cannot drift apart in what they tell the operator. `at` is the prefix
+/// the error is already being built with (`site `app``, `server.cache`), `field` the key name.
+pub(crate) fn byte_size(at: &str, field: &str, raw: &str) -> Result<u64, String> {
+    parse_byte_size(raw).map_err(|e| format!("{at}: `{field}` {e}"))
+}
+
 /// A certificate for one site, pointed at by the site instead of by a listener.
 ///
 /// `listen[].tls` is one pair per address, so without this a certificate from a corporate CA, a
@@ -1406,19 +1414,13 @@ impl Config {
                     ));
                 }
             }
-            if l.real_ip_from
-                .iter()
-                .any(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "all" | "any"))
-            {
-                // Not an error: a listener behind a mesh that rewrites the header on every hop
-                // can legitimately trust anyone. But it is the one setting that turns a header a
-                // client controls into the input to `access:` and to `key: client_ip`.
-                warnings.push(format!(
-                    "listen `{}`: `real_ip_from` trusts `all`, so any peer can name the client in \
-                     `X-Forwarded-For`; an `access:` rule and a `client_ip` limit are then only as \
-                     honest as that header",
-                    or_unknown(&l.id)
-                ));
+            if let Some(w) = trusts_all_warning(
+                &format!("listen `{}`", or_unknown(&l.id)),
+                &l.real_ip_from,
+                "any peer can name the client in `X-Forwarded-For`; an `access:` rule and a \
+                 `client_ip` limit are then only as honest as that header",
+            ) {
+                warnings.push(w);
             }
         }
 
@@ -1881,12 +1883,7 @@ fn validate_auto_tls(
     let auto = cfg.server.auto_tls.as_ref().expect("checked above");
     let dns01 = auto.dns01();
     let alpn01 = auto.alpn01();
-    // A wildcard is a name a certificate can carry, it just cannot be proven over port 80. A `~`
-    // regex never can: it names a set of hosts, not a subjectAltName.
-    let issuable = site
-        .server_names
-        .iter()
-        .any(|n| !n.starts_with('~') && (!n.starts_with("*.") || dns01));
+    let issuable = site.server_names.iter().any(|n| issuable_name(n, dns01));
     if !issuable {
         errors.push(format!(
             "{at}: `auto_tls` needs at least one issuable name in `server_names`: `*.example.com` \
@@ -1982,9 +1979,9 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             ));
         }
         if let Some(size) = &site.max_body_size
-            && let Err(e) = parse_byte_size(size)
+            && let Err(e) = byte_size(&at, "max_body_size", size)
         {
-            errors.push(format!("{at}: `max_body_size` {e}"));
+            errors.push(e);
         }
         validate_gates(
             &at,
@@ -2003,9 +2000,9 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 errors,
             );
             if let Some(size) = &loc.max_body_size
-                && let Err(e) = parse_byte_size(size)
+                && let Err(e) = byte_size(&at, "max_body_size", size)
             {
-                errors.push(format!("{at}: `max_body_size` {e}"));
+                errors.push(e);
             }
             let files = loc.root.is_some() || loc.alias.is_some();
             if loc.root.is_some() && loc.alias.is_some() {
@@ -2236,11 +2233,15 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
         }
     }
 
-    if let Err(e) = parse_byte_size(&cfg.server.cache.max_bytes) {
-        errors.push(format!("server.cache: `max_bytes` {e}"));
+    if let Err(e) = byte_size("server.cache", "max_bytes", &cfg.server.cache.max_bytes) {
+        errors.push(e);
     }
-    if let Err(e) = parse_byte_size(&cfg.server.cache.max_object_size) {
-        errors.push(format!("server.cache: `max_object_size` {e}"));
+    if let Err(e) = byte_size(
+        "server.cache",
+        "max_object_size",
+        &cfg.server.cache.max_object_size,
+    ) {
+        errors.push(e);
     }
     if let (Ok(budget), Ok(object)) = (
         parse_byte_size(&cfg.server.cache.max_bytes),
@@ -2356,17 +2357,13 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 ));
             }
         }
-        if admin
-            .real_ip_from
-            .iter()
-            .any(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "all" | "any"))
-        {
-            warnings.push(
-                "server.admin: `real_ip_from` trusts `all`, so any client can name itself in \
-                 `X-Forwarded-For`; the login throttle and the log line are then only as honest \
-                 as that header (`allow` still reads the peer address)"
-                    .into(),
-            );
+        if let Some(w) = trusts_all_warning(
+            "server.admin",
+            &admin.real_ip_from,
+            "any client can name itself in `X-Forwarded-For`; the login throttle and the log \
+             line are then only as honest as that header (`allow` still reads the peer address)",
+        ) {
+            warnings.push(w);
         }
     }
     for (name, u) in &cfg.upstreams {
@@ -2397,8 +2394,8 @@ fn validate_gates(
     errors: &mut Vec<String>,
 ) {
     for rule in access {
-        let value = match (&rule.allow, &rule.deny) {
-            (Some(v), None) | (None, Some(v)) => v.clone(),
+        let value: &str = match (&rule.allow, &rule.deny) {
+            (Some(v), None) | (None, Some(v)) => v,
             _ => {
                 errors.push(format!(
                     "{at}: each `access` entry needs exactly one of `allow` or `deny`"
@@ -2406,10 +2403,9 @@ fn validate_gates(
                 continue;
             }
         };
-        if !matches!(value.as_str(), "all" | "any")
-            && value.parse::<ipnet::IpNet>().is_err()
-            && value.parse::<std::net::IpAddr>().is_err()
-        {
+        // The same parser the ACL compiler uses, so a value that reaches the ACL is one this
+        // check already agreed about -- a second spelling of the rule here would only drift.
+        if crate::access::parse_networks(value).is_none() {
             errors.push(format!(
                 "{at}: `access` value `{value}` is not an IP, a CIDR like 10.0.0.0/8, or `all`"
             ));
@@ -2467,6 +2463,22 @@ fn validate_limits(limits: &LimitsConfig, at: &str, errors: &mut Vec<String>) {
     }
 }
 
+/// The warning both `real_ip_from` lists owe an `all` entry: a listener's and the admin port's
+/// share their first clause -- trusting `all` means the client names itself -- and differ only in
+/// what that header then decides, so the shared half lives here. Not an error: a listener behind a
+/// mesh that rewrites the header on every hop can legitimately trust anyone. But it is the one
+/// setting that turns a header a client controls into an input.
+///
+/// `None` when no entry is `all`/`any`. The spellings are the ones `parse_networks` accepts, but
+/// matched leniently: a stray space here is a warning plus the error the parser already raises,
+/// not a silently dropped warning.
+fn trusts_all_warning(at: &str, entries: &[String], consequence: &str) -> Option<String> {
+    entries
+        .iter()
+        .any(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "all" | "any"))
+        .then(|| format!("{at}: `real_ip_from` trusts `all`, so {consequence}"))
+}
+
 fn or_unknown(s: &str) -> &str {
     if s.is_empty() { "<unnamed>" } else { s }
 }
@@ -2522,13 +2534,27 @@ fn expand_include(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// The one header-name rule: whatever `http::HeaderName` can hold, which is the RFC 7230 token
+/// charset (`!#$%&'*+-.^_`|~`, digits, letters -- no space) up to the type's own length limit.
+/// Asking the type the request path hands the name to is the point: a character class written here
+/// by hand is a second rule that can only drift from the one the wire enforces, and a drift in the
+/// strict direction turns a name the header layer would have taken into a rejected configuration.
+/// A leading `:` is already refused by the type -- `HeaderName` keeps pseudo-header names in a
+/// table of their own, so `:method` is not a field name it will hold -- which is the answer a
+/// `:method:` typo in `headers:` needs.
+///
+/// The two messages that report it (`cache.vary` and the header loops) name the common subset of
+/// characters, which is what an operator actually needs; the accepted set is the one above.
 fn valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() < 200
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'!'))
-        && !name.starts_with(':')
+    http::HeaderName::from_bytes(name.as_bytes()).is_ok()
+}
+
+/// A name a certificate can be issued for. A `~` regex names a set of hosts, not a
+/// subjectAltName, so never; a wildcard is a real name a certificate can carry, it just cannot be
+/// proven over port 80, so it counts only under DNS-01. [`validate_auto_tls`] refuses a site with
+/// no such name and `acme::build_plan` keeps it out of every order; both ask this.
+pub(crate) fn issuable_name(name: &str, dns01: bool) -> bool {
+    !name.starts_with('~') && (!name.starts_with("*.") || dns01)
 }
 
 fn valid_host_value(host: &str) -> bool {

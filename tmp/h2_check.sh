@@ -141,5 +141,5 @@ has "and the backend it used" "$(log_line front-h2 '/dead')" "backend=127.0.0.1:
 has "and the origin saw that request arrive over h2 as well" "$(log_line origin '/dead')" '"GET /dead HTTP/2.0"'
 
 printf '\n%d passed, %d failed\n' "$pass" "${#fails[@]}"
-for f in "${fails[@]}"; do printf -- '- %s\n' "$f"; done
+for f in ${fails[@]+"${fails[@]}"}; do printf -- '- %s\n' "$f"; done
 [ "${#fails[@]}" -eq 0 ]

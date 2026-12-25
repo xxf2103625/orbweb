@@ -62,6 +62,14 @@ static RINGS: LazyLock<Mutex<HashMap<&'static str, Ring>>> = LazyLock::new(Defau
 /// Hand a line to the ring and to whoever is watching. Never fails, never blocks: a log line that
 /// cannot be buffered is dropped from the stream, not from the log.
 pub fn publish(kind: &'static str, text: &str) {
+    publish_owned(kind, text.to_string());
+}
+
+/// [`publish`] for a caller that owns the line and is done with it — the access-log path, which
+/// has just written the same `String` to a file and has no further use for it. Handing it over
+/// saves a copy of every logged line, which is the one allocation the ring would otherwise add to
+/// every request.
+pub fn publish_owned(kind: &'static str, text: String) {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let text = if text.len() > LINE_LIMIT {
         // Cut on a character boundary: a log line is UTF-8 and the stream is text.
@@ -71,7 +79,7 @@ pub fn publish(kind: &'static str, text: &str) {
         }
         format!("{}…", &text[..end])
     } else {
-        text.to_string()
+        text
     };
     let bytes = text.len();
     let line = Arc::new(Line { seq, kind, text });

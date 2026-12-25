@@ -55,12 +55,12 @@ fn challenge_token(path: &str) -> Option<&str> {
 async fn respond_text(session: &mut Session, status: u16, body: &[u8]) -> Result<()> {
     let mut header = ResponseHeader::build(status, Some(3))?;
     header
-        .append_header("Content-Type", "text/plain; charset=utf-8")
+        .append_header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .ok();
     header
-        .append_header("Content-Length", body.len().to_string())
+        .append_header(header::CONTENT_LENGTH, body.len().to_string())
         .ok();
-    header.append_header("Connection", "close").ok();
+    header.append_header(header::CONNECTION, "close").ok();
     stamp_server_header(&mut header);
     let end = body.is_empty();
     session.write_response_header(Box::new(header), end).await?;
@@ -95,9 +95,14 @@ pub struct Orbweb {
     /// Where requests that matched no site are counted, under the site name `-` that the access
     /// log uses for them too.
     unmatched: Arc<metrics::SiteMetrics>,
+    /// The open access-log handles, shared with the reloader (which reopens them for logrotate) and
+    /// the maintenance service (which flushes them). Held, not reached through a global: a proxy
+    /// service that can be constructed in a test must be able to log somewhere of its own.
+    logs: Arc<logging::LogFiles>,
 }
 
 impl Orbweb {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         listen_id: String,
         table: Arc<ReloadableTable>,
@@ -106,6 +111,7 @@ impl Orbweb {
         default_log: AccessLog,
         cache: Option<&'static MemoryCache>,
         challenges: Option<Arc<Challenges>>,
+        logs: Arc<logging::LogFiles>,
     ) -> Self {
         let active = metrics::listener(&listen_id);
         let unmatched = metrics::site(&listen_id, "-");
@@ -119,6 +125,7 @@ impl Orbweb {
             challenges,
             active,
             unmatched,
+            logs,
         }
     }
 
@@ -295,8 +302,11 @@ impl Orbweb {
                 .headers
                 .get(http::header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok());
-            match auth.authenticate(header) {
-                Some(user) => ctx.user = Some(user.to_string()),
+            // Through the blocking pool when the user's hash is bcrypt: 50-100 ms of CPU here is
+            // 50-100 ms this worker serves nobody else, and a client spraying at a `basic_auth:`
+            // location reaches the compare on every one of them.
+            match auth.authenticate_async(header).await {
+                Some(user) => ctx.user = Some(user),
                 None => {
                     ctx.status = 401;
                     respond_with(
@@ -605,13 +615,18 @@ impl ProxyHttp for Orbweb {
             if let Some(ip) = ctx.client_ip {
                 append_xff(upstream_request, ip);
             }
+            // Text spellings, not `HeaderName`: pingora writes a `HeaderName` on the wire with the
+            // spelling from its own titled table and lowercases every name outside it
+            // (`pingora-http/src/case_header_name.rs`), and these three are outside. A text name
+            // costs one parse per request -- what it cost before -- and an origin that matches the
+            // name case-sensitively keeps seeing the bytes it always saw.
             upstream_request
                 .insert_header(
                     "X-Forwarded-Proto",
                     HeaderValue::from_static(if is_tls(session) { "https" } else { "http" }),
                 )
                 .ok();
-            if let Some(host) = session.req_header().headers.get(header::HOST) {
+            if let Some(host) = session.req_header().headers.get(&header::HOST) {
                 let host = host.clone();
                 upstream_request
                     .insert_header("X-Forwarded-Host", host)
@@ -619,8 +634,11 @@ impl ProxyHttp for Orbweb {
             }
         }
 
+        // `&HeaderName`, not `name.as_str()`: the case-preserving map parses a text name back into
+        // a `HeaderName` on every call, and these names were parsed once when the configuration was
+        // compiled.
         for name in &location.clear_request_headers {
-            upstream_request.remove_header(name.as_str());
+            upstream_request.remove_header(name);
         }
         for edit in &location.request_headers {
             upstream_request
@@ -1065,35 +1083,34 @@ impl ProxyHttp for Orbweb {
             user_agent: opt_str(header(http::header::USER_AGENT)),
             err: err.as_deref(),
         };
-        let lines = logging::line(&[settings.format], &fields);
+        let line = logging::line(settings.format, &fields);
         let slow = settings
             .slow
             .is_some_and(|slow| Duration::from_millis(total_ms as u64) >= slow);
+        // The slow copy goes out *after* the access line, which is the order the pair has always
+        // had in the error log and in `GET /logs/stream` -- `docs/04-features.md` describes it as
+        // the same line logged 再打一次, and an operator reading the file top down expects the
+        // request first. The line itself is moved into the ring below, so the copy is taken here:
+        // one clone, paid only by a request slow enough to be worth a second look.
+        let slow_copy = slow.then(|| line.clone());
         match &settings.file {
             Some(path) => {
-                for line in &lines {
-                    if let Err(e) = logging::files().write(path, line) {
-                        // A log that cannot be written must not fail the request; the warning
-                        // is spaced out so a full disk does not drown the error log.
-                        logging::files().warn_failure(path, &e);
-                        break;
-                    }
+                if let Err(e) = self.logs.write(path, &line) {
+                    // A log that cannot be written must not fail the request; the warning
+                    // is spaced out so a full disk does not drown the error log.
+                    self.logs.warn_failure(path, &e);
+                } else {
                     // Offered to `GET /logs/stream` only once the write succeeded: a line the file
                     // refused would otherwise sit in the page and never appear in the log. (The
                     // writer batches, so the file can still be a few lines behind the stream.)
-                    live::publish(live::ACCESS, line);
+                    // The line is moved in: the file has its copy, and nothing here reads it again.
+                    live::publish_owned(live::ACCESS, line);
                 }
             }
-            None => {
-                for line in &lines {
-                    log::info!(target: "access", "{line}");
-                }
-            }
+            None => log::info!(target: "access", "{line}"),
         }
-        if slow {
-            for line in &lines {
-                log::warn!(target: "slow", "{line}");
-            }
+        if let Some(copy) = slow_copy {
+            log::warn!(target: "slow", "{copy}");
         }
     }
 }
@@ -1214,7 +1231,9 @@ fn host_of(session: &Session) -> String {
 
 fn host_header(session: &Session) -> Option<String> {
     let req = session.req_header();
-    if let Some(host) = req.headers.get("host").and_then(|v| v.to_str().ok()) {
+    // `&HeaderName`, not the text spelling: reading by text parses the name into a `HeaderName`
+    // again on every lookup, and this is the first thing every request does.
+    if let Some(host) = req.headers.get(&header::HOST).and_then(|v| v.to_str().ok()) {
         return Some(host.to_string());
     }
     req.uri.host().map(|h| h.to_string())
@@ -1226,6 +1245,9 @@ fn host_header(session: &Session) -> Option<String> {
 /// or exactly one, and the general case — several lines, which `insert_header` would silently
 /// collapse to the first — is the rare one that justifies collecting and joining.
 fn append_xff(request: &mut RequestHeader, ip: IpAddr) {
+    // Reading goes through the parsed name; writing goes through the text spelling, because the
+    // case-preserving map only keeps the titled form for names pingora itself knows, and
+    // `X-Forwarded-For` is not one of them -- see the note in `forward_request`.
     let mut existing = request
         .headers
         .get_all(&crate::access::X_FORWARDED_FOR)
@@ -1358,24 +1380,26 @@ async fn respond_local(
 async fn respond_with(
     session: &mut Session,
     status: u16,
-    headers: &[(&str, String)],
+    // The name is a `&'static str`, not a `String`: `append_header` takes anything that is
+    // `AsHeaderName`, so a text name only costs the parse — and every caller here writes a literal.
+    headers: &[(&'static str, String)],
     body: &str,
     location: Option<&Location>,
 ) -> Result<()> {
     let mut header = ResponseHeader::build(status, Some(3))?;
     for (name, value) in headers {
         let value = encode_header_value(value);
-        if let Err(e) = header.append_header(name.to_string(), value) {
+        if let Err(e) = header.append_header(*name, value) {
             // The response still goes out; a header the client never sees is the kind of
             // thing an operator needs a line about.
             log::warn!("response header `{name}` rejected: {e}");
         }
     }
     header
-        .append_header("Content-Type", "text/plain; charset=utf-8")
+        .append_header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .ok();
     header
-        .append_header("Content-Length", body.len().to_string())
+        .append_header(header::CONTENT_LENGTH, body.len().to_string())
         .ok();
     // A refusal made before any location was chosen has no `clear`/`response_headers` to run, but
     // it is still this proxy answering.
@@ -1438,7 +1462,7 @@ fn apply_location_headers(header: &mut ResponseHeader, location: &Location) {
         return;
     }
     for name in &location.clear_response_headers {
-        header.remove_header(name.as_str());
+        header.remove_header(name);
     }
     for edit in &location.response_headers {
         header.insert_header(edit.wire.clone(), &edit.value).ok();

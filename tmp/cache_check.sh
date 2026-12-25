@@ -60,7 +60,10 @@ listen: [{id: web, addr: "127.0.0.1:18199"}]
 server: {cache: {max_bytes: 8x}}
 sites: []
 YAML
-has "check rejects a bad cache size" "$($BIN check -c tmp/cache_bad2.yaml 2>&1)" 'server.cache'
+# 整句:`server.cache` 这个前缀单独钉没有意义(哪条 cache 错误都带它),钉全句才拦得住
+# 「把六处字节大小的报错合并成一句」这类归一。
+has "check rejects a bad cache size" "$($BIN check -c tmp/cache_bad2.yaml 2>&1)" \
+  'server.cache: `max_bytes` unknown size unit `x` in `8x`'
 
 # A misspelt key inside `cache:` must not silently mean "all defaults": `max_tll: 1h` used to
 # deserialize as `max_ttl: 86400s`, which is a day of caching the operator never asked for.
@@ -378,8 +381,11 @@ has 'check warns that a `stale_if_error` over `max_ttl` is clamped' "$($BIN chec
 # The stale-if-error section above took the backend down on purpose and left it down; the checks
 # here need one, and nothing after them looks at the store again.
 python3 tmp/echo.py 19101 echo & E1=$!
+# `-f`, not just a successful exit: while the backend is still binding, the proxy answers the probe
+# with a 502 and `curl` exits 0 on that, so without it the loop breaks on the first proxy answer and
+# the checks below run against a backend that is not listening yet.
 for _ in $(seq 40); do
-  curl -sS -m 2 -o /dev/null "$BASE/hit?slot=gzipwake" 2>/dev/null && break
+  curl -fsS -m 2 -o /dev/null "$BASE/hit?slot=gzipwake" 2>/dev/null && break
   sleep 0.25
 done
 GZ="/hit?cc=max-age=60&slot=gzip1"

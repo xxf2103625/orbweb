@@ -395,6 +395,8 @@ locations:
 
 `basic_auth` 在被拒时是 **401** + `WWW-Authenticate: Basic realm="..."`(realm 里的 `"` 与 `\` 用反斜杠转义)+ body `authentication required\n`。因为限速在前,401 之前不会先跑 bcrypt。
 
+bcrypt 那一次比较不在 listener 的 worker 线程上做:它按设计要烧 50–100 ms CPU,一条 worker 占住就谁也服务不了,而洪水请求每一条都会走到它前面(限速只挡超出配额的)。所以 bcrypt 条目交给 blocking 线程池,`{SHA}` 与明文(微秒级)仍当场比完,不付这一跳的代价。
+
 htpasswd 在**启动与 reload 时**读进内存,所以 `orbweb reload` 也会读到口令变更。解析规则:
 
 | 存储形式 | 处理 |

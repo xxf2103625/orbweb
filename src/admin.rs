@@ -35,7 +35,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::acme::Acme;
+use crate::acme::{Acme, IssueError};
 use crate::config::{AdminConfig, AdminRole, Config, ServerEntry};
 use crate::edit;
 use crate::limits::Limiters;
@@ -524,14 +524,14 @@ fn switched_off(value: Option<&str>) -> bool {
 }
 
 /// Which kinds a `kind=` asks for, or the answer to give a value that names no log.
-fn log_kinds(wanted: Option<&str>) -> Result<&'static [&'static str], Response> {
+fn log_kinds(wanted: Option<&str>) -> Result<&'static [&'static str], ApiError> {
     match wanted.unwrap_or(live::ACCESS) {
         live::ACCESS => Ok(&[live::ACCESS][..]),
         live::ERROR => Ok(&[live::ERROR][..]),
         "both" => Ok(&[live::ACCESS, live::ERROR][..]),
-        other => Err(err(
+        other => Err(ApiError::Status(
             StatusCode::BAD_REQUEST,
-            &format!("`{other}` is not a log; `kind` is `access`, `error`, or `both`"),
+            format!("`{other}` is not a log; `kind` is `access`, `error`, or `both`"),
         )),
     }
 }
@@ -563,11 +563,8 @@ fn json_event(name: &str, body: &serde_json::Value) -> Event {
 /// there is for an access log with no `file` and for the error log (both go to stderr). Lines
 /// written before this process started, or by the process a `--upgrade` replaced, are not here —
 /// `docs/07-admin-api.md` says how big the ring is.
-async fn logs(Query(query): Query<LogQuery>) -> Response {
-    let kinds = match log_kinds(query.kind.as_deref()) {
-        Ok(kinds) => kinds,
-        Err(response) => return response,
-    };
+async fn logs(Query(query): Query<LogQuery>) -> Result<Response, ApiError> {
+    let kinds = log_kinds(query.kind.as_deref())?;
     let want = query.tail.unwrap_or(100).clamp(1, live::CAPACITY);
     let mut lines = Vec::new();
     for kind in kinds {
@@ -583,7 +580,7 @@ async fn logs(Query(query): Query<LogQuery>) -> Response {
         },
         "lines": lines.iter().map(|line| line_json(line)).collect::<Vec<_>>(),
     });
-    Json(body).into_response()
+    Ok(Json(body).into_response())
 }
 
 /// `GET /logs/stream` — the same lines, pushed as server-sent events.
@@ -592,11 +589,11 @@ async fn logs(Query(query): Query<LogQuery>) -> Response {
 /// now, `Last-Event-ID` resumes from the sequence the client stopped at, and a viewer that falls
 /// behind is told how many lines it missed instead of quietly reading a log with holes in it.
 /// The fan-out is lossy on purpose — nobody watching a log gets to slow one down.
-async fn logs_stream(headers: HeaderMap, Query(query): Query<LogQuery>) -> Response {
-    let kinds = match log_kinds(query.kind.as_deref()) {
-        Ok(kinds) => kinds,
-        Err(response) => return response,
-    };
+async fn logs_stream(
+    headers: HeaderMap,
+    Query(query): Query<LogQuery>,
+) -> Result<Response, ApiError> {
+    let kinds = log_kinds(query.kind.as_deref())?;
     let want = query.tail.unwrap_or(100).clamp(1, live::CAPACITY);
     let follow = !switched_off(query.follow.as_deref());
     // A reconnect names the line it stopped at; a first open asks for the tail.
@@ -690,7 +687,7 @@ async fn logs_stream(headers: HeaderMap, Query(query): Query<LogQuery>) -> Respo
             }
         }
     });
-    axum::response::sse::Sse::new(ReceiverStream::new(body))
+    Ok(axum::response::sse::Sse::new(ReceiverStream::new(body))
         // A comment every 15s: a browser cannot tell a dead stream from a quiet one, and neither
         // can anything in between that decides an idle connection may go.
         .keep_alive(
@@ -698,12 +695,122 @@ async fn logs_stream(headers: HeaderMap, Query(query): Query<LogQuery>) -> Respo
                 .interval(std::time::Duration::from_secs(15))
                 .text("ping"),
         )
-        .into_response()
+        .into_response())
 }
 
-/// `{"error": "..."}` with a status.
+/// `{"error": "..."}` with a status: [`ApiError::Status`] spelled as a value, for the middleware and
+/// the handlers that answer directly instead of through a `Result`.
 fn err(status: StatusCode, message: &str) -> Response {
-    (status, Json(json!({ "error": message }))).into_response()
+    ApiError::Status(status, message.to_string()).into_response()
+}
+
+/// Every failure the API answers with, and the only place a failure's status is decided.
+///
+/// The `Applier`'s two error types and ACME's one used to be matched wherever a handler happened to
+/// stand, which is how one `Reject` came to be mapped to `409`/`422` in two copies free to drift
+/// apart. A new failure now has exactly one `match` to be taught.
+enum ApiError {
+    /// The caller proved nothing. Not JSON: a line of text with `WWW-Authenticate: Bearer` is what
+    /// a curl without a token has always gotten, and an expired browser cookie gets the same.
+    Unauthorized,
+    /// A configuration the `Applier` refused, so the running one is untouched: something outside
+    /// `sites:` moved, which no reload can apply (`409`), or the text does not parse or validate,
+    /// which the caller can fix (`422`).
+    Reject(Reject),
+    /// A file the API had to read or write and could not: the entry file, a fragment, or the probe
+    /// a validation writes next to the entry. Nothing moved, so this is a disk or permissions
+    /// problem rather than a bad configuration.
+    Io(String),
+    /// A refused edit of one of the configuration's own files, and whether the previous text could
+    /// be put back. When it could not, the file is left holding the refused text -- a mess the
+    /// operator has to be told about by name, not one the message walks past.
+    Refused {
+        path: PathBuf,
+        reject: Reject,
+        restored: bool,
+    },
+    /// An issuance the ACME state refused: no site asking (`404`), nothing due or one already
+    /// running (`409`), or the CA said no (`502`).
+    Issue(IssueError),
+    /// Validation that came back as a list rather than a sentence. `POST /check` and
+    /// `POST /check/site` answer with the list itself instead of the `{"error": …}` shape, because a
+    /// broken configuration has more than one problem and fixing it in one pass needs all of them.
+    Errors(Vec<String>),
+    /// Anything else, with the status it is answered with.
+    Status(StatusCode, String),
+}
+
+impl ApiError {
+    /// The sentence the caller reads -- which is also what a refused change is logged as, so the
+    /// response and the log line cannot tell two different stories about one refusal.
+    fn message(&self) -> String {
+        match self {
+            ApiError::Unauthorized => "missing or wrong bearer token".to_string(),
+            ApiError::Reject(reject) => reject.message(),
+            ApiError::Io(message) | ApiError::Status(_, message) => message.clone(),
+            ApiError::Refused {
+                path,
+                reject,
+                restored,
+            } => {
+                let mut message = reject.message();
+                if !restored {
+                    message.push_str(&format!(
+                        "; {} could not be written back and now holds the refused text, \
+                         fix it by hand or PUT /config",
+                        path.display()
+                    ));
+                }
+                message
+            }
+            ApiError::Issue(e) => e.to_string(),
+            ApiError::Errors(errors) => errors.join("; "),
+        }
+    }
+
+    /// The status this failure is answered with.
+    fn status(&self) -> StatusCode {
+        match self {
+            ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            // A refused edit and a refused whole configuration are the same refusal; only the
+            // message differs, and that is `message()`'s business.
+            ApiError::Reject(reject) | ApiError::Refused { reject, .. } => match reject {
+                Reject::Structural(_) => StatusCode::CONFLICT,
+                Reject::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            },
+            ApiError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::Issue(e) => match e {
+                IssueError::NotPlanned(_) => StatusCode::NOT_FOUND,
+                IssueError::NotDue(_) | IssueError::Running(_) => StatusCode::CONFLICT,
+                IssueError::Failed(_) => StatusCode::BAD_GATEWAY,
+            },
+            ApiError::Errors(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::Status(status, _) => *status,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            // `WWW-Authenticate: Bearer` is a lie to a browser whose cookie just expired, but it is
+            // the same lie the API has always told, and nothing keys off it.
+            ApiError::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+                "missing or wrong bearer token\n",
+            )
+                .into_response(),
+            ApiError::Errors(errors) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "ok": false, "errors": errors })),
+            )
+                .into_response(),
+            // The `{"error": …}` shape, spelled out rather than through `err()`: `err()` builds an
+            // `ApiError::Status` and asks *this* function for the response.
+            other => (other.status(), Json(json!({ "error": other.message() }))).into_response(),
+        }
+    }
 }
 
 /// Bind the management port, waiting out the process a binary upgrade is retiring.
@@ -802,7 +909,7 @@ async fn authenticate(
 ) -> Response {
     let caller = match who_calls(&state, &req) {
         Ok(caller) => caller,
-        Err(refusal) => return refusal,
+        Err(refusal) => return refusal.into_response(),
     };
     let who = caller.name.clone();
     let role = caller.role;
@@ -849,10 +956,7 @@ async fn authenticate(
         .map(|_| client_address(&req, &state.trusted).to_string());
     req.extensions_mut().insert(Whoami {
         name: who.clone(),
-        role: match role {
-            AdminRole::Admin => "admin",
-            AdminRole::Viewer => "viewer",
-        },
+        role: role.name(),
         via: caller.via,
         address,
     });
@@ -872,7 +976,7 @@ async fn authenticate(
 ///
 /// The header wins when both are present: someone who pasted a token into the page means that token
 /// to be the credential, and a wrong one should say so rather than quietly fall back to a cookie.
-fn who_calls(state: &AdminState, req: &Request) -> Result<Caller, Response> {
+fn who_calls(state: &AdminState, req: &Request) -> Result<Caller, ApiError> {
     if state.creds.is_empty() {
         return Ok(Caller {
             name: "anonymous".to_string(),
@@ -897,7 +1001,7 @@ fn who_calls(state: &AdminState, req: &Request) -> Result<Caller, Response> {
                 via: "token",
                 csrf: None,
             }),
-            None => Err(unauthorized()),
+            None => Err(ApiError::Unauthorized),
         };
     }
     match cookie_value(req, SESSION_COOKIE).and_then(|id| state.sessions.resolve(&id)) {
@@ -909,19 +1013,8 @@ fn who_calls(state: &AdminState, req: &Request) -> Result<Caller, Response> {
         }),
         // No header and no live cookie: the same 401 a missing token gets, so the page's one
         // reaction -- clear what it thinks it knows and show the form -- covers both.
-        None => Err(unauthorized()),
+        None => Err(ApiError::Unauthorized),
     }
-}
-
-/// The 401 every refused caller gets. `WWW-Authenticate: Bearer` is a lie to a browser whose cookie
-/// just expired, but it is the same lie the API has always told, and nothing keys off it.
-fn unauthorized() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-        "missing or wrong bearer token\n",
-    )
-        .into_response()
 }
 
 /// The methods that cannot change anything, and so need no CSRF proof.
@@ -1107,10 +1200,7 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
         Json(json!({
             "ok": true,
             "name": cred.name,
-            "role": match cred.role {
-                AdminRole::Admin => "admin",
-                AdminRole::Viewer => "viewer",
-            },
+            "role": cred.role.name(),
             "via": "session",
             // Also in the body: the page can read the cookie too, but this way it does not have to
             // parse `document.cookie` to send the header on its first write.
@@ -1157,25 +1247,144 @@ fn accepted(version: u64, sites_before: usize, sites_after: usize) -> Response {
     .into_response()
 }
 
-/// Run one change past the `Applier` and turn its answer into a response.
-fn apply(state: &Arc<AdminState>, source: Source<'_>, what: &str, actor: &str) -> Response {
-    match state.applier.apply(source, actor) {
-        Ok(applied) => {
-            log::info!(
-                "admin {what}: configuration {version} applied by `{actor}`",
-                version = applied.version
-            );
-            accepted(applied.version, applied.sites_before, applied.sites_after)
+/// Run one of the `Applier`'s synchronous operations on the blocking pool.
+///
+/// Everything in `src/reload.rs` that matters is blocking work: read the files, parse, validate,
+/// rebuild every site table, fsync the write. Seconds on a big configuration -- the bcrypt users
+/// are re-verified on every reload (`router.rs`) -- and this runtime is the one every `/logs/stream`
+/// connection is sitting on, so an apply run inline freezes the log tail of everyone watching while
+/// someone else's save goes through.
+async fn blocking<T, F>(work: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .expect("a blocking configuration task is never cancelled")
+}
+
+/// Where a whole-configuration change comes from, owned so the `Applier` can run on the blocking
+/// pool: the files as they are on disk, or text that goes into the entry file first.
+enum Write {
+    /// Re-read the entry file and its fragments: `POST /reload`.
+    Files,
+    /// Text to put in the entry file: `PUT /config`, `POST /config/rollback`.
+    Entry(String),
+}
+
+/// Run one whole-configuration change past the `Applier` and answer with what it did.
+async fn apply_config(
+    state: &Arc<AdminState>,
+    write: Write,
+    what: &str,
+    actor: &str,
+) -> Result<Response, ApiError> {
+    let applier = state.applier.clone();
+    let who = actor.to_string();
+    let outcome = blocking(move || match write {
+        Write::Files => applier.apply(Source::File, &who),
+        Write::Entry(text) => applier.apply(Source::Text(&text), &who),
+    })
+    .await
+    .map_err(ApiError::Reject);
+    // Which endpoint the change came from is the half of the log line nobody else knows, so it is
+    // logged here rather than where the status is chosen.
+    match &outcome {
+        Ok(applied) => log::info!(
+            "admin {what}: configuration {} applied by `{actor}`",
+            applied.version
+        ),
+        Err(error) => log::warn!("admin {what} refused: {}", error.message()),
+    }
+    let applied = outcome?;
+    Ok(accepted(
+        applied.version,
+        applied.sites_before,
+        applied.sites_after,
+    ))
+}
+
+/// What a write to one of the configuration's own files did.
+enum Written {
+    /// The text moved in and a version was spent.
+    Applied(u64),
+    /// The file already held exactly this text; the sentence names which file said so. No version
+    /// was spent, and the caller has to be told that in the body, not just in the log: the Web UI
+    /// branches on `unchanged` to say "文件里已经是这个内容" instead of reporting a success that
+    /// mints nothing (`docs/07-admin-api.md`, `web/src/api/types.ts`).
+    Unchanged(String),
+}
+
+/// The one write path for a file the running configuration reads. Where the caller's entry lives
+/// decides *how* the change goes in -- the entry file is validated as a whole configuration before a
+/// byte of it moves, a fragment has to be on the disk to be validated at all -- and the answer is
+/// the `{"ok": true, "version": …}` tail with the handler's own fields added to it.
+async fn write_file(
+    state: &Arc<AdminState>,
+    path: &std::path::Path,
+    text: &str,
+    what: &str,
+    actor: &str,
+    extra: &[(&str, serde_json::Value)],
+) -> Result<Response, ApiError> {
+    let applier = state.applier.clone();
+    let entry = applier.path().to_path_buf();
+    let path = path.to_path_buf();
+    let text = text.to_string();
+    let who = actor.to_string();
+    let outcome = blocking(move || {
+        if path == entry {
+            return applier
+                .apply(Source::Text(&text), &who)
+                .map(|applied| Written::Applied(applied.version))
+                .map_err(ApiError::Reject);
         }
-        Err(reject) => {
-            let status = match reject {
-                Reject::Structural(_) => StatusCode::CONFLICT,
-                Reject::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            };
-            log::warn!("admin {what} refused: {}", reject.message());
-            err(status, &reject.message())
+        match applier.apply_file_edit(&path, &text, &who) {
+            Ok(applied) => Ok(Written::Applied(applied.version)),
+            Err(EditError::Io(message)) => Err(ApiError::Io(message)),
+            // Nothing moved and no version was spent; the answer is still `ok`, because the caller
+            // asked for the file to say this and it does. Which file already said it is the
+            // `Applier`'s to name, and a write that changed nothing is otherwise invisible.
+            Err(EditError::NoChange(note)) => Ok(Written::Unchanged(note)),
+            Err(EditError::Refused { reject, restored }) => Err(ApiError::Refused {
+                path,
+                reject,
+                restored,
+            }),
+        }
+    })
+    .await;
+    let mut body = serde_json::Map::new();
+    body.insert("ok".to_string(), json!(true));
+    match outcome {
+        Ok(Written::Applied(version)) => {
+            log::info!("admin {what}: configuration {version} applied by `{actor}`")
+        }
+        Ok(Written::Unchanged(note)) => {
+            log::debug!("admin {what}: {note}");
+            body.insert("unchanged".to_string(), json!(true));
+            body.insert("note".to_string(), json!(note));
+        }
+        // A disk that would not answer is not a refusal. `refused` in this file means the applier
+        // said no to a configuration; a full disk or a deleted fragment has to stay findable
+        // without dragging every genuine refusal into the grep with it.
+        Err(error @ ApiError::Io(_)) => {
+            log::error!("admin {what}: {}", error.message());
+            return Err(error);
+        }
+        Err(error) => {
+            log::warn!("admin {what} refused: {}", error.message());
+            return Err(error);
         }
     }
+    // The version as it stands now: the new one for a change that applied, the one still running
+    // for a file that already held the text.
+    body.insert("version".to_string(), json!(state.applier.version()));
+    for (key, value) in extra {
+        body.insert((*key).to_string(), value.clone());
+    }
+    Ok(Json(serde_json::Value::Object(body)).into_response())
 }
 
 /// Who a change goes into the audit log under. `authenticate` fills this header with the name of
@@ -1217,23 +1426,25 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
 }
 
 /// `GET /config` — the entry file as it is on disk, with the version as its `ETag`.
-async fn get_config(State(state): State<Arc<AdminState>>) -> Response {
-    match state.applier.file_text() {
-        Ok(text) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, HeaderValue::from_static("text/yaml")),
-                (
-                    header::ETAG,
-                    HeaderValue::from_str(&etag(state.applier.version()))
-                        .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
-                ),
-            ],
-            text,
-        )
-            .into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
-    }
+async fn get_config(State(state): State<Arc<AdminState>>) -> Result<Response, ApiError> {
+    let applier = state.applier.clone();
+    let text = match blocking(move || applier.file_text()).await {
+        Ok(text) => text,
+        Err(e) => return Err(ApiError::Io(e)),
+    };
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/yaml")),
+            (
+                header::ETAG,
+                HeaderValue::from_str(&etag(state.applier.version()))
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            ),
+        ],
+        text,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -1242,17 +1453,13 @@ struct RollbackBody {
 }
 
 /// `POST /check` — validate a body as the entry file; nothing is written or swapped.
-async fn check(State(state): State<Arc<AdminState>>, body: String) -> Response {
-    let errors = state.applier.check_text(&body);
+async fn check(State(state): State<Arc<AdminState>>, body: String) -> Result<Response, ApiError> {
+    let applier = state.applier.clone();
+    let errors = blocking(move || applier.check_text(&body)).await;
     if errors.is_empty() {
-        Json(json!({ "ok": true })).into_response()
-    } else {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "ok": false, "errors": errors })),
-        )
-            .into_response()
+        return Ok(Json(json!({ "ok": true })).into_response());
     }
+    Err(ApiError::Errors(errors))
 }
 
 /// `PUT /config` — replace the entry file. `If-Match` is required so a Web UI holding a stale
@@ -1261,11 +1468,11 @@ async fn put_config(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     body: String,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Some(stale) = precondition(&state, &headers) {
-        return stale;
+        return Ok(stale);
     }
-    apply(&state, Source::Text(&body), "PUT /config", &actor(&headers))
+    apply_config(&state, Write::Entry(body), "PUT /config", &actor(&headers)).await
 }
 
 /// The `If-Match` every write needs: `Some(response)` when the caller is holding a stale copy.
@@ -1326,69 +1533,68 @@ async fn put_servers(
     Path(name): Path<String>,
     headers: HeaderMap,
     Json(body): Json<ServersBody>,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Some(stale) = precondition(&state, &headers) {
-        return stale;
+        return Ok(stale);
     }
     if body.servers.is_empty() {
-        return err(
+        return Err(ApiError::Status(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "`servers` needs at least one address: an empty pool answers 502 for every request",
-        );
+            "`servers` needs at least one address: an empty pool answers 502 for every request"
+                .to_string(),
+        ));
     }
-    let found = match locate(
+    let Some((path, text, span)) = locate(
         &state,
         "upstream",
         &name,
-        |text, name| defines_key(text, name, "upstreams"),
+        |text, name| defines_name(text, name, "upstreams"),
         edit::servers_span,
-    ) {
-        Ok(Some(found)) => found,
-        Ok(None) => return not_found(&state, "upstream", &name),
-        Err(response) => return response,
+    )
+    .await?
+    else {
+        return Err(not_found(&state, "upstream", &name));
     };
-    let (path, text, span) = found;
     let block = edit::servers_block(&body.servers, span.key_indent, span.item_indent);
     let edited = edit::splice(&text, &span.span, &block);
-    let what = format!("PUT /upstreams/{name}/servers");
-    let response = if path == state.applier.path() {
-        apply(&state, Source::Text(&edited), &what, &actor(&headers))
-    } else {
-        apply_edit(&state, &path, &edited, &what, &actor(&headers))
-    };
     // Say what the pool is now, so the caller does not need a second round trip to confirm it.
-    match response {
-        response if response.status().is_success() => {
-            let version = state.applier.version();
-            Json(json!({
-                "ok": true,
-                "version": version,
-                "upstream": name,
-                "servers": body.servers.iter().map(ServerEntry::addr).collect::<Vec<_>>(),
-            }))
-            .into_response()
-        }
-        other => other,
-    }
+    write_file(
+        &state,
+        &path,
+        &edited,
+        &format!("PUT /upstreams/{name}/servers"),
+        &actor(&headers),
+        &[
+            ("upstream", json!(name)),
+            (
+                "servers",
+                json!(
+                    body.servers
+                        .iter()
+                        .map(ServerEntry::addr)
+                        .collect::<Vec<_>>()
+                ),
+            ),
+        ],
+    )
+    .await
 }
 
 /// `GET /sites/{name}` — one site, as its own YAML document, with the file that defines it in
 /// `X-Orbweb-File`. The text is the file's own lines, so comments the operator left inside the
 /// entry are still there; the `ETag` is the configuration version `PUT` will need.
-async fn get_site(State(state): State<Arc<AdminState>>, Path(name): Path<String>) -> Response {
-    let (path, text, span) = match locate(&state, "site", &name, defines_site, edit::site_span) {
-        Ok(Some(found)) => found,
-        Ok(None) => return not_found(&state, "site", &name),
-        Err(response) => return response,
+async fn get_site(
+    State(state): State<Arc<AdminState>>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    let Some((path, text, span)) =
+        locate(&state, "site", &name, defines_site, edit::site_span).await?
+    else {
+        return Err(not_found(&state, "site", &name));
     };
-    let block = text
-        .lines()
-        .skip(span.span.start)
-        .take(span.span.end - span.span.start)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let block = lines_of_span(&text, &span.span);
     let version = etag(state.applier.version());
-    (
+    Ok((
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("text/yaml")),
@@ -1405,7 +1611,17 @@ async fn get_site(State(state): State<Arc<AdminState>>, Path(name): Path<String>
         ],
         format!("{block}\n"),
     )
-        .into_response()
+        .into_response())
+}
+
+/// One entry's own lines, exactly as the file holds them -- the comments the operator left inside
+/// the entry included, which is why this reads the file rather than the parsed configuration.
+fn lines_of_span(text: &str, span: &edit::Span) -> String {
+    text.lines()
+        .skip(span.start)
+        .take(span.end - span.start)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `PUT /sites/{name}` — one site's YAML, replacing that site's entry in the file that defines it.
@@ -1418,37 +1634,27 @@ async fn put_site(
     Path(name): Path<String>,
     headers: HeaderMap,
     body: String,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Some(stale) = precondition(&state, &headers) {
-        return stale;
+        return Ok(stale);
     }
-    let site = match one_site_yaml(&body) {
-        Ok(site) => site,
-        Err(response) => return response,
-    };
-    match site.get("name").and_then(Yaml::as_str) {
-        Some(found) if found == name => {}
-        Some(found) => {
-            return err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &format!(
-                    "the body's `name` is `{found}`, the path says `{name}`: renaming a site means \
-                     writing the new one and removing the old, not editing this one"
-                ),
-            );
-        }
-        None => {
-            return err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "the body has no `name`, which is how the site to replace is chosen",
-            );
-        }
-    }
+    let site = one_site_yaml(&body)?;
+    body_name_matches_path(
+        &site,
+        &name,
+        |found, name| {
+            format!(
+                "the body's `name` is `{found}`, the path says `{name}`: renaming a site means \
+                 writing the new one and removing the old, not editing this one"
+            )
+        },
+        "the body has no `name`, which is how the site to replace is chosen",
+    )?;
 
-    let (path, text, span) = match locate(&state, "site", &name, defines_site, edit::site_span) {
-        Ok(Some(found)) => found,
-        Ok(None) => return not_found(&state, "site", &name),
-        Err(response) => return response,
+    let Some((path, text, span)) =
+        locate(&state, "site", &name, defines_site, edit::site_span).await?
+    else {
+        return Err(not_found(&state, "site", &name));
     };
     // The caller's own text, not a re-render of what it parsed: a comment typed into the editor
     // has to come back out of the file, which is the whole point of editing one entry at a time.
@@ -1456,22 +1662,41 @@ async fn put_site(
     // in the file resolves through.
     let block = edit::site_text(&body, span.item_indent, span.anchor.as_deref());
     let edited = edit::splice(&text, &span.span, &block);
-    let what = format!("PUT /sites/{name}");
-    let response = if path == state.applier.path() {
-        apply(&state, Source::Text(&edited), &what, &actor(&headers))
-    } else {
-        apply_edit(&state, &path, &edited, &what, &actor(&headers))
-    };
-    if response.status().is_success() {
-        Json(json!({
-            "ok": true,
-            "version": state.applier.version(),
-            "site": name,
-            "file": path.display().to_string(),
-        }))
-        .into_response()
-    } else {
-        response
+    write_file(
+        &state,
+        &path,
+        &edited,
+        &format!("PUT /sites/{name}"),
+        &actor(&headers),
+        &[
+            ("site", json!(name)),
+            ("file", json!(path.display().to_string())),
+        ],
+    )
+    .await
+}
+
+/// The body's `name` has to name the site the caller addressed: a `PUT /sites/{name}` whose body
+/// names another site would write that other site's text over the entry the path pointed at, which
+/// reads like a rename and is not one. Both halves of the refusal are spelled by the caller because
+/// `PUT /sites/{name}` and `POST /check/site` have different things to say about it -- what they
+/// agree on is that a mismatch is a `422` and that nothing gets written or checked.
+fn body_name_matches_path(
+    site: &Yaml,
+    name: &str,
+    mismatch: impl FnOnce(&str, &str) -> String,
+    no_name: &str,
+) -> Result<(), ApiError> {
+    match site.get("name").and_then(Yaml::as_str) {
+        Some(found) if found == name => Ok(()),
+        Some(found) => Err(ApiError::Status(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            mismatch(found, name),
+        )),
+        None => Err(ApiError::Status(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            no_name.to_string(),
+        )),
     }
 }
 
@@ -1479,29 +1704,26 @@ async fn put_site(
 /// `GET /sites/{name}` returns, so the text a client read is the text it can write back. Shared by
 /// `PUT /sites/{name}` and `POST /check/site`, which must refuse the same shapes for the same
 /// reasons or a body that checks is not a body that saves.
-fn one_site_yaml(body: &str) -> Result<Yaml, Response> {
+fn one_site_yaml(body: &str) -> Result<Yaml, ApiError> {
     let doc: Yaml = match serde_yaml_ng::from_str(body) {
         Ok(doc) => doc,
         Err(e) => {
-            return Err(err(
+            return Err(ApiError::Status(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                &format!("the body is not a YAML document: {e}"),
+                format!("the body is not a YAML document: {e}"),
             ));
         }
     };
+    let wrong = |message: String| ApiError::Status(StatusCode::UNPROCESSABLE_ENTITY, message);
     match &doc {
         Yaml::Mapping(map) => Ok(Yaml::Mapping(map.clone())),
         Yaml::Sequence(items) if items.len() == 1 => Ok(items[0].clone()),
-        Yaml::Sequence(items) => Err(err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!(
-                "the body is {} sites; PUT /sites/{{name}} takes one, PUT /config takes the file",
-                items.len()
-            ),
-        )),
-        _ => Err(err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "the body must be a site mapping (`name: …`) or a list holding exactly one",
+        Yaml::Sequence(items) => Err(wrong(format!(
+            "the body is {} sites; PUT /sites/{{name}} takes one, PUT /config takes the file",
+            items.len()
+        ))),
+        _ => Err(wrong(
+            "the body must be a site mapping (`name: …`) or a list holding exactly one".to_string(),
         )),
     }
 }
@@ -1534,23 +1756,34 @@ async fn whoami(Extension(who): Extension<Whoami>) -> Response {
 /// `GET /sites`: one row per `sites:` entry in the files the running configuration reads, with the
 /// two things a list cannot leave out -- whether the block is actually live, and which file a write
 /// would edit. `GET /status` counts sites per listener; this is the row-level view the UI needs.
-async fn list_sites(State(state): State<Arc<AdminState>>) -> Response {
-    let cfg = match Config::load(state.applier.path()) {
-        Ok(cfg) => cfg,
-        Err(errors) => return err(StatusCode::UNPROCESSABLE_ENTITY, &errors.join("; ")),
-    };
-    let stale = state.applier.stale_files();
-    // One read per file, then a name lookup per site: the same scan `locate` does, for every name
-    // at once instead of one at a time.
-    let defined_in: Vec<(PathBuf, Vec<String>)> = state
-        .applier
-        .files()
-        .into_iter()
-        .filter_map(|file| {
-            let text = std::fs::read_to_string(&file).ok()?;
-            site_names_in(&text).map(|names| (file, names))
-        })
-        .collect();
+async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, ApiError> {
+    // The entry file is parsed whole here (the list answers for every site at once) and every file
+    // the configuration reads is opened to find which one defines which name, so this belongs on the
+    // blocking pool for the same reason a write does.
+    let applier = state.applier.clone();
+    let (cfg, defined_in, stale) = blocking(move || {
+        let cfg = match Config::load(applier.path()) {
+            Ok(cfg) => cfg,
+            Err(errors) => {
+                return Err(ApiError::Status(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    errors.join("; "),
+                ));
+            }
+        };
+        // One read per file, then a name lookup per site: the same scan `locate` does, for every
+        // name at once instead of one at a time.
+        let defined_in: Vec<(PathBuf, Vec<String>)> = applier
+            .files()
+            .into_iter()
+            .filter_map(|file| {
+                let text = std::fs::read_to_string(&file).ok()?;
+                defined_names(&text, "sites").map(|names| (file, names))
+            })
+            .collect();
+        Ok((cfg, defined_in, applier.stale_files()))
+    })
+    .await?;
     let sites = cfg
         .sites
         .iter()
@@ -1584,18 +1817,32 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Response {
             })
         })
         .collect::<Vec<_>>();
-    Json(json!({ "sites": sites })).into_response()
+    Ok(Json(json!({ "sites": sites })).into_response())
 }
 
-/// The `name:` of every `sites:` entry in one file's text.
-fn site_names_in(text: &str) -> Option<Vec<String>> {
+/// The names one file's own YAML defines directly under a top-level section: `sites:` is a list that
+/// names its entries by their `name:` key, `upstreams:` is a mapping keyed by the name itself. Both
+/// questions -- "does this file define it" and "which ones does it define" -- are the same parse, so
+/// they are the same function. `None` is "no such section, or this file does not parse", which is
+/// what `locate` and the list walk past: a file the parser dislikes defines nothing here, and the
+/// configuration that is running has already said whether it reads it.
+fn defined_names(text: &str, section: &str) -> Option<Vec<String>> {
     serde_yaml_ng::from_str::<Yaml>(text).ok().and_then(|doc| {
-        doc.get("sites").and_then(Yaml::as_sequence).map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("name").and_then(Yaml::as_str).map(str::to_string))
-                .collect()
-        })
+        let entries = doc.get(section)?;
+        if let Some(items) = entries.as_sequence() {
+            return Some(
+                items
+                    .iter()
+                    .filter_map(|item| item.get("name").and_then(Yaml::as_str).map(str::to_string))
+                    .collect(),
+            );
+        }
+        let names = entries
+            .as_mapping()?
+            .keys()
+            .filter_map(|key| key.as_str().map(str::to_string))
+            .collect();
+        Some(names)
     })
 }
 
@@ -1612,56 +1859,50 @@ async fn put_site_enabled(
     Path(name): Path<String>,
     headers: HeaderMap,
     Json(body): Json<EnabledBody>,
-) -> Response {
+) -> Result<Response, ApiError> {
     if let Some(stale) = precondition(&state, &headers) {
-        return stale;
+        return Ok(stale);
     }
-    let (path, text, span) = match locate(&state, "site", &name, defines_site, edit::site_span) {
-        Ok(Some(found)) => found,
-        Ok(None) => return not_found(&state, "site", &name),
-        Err(response) => return response,
+    let Some((path, text, span)) =
+        locate(&state, "site", &name, defines_site, edit::site_span).await?
+    else {
+        return Err(not_found(&state, "site", &name));
     };
-    let block = text
-        .lines()
-        .skip(span.span.start)
-        .take(span.span.end - span.span.start)
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
+    let block = format!("{}\n", lines_of_span(&text, &span.span));
     let replacement = match edit::set_enabled(&block, body.enabled) {
         Ok(block) => block,
-        Err(e) => return err(StatusCode::UNPROCESSABLE_ENTITY, &e),
+        Err(e) => {
+            return Err(ApiError::Status(StatusCode::UNPROCESSABLE_ENTITY, e));
+        }
     };
     let edited = edit::splice(&text, &span.span, &replacement);
     if edited == text {
         // Already in that state: no version for a change that changed nothing.
-        return Json(json!({
+        return Ok(Json(json!({
             "ok": true,
             "unchanged": true,
             "version": state.applier.version(),
             "site": name,
             "enabled": body.enabled,
-        }))
-        .into_response();
-    }
-    let what = format!("PUT /sites/{name}/enabled");
-    let response = if path == state.applier.path() {
-        apply(&state, Source::Text(&edited), &what, &actor(&headers))
-    } else {
-        apply_edit(&state, &path, &edited, &what, &actor(&headers))
-    };
-    if response.status().is_success() {
-        Json(json!({
-            "ok": true,
-            "version": state.applier.version(),
-            "site": name,
-            "enabled": body.enabled,
+            // Same shape as the branch that did write: a client that names the file it touched
+            // should not have to care whether anything needed touching.
             "file": path.display().to_string(),
         }))
-        .into_response()
-    } else {
-        response
+        .into_response());
     }
+    write_file(
+        &state,
+        &path,
+        &edited,
+        &format!("PUT /sites/{name}/enabled"),
+        &actor(&headers),
+        &[
+            ("site", json!(name)),
+            ("enabled", json!(body.enabled)),
+            ("file", json!(path.display().to_string())),
+        ],
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1676,48 +1917,33 @@ struct CheckSiteBody {
 async fn check_site(
     State(state): State<Arc<AdminState>>,
     Json(body): Json<CheckSiteBody>,
-) -> Response {
-    let site = match one_site_yaml(&body.text) {
-        Ok(site) => site,
-        Err(response) => return response,
-    };
-    match site.get("name").and_then(Yaml::as_str) {
-        Some(found) if found == body.name => {}
-        Some(found) => {
-            return err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                &format!(
-                    "the body's `name` is `{found}`, the request names `{}`: checking a new site \
-                     means checking the whole file with it added",
-                    body.name
-                ),
-            );
-        }
-        None => {
-            return err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "the body has no `name`, which is the site being replaced",
-            );
-        }
-    }
-    let (path, text, span) = match locate(&state, "site", &body.name, defines_site, edit::site_span)
-    {
-        Ok(Some(found)) => found,
-        Ok(None) => return not_found(&state, "site", &body.name),
-        Err(response) => return response,
+) -> Result<Response, ApiError> {
+    let site = one_site_yaml(&body.text)?;
+    body_name_matches_path(
+        &site,
+        &body.name,
+        |found, name| {
+            format!(
+                "the body's `name` is `{found}`, the request names `{name}`: checking a new site \
+                 means checking the whole file with it added"
+            )
+        },
+        "the body has no `name`, which is the site being replaced",
+    )?;
+    let Some((path, text, span)) =
+        locate(&state, "site", &body.name, defines_site, edit::site_span).await?
+    else {
+        return Err(not_found(&state, "site", &body.name));
     };
     let block = edit::site_text(&body.text, span.item_indent, span.anchor.as_deref());
     let edited = edit::splice(&text, &span.span, &block);
-    let errors = state.applier.check_file_edit(&path, &edited);
+    // The candidate goes to the file and back again, which is a write, an fsync and a full parse.
+    let applier = state.applier.clone();
+    let errors = blocking(move || applier.check_file_edit(&path, &edited)).await;
     if errors.is_empty() {
-        Json(json!({ "ok": true })).into_response()
-    } else {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "ok": false, "errors": errors })),
-        )
-            .into_response()
+        return Ok(Json(json!({ "ok": true })).into_response());
     }
+    Err(ApiError::Errors(errors))
 }
 
 /// `GET /certs`: which certificate answers which SNI, and how long it has left.
@@ -1842,25 +2068,19 @@ struct IssueBody {
 /// worse than none. Renewals after the first are automatic — this endpoint is how a site gets its
 /// first certificate, and `force` is how a key or a SAN list gets replaced today instead of in
 /// thirty days.
-async fn issue_cert(State(state): State<Arc<AdminState>>, Json(body): Json<IssueBody>) -> Response {
+async fn issue_cert(
+    State(state): State<Arc<AdminState>>,
+    Json(body): Json<IssueBody>,
+) -> Result<Response, ApiError> {
     let Some(acme) = &state.acme else {
-        return err(
+        return Err(ApiError::Status(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "server.auto_tls is not configured, so there is no CA to order from",
-        );
+            "server.auto_tls is not configured, so there is no CA to order from".to_string(),
+        ));
     };
     match acme.issue_now(&body.site, body.force).await {
-        Ok(summary) => Json(summary).into_response(),
-        Err(e) => {
-            let status = match &e {
-                crate::acme::IssueError::NotPlanned(_) => StatusCode::NOT_FOUND,
-                crate::acme::IssueError::NotDue(_) | crate::acme::IssueError::Running(_) => {
-                    StatusCode::CONFLICT
-                }
-                crate::acme::IssueError::Failed(_) => StatusCode::BAD_GATEWAY,
-            };
-            err(status, &e.to_string())
-        }
+        Ok(summary) => Ok(Json(summary).into_response()),
+        Err(e) => Err(ApiError::Issue(e)),
     }
 }
 
@@ -1869,6 +2089,24 @@ struct PurgeBody {
     url: Option<String>,
     prefix: Option<String>,
     site: Option<String>,
+}
+
+/// A purge target that cannot be a cache key: the store would answer "purged 0" to a request that
+/// was simply wrong, so the sentence naming the target says what a key is made of instead.
+fn not_a_key(target: &str) -> ApiError {
+    ApiError::Status(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!(
+            "`{target}` has to start with `http://` or `https://`: a cache key is built from the \
+             scheme, host and path of the request that stored it"
+        ),
+    )
+}
+
+/// A purge target that could be a key: `url` and `prefix` are checked against this before the store
+/// is asked, because a typo there is indistinguishable from a cache that happens to be empty.
+fn looks_like_key(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
 }
 
 /// `POST /cache/purge` `{"url": "https://one.test/logo.png"}`,
@@ -1888,25 +2126,18 @@ struct PurgeBody {
 async fn purge_cache(
     State(state): State<Arc<AdminState>>,
     Json(body): Json<PurgeBody>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Some(store) = crate::cache::handle() else {
-        return err(
+        return Err(ApiError::Status(
             StatusCode::CONFLICT,
-            "the response cache is off: `server.cache.max_bytes` is 0, so nothing is stored",
-        );
+            "the response cache is off: `server.cache.max_bytes` is 0, so nothing is stored"
+                .to_string(),
+        ));
     };
-    // A target that cannot be a key would report "purged 0" for a request that was simply wrong.
-    let key_text = |target: &str| target.starts_with("http://") || target.starts_with("https://");
     let (matcher, what) = match (body.url, body.prefix, body.site) {
         (Some(url), None, None) => {
-            if !key_text(&url) {
-                return err(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    &format!(
-                        "`{url}` has to start with `http://` or `https://`: a cache key is built \
-                         from the scheme, host and path of the request that stored it"
-                    ),
-                );
+            if !looks_like_key(&url) {
+                return Err(not_a_key(&url));
             }
             let what = format!("url `{url}`");
             (
@@ -1915,14 +2146,8 @@ async fn purge_cache(
             )
         }
         (None, Some(prefix), None) => {
-            if !key_text(&prefix) {
-                return err(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    &format!(
-                        "`{prefix}` has to start with `http://` or `https://`: a cache key is \
-                         built from the scheme, host and path of the request that stored it"
-                    ),
-                );
+            if !looks_like_key(&prefix) {
+                return Err(not_a_key(&prefix));
             }
             let what = format!("prefix `{prefix}`");
             (
@@ -1937,13 +2162,13 @@ async fn purge_cache(
                 .iter()
                 .any(|t| t.load().sites().iter().any(|s| *s.name == site))
             {
-                return err(
+                return Err(ApiError::Status(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    &format!(
+                    format!(
                         "no site named `{site}` is being served: `GET /status` lists the names \
                          this process answers for"
                     ),
-                );
+                ));
             }
             let what = format!("site `{site}`");
             let matcher = move |stored: &str| match crate::cache::url_host(stored) {
@@ -1956,11 +2181,12 @@ async fn purge_cache(
             (Box::new(matcher) as Box<dyn Fn(&str) -> bool>, what)
         }
         _ => {
-            return err(
+            return Err(ApiError::Status(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "give exactly one of `url` (one key), `prefix` (a subtree) or `site` (every host \
-                 that site answers), e.g. `{\"url\":\"https://one.test/logo.png\"}`",
-            );
+                 that site answers), e.g. `{\"url\":\"https://one.test/logo.png\"}`"
+                    .to_string(),
+            ));
         }
     };
     let (count, freed) = store.purge_matching(matcher);
@@ -1968,14 +2194,14 @@ async fn purge_cache(
         "admin POST /cache/purge {what}: {count} entr{} purged, {freed} bytes freed",
         if count == 1 { "y" } else { "ies" }
     );
-    Json(json!({
+    Ok(Json(json!({
         "ok": true,
         "purged": count,
         "bytes_freed": freed,
         "entries_left": store.entry_count(),
         "bytes_held": store.bytes_held(),
     }))
-    .into_response()
+    .into_response())
 }
 
 /// Find the file that defines `name`, and where in it the entry to replace is.
@@ -1983,51 +2209,55 @@ async fn purge_cache(
 /// Membership is decided by parsing the file, not by matching text: a `name:` that appears inside
 /// some other entry's body must not be mistaken for the definition. The locator's own error is
 /// then worth reporting — it explains what is wrong with the file the entry really lives in.
-fn locate<S>(
+///
+/// Every file the running configuration reads is opened and parsed here, so it runs on the blocking
+/// pool like the writes that follow it: a `GET /sites/{name}` against a configuration split across a
+/// hundred fragments is not something the log stream should wait for.
+async fn locate<S>(
     state: &Arc<AdminState>,
     what: &str,
     name: &str,
-    holds: impl Fn(&str, &str) -> bool,
-    span_of: impl Fn(&str, &str) -> Result<S, String>,
-) -> Result<Option<(std::path::PathBuf, String, S)>, Response> {
-    let mut found: Option<(std::path::PathBuf, String, S)> = None;
-    for file in state.applier.files() {
-        let text = match std::fs::read_to_string(&file) {
-            Ok(text) => text,
-            Err(e) => {
-                return Err(err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("{}: {e}", file.display()),
+    holds: impl Fn(&str, &str) -> bool + Send + 'static,
+    span_of: impl Fn(&str, &str) -> Result<S, String> + Send + 'static,
+) -> Result<Option<(PathBuf, String, S)>, ApiError>
+where
+    S: Send + 'static,
+{
+    let applier = state.applier.clone();
+    let what = what.to_string();
+    let name = name.to_string();
+    blocking(move || {
+        let mut found: Option<(PathBuf, String, S)> = None;
+        for file in applier.files() {
+            let text = std::fs::read_to_string(&file)
+                .map_err(|e| ApiError::Io(format!("{}: {e}", file.display())))?;
+            if !holds(&text, &name) {
+                continue;
+            }
+            let span = span_of(&text, &name)
+                .map_err(|e| ApiError::Status(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+            if found.is_some() {
+                return Err(ApiError::Status(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "{what} `{name}` is defined in more than one of the files the running \
+                         configuration reads; edit it in the file directly"
+                    ),
                 ));
             }
-        };
-        if !holds(&text, name) {
-            continue;
+            found = Some((file, text, span));
         }
-        let span = match span_of(&text, name) {
-            Ok(span) => span,
-            Err(e) => return Err(err(StatusCode::UNPROCESSABLE_ENTITY, &e)),
-        };
-        if found.is_some() {
-            return Err(err(
-                StatusCode::CONFLICT,
-                &format!(
-                    "{what} `{name}` is defined in more than one of the files the running \
-                     configuration reads; edit it in the file directly"
-                ),
-            ));
-        }
-        found = Some((file, text, span));
-    }
-    Ok(found)
+        Ok(found)
+    })
+    .await
 }
 
 /// `404` with the files that were searched, because "no such site" and "the running configuration
 /// reads a different directory than you think" look the same otherwise.
-fn not_found(state: &Arc<AdminState>, what: &str, name: &str) -> Response {
-    err(
+fn not_found(state: &Arc<AdminState>, what: &str, name: &str) -> ApiError {
+    ApiError::Status(
         StatusCode::NOT_FOUND,
-        &format!(
+        format!(
             "no {what} named `{name}` in the files the running configuration reads ({})",
             state
                 .applier
@@ -2041,82 +2271,25 @@ fn not_found(state: &Arc<AdminState>, what: &str, name: &str) -> Response {
 }
 
 /// Does this file's own YAML define `name` directly under the top-level `section`?
-fn defines_key(text: &str, name: &str, section: &str) -> bool {
-    serde_yaml_ng::from_str::<Yaml>(text)
-        .ok()
-        .and_then(|doc| {
-            doc.get(section)
-                .and_then(|entries| entries.get(name))
-                .map(|_| ())
-        })
-        .is_some()
+fn defines_name(text: &str, name: &str, section: &str) -> bool {
+    defined_names(text, section).is_some_and(|names| names.iter().any(|held| held == name))
 }
 
 /// Does this file's own `sites:` list carry an entry named `name`?
 fn defines_site(text: &str, name: &str) -> bool {
-    serde_yaml_ng::from_str::<Yaml>(text)
-        .ok()
-        .and_then(|doc| {
-            doc.get("sites").and_then(Yaml::as_sequence).map(|items| {
-                items
-                    .iter()
-                    .any(|item| item.get("name").and_then(Yaml::as_str) == Some(name))
-            })
-        })
-        .unwrap_or(false)
+    defines_name(text, name, "sites")
 }
 
 /// Which file an entry came from; `GET /sites/{name}` answers with it so a `PUT` can be checked
 /// against the file the operator expected.
 const HEADER_FILE: HeaderName = HeaderName::from_static("x-orbweb-file");
 
-/// Apply a change to one of the configuration's own files, which is the entry file or a fragment
-/// it includes, and turn the outcome into a response.
-fn apply_edit(
-    state: &Arc<AdminState>,
-    path: &std::path::Path,
-    text: &str,
-    what: &str,
-    actor: &str,
-) -> Response {
-    match state.applier.apply_file_edit(path, text, actor) {
-        Ok(applied) => {
-            log::info!(
-                "admin {what}: configuration {version} applied by `{actor}`",
-                version = applied.version
-            );
-            accepted(applied.version, applied.sites_before, applied.sites_after)
-        }
-        Err(EditError::Io(message)) => err(StatusCode::INTERNAL_SERVER_ERROR, &message),
-        Err(EditError::NoChange(message)) => Json(json!({
-            "ok": true,
-            "unchanged": true,
-            "version": state.applier.version(),
-            "note": message,
-        }))
-        .into_response(),
-        Err(EditError::Refused { reject, restored }) => {
-            let status = match reject {
-                Reject::Structural(_) => StatusCode::CONFLICT,
-                Reject::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            };
-            let mut message = reject.message();
-            if !restored {
-                message.push_str(&format!(
-                    "; {} could not be written back and now holds the refused text, \
-                     fix it by hand or PUT /config",
-                    path.display()
-                ));
-            }
-            log::warn!("admin {what} refused: {message}");
-            err(status, &message)
-        }
-    }
-}
-
 /// `POST /reload` — re-read the entry file, i.e. the same thing `SIGHUP` does.
-async fn reload(State(state): State<Arc<AdminState>>, headers: HeaderMap) -> Response {
-    apply(&state, Source::File, "POST /reload", &actor(&headers))
+async fn reload(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    apply_config(&state, Write::Files, "POST /reload", &actor(&headers)).await
 }
 
 /// `GET /config/history` — the versions `POST /config/rollback` would accept.
@@ -2133,23 +2306,24 @@ async fn rollback(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     Json(body): Json<RollbackBody>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let Some(text) = state.applier.historic_text(body.version) else {
-        return err(
+        return Err(ApiError::Status(
             StatusCode::NOT_FOUND,
-            &format!(
+            format!(
                 "version {} is not held in memory; available: {:?}",
                 body.version,
                 state.applier.history()
             ),
-        );
+        ));
     };
-    apply(
+    apply_config(
         &state,
-        Source::Text(&text),
+        Write::Entry(text),
         &format!("POST /config/rollback to {}", body.version),
         &actor(&headers),
     )
+    .await
 }
 
 #[cfg(test)]

@@ -72,8 +72,8 @@ server:
 | GET | `/status` | — | `200` 版本、pid、uptime、配置路径、每个 listener 的站点数、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
 | GET | `/config` | — | `200` 入口文件原文,`ETag: "<version>"` |
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
-| PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}` |
-| PUT | `/upstreams/{name}/servers` | `{"servers":["127.0.0.1:9001",{"addr":"…","weight":2}]}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"upstream":…,"servers":[…]}` |
+| PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;站点定义在 fragment 里、而文件本来就是这段文字 → 同一个 `200` 但 `"unchanged":true`、多带 `"note"`,版本不动。定义在入口文件里的走整份 apply:文件重写、配置重应用,照旧发一个版本,也不带 `unchanged` |
+| PUT | `/upstreams/{name}/servers` | `{"servers":["127.0.0.1:9001",{"addr":"…","weight":2}]}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"upstream":…,"servers":[…]}`;后端列表定义在 fragment 里且一个字没改 → 同上,`"unchanged":true` + `"note"`,版本不动(定义在入口文件里的同上一条:照旧发版本) |
 | GET | `/sites` | — | `200 {"sites":[{"name","server_names","listen","default_site","enabled","live","locations","upstreams","auto_tls","max_body_size","file"}]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件 |
 | PUT | `/sites/{name}/enabled` | `{"enabled":true}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"enabled":true,"file":…}`;文件里本来就是这个值 → 同一个 `200` 但 `"unchanged":true`、版本不动 | 只把那一行的 `enabled:` 键指过去,注释与其余字段原样(`edit::set_enabled`);写成单行 flow 的条目(`- {name: …}`)没有那一行可改 → `422` |
 | POST | `/check/site` | `{"name":"…","text":"<一个站点的 YAML>"}` | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` | 把这块拼回**运行中的那份配置**再校验,所以 `upstream:` 指不存在的后端、`listen:` 写了没有的监听口都会被抓住;正文里的 `name` 与路径不一致 → `422` |
@@ -86,7 +86,7 @@ server:
 | GET | `/config/history` | — | `200 {"current":N,"available":[…]}` |
 | POST | `/config/rollback` | `{"version":N}` | 把那一版内容当作一次新的应用 |
 | GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left","source"}]}`(`source` = `acme` / `config` / `listener`:谁供的这张证,也就决定谁会换掉它 —— `acme` 归续期扫描,`config` 归 reload,`listener` 要 `--upgrade`),开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued","awaiting_first_order","renewing"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
-| POST | `/certs/issue` | `{"site":"site-a"}`,可选 `"force":true` | `200` 那张证书的 names 与倒计时(与 `/certs` 里 `certificates` 的元素同形状);站点不存在或没开 `auto_tls` → `404`,名字没解析到本机 listener → `422`,已经有一张证且没给 `force` → `409`,同一个名字正有一单在跑 → `409`,共用 `server.auto_tls.dir` 的另一个 orbweb 正拿着下单锁(等 15 秒仍未拿到)→ `409`,消息点名 `acme.lock` | **首次签发只能从这里下单**,续期由后台自动做,见 [08-tls-acme.md](08-tls-acme.md) |
+| POST | `/certs/issue` | `{"site":"site-a"}`,可选 `"force":true` | `200` 那张证书的 names 与倒计时(与 `/certs` 里 `certificates` 的元素同形状);站点不存在 → `404`,没配 `server.auto_tls`(根本没有 CA 可下单)→ `422`,名字没解析到本机 listener → `422`,已经有一张证且没给 `force` → `409`,同一个名字正有一单在跑 → `409`,共用 `server.auto_tls.dir` 的另一个 orbweb 正拿着下单锁(等 15 秒仍未拿到)→ `409`,消息点名 `acme.lock` | **首次签发只能从这里下单**,续期由后台自动做,见 [08-tls-acme.md](08-tls-acme.md) |
 | GET | `/log/level` | — | `200 {"level":"info","targets":{"access":"warn"}}` —— `targets` 是当前生效的按 target 覆盖,来源可能是启动时的 `RUST_LOG`,也可能是之前某次 `PUT` 带过 `target` |
 | PUT | `/log/level` | `{"level":"debug"}`,可选 `"target":"access"` | `200` 与 `GET` 同形状(改完立刻读到的就是这个),不需要 `If-Match`(不改配置),非法级别 `422` |
 | GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
@@ -198,7 +198,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | `SiteTable::build_all(&cfg)` | `router.rs` | 按 `cfg.listen` 顺序编译全部表,`Applier` 与手里的表 zip,顺序是承重的 |
 | `structural_parts` / `changed_parts` | `reload.rs` | 409 判定与文案 |
 | `Pools::status()` | `pool.rs` | `/status` 的后端视图 |
-| `logging::files().reopen()` | `logging.rs` | 在 `apply` 的第一行,与 logrotate 同一条路径 |
+| `LogFiles::reopen()` | `logging.rs` | 在 `apply` 的第一行,与 logrotate 同一条路径;`Applier` 自己拿着 `Arc<LogFiles>`,不查全局 |
 | `Applier::config_changed()` | `reload.rs` | `If-Match` 的第二道闸:磁盘上的改动还没被应用时拒绝写入 |
 | `Acme::issue_now(names, force)` | `acme.rs` | `POST /certs/issue`:同步下单,同名一单互斥(进程内 `in_flight`,跨进程 `dir/acme.lock`;等到锁之后先看磁盘,邻居签好了就不再下单) |
 | `Acme::plan()` / `logger::set()` | `acme.rs` / `logger.rs` | `/certs` 的 `planned`(含 `awaiting_first_order`)、`/log/level` |

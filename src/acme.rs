@@ -157,10 +157,9 @@ fn build_plan(cfg: &Config) -> Vec<SitePlan> {
             .server_names
             .iter()
             .map(|n| crate::router::normalize_host(n))
-            // A `~` regex names a set of hosts, not a subjectAltName, so it is never issued for. A
-            // wildcard is a real name a certificate can carry -- it just cannot be proven over port
-            // 80, so it only enters an order under DNS-01.
-            .filter(|n| !n.starts_with('~') && (!n.starts_with("*.") || dns01))
+            // The same predicate `validate_auto_tls` refuses a nameless site with: a `~` regex is
+            // never issued for, a wildcard only under DNS-01.
+            .filter(|n| crate::config::issuable_name(n, dns01))
             .collect();
         names.sort();
         names.dedup();

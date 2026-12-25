@@ -17,7 +17,7 @@
 //! dozens of series on its own.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Bucket edges in seconds, plus the `le` spelling each one is published with. P99 is an
@@ -119,6 +119,10 @@ pub const CACHE_VERDICTS: [&str; 5] = ["HIT", "MISS", "STALE", "REVALIDATED", "B
 /// is written as it stands and `+Inf` is always the total.
 #[derive(Debug, Default)]
 pub struct Histogram {
+    /// Observations that landed in this bucket and no lower one. Prometheus wants cumulative
+    /// counts, so [`Histogram::write`] adds them up on the way out: storing the cumulative form
+    /// would mean one atomic add per bucket an observation belongs to -- 13 of them for a request
+    /// slower than the last edge -- on every request, to save a 13-iteration loop once per scrape.
     counts: [AtomicU64; 13],
     sum_us: AtomicU64,
     count: AtomicU64,
@@ -126,10 +130,11 @@ pub struct Histogram {
 
 impl Histogram {
     pub fn observe(&self, seconds: f64) {
-        for (i, (edge, _)) in BUCKETS.iter().enumerate() {
-            if seconds <= *edge {
-                self.counts[i].fetch_add(1, Ordering::Relaxed);
-            }
+        // The edges ascend and the last is `+Inf`, so the first one that fits is the only bucket
+        // this observation belongs to. A NaN duration (no clock reading) fits none and is counted
+        // in `_count` alone, exactly as the per-bucket loop left it.
+        if let Some(i) = BUCKETS.iter().position(|(edge, _)| seconds <= *edge) {
+            self.counts[i].fetch_add(1, Ordering::Relaxed);
         }
         // Microseconds: the sums are published in seconds, and a float atomic is not worth it.
         self.sum_us
@@ -152,9 +157,17 @@ impl Histogram {
                 format!("{labels},le=\"{le}\"")
             }
         };
+        // Per-bucket deltas, published as the running total Prometheus expects: `le="0.005"`
+        // counts everything at or below 5 ms, which is every delta at or below that bucket.
+        let mut cumulative = 0u64;
         for (i, (_, le)) in BUCKETS.iter().enumerate() {
-            let value = self.counts[i].load(Ordering::Relaxed);
-            sample(out, &format!("{name}_bucket"), &with_edge(le), value as f64);
+            cumulative += self.counts[i].load(Ordering::Relaxed);
+            sample(
+                out,
+                &format!("{name}_bucket"),
+                &with_edge(le),
+                cumulative as f64,
+            );
         }
         let sum = self.sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         sample(out, &format!("{name}_sum"), labels, sum);
@@ -266,14 +279,16 @@ impl<T: Default> Registry<T> {
 static LISTENERS: Registry<ListenerMetrics> = Registry::new();
 static SITES: Registry<SiteMetrics> = Registry::new();
 static UPSTREAMS: Registry<UpstreamMetrics> = Registry::new();
-static CACHE: Registry<CacheMetrics> = Registry::new();
 
-/// The cache verdict counters are one set for the process, not per name; the registry keeps a
-/// single entry under `"cache"` so it can share the `Registry` code above.
-#[derive(Debug, Default)]
-struct CacheMetrics {
-    verdicts: [AtomicU64; 5],
-}
+/// The `X-Cache` verdict counters are one set for the whole process, not one per configured name,
+/// so they do not go through [`Registry`]: `Registry::get` takes a mutex and formats a key string,
+/// and a verdict is counted on every cached response. The label values are fixed by
+/// [`CACHE_VERDICTS`], so an array of counters is the whole registry.
+static CACHE_VERDICTS_COUNT: [AtomicU64; CACHE_VERDICTS.len()] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether any verdict has been counted at all. The series stay unpublished until one has: a
+/// process with no cache configured would otherwise look like a cache that only ever misses.
+static CACHE_VERDICT_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// Counters for one listener's in-flight requests.
 pub fn listener(id: &str) -> Arc<ListenerMetrics> {
@@ -318,8 +333,8 @@ pub fn cache_verdict(verdict: &str) {
     let Some(index) = CACHE_VERDICTS.iter().position(|v| *v == verdict) else {
         return;
     };
-    let metrics = CACHE.get("cache", |_| {});
-    metrics.verdicts[index].fetch_add(1, Ordering::Relaxed);
+    CACHE_VERDICTS_COUNT[index].fetch_add(1, Ordering::Relaxed);
+    CACHE_VERDICT_SEEN.store(true, Ordering::Relaxed);
 }
 
 /// What a scrape reads live, alongside the counters above.
@@ -458,13 +473,13 @@ pub fn render(snapshot: &Snapshot) -> String {
         "counter",
         "Responses by what the cache did for them, the same verdict as the `X-Cache` header.",
     );
-    if let Some(cache) = CACHE.get_if("cache") {
+    if CACHE_VERDICT_SEEN.load(Ordering::Relaxed) {
         for (index, verdict) in CACHE_VERDICTS.iter().enumerate() {
             sample(
                 &mut out,
                 "orbweb_cache_responses_total",
                 &format!("verdict=\"{verdict}\""),
-                cache.verdicts[index].load(Ordering::Relaxed) as f64,
+                CACHE_VERDICTS_COUNT[index].load(Ordering::Relaxed) as f64,
             );
         }
     }
@@ -550,17 +565,6 @@ pub fn render(snapshot: &Snapshot) -> String {
         if snapshot.last_apply_ok { 1.0 } else { 0.0 },
     );
     out
-}
-
-/// `Registry::get` without creating anything: a scrape reports what exists.
-impl<T> Registry<T> {
-    fn get_if(&self, key: &str) -> Option<Arc<T>> {
-        let slots = self.slots.get()?;
-        let slots = slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        slots.get(key).cloned()
-    }
 }
 
 /// One `# HELP`/`# TYPE` pair.
@@ -720,11 +724,9 @@ mod tests {
     fn an_unknown_verdict_is_not_a_new_series() {
         cache_verdict("HIT");
         cache_verdict("SOMETHING NEW");
-        let metrics = CACHE.get("cache", |_| {});
-        assert_eq!(metrics.verdicts[0].load(Ordering::Relaxed), 1);
+        assert_eq!(CACHE_VERDICTS_COUNT[0].load(Ordering::Relaxed), 1);
         assert_eq!(
-            metrics
-                .verdicts
+            CACHE_VERDICTS_COUNT
                 .iter()
                 .map(|c| c.load(Ordering::Relaxed))
                 .sum::<u64>(),
