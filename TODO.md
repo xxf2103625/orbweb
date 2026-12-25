@@ -950,6 +950,21 @@ pingora 那边的字段是 `HttpServerOptions.keepalive_request_limit`,它自己
 验证:`cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 212(新增 `fallback_chain_hands_over_to_the_next_candidate`:两环都在时第一环赢、第一环不在时第二环接住、全不在与「那一环是目录」都还是 404)。端到端 `m2 309`(新增 13 项:链的运行时两格 + `check` 的三种新句子与「有一环在就不吵」+ location 级跳转 6 项)、`cache 150`(新增 5 项:`all` 清掉多站点的存量、`entries_left` 归零、`all: false` 被拒、新文案在列)全绿。`m2` 的 TLS 断言要 `part.test` 在测试证的 SAN 里 —— 不在就握手直接失败(orbweb 按名字给证,没这个名字就没答案),SAN 生成条件与 `-addext` 都加了它。UI 侧 `pnpm test` 117、`tsc -b` 与 `oxlint` 干净。
 
 
+### 6.24 响应缓存的磁盘后端(已执行)
+
+body 一直跟着进程走:重启即空,`stale-while-revalidate` 与 `stale-if-error` 两个窗口在刚重启完的那段时间都帮不上忙(docs/02 里那条就是这个意思)。这一格把 body 挪到文件里,新键 `server.cache.dir`。
+
+- **索引留在内存,只有 body 落盘。** 命中判定是每个请求都要问一次的事,索引放盘就是每个可能命中的请求先付一次 `open`;索引常驻的量是每条几 KB(序列化后的 meta 加未哈希的 URL 文本,`purge` 要按它找),一万条几 MB,比它省下的系统调用便宜。于是 `max_bytes` 在配了 `dir` 之后是**磁盘**预算(算的是文件大小),那份索引另计 —— 这句写进 docs/03,不然运维会以为它管的是内存。
+- **一个 `Store` trait,两个后端。** `Store: Storage + Send + Sync` 只加 orbweb 自己问的四个问题(`bytes_held`/`budget`/`entry_count`/`purge_matching`),`handle()` 改交 `&'static dyn Store`,`admin.rs`、`metrics.rs`、`reload.rs` 一行没动(只有 `purge` 的匹配闭包要标 `+ Sync`、改传引用)。`proxy.rs` 把 `store as &(dyn Storage + Sync)` 交给 `HttpCache::enable`(trait upcasting;`Box<dyn Store>` 要 `Store: Send`,否则 `static OnceLock` 不 `Sync`)。`MemoryCache` 为磁盘后端让出三个内部件:`put_with`(多算一笔 `extra`,淘汰时把被踢的键回调出去)、`purge_matching_with`(同一份回调)、`peek`。预算、LRU 索引、插入前淘汰、`replace_meta` 全是原来那一份 —— 磁盘后端只是把「body 在 `Bytes` 里」换成「body 在键算得出的那个文件里」。
+- **文件里放什么。** `magic | u32×4(四个长度)| url | user_tag | meta 两半 | body`;文件名 `{dir}/{hex[0..2]}/{hex(primary_bin)}-{fnv(user_tag)}`,分 256 片,路径由键算出来,索引里不存路径。写入是「临时文件写完再 `rename`」,读者要么看到完整 body 要么什么都看不到;不 fsync(这是缓存不是数据库,掉电可能丢最后写入的几条)。
+- **两个坑,都是键的组成没算全那一类。** ① `CacheKey::combined()` 不含 `user_tag`,文件名要是只按它算,同一 URL 的 gzip/br 变体会互相覆盖 —— 文件名带上 tag 的哈希,单测 `user_tag_variants_keep_their_own_bodies` 钉住。② `replace_meta` 原来按零件重算条目价格(`meta + body + primary`),内存后端与旧值相等,磁盘后端会把 `extra`(帧 + 落在盘上的 body)整个忘掉,于是每次回源校验之后索引都比实际小一截、淘汰推迟到多存了一条才开始 —— 改成「旧价格换掉旧 meta、加上新 meta」,两个后端一起对。
+- **重启读回时信谁。** 帧里四个长度是自述,文件长度是事实,存储的 `Content-Length` 是承诺:三者对不上就当场删掉并计入启动日志的 `N unreadable files dropped`(截断的文件解析得了、发出去却是半截 body,必须靠承诺那一栏才看得出来)。gzip 变体是 chunked、没有 `Content-Length`,那就信文件长度 —— 端到端专门有一格钉它:重启之后 gzip 变体还是 `HIT`、还是 `gzip`。文件被运维手工删掉(索引还留着)算 miss 并忘掉条目,不是把请求弄失败。
+- **`dir` 是 `--upgrade` 设置**:已经打开的存储不能在活进程里从内存搬到目录,`structural_parts` 里 `&s.cache` 整块比的是 `Debug`,`dir` 自动进指纹(cache_check 有一格改 `dir` 看它被点名)。`check` 只看两件事:路径存在但不是目录 → error;目录只读、或 `max_bytes: 0` 配了 `dir` → warning(三句都是实测原文,进 docs/03)。
+
+验证:`cargo fmt --check` 干净、`clippy --all-targets -- -D warnings` 0 lint、`cargo test` 224(新增 12 项磁盘单测:往返、重启读回、变体互不覆盖、超限不留文件、淘汰删文件、回源校验改写帧且新 freshness 读得到、`seek` 落在 body 上、截断文件被丢、文件被手删变 miss、pingora 那条 `purge` 也删文件、帧自述、键到路径的映射)。端到端 `tmp/cache_check.sh` 170 项(新增 20 项:另起一个用 `dir` 的进程,断言 body 落成文件、临时文件不留、重启后 `HIT` 且没回源、启动日志说读回 2 条、没有一条被判为读不懂、gzip 变体重启后还是 gzip、purge 删文件、`dir` 指向文件被拒、`dir` 只读与 `max_bytes: 0` 各出一条 warning、改 `dir` 被 reload 点名)。Linux 侧:容器里 `cargo test --release` 225 项、`BIN=/target-linux/release/orbweb bash tmp/cache_check.sh` 170 项全绿(overlayfs 上的 rename 与 `Content-Length` 校验都和 APFS 一样)—— 顺带把 `tmp/{cache,h2,logs,m2,m3,metrics,ws}_check.sh` 的 `BIN=` 改成可覆盖(原先只有 `watch`/`upgrade` 认,容器里跑就是拿旧二进制在跑),并把 `sed -i ''`(BSD 写法,GNU sed 会把脚本当成空字符串)换成过临时文件的写法,不然这两格的断言在 Linux 上是假的。docs/02、docs/03、docs/04、docs/05、docs/06、docs/11 同步。
+
+同一轮回归(macOS):`m2 309`、`m3 274`、`cache 170`、`metrics 55`、`logs 36`、`ws 44`、`h2 20`、`watch 27`、`acme 66`(flock)、`dns01 32`,全绿。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净

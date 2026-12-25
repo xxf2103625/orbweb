@@ -10,7 +10,7 @@
 # Run from the project root: ./tmp/logs_check.sh
 set -u
 cd "$(dirname "$0")/.." || exit 1
-BIN=target/debug/orbweb
+BIN="${BIN:-target/debug/orbweb}"
 CFG=tmp/logs.yaml
 BASE=http://127.0.0.1:18095
 ADMIN=http://127.0.0.1:18096

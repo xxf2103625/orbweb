@@ -11,7 +11,7 @@
 # ALPN is a TLS thing, so the plaintext-backend case can only be checked for not breaking.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-BIN=target/debug/orbweb
+BIN="${BIN:-target/debug/orbweb}"
 CFG=tmp/h2.yaml
 LOG=本机仓库目录/tmp/h2-access.log
 FRONT=http://127.0.0.1:18700

@@ -78,7 +78,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `keepalive_time` | 时长 | `1h` | 无校验;`0` = 不限。一条**下游**连接的总寿命,从 `accept()` 算起:跨过这条线的请求正常答完,响应带 `Connection: close`,连接随后收尾 —— 与 nginx 的 `keepalive_time` 同义,也是它的默认值。判的是年龄而不是空闲:一条连接安静坐了一小时再来一个请求,那个请求就是最后一个。只有 HTTP/1 生效(HTTP/2 那边 pingora 没有 GOAWAY 的入口,`set_keepalive` 是空操作)。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
 | `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | `--upgrade` |
 | `access_log` | 映射 | 见下 | 见下 | **热加载** |
-| `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` | 见 `server.cache` | `--upgrade` |
+| `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` / `dir: ""` | 见 `server.cache` | `--upgrade` |
 | `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [TODO.md](../TODO.md) 的 6.18) | `--upgrade` |
 | `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 启动 |
 | `auto_tls` | 映射 | 未配 = 不自动签发 | 见 `server.auto_tls` | 启动 |
@@ -350,12 +350,13 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 ## `server.cache`
 
-响应缓存的内存预算。整块在结构指纹里:预算随服务一次性分配,热加载不会重建缓存(所以 reload 日志里会打一条 `cache: N of M bytes held` 告诉你现在占了多少)。
+响应缓存的预算与存放处。整块在结构指纹里:存储随服务一次性打开,热加载不会重建缓存(所以 reload 日志里会打一条 `cache: N of M bytes held` 告诉你现在占了多少),换 `dir` 也一样要 `--upgrade`。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
-| `max_bytes` | 字节大小 | `256m` | `parse_byte_size`;`0` = 全局关掉响应缓存;满了按 LRU 淘汰 | `--upgrade` |
+| `max_bytes` | 字节大小 | `256m` | `parse_byte_size`;`0` = 全局关掉响应缓存;满了按 LRU 淘汰。配了 `dir` 时这是**磁盘**预算(算的是文件大小),内存里那份索引(键、meta、URL 文本,每条几 KB)另计 | `--upgrade` |
 | `max_object_size` | 字节大小 | `4m` | `parse_byte_size`;**必须 <= `max_bytes`**,否则 error;超过它的响应照常流式转发、只是不存 | `--upgrade` |
+| `dir` | 路径 | `""` | 空 = body 放内存(本键存在之前的行为);非空 = body 落成该目录下的文件,启动时不存在就创建(`create_dir_all`),存在但不是目录 → error。文件按 `{dir}/{键前两字节}/{键}-{标签哈希}` 分 256 片存放,重启后读回:解析不了的、以及 `Content-Length` 与文件里 body 长度不符的,当场删掉并计入启动日志的 `N unreadable files dropped`。**不做 fsync**:掉电可能丢最后写入的几条,不会发出半个 body | `--upgrade` |
 
 ## `server.admin`
 
@@ -529,6 +530,9 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | `cache.max_bytes` 解析失败 | ``server.cache: `max_bytes` unknown size unit `x` in `256x` `` |
 | `cache.max_object_size` 解析失败 | ``server.cache: `max_object_size` `8.5m` is not a size`` |
 | `max_object_size` > `max_bytes` | ``server.cache: `max_object_size` 8m exceeds `max_bytes` 4m, so no response of that size can ever be stored`` |
+| `cache.dir` 指向的不是目录 | ``server.cache: `dir` tmp/cache_check.sh is not a directory`` |
+| `cache.dir` 配了但缓存是关的(warning) | ``server.cache: `dir` tmp/cache_disk_dir names a directory but `max_bytes` is 0, so the response cache is off and nothing will ever be written to it`` |
+| `cache.dir` 只读(warning) | ``server.cache: `dir` tmp/ro_dir is read-only, so nothing will ever be written to it`` |
 | `file_cache` 写法不对 | ``server: `file_cache` unknown size unit `lots` in `lots` `` |
 | `admin.listen` 既不是数字 `IP:port` 也不是 `unix:/path` | ``server.admin: `listen` must be a numeric IP:port or `unix:/path`, got `localhost:8088` `` |
 | `admin.listen` 写成 `unix:` 后面没有路径 | ``server.admin: `listen` is `unix:` with no path behind it`` |

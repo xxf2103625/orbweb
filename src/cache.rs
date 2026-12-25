@@ -1,16 +1,22 @@
-//! In-memory response cache: pingora's [`Storage`] over a bounded byte budget.
+//! Response cache: pingora's [`Storage`] over a bounded byte budget, in memory or on disk.
+//!
+//! Two backends, one shape. [`MemoryCache`] keeps whole bodies in the process; [`DiskCache`] keeps
+//! the same index (keys, meta, the URL text a purge searches) in memory and the bodies in files
+//! under `server.cache.dir`, so a restart comes back with a warm cache. The rest of orbweb talks
+//! to either through [`Store`], which is what [`handle`] hands out.
 //!
 //! pingora ships [`pingora_cache::MemCache`] but documents it as a testing backend: it is an
 //! unbounded `HashMap` that never evicts. A proxy that caches without a ceiling eventually trades
 //! a slow upstream for a dead process, so orbweb keeps its own store: entries are counted, and the
 //! least recently used ones are dropped until the total is back under `server.cache.max_bytes`.
 //!
-//! Whole bodies are held in memory (no partial-fill streaming): a response is admitted to the
-//! cache only after its last byte has arrived, which is also when it becomes visible to readers.
-//! That costs one round trip of latency for the first reader and buys simple, race-free reads.
+//! Whole bodies are admitted before they become visible (no partial-fill streaming): a response
+//! enters the cache when its last byte has arrived, which is also when readers can see it. That
+//! costs one round trip of latency for the first reader and buys simple, race-free reads.
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -420,16 +426,55 @@ fn strip_listed_headers(resp: &ResponseHeader, control: Option<&CacheControl>) -
     stored
 }
 
+mod disk;
+
+pub use disk::DiskCache;
+
+/// What either backend answers for the rest of orbweb: the numbers the status view, the metrics and
+/// a purge ask for, on top of pingora's own [`Storage`]. Separate from `Storage` because these are
+/// orbweb's questions rather than pingora's, and because [`handle`] has to hand out one type for
+/// whichever backend `server.cache.dir` asked for.
+pub trait Store: Storage + Send + Sync {
+    /// Bytes the store is holding: body bytes for the memory backend, file sizes for the disk one.
+    fn bytes_held(&self) -> usize;
+    /// The budget the store was created with.
+    fn budget(&self) -> usize;
+    /// How many responses are stored.
+    fn entry_count(&self) -> usize;
+    /// Drop every stored response whose key text `matches` accepts, reporting how many went and how
+    /// many bytes came back.
+    fn purge_matching(&self, matches: &(dyn Fn(&str) -> bool + Sync)) -> (usize, usize);
+}
+
+impl Store for MemoryCache {
+    fn bytes_held(&self) -> usize {
+        MemoryCache::bytes_held(self)
+    }
+
+    fn budget(&self) -> usize {
+        MemoryCache::budget(self)
+    }
+
+    fn entry_count(&self) -> usize {
+        MemoryCache::entry_count(self)
+    }
+
+    fn purge_matching(&self, matches: &(dyn Fn(&str) -> bool + Sync)) -> (usize, usize) {
+        MemoryCache::purge_matching(self, matches)
+    }
+}
+
 /// Map key: the hashed primary key plus the user tag, both derivable from a [`CacheKey`] and from
 /// a [`pingora::cache::CacheEntryKey`], which is what `purge` is handed.
-type MapKey = ([u8; 16], Box<str>);
+pub(crate) type MapKey = ([u8; 16], Box<str>);
 
-fn map_key(key: &impl CacheHashKey) -> MapKey {
+pub(crate) fn map_key(key: &impl CacheHashKey) -> MapKey {
     (key.primary_bin(), key.user_tag().into())
 }
 
-/// One stored response.
-struct Entry {
+/// One stored response. `pub(crate)` because the disk backend reads the same entries the index
+/// holds; `body` is empty there, and the bytes live in the file the key names.
+pub(crate) struct Entry {
     /// [`CacheMeta::serialize`]'s two halves, decoded again on every hit. `CacheMeta` is not
     /// `Clone`, so a store that hands the value to each reader has to keep the bytes and rebuild
     /// it — which is also what pingora's own disk backends keep.
@@ -500,7 +545,23 @@ impl MemoryCache {
     /// Store one response, dropping least-recently-used entries to make room. Returns the bytes
     /// the entry takes, or `0` when it was refused because it cannot fit the budget at all.
     fn put(&self, key: MapKey, primary: String, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> usize {
-        let bytes = meta.0.len() + meta.1.len() + body.len() + primary.len();
+        self.put_with(key, primary, meta, body, 0, &mut |_| {})
+    }
+
+    /// [`Self::put`] with the two things the disk backend needs: `extra`, the bytes this entry costs
+    /// that are not in `meta`, `body` or `primary` (the frame around a stored file, and the body
+    /// that lives in that file instead of in `body`), and `on_victim`, called for every key that
+    /// eviction drops so the disk backend can delete the file behind it.
+    pub(crate) fn put_with(
+        &self,
+        key: MapKey,
+        primary: String,
+        meta: (Vec<u8>, Vec<u8>),
+        body: Bytes,
+        extra: usize,
+        on_victim: &mut dyn FnMut(&MapKey),
+    ) -> usize {
+        let bytes = meta.0.len() + meta.1.len() + body.len() + primary.len() + extra;
         if bytes > self.budget {
             // It could not live alongside anything else, and would be the first thing evicted.
             return 0;
@@ -532,6 +593,7 @@ impl MemoryCache {
             };
             if let Some(entry) = table.map.remove(&coldest) {
                 self.held.fetch_sub(entry.bytes, Ordering::Relaxed);
+                on_victim(&coldest);
             }
         }
         table.map.insert(key.clone(), entry);
@@ -576,7 +638,17 @@ impl MemoryCache {
     /// The question has to be one the text can answer — this URL, this URL as a prefix, this host.
     /// Who is asking (a site, a tenant, a deploy) is decided by the caller, which is the only place
     /// that knows what a name means.
-    pub fn purge_matching(&self, matches: impl Fn(&str) -> bool) -> (usize, usize) {
+    pub fn purge_matching(&self, matches: impl Fn(&str) -> bool + Sync) -> (usize, usize) {
+        self.purge_matching_with(&matches, &mut |_| {})
+    }
+
+    /// [`Self::purge_matching`] with a word for each key that went, so the disk backend can delete
+    /// the file behind it.
+    pub(crate) fn purge_matching_with(
+        &self,
+        matches: &(dyn Fn(&str) -> bool + Sync),
+        on_victim: &mut dyn FnMut(&MapKey),
+    ) -> (usize, usize) {
         let Ok(mut table) = self.entries.lock() else {
             return (0, 0);
         };
@@ -592,9 +664,17 @@ impl MemoryCache {
                 table.lru.remove(&entry.used.load(Ordering::Relaxed));
                 freed += entry.bytes;
                 self.held.fetch_sub(entry.bytes, Ordering::Relaxed);
+                on_victim(key);
             }
         }
         (victims.len(), freed)
+    }
+
+    /// The entry for `key` without touching its LRU position: what a disk hit needs (its meta says
+    /// where the body starts inside the file) and what `update_meta` needs, because a revalidation
+    /// refreshes freshness rather than reading the body.
+    pub(crate) fn peek(&self, key: &MapKey) -> Option<Arc<Entry>> {
+        self.entries.lock().ok()?.map.get(key).cloned()
     }
 
     /// How many responses are stored, for the status view and for a purge that says what it did.
@@ -623,12 +703,13 @@ impl MemoryCache {
                 // Readers may still hold the old entry, so this replaces it rather than mutating
                 // in place; the body is shared, so the copy is a refcount bump.
                 let previous = Arc::clone(slot);
-                // The key is cloned into the replacement entry, so it still costs what it cost
-                // before: leaving it out here would make every revalidation report the entry as
-                // smaller than it is, and the budget check in `put` would evict late by exactly
-                // the bytes it lost.
-                let bytes =
-                    meta.0.len() + meta.1.len() + previous.body.len() + previous.primary.len();
+                // Only the meta changed, so the new price is the old one with the meta swapped:
+                // recounting from the parts would forget whatever the disk backend prices in
+                // (`extra`), and the budget check in `put_with` would then evict late by exactly
+                // the bytes the accounting lost.
+                let old_meta = previous.meta.0.len() + previous.meta.1.len();
+                let new_meta = meta.0.len() + meta.1.len();
+                let bytes = previous.bytes - old_meta + new_meta;
                 // Every writer of `held` holds the entries lock, so this read-modify-write cannot
                 // race despite being three steps.
                 let held = self.held.load(Ordering::Relaxed);
@@ -654,15 +735,41 @@ impl MemoryCache {
 
 /// The process-wide cache. pingora's [`Storage`] takes `&'static self`, and there is exactly one
 /// budget to share, so the store is a static rather than something threaded through every service.
-static GLOBAL: OnceLock<MemoryCache> = OnceLock::new();
+static GLOBAL: OnceLock<Box<dyn Store>> = OnceLock::new();
 
 /// Create (or fetch) the process-wide cache. `max_bytes == 0` means caching is off, which is what
 /// `server.cache` unset or `0` asks for; the response cache then stays disabled everywhere.
-pub fn global(max_bytes: usize, max_object_bytes: usize) -> Option<&'static MemoryCache> {
+///
+/// `dir` picks the backend: empty keeps bodies in memory, anything else is the directory they are
+/// written under, created when missing. A directory that cannot be opened is an error rather than a
+/// quiet fallback to memory: an operator who asked for a cache that survives a restart should not
+/// silently get one that does not.
+pub fn global(
+    max_bytes: usize,
+    max_object_bytes: usize,
+    dir: &str,
+) -> Result<Option<&'static dyn Store>, String> {
     if max_bytes == 0 {
-        return None;
+        return Ok(None);
     }
-    Some(GLOBAL.get_or_init(|| MemoryCache::new(max_bytes, max_object_bytes)))
+    // The fallible part runs before the `OnceLock` is filled, so a call after a failure can still
+    // try, and a filled one can never fail.
+    let disk = if dir.trim().is_empty() {
+        None
+    } else {
+        Some(DiskCache::open(
+            Path::new(dir),
+            max_bytes,
+            max_object_bytes,
+        )?)
+    };
+    Ok(Some(&**GLOBAL.get_or_init(|| {
+        let store: Box<dyn Store> = match disk {
+            Some(disk) => Box::new(disk),
+            None => Box::new(MemoryCache::new(max_bytes, max_object_bytes)),
+        };
+        store
+    })))
 }
 
 /// The cache-key lock, created once per process like the store.
@@ -683,9 +790,9 @@ pub fn lock() -> &'static CacheKeyLockImpl {
     })
 }
 
-/// The live store, if one was created.
-pub fn handle() -> Option<&'static MemoryCache> {
-    GLOBAL.get()
+/// The live store, if one was created -- whichever backend `server.cache.dir` asked for.
+pub fn handle() -> Option<&'static dyn Store> {
+    GLOBAL.get().map(|store| &**store)
 }
 
 /// `X-Cache` for a proxied response: what the cache did for this request, in the vocabulary

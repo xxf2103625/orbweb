@@ -25,7 +25,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证与角色、UI 自身证书 | 页面全部落地:概览、站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(按 id 续传)、四张指标图;浏览器口令登录也已落地(会话 cookie + CSRF + 登录限速);UI 走 HTTPS 走「自己代理自己」那条路,过口的每一样都有断言,见 [09-web-ui.md](09-web-ui.md) | [09-web-ui.md](09-web-ui.md) |
 | 6 | `/metrics`、`/healthz`、`/readyz`、运行时调日志级别、优雅停机核对 | 已完成 | [10-metrics.md](10-metrics.md) |
 
-第 2 节还剩一项:压缩(见下,决定不做);缓存的磁盘后端列为后续,不属于任何里程碑。
+第 2 节还剩一项:压缩(见下,决定不做)。
 
 ## 验证方案(TODO.md 第 7 节)
 
@@ -35,7 +35,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态、日志流的帧解析与续传 | **已过**:`cd web && pnpm test` 117 项(见 [09-web-ui.md](09-web-ui.md)) |
 | 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应、两张站点证书按 SNI 各归各 | **已过**:`tmp/m2_check.sh` 309 项断言 |
 | 集成 | WebSocket:101 之后字节还能来回、日志在隧道结束时写一条、`limits.concurrent` 什么时候放手 | **已过**:`tmp/ws_check.sh` 44 项断言(裸 socket 自己写帧的编解码)。原先这条记在上一行下面,实际 0 断言 |
-| 集成 | 控制 API 与页面(登录、乐观锁、启停、文件视图)、日志实时流、四张指标图、响应缓存、配置 watcher | **已过**:`tmp/m3_check.sh` 274 项(含页面挂在自己的 TLS 站点后面的一段)、`tmp/logs_check.sh` 36 项、`tmp/metrics_check.sh` 55 项、`tmp/cache_check.sh` 150 项、`tmp/watch_check.sh` 27 项(Linux 与 macOS 各 27 项,断言的是各自平台该发生的事) |
+| 集成 | 控制 API 与页面(登录、乐观锁、启停、文件视图)、日志实时流、四张指标图、响应缓存、配置 watcher | **已过**:`tmp/m3_check.sh` 274 项(含页面挂在自己的 TLS 站点后面的一段)、`tmp/logs_check.sh` 36 项、`tmp/metrics_check.sh` 55 项、`tmp/cache_check.sh` 170 项、`tmp/watch_check.sh` 27 项(Linux 与 macOS 各 27 项,断言的是各自平台该发生的事) |
 | ACME | 本地 pebble CA 跑通「申请 → 验证 → 安装 → 续期 → 热替换」,三种验证方式各一条:HTTP-01、TLS-ALPN-01(站点只挂 TLS 口)、DNS-01(通配名 + hook) | **已过**:`tmp/acme_check.sh` 66 项(含两个实例共用一个状态目录:锁挡住第二单、邻居签好的直接拿来用) + `tmp/dns01_check.sh` 32 项全绿(pebble 配 8080 验证端口、443 验证端口、120 秒证书);作废的 order 点名那个名字、以及 TLS-ALPN-01 的真签发另在生产 LE 上验过,见 [08-tls-acme.md](08-tls-acme.md) |
 | 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | **测了五轮,三条里达成一条**(Linux 容器,arm64,10 核,`ab -n 20000 -c 50` 取三轮中位;百分位第四轮及以前用 `wrk -t4 -c 50 -d 5s`,第五轮起改用 `hey -z 3s -c 50`(它的表是亚毫秒的,`ab` 那一张整毫秒),数字见 [TODO.md](../TODO.md) 的 6.2)。静态:新建连接 44.2k 对 nginx 41.1k(反超),keepalive 97.8k 对 170–185k —— 第四轮把这一格从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒),差距从 2.5 倍收窄到 1.8 倍。反代:第二轮的「低 12–25%」查到根因是分配器(on-cpu 早就齐平),换 mimalloc 后 2 worker keepalive 54.7k 对 56.7k、新建连接 40.9k 对 48.5k;同机加到 4 worker 则新建连接 46.1k 对 37.6k(反超)、keepalive 79.3k 对 106.3k。**P99 更低没达成**(1.66ms 对 1.26ms);**内存显著更小没达成**(启动 31.6 MiB 对 13.4 MiB,其中 9.6 MiB 是二进制 text、10 MiB 线程栈、10 MiB mimalloc 缓存),但 nginx 每加一个 worker 是一个进程,8 worker 时两边都是 ~51 MiB。**反代两格的口径在 6.16 更正过**:nginx 侧当时没写 `upstream {}` + `keepalive`,而 nginx 不写就每请求重连上游(pingora 默认复用),所以「54.7k 对 56.7k」「79.3k 对 106.3k」量的是 orbweb 复用对 nginx 重连;补上复用之后同一格是 nginx 140.8k 对 orbweb 48.8k(−65%),上游复用是 nginx 的 `keepalive` 指令给的,不算我们省下来的钱。第五轮(6.2)在夹具里加了 `server.file_cache` 那一格:同一份 4 KiB 热文件,静态 keepalive 95 092 → 122 088(+28%),P50 0.6 → 0.5 ms、P95 1.0 → 0.8 ms —— 这一格是 orbweb 对自己,对 nginx(0.2 / 0.5 / 0.8 ms)仍没追上;真机 Linux 的数仍未测(这台是笔记本上的容器,负载生成器同机,单轮吞吐能摆 ±20%) |
 | 升级 | fd 继承期间持续打流,断言 0 连接错误 | **已过**(`tmp/upgrade_check.sh` 23 项,连跑三遍,并在部署机上用真配置跑过):在途请求拿到完整响应、升级期间 0 连接错误、旧进程退出、reload 拒掉的 listener 在新进程上起来、管理口在交接之后仍应答。顺带修过两个真 bug:`--upgrade` 原先没人给旧进程发 `SIGQUIT`(两个进程互相等到天黑),以及管理口不在 fd 交接名单里导致新进程从此没有 API,见 [05-operations.md](05-operations.md) 的零停机升级 |
@@ -64,7 +64,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 一个名字验证不了,整张 order 作废 | `auto_tls` 站点里放一个没有 A 记录(或还指着旧机器)的名字,同单里其他名字也签不下来,见 [08-tls-acme.md](08-tls-acme.md) |
 | 结构性变更必须换进程 | 线程数、listener 地址/增删、TLS 材料、upstream 拓扑、`server.cache` 由 `reload.rs::structural_parts` 判定,`reload` 会整次拒绝并点名是哪几项,要 `orbweb run --upgrade` |
 | 静态替身的新旧由运维负责 | `root`/`alias` 的响应旁边有替身(`.gz`/`.br`/`.zst`,按客户端会拿到的编码挑)就直发那份字节,没有就当场压;替身新旧由运维负责(orbweb 不比对明文与它的时间),当场压的那份每次重新压 —— 静态响应不进缓存;替身必须是普通文件,软链接不用(它指向哪儿没被证明过在根里),多段区间碰上替身整个发 200;找哪个名字由「这个客户端会拿到哪一种编码」定,所以只有配了编码的 location 才会为请求去 `lstat` 替身,没配替身的文件因此多一次失败的 `lstat` |
-| 缓存只在内存,整存整取 | 响应要等最后一个字节才写入存储,第一个读者承担一次完整回源;没有磁盘后端,重启即空;淘汰是插入前扫一遍找最冷条目,预算打满时才成热点 |
+| 缓存整存整取 | 响应要等最后一个字节才写入存储,第一个读者承担一次完整回源;淘汰是插入前扫一遍找最冷条目,预算打满时才成热点。body 可以落盘(`server.cache.dir`,重启读回),但索引(键与 meta)必须在内存 —— 命中判定不多花一次系统调用,代价是每条几 KB 的常驻内存 |
 | `Vary` 要人先声明 | location 用 `cache.vary` 点名的头才进缓存键;源站点名了没声明的头或 `Vary: *` 就不存。`Accept-Encoding` 是唯一的例外:开了 `gzip` 的 location 自动带这一维(见 [04-features.md](04-features.md) 的响应压缩),其余头仍要人声明 |
 | purge 只会问 URL 与前缀 | `POST /cache/purge` 认三种目标:一个 URL、一个前缀、一个站点名(按路由表把 host 归给站点)。没有「按内容标签清」或 dry-run,也没有通配路径 —— `/img/*.png` 这种要写成前缀加客户端过滤 |
 | 三张响应不带 `Server: orbweb` | 请求头解析不出来(如 `curl https://host:80`)→ pingora 自己写 400;`CONNECT` → pingora 自己写 405(没开 `allow_connect_method_proxying`);两张都在任何钩子之前,带 `Server: Pingora`,而它的 `SERVER_NAME` 是编译期常量。管理口上同样的解析失败由 hyper 兜底,那张一个头都不带 |
@@ -90,6 +90,6 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | Admin API 框架 | `axum` |
 | 前端形态 | 静态资源内嵌二进制(`include_dir`) |
 | 配置格式 | YAML |
-| 缓存后端 | 首版内存(字节预算 + LRU),磁盘列为后续 |
+| 缓存后端 | 内存(字节预算 + LRU),body 可落盘(`server.cache.dir`,同一份索引、同一套淘汰、同一套 purge),不做 fsync |
 | HTTP/3 | 预留 |
 | 响应压缩 | 交给上游 |

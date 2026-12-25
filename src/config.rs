@@ -313,16 +313,22 @@ impl AdminRole {
     }
 }
 
-/// `server.cache`: how much memory the response store may hold. Cached bodies live in the process,
-/// competing with the proxy's own buffers, so the ceiling is the whole point: when it is reached
-/// the least recently used entries are dropped rather than the process growing without bound.
+/// `server.cache`: how much the response store may hold, and where the bodies live. The ceiling is
+/// the whole point: when it is reached the least recently used entries are dropped rather than the
+/// store growing without bound. With `dir` set the bodies are files under that directory, so the
+/// ceiling is one of disk rather than of process memory, and a restart starts warm.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CacheConfig {
-    /// Total bytes of stored responses (`256m` by default). `0` turns response caching off.
+    /// Total bytes of stored responses (`256m` by default). `0` turns response caching off. With
+    /// `dir` set this counts the bytes of the files written there.
     pub max_bytes: String,
     /// Bodies above this size are streamed to the client but not stored (`4m` by default).
     pub max_object_size: String,
+    /// Where stored bodies are written. Unset or empty keeps them in memory, which is what orbweb
+    /// did before this key existed; a directory means files, created at startup when missing, that
+    /// outlive the process.
+    pub dir: String,
 }
 
 impl Default for CacheConfig {
@@ -330,6 +336,7 @@ impl Default for CacheConfig {
         CacheConfig {
             max_bytes: "256m".into(),
             max_object_size: "4m".into(),
+            dir: String::new(),
         }
     }
 }
@@ -2395,6 +2402,35 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
         &cfg.server.cache.max_object_size,
     ) {
         errors.push(e);
+    }
+    // The disk backend creates what is missing, so only a path that is already there as something
+    // else can be judged here: without this the operator learns about it at startup, from a
+    // `create_dir_all` error that names a syscall rather than the key that asked for it.
+    let cache_dir = cfg.server.cache.dir.trim();
+    if !cache_dir.is_empty() {
+        let path = std::path::Path::new(cache_dir);
+        match path.metadata() {
+            Ok(meta) if !meta.is_dir() => {
+                errors.push(format!(
+                    "server.cache: `dir` {} is not a directory",
+                    path.display()
+                ));
+            }
+            Ok(meta) if meta.permissions().readonly() => {
+                warnings.push(format!(
+                    "server.cache: `dir` {} is read-only, so nothing will ever be written to it",
+                    path.display()
+                ));
+            }
+            _ => {}
+        }
+        if parse_byte_size(&cfg.server.cache.max_bytes) == Ok(0) {
+            warnings.push(format!(
+                "server.cache: `dir` {} names a directory but `max_bytes` is 0, so the response \
+                 cache is off and nothing will ever be written to it",
+                path.display()
+            ));
+        }
     }
     if let (Ok(budget), Ok(object)) = (
         parse_byte_size(&cfg.server.cache.max_bytes),

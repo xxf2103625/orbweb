@@ -4,7 +4,7 @@
 # Run from the project root: ./tmp/m3_check.sh
 set -u
 cd "$(dirname "$0")/.." || exit 1
-BIN=target/debug/orbweb
+BIN="${BIN:-target/debug/orbweb}"
 CFG=tmp/m3-live.yaml
 BASE=http://127.0.0.1:18081
 ADMIN=http://127.0.0.1:18088

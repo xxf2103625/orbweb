@@ -2154,7 +2154,7 @@ async fn purge_cache(
             }
             let what = format!("url `{url}`");
             (
-                Box::new(move |stored: &str| stored == url) as Box<dyn Fn(&str) -> bool>,
+                Box::new(move |stored: &str| stored == url) as Box<dyn Fn(&str) -> bool + Sync>,
                 what,
             )
         }
@@ -2165,7 +2165,7 @@ async fn purge_cache(
             let what = format!("prefix `{prefix}`");
             (
                 Box::new(move |stored: &str| stored.starts_with(prefix.as_str()))
-                    as Box<dyn Fn(&str) -> bool>,
+                    as Box<dyn Fn(&str) -> bool + Sync>,
                 what,
             )
         }
@@ -2191,12 +2191,12 @@ async fn purge_cache(
                     .any(|t| t.load().find(host).is_some_and(|s| *s.name == site)),
                 None => false,
             };
-            (Box::new(matcher) as Box<dyn Fn(&str) -> bool>, what)
+            (Box::new(matcher) as Box<dyn Fn(&str) -> bool + Sync>, what)
         }
         // The deploy-everything case the other three cannot say without first asking `GET /status`
         // which sites this process answers for.
         (None, None, None, Some(true)) => (
-            Box::new(|_stored: &str| true) as Box<dyn Fn(&str) -> bool>,
+            Box::new(|_stored: &str| true) as Box<dyn Fn(&str) -> bool + Sync>,
             "the whole cache".to_string(),
         ),
         _ => {
@@ -2209,7 +2209,7 @@ async fn purge_cache(
             ));
         }
     };
-    let (count, freed) = store.purge_matching(matcher);
+    let (count, freed) = store.purge_matching(&matcher);
     log::info!(
         "admin POST /cache/purge {what}: {count} entr{} purged, {freed} bytes freed",
         if count == 1 { "y" } else { "ies" }
