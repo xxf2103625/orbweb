@@ -155,6 +155,26 @@ $BIN check -c tmp/bad9.yaml 2>&1 | grep -q 'location #0.*definitely-not-here` ca
   && ok "check warns about a static root that is not there" || bad "check warns about a static root that is not there" "$($BIN check -c tmp/bad9.yaml 2>&1 | grep -i 'root\|directory' | head -3)"
 $BIN check -c tmp/bad9.yaml 2>&1 | grep -q 'location #1.*m2_check.sh` is not a directory' \
   && ok "check warns when the static root is a file" || bad "check warns when the static root is a file" "$($BIN check -c tmp/bad9.yaml 2>&1 | grep -i 'root\|directory' | head -3)"
+# 一条连接的读缓冲小于 1 KiB 就装不下请求行加几个头,那是要把尺寸写错了;报错要说清下限与实际值
+cat > tmp/bad10.yaml <<'YAML'
+listen:
+  - id: web
+    addr: "127.0.0.1:18099"
+    connection_read_buffer: 512
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations: [{path: /, root: /tmp}]
+YAML
+$BIN check -c tmp/bad10.yaml 2>&1 | grep -q 'connection_read_buffer` must be at least 1024 bytes, `512` is 512' \
+  && ok "check rejects a read buffer below 1 KiB" || bad "check rejects a read buffer below 1 KiB" "$($BIN check -c tmp/bad10.yaml 2>&1 | head -3)"
+# 但一个 TLS 口上写 8k 只是慢(每条 TLS 记录被拆开),不是错 —— warn,不是 error
+sed 's/connection_read_buffer: 512/connection_read_buffer: 8k/; s/addr: "127.0.0.1:18099"/addr: "127.0.0.1:18099"\n    tls: {cert: \/Users\/xxf\/work\/orbweb\/tmp\/tls\/tls.test.crt, key: \/Users\/xxf\/work\/orbweb\/tmp\/tls\/tls.test.key}/' tmp/bad10.yaml > tmp/warn10.yaml
+$BIN check -c tmp/warn10.yaml 2>&1 | grep -q 'below the 16 KiB TLS record' \
+  && ok "check warns about a TLS read buffer below one record" || bad "check warns about a TLS read buffer below one record" "$($BIN check -c tmp/warn10.yaml 2>&1 | head -3)"
+[ "$($BIN check -c tmp/warn10.yaml >/dev/null 2>&1; echo $?)" = 0 ] && ok "and still accepts it" || bad "and still accepts it" "non-zero exit"
+
 # ...and says nothing when it is there (`tmp` itself: it holds the fixtures)
 cat > tmp/good9.yaml <<YAML
 listen: [{id: web, addr: "127.0.0.1:18099"}]
@@ -287,6 +307,16 @@ want "proxy 200" "$code" "200"
 has "XFF carries the client" "$body" '"xff": "127.0.0.1"'
 has "request_headers applied" "$body" '"xa": "one"'
 has "response_headers applied" "$(hdrs app.test /)" 'x-site: app'
+# 1 KiB 读缓冲的那张口(`tiny`,18089):一个 6 KiB 的请求头比缓冲大六倍,拼不回来就是 400/挂不上
+TINY=http://127.0.0.1:18089
+# (`md5_of` is defined further down, so the digests here are spelled out rather than borrowed.)
+digest() { python3 -c 'import hashlib,sys;print(hashlib.md5(sys.stdin.buffer.read()).hexdigest())'; }
+want "a request head six times the read buffer still gets served" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "X-Big: $(python3 -c 'print("a"*6000)')" "$TINY/data.txt" 2>/dev/null)" "200"
+want "and the body is the file, not a truncated read" \
+  "$(curl -sS -m 10 -H 'Host: static.test' -H "X-Big: $(python3 -c 'print("a"*6000)')" "$TINY/data.txt" 2>/dev/null | digest)" \
+  "$(digest < tmp/web/data.txt)"
+
 has "validator on static 200" "$(hdrs static.test /data.txt)" 'accept-ranges: bytes'
 a1=0; a2=0
 for _ in $(seq 6); do

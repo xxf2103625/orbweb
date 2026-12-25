@@ -46,6 +46,7 @@ use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use pingora::apps::HttpServerOptions;
 use pingora::listeners::tls::TlsSettings;
+use pingora::listeners::{L4BufferSettings, ListenerConfig};
 use pingora::prelude::{Opt, Server, background_service};
 use pingora::proxy::http_proxy_service;
 use pingora::server::ShutdownWatch;
@@ -53,7 +54,10 @@ use pingora::server::configuration::ServerConf;
 use pingora::services::background::BackgroundService;
 
 use crate::admin::AdminService;
-use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, TlsConfig, byte_size};
+use crate::config::{
+    Config, DEFAULT_CONNECTION_READ_BUFFER, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, TlsConfig,
+    byte_size,
+};
 use crate::limits::Limiters;
 use crate::pool::build_pools;
 use crate::proxy::Orbweb;
@@ -423,15 +427,31 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             requests => Some(requests.saturating_sub(1)),
         };
         app.server_options = Some(options);
+        // `ListenerConfig` rather than `add_tcp`/`add_tls_with_settings` because it is the only way
+        // in to the per-connection L4 buffer: pingora sizes it when the connection is initialised
+        // (`UninitializedStream::handshake` -> `set_buffer`) and the stream keeps it while the
+        // connection lives.
+        let mut endpoint = ListenerConfig::tcp(&listen.addr);
+        // `check` has already run this string through the same parser, so a failure here means the
+        // two drifted apart.
+        let at = format!("listen `{}`", listen.id);
+        let read_buffer = match &listen.connection_read_buffer {
+            Some(raw) => match byte_size(&at, "connection_read_buffer", raw) {
+                Ok(bytes) => bytes,
+                Err(e) => return fail(vec![e]),
+            },
+            None => DEFAULT_CONNECTION_READ_BUFFER as u64,
+        };
+        endpoint = endpoint.l4_buffer(L4BufferSettings::default().read(read_buffer as usize));
         match &listen.tls {
-            None => service.add_tcp(&listen.addr),
+            None => service.add_listener(endpoint),
             Some(tls) => match tls_listener(
                 &listen.id,
                 tls,
                 Arc::clone(&certs),
                 Arc::clone(&alpn_answers),
             ) {
-                Ok(settings) => service.add_tls_with_settings(&listen.addr, None, settings),
+                Ok(settings) => service.add_listener(endpoint.tls(settings)),
                 Err(e) => return fail(vec![e]),
             },
         }

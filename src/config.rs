@@ -473,6 +473,12 @@ pub struct NextUpstreamConfig {
     pub non_idempotent: bool,
 }
 
+/// What a connection's L4 read buffer is set to when `listen[].connection_read_buffer` is unset.
+///
+/// One TLS record, so the TLS path is unaffected by the choice and a plain listener stops paying
+/// 64 KiB for every idle connection a front proxy keeps open. Measured, in `TODO.md` 6.17.
+pub const DEFAULT_CONNECTION_READ_BUFFER: usize = 16 * 1024;
+
 /// A listening endpoint; sites attach to it by `id`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -484,6 +490,16 @@ pub struct ListenConfig {
     /// Empty, the default, means every request is judged by its socket peer.
     #[serde(default)]
     pub real_ip_from: Vec<String>,
+    /// How many bytes a connection on this listener reads at a time: pingora's L4 read buffer,
+    /// allocated per connection when the connection is accepted and held while it lives -- idle
+    /// included, and nothing else in the process gives it back (see the idle-connection row in
+    /// `docs/11-roadmap.md`). Unset means [`DEFAULT_CONNECTION_READ_BUFFER`]; pingora's own default
+    /// is 64 KiB, which measured 91.3 KiB per idle connection here against 43.2 KiB at 16 KiB, with
+    /// the static-keepalive throughput the same to within noise (TODO 6.17). A listener whose
+    /// requests carry very large heads wants more; a TLS listener wants at or above 16 KiB, because
+    /// that is one TLS record and a smaller buffer splits every record across reads.
+    /// `>= 1024` bytes.
+    pub connection_read_buffer: Option<String>,
 }
 
 /// TLS material for a listener. One certificate per listener in M1: several TLS sites on
@@ -1432,6 +1448,26 @@ impl Config {
                          10.0.0.0/8, or `all`",
                         or_unknown(&l.id)
                     ));
+                }
+            }
+            if let Some(raw) = &l.connection_read_buffer {
+                let at = format!("listen `{}`", or_unknown(&l.id));
+                match byte_size(&at, "connection_read_buffer", raw) {
+                    // Below one KiB the buffer cannot hold a request line and a handful of headers,
+                    // so every request arrives in pieces: that is a size nobody means when they write
+                    // a buffer, and `0` (no buffering) is a typo for one.
+                    Ok(bytes) if bytes < 1024 => err(format!(
+                        "{at}: `connection_read_buffer` must be at least 1024 bytes, `{raw}` is {bytes}"
+                    )),
+                    // pingora's own note on the default: the SSL layer reads in 16 KiB TLS records,
+                    // so buffering below one record buys memory with reads.
+                    Ok(bytes) if l.tls.is_some() && bytes < 16 * 1024 => warnings.push(format!(
+                        "{at}: `connection_read_buffer` `{raw}` is below the 16 KiB TLS record, so \
+                         every record arrives in pieces -- the memory is saved, the reads that build \
+                         one request cost more"
+                    )),
+                    Ok(_) => {}
+                    Err(e) => err(e),
                 }
             }
             if let Some(w) = trusts_all_warning(

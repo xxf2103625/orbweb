@@ -123,7 +123,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 ## `listen:`
 
-一个监听端点;站点用 `listen: [<id>]` 挂上去。结构指纹只含 `(addr, tls)` 加上条目本身的增删 —— 换地址、换证书、增删 listener 要 `--upgrade`,其余字段(如 `real_ip_from`)热加载就生效。
+一个监听端点;站点用 `listen: [<id>]` 挂上去。结构指纹只含 `(addr, tls, connection_read_buffer)` 加上条目本身的增删 —— 换地址、换证书、换每连接读缓冲、增删 listener 要 `--upgrade`,其余字段(如 `real_ip_from`)热加载就生效。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
@@ -134,6 +134,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls.key` | 路径 | 未配 = error | 同上 | `--upgrade` |
 | `tls.h2` | bool | `true` | 无 | `--upgrade` |
 | `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。列在这里的对端可以用 `X-Forwarded-For` 替客户端报名;`all` → warn。语义与它影响哪几处判定见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
+| `connection_read_buffer` | 字节数 | `16k` | 写法同 `parse_byte_size`(`16k`/`64k`/`1m`);`< 1024` 字节 → error;TLS 口上 `< 16k` → warn(一个 TLS 记录就是 16 KiB,比它小就把每条记录拆成几次读)。这是**每条连接**的读缓冲,连接一被 accept 就分配、空闲也占着:pingora 自己的默认 64 KiB 在这里量出来是每条空闲连接 91.3 KiB,16 KiB 是 43.2 KiB,而静态 keepalive 的吞吐在噪声里没动(见 [TODO.md](../TODO.md) 的 6.17)。请求头特别大(几 KiB 的 cookie)或者嫌大缓冲碍事的,都可以在这儿改 | `--upgrade` |
 
 `tls.cert/key` 回答两类连接:不带 SNI 的(IP 直连、老客户端、扫描器),以及 SNI 正好落在它自己 SAN 里的。除此之外**没有兜底** —— 同一 `addr` 上一个没被仓库覆盖的名字直接握手失败,而不是拿这张证去冒充(它属于另一个站点,浏览器只会报「证书来自别处」)。站点级**没有** TLS 字段;按名字换证由 `CertStore` 完成,里面的条目来自 ACME(`server.auto_tls` + `sites[].auto_tls`)与按目录形态预置的证书,机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
 
@@ -459,6 +460,7 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | `tls` 里 `cert`/`key` 为空 | ``listen `web`: tls `cert` is required`` |
 | `tls` 的证书文件不存在 | ``listen `web`: tls cert file not found: /etc/orbweb/certs/example.crt`` |
 | `real_ip_from` 的某一项解析失败 | ``listen `web`: `real_ip_from` entry `10/8` is not an IP, a CIDR like 10.0.0.0/8, or `all` `` |
+| `connection_read_buffer` 小于 1024 字节 | ``listen `web`: `connection_read_buffer` must be at least 1024 bytes, `512` is 512`` |
 | upstream 没有后端 | ``upstream `app`: no servers`` |
 | 同池内后端地址重复 | ``upstream `app`: duplicate server `10.0.0.11:8080` `` |
 | 后端地址不是数字 `IP:port` | ``upstream `app`: server `backend.internal:8080` must be a numeric IP:port`` |

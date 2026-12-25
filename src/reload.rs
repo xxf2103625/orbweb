@@ -105,7 +105,8 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
     for l in &cfg.listen {
         parts.push((
             format!("listen `{}`", l.id),
-            format!("{:?}", (&l.addr, &l.tls)),
+            // The read buffer belongs to the listener's transport, which is built once.
+            format!("{:?}", (&l.addr, &l.tls, &l.connection_read_buffer)),
         ));
     }
     for (name, u) in &cfg.upstreams {
