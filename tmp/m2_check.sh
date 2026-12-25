@@ -615,6 +615,57 @@ has "a compressed listing says so on HEAD as well as on GET" \
 rm -f tmp/web/dirdesc.txt tmp/web/linkdesc.txt tmp/web/linkdesc.txt.gz && rmdir tmp/web/dirdesc.txt.gz
 has "a direct request for the .gz keeps its own type" "$(gzhdrs /side.txt.gz)" 'content-type: application/gzip'
 hasnt "and is not compressed a second time" "$(gzhdrs /side.txt.gz gzip)" 'content-encoding:'
+
+# --- 三种编码都开:哪一种由 orbweb 定,客户端写的顺序不算偏好 ----------------------
+# 浏览器一律把 gzip 写在最前面(`gzip, deflate, br, zstd`),所以「照客户端顺序压」的代理
+# 永远只会压 gzip —— 那正是 pingora 压缩器的默认行为,偏好得在它看到之前摆上去。
+codedrs() { # codedrs PATH AE -> coded.test 的响应头(小写)
+  curl -sS -m 10 -D - -o /dev/null -H 'Host: coded.test' -H "Accept-Encoding: $2" "$BASE$1" 2>/dev/null \
+    | tr -d '\r' | tr '[:upper:]' '[:lower:]'
+}
+coded_shape() { # coded_shape METHOD PATH AE [COND] -> 该形状里描述变体的那几个头
+  if [ "$1" = HEAD ]; then
+    curl -sSI -m 10 -H 'Host: coded.test' -H "Accept-Encoding: $3" ${4:+-H "$4"} "$BASE$2"
+  elif [ -n "${4:-}" ]; then
+    curl -sS -m 10 -D - -o /dev/null -H 'Host: coded.test' -H "Accept-Encoding: $3" -H "$4" "$BASE$2"
+  else
+    curl -sS -m 10 -D - -o /dev/null -H 'Host: coded.test' -H "Accept-Encoding: $3" "$BASE$2"
+  fi | tr -d '\r' | tr '[:upper:]' '[:lower:]' | grep -E '^(content-encoding|etag|accept-ranges):' | sort
+}
+has "brotli wins a client that wrote gzip first" \
+  "$(codedrs /data.txt 'gzip, deflate, br, zstd')" 'content-encoding: br'
+has "zstd when brotli was not offered" "$(codedrs /data.txt 'gzip, zstd')" 'content-encoding: zstd'
+has "gzip when that is all the client named" "$(codedrs /data.txt gzip)" 'content-encoding: gzip'
+has "and every one of them says it depends on Accept-Encoding" "$(codedrs /data.txt 'gzip, br')" 'vary: accept-encoding'
+# 只开了 gzip 的那条上,偏好 brotli 的客户端也拿 gzip —— 而不是「第一个认识的编码压不出来,
+# 于是干脆不压」:那是把客户端的能力清单当成了偏好。
+has "a brotli preference still gets gzip where only gzip is on" "$(gzhdrs /data.txt 'br, gzip')" 'content-encoding: gzip'
+# 字节本身也得是那个编码的:zstd 有固定的魔数,brotli 没有,那就验它既不是 gzip 的魔数,
+# 也比明文小 —— 换头的同时确实换了一份体。
+want "zstd bytes carry zstd's own magic number" \
+  "$(curl -sS -m 10 -H 'Host: coded.test' -H 'Accept-Encoding: zstd' "$BASE/big.txt" | od -An -tx1 -N4 | tr -d ' \n')" \
+  "28b52ffd"
+br_hex=$(curl -sS -m 10 -H 'Host: coded.test' -H 'Accept-Encoding: br' "$BASE/big.txt" | od -An -tx1 -N2 | tr -d ' \n')
+want "brotli bytes carry no gzip magic" \
+  "$([ "${br_hex:0:4}" = "1f8b" ] && echo gzip || echo brotli)" "brotli"
+br_len=$(curl -sS -m 10 -H 'Host: coded.test' -H 'Accept-Encoding: br' "$BASE/big.txt" | wc -c | tr -d ' ')
+want "and smaller than the plain file it stands for" \
+  "$([ "$br_len" -lt "$(wc -c < tmp/web/big.txt | tr -d ' ')" ] && echo smaller || echo same)" "smaller"
+# `.gz` 替身说的是 gzip 字节,所以在这个 location 上会被压成 brotli 的客户端拿不到它
+want "a brotli client does not get the gzip stand-in" \
+  "$(codedrs /side.txt 'br, gzip' | sed -n 's/^content-encoding: //p')" "br"
+coded_plain_tag=$(curl -sSI -m 10 -H 'Host: coded.test' "$BASE/side.txt" | tr -d '\r' | sed -n 's/^ETag: //Ip')
+want "and its validator is the configured file's own, weakened" \
+  "$(codedrs /side.txt 'br, gzip' | sed -n 's/^etag: //p')" "w/$coded_plain_tag"
+# 变体一致性在 brotli 这条上同样是硬要求:200 / HEAD / 304 说的是同一份体
+want "HEAD describes the brotli its GET describes" \
+  "$(coded_shape HEAD /data.txt 'br')" "$(coded_shape GET /data.txt 'br')"
+br_tag=$(coded_shape GET /data.txt 'br' | sed -n 's/^etag: //p')
+want "a 304 for the brotli variant describes it too" \
+  "$(coded_shape GET /data.txt 'br' "If-None-Match: $br_tag")" "$(coded_shape GET /data.txt 'br')"
+want "and it is a 304, not a compressed body" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: coded.test' -H 'Accept-Encoding: br' -H "If-None-Match: $br_tag" "$BASE/data.txt")" \
+  "304"
 # 当场压的那条:区间照旧是明文的区间,压的是那一段
 curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=100-199' -o /tmp/orb_gzrange.body "$BASE/big.txt"
 want "a range of a streamed file is compressed as the slice it asked for" \

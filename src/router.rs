@@ -11,10 +11,10 @@ use http::{HeaderName, HeaderValue};
 use regex::{Regex, RegexBuilder};
 
 use crate::access::{Acl, BasicAuth, RealIp};
-use crate::cache::CachePolicy;
+use crate::cache::{CachePolicy, Codings};
 use crate::config::{
-    AccessLog, Config, LimitsConfig, LocationConfig, MatchKind, ReturnRule, RewriteRule,
-    SiteConfig, parse_byte_size,
+    AccessLog, Config, DEFAULT_BROTLI_LEVEL, DEFAULT_ZSTD_LEVEL, LimitsConfig, LocationConfig,
+    MatchKind, ReturnRule, RewriteRule, SiteConfig, parse_byte_size,
 };
 use crate::staticfile::{ResolveCache, StaticSite};
 
@@ -53,8 +53,9 @@ pub struct Location {
     pub write_timeout: Option<Duration>,
     /// Response cache limits; `None` for locations that store nothing (`return`, static files).
     pub cache: Option<CachePolicy>,
-    /// gzip level for this location's proxied responses; `None` sends bodies out as they came.
-    pub gzip: Option<u32>,
+    /// The codings this location produces on the way out, at what level; none at all sends bodies
+    /// out as they came.
+    pub codings: Codings,
     /// The gates as they apply *here*: the location's own `access:`/`basic_auth:`/`limits:` if it
     /// wrote them, the site's if it did not. Resolved at compile time so the request path reads
     /// one place and cannot disagree with itself about which of the two applied.
@@ -401,11 +402,23 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
     // configuration, so a level on it has nothing to compress -- the same rule the cache policy
     // below follows.
     let compresses = lc.upstream.is_some() || lc.root.is_some() || lc.alias.is_some();
-    let gzip = lc
-        .gzip
-        .as_ref()
-        .and_then(|g| g.level())
-        .filter(|_| compresses);
+    let codings = Codings {
+        br: lc
+            .brotli
+            .as_ref()
+            .and_then(|c| c.level(DEFAULT_BROTLI_LEVEL))
+            .filter(|_| compresses),
+        zstd: lc
+            .zstd
+            .as_ref()
+            .and_then(|c| c.level(DEFAULT_ZSTD_LEVEL))
+            .filter(|_| compresses),
+        gzip: lc
+            .gzip
+            .as_ref()
+            .and_then(|g| g.level())
+            .filter(|_| compresses),
+    };
     // A compressing location keys on the coding the client will get, which is what makes the
     // `Vary: Accept-Encoding` the compressor writes onto every compressible answer -- to itself,
     // whether or not this client could take it -- a field the key covers rather than a reason to
@@ -416,7 +429,7 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
         .and_then(|c| c.policy())
         .filter(|_| lc.upstream.is_some())
         .map(|mut policy| {
-            policy.varies_by_encoding = gzip.is_some();
+            policy.varies_by_encoding = !codings.none();
             policy
         });
     Ok(Location {
@@ -448,7 +461,7 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
         read_timeout: lc.read_timeout,
         write_timeout: lc.write_timeout,
         cache,
-        gzip,
+        codings,
     })
 }
 

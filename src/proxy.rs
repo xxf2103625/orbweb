@@ -165,12 +165,12 @@ pub struct Ctx {
     /// The listener's in-flight slot. Never read: the guard's `Drop` is the whole point, and it
     /// runs when this request's state is dropped, wherever that happens.
     _active: Option<ActiveGuard>,
-    /// The gzip encoder for this response, present only when the location compresses and the
+    /// The compression encoder for this response, present only when the location compresses and the
     /// request could still be answered with a compressed body. It is a phase machine (`request
     /// header` -> `response header` -> `body`), so it lives with the request rather than being
     /// rebuilt per chunk, and pingora's own module for it cannot be used here: a module is built
-    /// once for the whole service, while `gzip:` is per location.
-    gzip: Option<ResponseCompressionCtx>,
+    /// once for the whole service, while the codings are per location.
+    compress: Option<ResponseCompressionCtx>,
 }
 
 impl Default for Ctx {
@@ -193,7 +193,7 @@ impl Default for Ctx {
             orig_target: None,
             stale_on_error: false,
             _active: None,
-            gzip: None,
+            compress: None,
         }
     }
 }
@@ -524,8 +524,8 @@ impl ProxyHttp for Orbweb {
         // describes the bytes a `GET` would send there -- so on this path the method is skipped.
         // A static `HEAD` is different: the description is ours to write, and it has to be the one
         // a `GET` gets (`serve_file`).
-        ctx.gzip = (session.req_header().method != Method::HEAD)
-            .then(|| gzip_encoder(location, session.req_header()))
+        ctx.compress = (session.req_header().method != Method::HEAD)
+            .then(|| compressor(location, session.req_header()))
             .flatten();
         Ok(false)
     }
@@ -655,15 +655,15 @@ impl ProxyHttp for Orbweb {
         // failed has left its header phase already: reusing it would compress this answer's body
         // without ever having marked its headers. The new answer gets a new encoder.
         if ctx
-            .gzip
+            .compress
             .as_ref()
             .is_some_and(|encoder| !encoder.is_header_phase())
         {
-            ctx.gzip = self
+            ctx.compress = self
                 .location(ctx)
-                .and_then(|location| gzip_encoder(location, session.req_header()));
+                .and_then(|location| compressor(location, session.req_header()));
         }
-        let Some(encoder) = ctx.gzip.as_mut() else {
+        let Some(encoder) = ctx.compress.as_mut() else {
             return Ok(());
         };
         // A response with no body must not leave an encoder half-used: `end` takes the ctx past the
@@ -684,7 +684,7 @@ impl ProxyHttp for Orbweb {
         // Only a ctx that has seen its response header may be fed bytes: the encoder panics in the
         // header phase, and a `1xx` answer leaves it there on purpose.
         let Some(encoder) = ctx
-            .gzip
+            .compress
             .as_mut()
             .filter(|encoder| !encoder.is_header_phase())
         else {
@@ -838,7 +838,7 @@ impl ProxyHttp for Orbweb {
         // would be handed back with a `Content-Encoding` it never accepted.
         if let Some(class) = cache::encoding_class(
             &req.headers,
-            self.location(ctx).is_some_and(|l| l.gzip.is_some()),
+            self.location(ctx).map(|l| l.codings).unwrap_or_default(),
         ) {
             tag.push_str("accept-encoding=");
             tag.push_str(class);
@@ -1101,24 +1101,50 @@ fn opt_str(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
-/// The gzip encoder for a compressing location, `None` when nothing here will be compressed.
+/// The encoder for a compressing location, `None` when nothing here will be compressed.
 ///
 /// The compressor is a phase machine -- request header, then response header, then body -- so it
 /// is built once per request and carried in [`Ctx`] rather than reconstructed per chunk. Level 0
-/// first and then gzip alone: `ResponseCompressionCtx::new` hands its level to every coding it
-/// knows, while `gzip:` promises gzip, so a client that prefers brotli gets the bytes as they came
-/// instead of a second encoder nobody asked for.
+/// first and then one level per coding the location switched on: `ResponseCompressionCtx::new`
+/// hands its level to every coding it knows, so starting from 0 keeps a coding that was not asked
+/// for off the table.
+///
+/// The coding itself is orbweb's pick, not the client's: pingora compresses with the *first* coding
+/// it parses out of `Accept-Encoding`, and a browser writes `gzip` first whatever it would rather
+/// have. [`Codings::offer`] puts the preferred one first, and the ctx is fed that instead of the
+/// client's order -- the header the backend sees is untouched, so a backend that negotiates codings
+/// of its own still answers what it was asked for.
 ///
 /// Whether a `HEAD` gets one is the caller's call, not this function's: on the upstream path it
 /// does not (the backend's own `HEAD` headers already describe the bytes a `GET` would send, and
 /// there is no body to feed the encoder), on the static path it does (the description is ours to
 /// write, and a `HEAD` that describes a different representation than its `GET` is the same bug as
-/// the `304` [`staticfile::describe_gzip_variant`] exists to avoid).
-fn gzip_encoder(location: &Location, req: &RequestHeader) -> Option<ResponseCompressionCtx> {
-    let level = location.gzip?;
+/// the `304` [`staticfile::describe_variant`] exists to avoid).
+fn compressor(location: &Location, req: &RequestHeader) -> Option<ResponseCompressionCtx> {
+    let codings = location.codings;
+    if codings.none() {
+        return None;
+    }
     let mut encoder = ResponseCompressionCtx::new(0, false, false);
-    encoder.adjust_algorithm_level(Algorithm::Gzip, level);
-    encoder.request_filter(req);
+    if let Some(level) = codings.gzip {
+        encoder.adjust_algorithm_level(Algorithm::Gzip, level);
+    }
+    if let Some(level) = codings.br {
+        encoder.adjust_algorithm_level(Algorithm::Brotli, level);
+    }
+    if let Some(level) = codings.zstd {
+        encoder.adjust_algorithm_level(Algorithm::Zstd, level);
+    }
+    match codings.offer(&req.headers) {
+        Some(offer) => {
+            // The ctx reads `Accept-Encoding` off the request header and nothing else, so the
+            // reordered list rides on a header of our own rather than on the client's.
+            let mut offered = RequestHeader::build(http::method::Method::GET, b"/", None).ok()?;
+            offered.insert_header(header::ACCEPT_ENCODING, offer).ok()?;
+            encoder.request_filter(&offered);
+        }
+        None => encoder.request_filter(req),
+    }
     Some(encoder)
 }
 
@@ -1597,13 +1623,13 @@ async fn serve_static(
                 .ok();
             // A listing is generated here, so there is no sidecar to serve instead of it: this one
             // is compressed on the way out or not at all.
-            let varies = location.gzip.is_some()
+            let varies = !location.codings.none()
                 && staticfile::compressible("text/html; charset=utf-8", body.len() as u64);
             if varies {
                 header.append_header(header::VARY, "accept-encoding").ok();
             }
-            let mut compress = if varies && wants_gzip(location, session.req_header()) {
-                gzip_encoder(location, session.req_header())
+            let mut compress = if varies && coding_for(location, session.req_header()).is_some() {
+                compressor(location, session.req_header())
             } else {
                 None
             };
@@ -1737,11 +1763,12 @@ async fn serve_multipart(
     Ok(206)
 }
 
-/// Whether this request is to be answered with compressed bytes: the location compresses, and the
-/// first coding the compressor recognises in `Accept-Encoding` is gzip. The same rule the cache key
-/// uses, so the variant a client gets is the one its key says it gets.
-fn wants_gzip(location: &Location, req: &RequestHeader) -> bool {
-    cache::encoding_class(&req.headers, location.gzip.is_some()) == Some("gzip")
+/// The coding this request's body carries because this location produces it -- orbweb's preference
+/// among the codings the location switched on and this client can decode. `None` when there is no
+/// such coding, which is what the cache key's dimension is built from too, so the variant a client
+/// gets is the one its key says it gets.
+fn coding_for(location: &Location, req: &RequestHeader) -> Option<&'static str> {
+    location.codings.produced(&req.headers)
 }
 
 /// One body chunk out, through the encoder when this response is being compressed.
@@ -1825,7 +1852,10 @@ async fn serve_file(
     // two. Any failure on it -- missing, unreadable, not even a regular file -- falls through to
     // the file the configuration actually names, and that one's errors are the ones worth
     // reporting.
-    let gz_client = wants_gzip(location, session.req_header());
+    // The coding this client's body would carry, and whether the sidecar is the one that answers:
+    // a `.gz` stands for gzip bytes, so a client this location would serve brotli does not get it.
+    let coding = coding_for(location, session.req_header());
+    let gz_client = coding == Some("gzip");
     // A sidecar is a convenience, so anything unusual about it means the configured file answers
     // instead. The check is an `lstat`, which costs less than the failed `open` it replaces when
     // there is no sidecar, and it settles two things at once: only a regular file's bytes can be
@@ -1868,7 +1898,7 @@ async fn serve_file(
     // kind of bytes it would compress. The header goes on the plain variant too: a cache that never
     // saw it has no way to know the other one exists, and would happily hand compressed bytes to a
     // client that never asked for them.
-    let varies = location.gzip.is_some()
+    let varies = !location.codings.none()
         && (precompressed || staticfile::compressible(staticfile::content_type(path), meta.len));
     let (mut header, outcome) = {
         let req = session.req_header();
@@ -1898,8 +1928,10 @@ async fn serve_file(
     if header.status == StatusCode::NOT_MODIFIED {
         // The variant this request would have got, described the way its `200` describes it: the
         // encoder never sees a response with no body to feed it.
-        if varies && gz_client && !precompressed {
-            staticfile::describe_gzip_variant(&mut header);
+        if varies && !precompressed {
+            if let Some(coding) = coding {
+                staticfile::describe_variant(&mut header, coding);
+            }
         }
         apply_location_headers(&mut header, location);
         session
@@ -1961,12 +1993,12 @@ async fn serve_file(
     // No sidecar to hand over, so compress on the way out with the encoder the proxy path already
     // runs: the header changes are then the same ones (chunked, weakened `ETag`, `Vary`), and the
     // bytes a client gets are the same bytes either way. It declines a `HEAD` (nothing to
-    // compress) and a client that cannot take gzip. A range stays a range over the plain bytes --
-    // what the client decodes is the range it asked for.
-    let mut compress = if precompressed || !varies || !gz_client {
+    // compress) and a client this location has no coding for. A range stays a range over the plain
+    // bytes -- what the client decodes is the range it asked for.
+    let mut compress = if precompressed || !varies || coding.is_none() {
         None
     } else {
-        gzip_encoder(location, session.req_header())
+        compressor(location, session.req_header())
     };
     if let Some(encoder) = compress.as_mut() {
         encoder.response_header_filter(&mut header, length == 0);

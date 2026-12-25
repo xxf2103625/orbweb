@@ -101,6 +101,18 @@ sites:
         index: [index.html]
         gzip: true
 
+  # 三种编码都开:选哪一种由 orbweb 定,不是客户端写下的顺序。gz.test 保持只有 gzip,那条上
+  # 「客户端偏好 brotli」的样子才有地方验。
+  - name: coded
+    server_names: [coded.test]
+    listen: [web]
+    locations:
+      - path: /
+        root: /Users/xxf/work/orbweb/tmp/web
+        gzip: true
+        brotli: true
+        zstd: true
+
   # `Server` 头的三种下场:默认写 orbweb;`clear` 把它整个摘掉;`response_headers` 换成别人的名字。
   - name: srv
     server_names: [srv.test]
