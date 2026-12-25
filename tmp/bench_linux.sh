@@ -22,7 +22,12 @@
 # `logged` turns it on for both. And nothing in the plain cells touches the response cache at all, so
 # `cache` proxies the same upstream through one -- an in-memory store against nginx's `proxy_cache`
 # files, which is a comparison of layers rather than a like-for-like one, and is read as "what does
-# the cache layer cost on a hit".
+# the cache layer cost on a hit". `cachedisk` runs that same job with `server.cache.dir` set, so the
+# hit is answered out of a file instead of out of memory: that row is orbweb against itself, and it
+# says what the store that survives a restart costs per hit.
+#
+# `JOBS="cache cachedisk" ./tmp/bench_linux.sh` runs a subset, which is how one row gets measured
+# without paying for the whole table.
 #
 # `access_log` is a server-wide key, not a listener one, so `logged` runs as a second orbweb process;
 # the RSS and thread columns count each instance on its own `-c` argument, so the two never add up
@@ -38,6 +43,8 @@ RUN=${RUN:-tmp/bench}
 ROUNDS=${ROUNDS:-3}
 N=${N:-20000}
 C=${C:-50}
+# Which cells to run, so one row can be measured without paying for the table.
+JOBS=${JOBS:-static staticfc cachedisk logged cache proxy}
 
 NGINX_STATIC=127.0.0.1:18380
 ORB_STATIC=127.0.0.1:18381
@@ -48,6 +55,7 @@ ORB_LOGGED=127.0.0.1:18385
 NGINX_CACHE=127.0.0.1:18386
 ORB_CACHE=127.0.0.1:18387
 ORB_STATIC_FC=127.0.0.1:18388
+ORB_CACHE_DISK=127.0.0.1:18389
 UPSTREAM=127.0.0.1:18390
 
 if [ "$(uname -s)" != Linux ]; then
@@ -215,6 +223,39 @@ sites:
         index: [bench.html]
 YAML
 
+# `cachedisk` is the cached job with `server.cache.dir` set: the same hit answered out of a file
+# instead of out of memory (TODO 6.24). Same budget, same upstream, same object; it cannot share the
+# process with the `cache` row because the store medium is chosen once at start-up, and it has no
+# nginx counterpart. Its process carries one site where the `cache` row's carries three, so the RSS
+# and thread columns of these two rows are not comparable -- the RPS column is.
+cat > "$RUN/orbweb-cache-disk.yaml" <<YAML
+server:
+  threads: 2
+  pid_file: $RUN/orbweb-cache-disk.pid
+  upgrade_sock: $RUN/orbweb-cache-disk.sock
+  access_log:
+    enabled: false
+  cache:
+    max_bytes: 8m
+    max_object_size: 1m
+    dir: $RUN/cache-disk
+listen:
+  - id: cachedisk
+    addr: $ORB_CACHE_DISK
+sites:
+  - name: cachedisk
+    default_site: true
+    listen: [cachedisk]
+    locations:
+      - path: /
+        upstream: up
+        cache:
+          default_ttl: 60s
+upstreams:
+  up:
+    servers: ["$UPSTREAM"]
+YAML
+
 # The logged cell cannot share the process: `access_log` is a server-wide key, and running the plain
 # cells with logging off is the point of them.
 cat > "$RUN/orbweb-logged.yaml" <<YAML
@@ -243,6 +284,7 @@ cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
   [ -n "${ORB_LOG:-}" ] && kill "$ORB_LOG" 2>/dev/null
   [ -n "${ORB_FC:-}" ] && kill "$ORB_FC" 2>/dev/null
+  [ -n "${ORB_DISK:-}" ] && kill "$ORB_DISK" 2>/dev/null
   [ -n "${NGX:-}" ] && nginx -c "$RUN/nginx.conf" -s quit 2>/dev/null
   wait 2>/dev/null
 }
@@ -257,6 +299,8 @@ for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_STATIC/bench.html
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_LOGGED/bench.html" 2>/dev/null && break; sleep 0.25; done
 "$BIN" run -c "$RUN/orbweb-static-fc.yaml" > "$RUN/orbweb-static-fc.log" 2>&1 & ORB_FC=$!
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_STATIC_FC/bench.html" 2>/dev/null && break; sleep 0.25; done
+"$BIN" run -c "$RUN/orbweb-cache-disk.yaml" > "$RUN/orbweb-cache-disk.log" 2>&1 & ORB_DISK=$!
+for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_CACHE_DISK/" 2>/dev/null && break; sleep 0.25; done
 
 # Both must actually serve the same bytes, or the comparison is between a response and an error.
 want_same() {
@@ -269,6 +313,9 @@ want_same "$NGINX_PROXY" "$ORB_PROXY"
 want_same "$NGINX_LOGGED" "$ORB_LOGGED"
 want_same "$NGINX_CACHE" "$ORB_CACHE"
 want_same "$ORB_STATIC" "$ORB_STATIC_FC"
+# The two cache cells must serve the same bytes too: one of them reading a truncated stored body
+# would look like a throughput win and be a correctness loss.
+want_same "$ORB_CACHE" "$ORB_CACHE_DISK"
 
 median() { sort -n | awk '{a[NR]=$1} END{if (NR==0) print "n/a"; else print a[int((NR+1)/2)]}'; }
 
@@ -331,14 +378,14 @@ printf 'servers: nginx %s, orbweb %s\n' "$(nginx -v 2>&1 | sed 's|.*/||')" "$($B
 printf '\n| server | job | connections | RPS (median of %s) | mean ms/req | P99 ms | failed | hey P50/P95/P99 ms | RSS MiB | threads |\n' "$ROUNDS"
 printf '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n'
 
-for job in static staticfc logged cache proxy; do
+for job in $JOBS; do
   for mode in fresh keepalive; do
     extra=""
     label_conns="one per request"
     if [ "$mode" = keepalive ]; then extra="-k"; label_conns="keepalive"; fi
     for server in nginx orbweb; do
-      # The byte-cache row has no nginx side: it is the same server with the key on and off.
-      [ "$job" = staticfc ] && [ "$server" = nginx ] && continue
+      # These rows have no nginx side: each is the same server with one key on and off.
+      case "$job" in staticfc | cachedisk) [ "$server" = nginx ] && continue ;; esac
       case "$server/$job" in
         nginx/static) host=$NGINX_STATIC; pat='nginx: (master|worker)';;
         nginx/proxy) host=$NGINX_PROXY; pat='nginx: (master|worker)';;
@@ -351,6 +398,7 @@ for job in static staticfc logged cache proxy; do
         orbweb/logged) host=$ORB_LOGGED; pat="$BIN run -c $RUN/orbweb-logged.yaml";;
         orbweb/cache) host=$ORB_CACHE; pat="$BIN run -c $RUN/orbweb.yaml";;
         orbweb/staticfc) host=$ORB_STATIC_FC; pat="$BIN run -c $RUN/orbweb-static-fc.yaml";;
+        orbweb/cachedisk) host=$ORB_CACHE_DISK; pat="$BIN run -c $RUN/orbweb-cache-disk.yaml";;
       esac
       rps_list=""
       last=""
