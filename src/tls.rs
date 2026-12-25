@@ -336,7 +336,7 @@ impl CertStore {
     pub fn lookup(&self, host: &str) -> Option<Arc<CertPair>> {
         let map = self.by_name.load();
         let host = normalize_host(host);
-        if let Some(pair) = map.get(&host) {
+        if let Some(pair) = map.get(host.as_ref()) {
             return Some(pair.clone());
         }
         // Only `*.example.com` covers `a.example.com`; it does not cover `a.b.example.com`, and
@@ -439,7 +439,7 @@ pub fn install_site_certs(cfg: &Config, store: &CertStore) -> Result<(), Vec<Str
                     cert_path.display()
                 );
             }
-            let key = normalize_host(name);
+            let key = normalize_host(name).into_owned();
             filed.insert(key.clone());
             store.insert(&key, Arc::clone(&pair));
         }

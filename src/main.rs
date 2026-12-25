@@ -378,10 +378,10 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         .iter()
         .filter(|site| site.enabled && site.auto_tls)
         .flat_map(|site| site.server_names.iter())
-        .map(|name| router::normalize_host(name))
+        .map(|name| router::normalize_host(name).into_owned())
         .collect();
     let being_issued = |name: &str| {
-        let name = router::normalize_host(name);
+        let name = router::normalize_host(name).into_owned();
         issuing.contains(&name)
             || name
                 .split_once('.')
