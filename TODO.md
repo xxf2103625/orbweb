@@ -876,6 +876,28 @@ pingora 那边的字段是 `HttpServerOptions.keepalive_request_limit`,它自己
 
 验证:这是纯可读性改动,所以查的是「启动路径的每一条端到端都还是原样」—— `cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 208,加全套:`m2 286`、`m3 274`、`cache 145`、`metrics 55`、`logs 36`、`h2 20`、`watch 25`、`ws 44`、`acme 66`、`dns01 32`,全绿。
 
+### 6.20 静态替身认 `.br` 与 `.zst`(已执行)
+
+`staticfile::gz_sidecar` 只会往路径后面拼 `.gz`,`serve_file` 也只在算出来这一档是 gzip 时才去要它,`Content-Encoding` 那句更是硬写的 `"gzip"` —— 于是三种编码都开的 location 上,brotli 客户端永远拿当场压的那份,运维在构建产物里放好的 `.br` 白放。
+
+改法:替身名跟着编码走 —— `staticfile::sidecar(path, coding)`,gzip→`.gz`、br→`.br`、zstd→`.zst`,`dcb`/`dcz` 没有替身约定(orbweb 对它们也没有编码器)就不给名字,答案就是配置文件点名的那个文件。要哪一个由 `coding_for` 算出的那一档决定;`precompressed` 从 `bool` 换成 `Option<&'static str>`,`Content-Encoding` 写它而不是写死的 `gzip`。普通文件/非软链接那道判定、多段区间整个发出去、`Vary`、校验符与 `Range` 按替身自己算,全部照旧。`server.file_cache` 的键是真正发出去的那个路径,三种替身各自占一行,不用动。
+
+验证:`cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 209(新增替身命名:三种编码各自的名字,`dcb`/`identity` 不给名字)。端到端 `m2 296`(新增 7 项)、`m3 274`、`cache 145` 全绿。新增那 7 项的判据是**字节相同**而不是「压过了」—— 当场压也是压过了:替身里装的是**另一个文件**的编码流(`.br` 装 `sidecar-br-src.txt` 的 brotli 流),所以发出来的 body 与替身文件 md5 相同才说明真用了它;编码流由 orbweb 自己压出来,机器上不用装 brotli/zstd 命令行。另外断言 `Content-Length` 是替身的大小、不带 `Accept-Encoding` 的客户端仍拿明文、旁边没有 `.gz` 时 gzip 客户端压的还是明文(gunzip 解回原文对得上)。
+
+### 6.21 一条连接能活多久:`server.keepalive_time`(已执行)
+
+6.16 记下 nginx 的三个客户端连接上限(`keepalive_timeout 75s`、`keepalive_requests 1000`、`keepalive_time 3600s`),当时做了第二个。这一条做第三个:连接总寿命,默认同样是 1h。
+
+先把三件事查清楚(`pingora-core-0.9.1`、`pingora-proxy-0.9.1`):
+
+- **连接年龄是免费的。** L4 digest 的 `established_ts` 在 `Stream::from(TcpStream)`(accept 那一刻)写下(`l4/stream.rs:644-655`),h1 复用是把同一个 `Stream` 交给下一个 session、digest 从同一对象重建(`protocols/http/v1/server.rs:1450-1470` → `apps/mod.rs:347-351`),所以年龄不会在复用时被重置;h2 更直接,一条连接一个 `Arc<Digest>`(`apps/mod.rs:296-302`)。代价:它是 `SystemTime`(NTP 会挪),而 `TimingDigest::default()` 是 `UNIX_EPOCH` —— 缺了它 `elapsed()` 给出 56 年,必须挡(一年以外当作未知)。取法:`session.as_downstream().digest()?.timing_digest.iter().find_map(...)?.established_ts.elapsed()`,`[0]` 恒为 L4(`digest.rs:235-236` 规定层序从下往上)。
+- **不用自己记账。** 0.9.1 有每连接的用户数据槽(`persist_connection_context` / `on_connection_reuse`,`proxy_trait.rs:522-544`,仅 h1,h2 是空操作),但按年龄判定不需要状态,两个回调都没实现。原先设想的「按 `SocketAddr` 记账 + 找连接关闭回调清理」整条不做:ProxyHttp 层没有连接关闭回调(`on_connection_close` 之类在 0.9.1 里不存在,`HttpServerOptions` 里也没有任何寿命字段),真要做得手包一层 `ServerApp` 包住 `HttpProxy`。顺带记两个坑:`SocketDigest::socket_cookie()` 在非 Linux 返回 `Ok(0)`(开发机是 darwin,不能当表键),`peer_addr()` 会被 NAT 与端口回收撞。
+- **回 `Connection: close` 只有一个手段:** `session.set_keepalive(None)`(`protocols/http/server.rs:313-322`,枚举层是 pub,经 proxy `Session` 的 `DerefMut` 可达 —— 6.16 记的「`set_keepalive` 是私有函数」只对 `HttpSession::set_keepalive` 成立)。那句头是 pingora 写响应头时按 `will_keepalive()` 自己 `insert_header` 的(`v1/server.rs:846-859`),而 `insert_header` 替换同名全部值(`pingora-http-0.9.1/src/lib.rs:215-231`)→ **必须在响应头写出之前设**,`logging` 里设只能阻止复用、头里仍写 `keep-alive`。`respect_keepalive()` 在所有 ProxyHttp 回调之前就跑完(`v1/server.rs:423` ← `read_request`),所以回调里设的 `None` 不会被翻回去。据此清掉一处无效写法:`respond_text` 里手工 `append_header(CONNECTION, "close")` 会被改成 `keep-alive`,而它本来也不打算关连接(那是 ACME 验证的答复,CA 会复用连接),删掉并写明理由。h2 侧 `set_keepalive` 是空操作、没有 GOAWAY 入口 → 这个键只管 h1,与 `keepalive_requests` 同一条边界。
+
+落地:`server.keepalive_time`(humantime,默认 `1h`,`0` = 不限)→ `Orbweb` 一个 `Duration` 字段(与服务一起建立,所以进 `structural_parts`,嵌在 `upstream_keepalive_pool_size`/`keepalive_requests` 那一格里 —— 元组已到 12 元素上限)→ `early_request_filter` 里 `!is_zero() && connection_age(session) >= 限值` 就 `set_keepalive(None)`。语义与 nginx 一致:跨过那条线的请求正常答完,然后连接收尾;判的是年龄不是空闲。
+
+验证:`cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 209。端到端 `m2 296`(新增 3 项:同一条连接两个请求都在 1 秒之内 → `keep-alive keep-alive open`;跨过配成 `1s` 的那条线 → `keep-alive close closed`;配成 `0s` 的连接跨过多长时间都还复用)—— 两个进程各配一个值,`tmp/kat.yaml` / `tmp/kat0.yaml`,18102/18103,跑完即杀。`m3 274`、`cache 145`、`acme 66`(`respond_text` 那处删改影响的就是 ACME 那条答复)全绿。`server: unknown field` 那句实测文案多了 `keepalive_time`,docs/03 的引文跟着改了(顺带补上 6.18 漏掉的 `file_cache`)。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净

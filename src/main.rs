@@ -533,6 +533,7 @@ fn build_listeners(
             shared.cache,
             shared.challenge_answers.clone(),
             shared.logs.clone(),
+            cfg.server.keepalive_time,
         );
         let mut service = http_proxy_service(&server.configuration, app);
         // The request cap is per service, and pingora leaves it unset: without this a downstream

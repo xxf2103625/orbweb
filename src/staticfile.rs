@@ -78,12 +78,22 @@ pub struct HeaderTemplate {
 }
 
 /// The bytes of a precompressed file sit beside the one they stand for, under this name:
-/// `index.html` -> `index.html.gz`. An extension appended to a path already proven to be inside
-/// the root, so it cannot leave it.
-pub fn gz_sidecar(path: &Path) -> PathBuf {
+/// `index.html` -> `index.html.gz` for gzip, `.br` for brotli, `.zst` for zstd. An extension
+/// appended to a path already proven to be inside the root, so it cannot leave it.
+///
+/// `None` for a coding with no sidecar convention -- `dcb`/`dcz` are names orbweb recognises in a
+/// backend's answer but has no encoder for, and no operator ships a file under them either: the
+/// answer is then the file the configuration names.
+pub fn sidecar(path: &Path, coding: &str) -> Option<PathBuf> {
+    let suffix = match coding {
+        "gzip" => ".gz",
+        "br" => ".br",
+        "zstd" => ".zst",
+        _ => return None,
+    };
     let mut name = path.as_os_str().to_os_string();
-    name.push(".gz");
-    PathBuf::from(name)
+    name.push(suffix);
+    Some(PathBuf::from(name))
 }
 
 /// Whether these bytes are worth compressing -- pingora's gate, restated. Over there
@@ -2018,6 +2028,24 @@ mod tests {
         assert!(!compressible("text/html+zip", 4096));
     }
 
+    /// 替身名跟着编码走:gzip 是 `.gz`、brotli 是 `.br`、zstd 是 `.zst`。没有替身约定的编码
+    /// (`dcb`/`dcz`,orbweb 对它们也没有编码器)不给名字,答案就是配置点名的那个文件。
+    #[test]
+    fn a_sidecar_name_follows_the_coding_it_carries() {
+        let page = Path::new("/srv/page.html");
+        assert_eq!(
+            sidecar(page, "gzip").unwrap(),
+            Path::new("/srv/page.html.gz")
+        );
+        assert_eq!(sidecar(page, "br").unwrap(), Path::new("/srv/page.html.br"));
+        assert_eq!(
+            sidecar(page, "zstd").unwrap(),
+            Path::new("/srv/page.html.zst")
+        );
+        assert_eq!(sidecar(page, "dcb"), None);
+        assert_eq!(sidecar(page, "identity"), None);
+    }
+
     /// 替身文件带的是自己的大小与 mtime(那才是真发出去的字节),类型得说它代表的那个文件。
     /// 而同一个 `.gz` 被人直接下载时,它自己就是那个文件 —— 两次排版不能共用表里一行。
     #[test]
@@ -2031,7 +2059,7 @@ mod tests {
             "page.html.gz",
             "not really gzipped, just the bytes beside it",
         );
-        assert_eq!(gz_sidecar(&html), gz);
+        assert_eq!(sidecar(&html, "gzip").as_deref(), Some(gz.as_path()));
 
         let gz_meta = meta_of(&gz);
         let as_html = site.header_template_as(&gz, &html, &gz_meta);

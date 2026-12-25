@@ -49,6 +49,15 @@ pub struct ServerConfig {
     /// connection the client never closes is memory that is never returned. `0` means no limit, which
     /// is what pingora does by default; the default here is nginx's 1000.
     pub keepalive_requests: u32,
+    /// Close a downstream keepalive connection once it is this old, sending `Connection: close` on
+    /// the request that crosses the line -- nginx's `keepalive_time`, whose 1 h is the default here
+    /// too. The count above bounds how much work one connection does; this bounds how long it may
+    /// live, which is what reaps a connection a client keeps half-open for a day. Neither of them
+    /// times an *idle* connection out: age is measured from `accept()`, so a connection that sits
+    /// quiet and then asks for one more thing is judged by its age, not by the gap. `0` means no
+    /// limit. The clock is the wall clock the transport recorded, so an NTP step moves the answer.
+    #[serde(with = "humantime_serde")]
+    pub keepalive_time: Duration,
     /// Poll this often for a change to the configuration files, and reload when one appears.
     /// Off (the default) unless set: `orbweb reload` and `SIGHUP` always work, and a service
     /// manager that owns the files should say when it changed them rather than be watched.
@@ -85,6 +94,7 @@ impl Default for ServerConfig {
             max_retries: 3,
             upstream_keepalive_pool_size: 128,
             keepalive_requests: 1000,
+            keepalive_time: Duration::from_secs(3600),
             watch_config: None,
             access_log: AccessLog::default(),
             cache: CacheConfig::default(),

@@ -42,6 +42,8 @@ cleanup() {
   [ -n "${E3:-}" ] && kill "$E3" 2>/dev/null
   [ -n "${E4:-}" ] && kill "$E4" 2>/dev/null
   [ -n "${FC:-}" ] && kill "$FC" 2>/dev/null
+  [ -n "${KAT:-}" ] && kill "$KAT" 2>/dev/null
+  [ -n "${KAT0:-}" ] && kill "$KAT0" 2>/dev/null
   wait 2>/dev/null
 }
 trap cleanup EXIT
@@ -721,6 +723,7 @@ cn2.request('GET', '/', headers={'Host': 'static.test'})
 after = cn2.getresponse().status
 print(','.join(seen), len(seen), after)
 " 2>/dev/null)" "keep-alive,keep-alive,keep-alive,close 4 200"
+
 # 替身得是普通文件:目录能 open 成功,读到一半才说不,那时长度已经发出去了。这两种替身都不该用,
 # 但响应仍然是压过的 —— 要验的是「发出去的是配置里那个文件的字节与校验符」,不是「没有编码」。
 want "a sidecar that is a directory is not used" \
@@ -831,6 +834,94 @@ has "check warns about gzip on a return location" "$($BIN check -c tmp/gz-warn.y
 want "and only there -- a static location has bytes to compress" \
   "$($BIN check -c tmp/gz-warn.yaml 2>&1 | grep -c 'gzip')" "1"
 rm -f tmp/gz-warn.yaml
+
+# --- 一条连接能活多久:`server.keepalive_time` ---------------------------------------
+# 上一条数的是请求个数(`keepalive_requests`),这一条数的是时间:跨过那条线的请求正常答完,然后
+# 连接收尾。年龄取自连接建立那一刻(`accept()`),不是上一条请求结束那一刻,所以「连接空闲了很久
+# 再来一个请求」也算超龄。两个进程各配一个值:`1s` 用来跨过线,`0s` 是「不限」,同一条连接跨过多长
+# 时间都还得活着。
+mkdir -p tmp/kat-web && printf 'kat\n' > tmp/kat-web/a.txt
+for spec in "kat 1s 18102" "kat0 0s 18103"; do
+  name=${spec%% *}; rest=${spec#* }; val=${rest%% *}; port=${rest##* }
+  cat > tmp/$name.yaml <<YAML
+server:
+  keepalive_time: $val
+  access_log:
+    enabled: false
+listen:
+  - id: web
+    addr: "127.0.0.1:$port"
+sites:
+  - name: k
+    server_names: [k.test]
+    listen: [web]
+    locations:
+      - path: /
+        root: /Users/xxf/work/orbweb/tmp/kat-web
+        index: [a.txt]
+YAML
+done
+$BIN run -c tmp/kat.yaml > tmp/kat-run.log 2>&1 & KAT=$!
+$BIN run -c tmp/kat0.yaml > tmp/kat0-run.log 2>&1 & KAT0=$!
+for port in 18102 18103; do
+  for _ in $(seq 50); do
+    curl -fsS -m 1 -o /dev/null -H 'Host: k.test' "http://127.0.0.1:$port/a.txt" 2>/dev/null && break
+    sleep 0.2
+  done
+done
+# kat_probe PORT SLEEP -> 同一条连接上两个响应的 `Connection`,与第二条之后连接还在不在
+kat_probe() {
+  python3 -c "
+import http.client as c, time
+cn = c.HTTPConnection('127.0.0.1', $1, timeout=5)
+def once():
+    cn.request('HEAD', '/a.txt', headers={'Host': 'k.test'})
+    r = cn.getresponse(); r.read()
+    alive = cn.sock is not None and cn.sock.fileno() != -1
+    return r.getheader('connection') or 'none', alive
+first, _ = once()
+time.sleep($2)
+second, alive = once()
+print(first, second, 'open' if alive else 'closed')
+" 2>/dev/null
+}
+want "没跨线的连接照常复用(同一条连接,两个请求都在 1 秒之内)" "$(kat_probe 18102 0)" \
+  "keep-alive keep-alive open"
+want "跨过 1 秒的那个请求把连接收尾" "$(kat_probe 18102 1.2)" "keep-alive close closed"
+want "0 就是不限寿命,跨过多长的时间都还复用" "$(kat_probe 18103 1.2)" "keep-alive keep-alive open"
+kill "$KAT" "$KAT0" 2>/dev/null
+wait "$KAT" 2>/dev/null; wait "$KAT0" 2>/dev/null
+rm -rf tmp/kat-web tmp/kat.yaml tmp/kat0.yaml tmp/kat-run.log tmp/kat0-run.log
+
+# --- 替身文件按编码来:`.br` 与 `.zst` 也是一等公民 --------------------------------
+# 替身得是「这次真要发的那份字节」,所以判据不能是「压过了」—— 当场压也是压过了。这里的办法是让
+# 替身装的是**另一个文件**的编码流:发出来的字节与替身文件逐字节相同才算真用了它。编码流由 orbweb
+# 自己压出来(把另一份正文要成 br/zstd),这样不依赖机器上有没有 brotli/zstd 命令行。
+printf 'PLAIN-BODY-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > tmp/web/sidecar.txt
+printf 'SIDECAR-BR-BODY-bbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' > tmp/web/sidecar-br-src.txt
+printf 'SIDECAR-ZSTD-BODY-cccccccccccccccccccccccccc\n' > tmp/web/sidecar-zstd-src.txt
+curl -sS -m 10 -H 'Host: coded.test' -H 'Accept-Encoding: br' "$BASE/sidecar-br-src.txt" > tmp/web/sidecar.txt.br
+curl -sS -m 10 -H 'Host: coded.test' -H 'Accept-Encoding: zstd' "$BASE/sidecar-zstd-src.txt" > tmp/web/sidecar.txt.zst
+sidecar_md5() { python3 -c 'import hashlib,sys;print(hashlib.md5(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
+body_md5() { python3 -c 'import hashlib,sys;print(hashlib.md5(sys.stdin.buffer.read()).hexdigest())'; }
+br_h=$(curl -sS -m 10 -D - -o /tmp/orb_br -H 'Host: coded.test' -H 'Accept-Encoding: br' "$BASE/sidecar.txt" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+has "brotli 的替身就是 .br" "$br_h" 'content-encoding: br'
+want "发出去的是替身文件的字节,不是当场压出来的" \
+  "$(body_md5 < /tmp/orb_br)" "$(sidecar_md5 tmp/web/sidecar.txt.br)"
+want "长度与校验符说的是替身文件" "$(printf '%s' "$br_h" | sed -n 's/^content-length: //p')" \
+  "$(wc -c < tmp/web/sidecar.txt.br | tr -d ' ')"
+zst_h=$(curl -sS -m 10 -D - -o /tmp/orb_zst -H 'Host: coded.test' -H 'Accept-Encoding: zstd' "$BASE/sidecar.txt" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+has "zstd 的替身就是 .zst" "$zst_h" 'content-encoding: zstd'
+want "那一份也是替身文件的字节" "$(body_md5 < /tmp/orb_zst)" "$(sidecar_md5 tmp/web/sidecar.txt.zst)"
+# 替身只回答它自己那一种编码:不带 `Accept-Encoding` 的客户端要拿到配置点名的那个文件
+want "不带编码的客户端还是拿到明文" "$(curl -sS -m 10 -H 'Host: coded.test' "$BASE/sidecar.txt" 2>/dev/null)" \
+  "PLAIN-BODY-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+# 旁边没有 `.gz`,所以这一份是当场压出来的明文 —— 解开要能回到明文本身
+want "gzip 的客户端没有 .gz 替身,压的还是明文" \
+  "$(curl -sS -m 10 -H 'Host: coded.test' -H 'Accept-Encoding: gzip' "$BASE/sidecar.txt" 2>/dev/null | gunzip -c 2>/dev/null)" \
+  "PLAIN-BODY-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+rm -f /tmp/orb_br /tmp/orb_zst tmp/web/sidecar.txt tmp/web/sidecar.txt.br tmp/web/sidecar.txt.zst \
+  tmp/web/sidecar-br-src.txt tmp/web/sidecar-zstd-src.txt
 
 # --- static fallback (SPA 要的 try_files) -------------------------------------
 want "fallback answers a deep link with the entry file" \

@@ -60,7 +60,9 @@ async fn respond_text(session: &mut Session, status: u16, body: &[u8]) -> Result
     header
         .append_header(header::CONTENT_LENGTH, body.len().to_string())
         .ok();
-    header.append_header(header::CONNECTION, "close").ok();
+    // No `Connection` here on purpose: the h1 serializer replaces that header itself with whatever
+    // `will_keepalive()` says (pingora-http's `insert_header` overwrites the name), so writing it by
+    // hand would only be a claim the transport is free to contradict.
     stamp_server_header(&mut header);
     let end = body.is_empty();
     session.write_response_header(Box::new(header), end).await?;
@@ -99,6 +101,8 @@ pub struct Orbweb {
     /// the maintenance service (which flushes them). Held, not reached through a global: a proxy
     /// service that can be constructed in a test must be able to log somewhere of its own.
     logs: Arc<logging::LogFiles>,
+    /// Total age a downstream keepalive connection may reach; see `server.keepalive_time`.
+    keepalive_time: Duration,
 }
 
 impl Orbweb {
@@ -112,6 +116,7 @@ impl Orbweb {
         cache: Option<&'static MemoryCache>,
         challenges: Option<Arc<Challenges>>,
         logs: Arc<logging::LogFiles>,
+        keepalive_time: Duration,
     ) -> Self {
         let active = metrics::listener(&listen_id);
         let unmatched = metrics::site(&listen_id, "-");
@@ -126,6 +131,7 @@ impl Orbweb {
             active,
             unmatched,
             logs,
+            keepalive_time,
         }
     }
 
@@ -341,6 +347,30 @@ impl ProxyHttp for Orbweb {
             _active: Some(self.active.enter()),
             ..Ctx::default()
         }
+    }
+
+    /// Retire a downstream connection that has outlived `server.keepalive_time`: the request that
+    /// crosses the line is answered normally and the connection closes after it, which is what
+    /// nginx's `keepalive_time` does and the only lifetime lever this transport has -- the request
+    /// cap (`server.keepalive_requests`) counts work, this one counts time, and neither of them
+    /// times an idle connection out.
+    ///
+    /// `set_keepalive(None)` is the whole mechanism: pingora writes `Connection: close` itself from
+    /// `will_keepalive()` when it serialises the response header, so appending that header by hand
+    /// here would only be overwritten. That is also why this is the first hook rather than
+    /// `logging` -- by then the header is already on the wire. HTTP/2 ignores `set_keepalive` (and
+    /// has no GOAWAY entry point), so like the request cap this is HTTP/1 only.
+    async fn early_request_filter(
+        &self,
+        session: &mut Session,
+        _ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if !self.keepalive_time.is_zero()
+            && connection_age(session).is_some_and(|age| age >= self.keepalive_time)
+        {
+            session.set_keepalive(None);
+        }
+        Ok(())
     }
 
     /// Everything that can answer without an upstream: admission checks, rewrites, static
@@ -1336,6 +1366,25 @@ fn cache_eligible(req: &RequestHeader) -> bool {
     true
 }
 
+/// How long the socket under this request has been open, or `None` when the transport recorded no
+/// such moment. The first layer of the digest is the L4 stream, whose timestamp is taken at
+/// `accept()` and carried into every request that reuses the connection -- so the answer does not
+/// restart at request two. It is a `SystemTime`, so an NTP step moves it, and its default value is
+/// the epoch, which would read as a connection 56 years old: a year is the guard that separates the
+/// two without capping a limit anyone would configure.
+fn connection_age(session: &Session) -> Option<Duration> {
+    session
+        .as_downstream()
+        .digest()?
+        .timing_digest
+        .iter()
+        .find_map(|layer| layer.as_ref())?
+        .established_ts
+        .elapsed()
+        .ok()
+        .filter(|age| *age < Duration::from_secs(365 * 86_400))
+}
+
 fn is_tls(session: &Session) -> bool {
     session
         .as_downstream()
@@ -1934,9 +1983,9 @@ async fn serve_file(
     // the file the configuration actually names, and that one's errors are the ones worth
     // reporting.
     // The coding this client's body would carry, and whether the sidecar is the one that answers:
-    // a `.gz` stands for gzip bytes, so a client this location would serve brotli does not get it.
+    // a sidecar stands for one coding's bytes, so the coding this client would get decides which
+    // name to look for: a client this location would serve brotli does not get the `.gz`.
     let coding = coding_for(location, session.req_header());
-    let gz_client = coding == Some("gzip");
     // A sidecar is a convenience, so anything unusual about it means the configured file answers
     // instead. The check is an `lstat`, which costs less than the failed `open` it replaces when
     // there is no sidecar, and it settles two things at once: only a regular file's bytes can be
@@ -1944,11 +1993,14 @@ async fn serve_file(
     // the wire means a promised length and no body), and it may not be a symlink -- the
     // containment `decide` proved was about the file the configuration names, and nothing here has
     // proven where this link points.
-    let sidecar = gz_client
-        .then(|| staticfile::gz_sidecar(path))
+    let sidecar = coding
+        .and_then(|coding| staticfile::sidecar(path, coding))
         .filter(|found| std::fs::symlink_metadata(found).is_ok_and(|meta| meta.is_file()));
     let mut served = path;
-    let mut precompressed = false;
+    // The coding the bytes on the wire carry because a sidecar stood in for the configured file --
+    // `Content-Encoding` says this, not a hard-coded `gzip`, which is how the second and third
+    // coding got left out the first time this was written.
+    let mut precompressed: Option<&'static str> = None;
     let cache = crate::filecache::handle();
     let wanted = sidecar.as_deref().unwrap_or(path);
     // The byte cache is asked for whichever file this request would open -- the sidecar when there
@@ -1963,7 +2015,7 @@ async fn serve_file(
         Some((head, meta)) => {
             if sidecar.is_some() {
                 served = wanted;
-                precompressed = true;
+                precompressed = coding;
             }
             Opened {
                 meta,
@@ -1974,7 +2026,7 @@ async fn serve_file(
         None => match sidecar.as_deref().map(open_static) {
             Some(Ok(found)) => {
                 served = sidecar.as_deref().unwrap_or(path);
-                precompressed = true;
+                precompressed = coding;
                 found
             }
             _ => match open_static(path) {
@@ -2009,7 +2061,8 @@ async fn serve_file(
     // saw it has no way to know the other one exists, and would happily hand compressed bytes to a
     // client that never asked for them.
     let varies = !location.codings.none()
-        && (precompressed || staticfile::compressible(staticfile::content_type(path), meta.len));
+        && (precompressed.is_some()
+            || staticfile::compressible(staticfile::content_type(path), meta.len));
     let (mut header, outcome) = {
         let req = session.req_header();
         let info = RequestInfo {
@@ -2021,8 +2074,8 @@ async fn serve_file(
         // 代表的那个名字说:客户端解开的是它要的那个文件。
         let template = files.header_template_as(served, path, &meta);
         let mut header = staticfile::response_header(path, &meta, &info, Some(&template));
-        if precompressed {
-            header.insert_header(header::CONTENT_ENCODING, "gzip").ok();
+        if let Some(coding) = precompressed {
+            header.insert_header(header::CONTENT_ENCODING, coding).ok();
         }
         if varies {
             header.append_header(header::VARY, "accept-encoding").ok();
@@ -2038,7 +2091,7 @@ async fn serve_file(
     if header.status == StatusCode::NOT_MODIFIED {
         // The variant this request would have got, described the way its `200` describes it: the
         // encoder never sees a response with no body to feed it.
-        if varies && !precompressed {
+        if varies && precompressed.is_none() {
             if let Some(coding) = coding {
                 staticfile::describe_variant(&mut header, coding);
             }
@@ -2073,7 +2126,7 @@ async fn serve_file(
         }
         // Several ranges at once are one multipart body, not one range: the envelope replaces the
         // header this one was built with.
-        RangeOutcome::Multiple(ranges) if !precompressed => {
+        RangeOutcome::Multiple(ranges) if precompressed.is_none() => {
             return serve_multipart(session, header, path, &meta, ranges, location, opened).await;
         }
         // Whole bytes, which is also the answer to a multi-range request for a precompressed file:
@@ -2105,7 +2158,7 @@ async fn serve_file(
     // bytes a client gets are the same bytes either way. It declines a `HEAD` (nothing to
     // compress) and a client this location has no coding for. A range stays a range over the plain
     // bytes -- what the client decodes is the range it asked for.
-    let mut compress = if precompressed || !varies || coding.is_none() {
+    let mut compress = if precompressed.is_some() || !varies || coding.is_none() {
         None
     } else {
         compressor(location.codings, session.req_header())
