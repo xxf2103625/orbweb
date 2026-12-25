@@ -34,6 +34,7 @@ cd web && pnpm lint              # oxlint
 ./tmp/upgrade_check.sh           # 零停机升级:23 项断言,约 45 秒(要 Linux)
 ./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存:静态、开着访问日志的静态、命中缓存的反代、反代,四格 × 两种连接方式,约 2 分钟(要 Linux + nginx + ab)
 ./tmp/x_alloc.sh                 # 分配计数(要先给 mimalloc 开 debug feature,见下表)
+./tmp/x_cost.sh                  # 每请求成本:CPU 与上下文切换(STRACE=1 再加系统调用表),CASE=orbweb2|orbweb4|nginx2|ret|tiny(要 Linux + nginx + ab)
 ./tmp/proxy_profile.sh           # 反代剖析:吞吐 + wrk 百分位 + /proc 计时 + RSS 三时刻 + syscall,约 1 分钟(要 Linux + nginx + ab + wrk + strace)
 ```
 
@@ -61,6 +62,7 @@ cd web && pnpm lint              # oxlint
 | 端到端 | `tmp/upgrade_check.sh`(Linux) | 起真进程 + 打流,断言升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应、期间短请求全 200、旧进程退出、`listen:` 里 reload 拒掉的那一项在新进程上起来、旧进程日志里是 `SIGQUIT received` 而不是 terminate、管理口在交接之后仍应答(它不在 fd 交接名单里,新进程必须等旧进程松手)、冷启动的 `--upgrade` warn 之后自己 bind |
 | 基准 | `tmp/bench_linux.sh`(Linux) | 同一容器里 nginx 与 orbweb 对打四格:静态文件、同一文件开着访问日志、反代到同一个 nginx 后端、同一个反代前面加一层缓存(实测第一发 `MISS` 之后全是 `HIT`),`ab` 打流,报 RPS 中位、每请求均值毫秒、RSS 与线程数。日志那格的 orbweb 是第二个进程(`access_log` 是 server 级键,不是监听口级),RSS 与线程按各自的 `-c` 参数分别算。数字是容器口径,只用来发现回归 |
 | 分配计数 | `tmp/x_alloc.sh`(Linux) | 把 `Cargo.toml` 里 `mimalloc` 那行临时加上 `features = ["debug"]` 重编,压完基准的静态 keepalive 那一格(200 000 请求,日志关),退出时 `MIMALLOC_SHOW_STATS=1` 打逐 size-class 的分配次数与字节 —— 用来把「少一次分配」这类说法变成两个可比的数,而不是推断。feature 要手动开、量完手动关,常态构建不带它 |
+| 每请求成本 | `tmp/x_cost.sh`(Linux) | 基准里静态 keepalive 那一格按**整次请求数**取数(4 × 50 000,`ab -c 50`),报每请求 CPU(进程树里所有线程的 utime+stime 差 ÷ 请求数)、占用核数、上下文切换次数;`STRACE=1` 再附每请求的系统调用表(要挂到每个**已存在**的线程,ptrace 期间的吞吐不算数;seize 需要 `CAP_SYS_PTRACE`,`docker run` 默认不给,挂不上时脚本明说)。`CASE=ret`/`tiny` 用 `return:` 站点(4688 / 3 字节)把固定成本与响应体、文件分开量,`XAA` 塞 20 个请求头就量出每个请求头的价钱。数字进 TODO 6.15;这是持续压的口径,比 `bench_linux.sh` 一段一段压低约 15%,两种口径别对撞 |
 | 反代剖析 | `tmp/proxy_profile.sh`(Linux) | 反代专用:同一个后端起 nginx 与 orbweb 两个口,再加第三个 orbweb 口 `proxy_headers: false` 做对照。报三轮中位 RPS(新建连接 / keepalive)、`wrk` 的 P50/P99、`/proc` 的 on-cpu 与 runqueue 毫秒、上下文切换、三个时刻的 RSS(启动、压完、静置 2 秒)、以及两种连接方式下的 syscall 计数。`ORB_THREADS` / `NGINX_WORKERS` 一起改就是扩容测试。它拒绝在容器里还有上一轮残留进程时读数 |
 | 端到端 | `tmp/acme_check.sh` | pebble(本地 CA,配成签 120 秒证)+ challtestsrv,断言首次签发**不自动发生**、`POST /certs/issue` 之后 order → HTTP-01 → 安装 → 握手验证通过、续期窗口打开后自动换证、challenge 路径不被站点限速挡住、CA 不可达时从磁盘恢复;证书选择:没有覆盖某名字的证就握手失败、无 SNI 与自有名字拿 `tls.cert`、TLS1.2 在空 acceptor 上也能握手、偏向 RSA 的 `signature_algorithms` 不许把别的站点的证顶上来 |
 
