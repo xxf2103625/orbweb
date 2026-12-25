@@ -11,12 +11,13 @@
 #   docker exec owlinux bash -c 'mkdir -p /work/tmp && cp /src/tmp/bench_linux.sh /work/tmp/ && \
 #     cd /work && BIN=/target-linux/release/orbweb RUN=/work/bench ./tmp/bench_linux.sh'
 #
-# Both servers get the same four jobs -- serve a 4 KiB file, the same file with the access log on,
-# and proxy to the same upstream, plain and through a response cache -- from the same nginx upstream
-# process, so the difference being measured is the layer and nothing else. Both get 2
-# threads/workers, which is what a small entry box would run.
+# Both servers get the same jobs -- serve a 4 KiB file, the same file with the access log on, proxy
+# to the same upstream plain and through a response cache, and (orbweb only) serve that same file
+# again with `server.file_cache` on -- from the same nginx upstream process, so the difference being
+# measured is the layer and nothing else. Both get 2 threads/workers, which is what a small entry
+# box would run.
 #
-# Two of the four exist because the first two hide something. The plain cells run with
+# Two of the rows exist because the first two hide something. The plain cells run with
 # `access_log: false` on both servers, so a regression in the access-log path cannot be seen there;
 # `logged` turns it on for both. And nothing in the plain cells touches the response cache at all, so
 # `cache` proxies the same upstream through one -- an in-memory store against nginx's `proxy_cache`
@@ -46,6 +47,7 @@ NGINX_LOGGED=127.0.0.1:18384
 ORB_LOGGED=127.0.0.1:18385
 NGINX_CACHE=127.0.0.1:18386
 ORB_CACHE=127.0.0.1:18387
+ORB_STATIC_FC=127.0.0.1:18388
 UPSTREAM=127.0.0.1:18390
 
 if [ "$(uname -s)" != Linux ]; then
@@ -55,6 +57,10 @@ fi
 [ -x "$BIN" ] || { printf 'bench_linux: %s is not an executable (cargo build --release?)\n' "$BIN"; exit 2; }
 command -v ab >/dev/null || { echo 'bench_linux: apache2-utils (ab) is missing'; exit 2; }
 command -v nginx >/dev/null || { echo 'bench_linux: nginx is missing'; exit 2; }
+# `hey` supplies the latency percentiles; `ab`'s table rounds them to whole milliseconds, which at
+# these speeds is 1 ms for everything. Optional: the columns say `n/a` without it.
+command -v hey >/dev/null || printf 'bench_linux: hey is missing (apt-get install -y hey); percentile columns will say n/a\n'
+
 
 rm -rf "$RUN"
 mkdir -p "$RUN/www"
@@ -184,6 +190,31 @@ upstreams:
     servers: ["$UPSTREAM"]
 YAML
 
+# `static-fc` is the same static job with `server.file_cache` on: the small hot file is served out of
+# the byte cache instead of `open`+`fstat`+`read` (TODO 6.18). It cannot share the process with the
+# plain `static` cell either -- the key is server-wide -- and it has no nginx counterpart, because
+# the point of the row is orbweb against itself, not orbweb against nginx.
+cat > "$RUN/orbweb-static-fc.yaml" <<YAML
+server:
+  threads: 2
+  pid_file: $RUN/orbweb-static-fc.pid
+  upgrade_sock: $RUN/orbweb-static-fc.sock
+  access_log:
+    enabled: false
+  file_cache: 8m
+listen:
+  - id: static
+    addr: $ORB_STATIC_FC
+sites:
+  - name: static
+    default_site: true
+    listen: [static]
+    locations:
+      - path: /
+        root: $RUN/www
+        index: [bench.html]
+YAML
+
 # The logged cell cannot share the process: `access_log` is a server-wide key, and running the plain
 # cells with logging off is the point of them.
 cat > "$RUN/orbweb-logged.yaml" <<YAML
@@ -211,6 +242,7 @@ YAML
 cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
   [ -n "${ORB_LOG:-}" ] && kill "$ORB_LOG" 2>/dev/null
+  [ -n "${ORB_FC:-}" ] && kill "$ORB_FC" 2>/dev/null
   [ -n "${NGX:-}" ] && nginx -c "$RUN/nginx.conf" -s quit 2>/dev/null
   wait 2>/dev/null
 }
@@ -223,6 +255,8 @@ for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$UPSTREAM/bench.html" 
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_STATIC/bench.html" 2>/dev/null && break; sleep 0.25; done
 "$BIN" run -c "$RUN/orbweb-logged.yaml" > "$RUN/orbweb-logged.log" 2>&1 & ORB_LOG=$!
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_LOGGED/bench.html" 2>/dev/null && break; sleep 0.25; done
+"$BIN" run -c "$RUN/orbweb-static-fc.yaml" > "$RUN/orbweb-static-fc.log" 2>&1 & ORB_FC=$!
+for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_STATIC_FC/bench.html" 2>/dev/null && break; sleep 0.25; done
 
 # Both must actually serve the same bytes, or the comparison is between a response and an error.
 want_same() {
@@ -234,6 +268,7 @@ want_same "$NGINX_STATIC" "$ORB_STATIC"
 want_same "$NGINX_PROXY" "$ORB_PROXY"
 want_same "$NGINX_LOGGED" "$ORB_LOGGED"
 want_same "$NGINX_CACHE" "$ORB_CACHE"
+want_same "$ORB_STATIC" "$ORB_STATIC_FC"
 
 median() { sort -n | awk '{a[NR]=$1} END{if (NR==0) print "n/a"; else print a[int((NR+1)/2)]}'; }
 
@@ -250,6 +285,25 @@ run_ab() { # run_ab LABEL EXTRA HOST -> writes $RUN/<LABEL>.ab, prints "<rps> <m
   p99=$(awk '/^ *99%/{print $2; exit}' "$out")
   failed=$(sed -n 's/^Failed requests:[[:space:]]*\([0-9]*\).*/\1/p' "$out")
   printf '%s %s %s %s\n' "${rps:-0}" "${mean:-0}" "${p99:-0}" "${failed:-0}"
+}
+
+# `hey -z` runs on a wall-clock window instead of a request count, so the number of requests it
+# makes varies; only the latency distribution is taken from it, and the RPS column stays ab's.
+run_hey() { # run_hey LABEL MODE HOST -> writes $RUN/<LABEL>.hey, prints "<p50> <p95> <p99>" in ms
+  local label=$1 mode=$2 extra=""
+  # hey reuses connections unless told not to, which is the opposite way round from ab's `-k`.
+  [ "$mode" = fresh ] && extra="-disable-keepalive"
+  command -v hey >/dev/null || { printf 'n/a n/a n/a\n'; return; }
+  hey -z "${HEY_SECONDS:-3}s" -c "$C" $extra "http://$3/" > "$RUN/$label.hey" 2>&1 || true
+  # hey prints `  50% in 0.0004 secs`; the seconds become milliseconds here. The number is picked by
+  # shape rather than by column, because that line's layout is the one thing about hey's output that
+  # has moved between versions.
+  awk '/Latency distribution/{want=1; next} want && /^ *[0-9]+%/ {
+         pct = $1; gsub(/%/, "", pct); s = ""
+         for (i = 2; i <= NF && s == ""; i++) if ($i ~ /^[0-9]+(\.[0-9]+)?$/) s = $i
+         if (pct == 50) p50 = s; if (pct == 95) p95 = s; if (pct == 99) p99 = s
+       } END { printf "%s %s %s\n", (p50 ? p50 * 1000 : "n/a"), (p95 ? p95 * 1000 : "n/a"), (p99 ? p99 * 1000 : "n/a") }' \
+    "$RUN/$label.hey"
 }
 
 # Every process of one server counts: nginx's workers hold the responses, its master holds nothing.
@@ -274,15 +328,17 @@ threads() { # threads PID_PATTERN -> worker/thread count across matching process
 printf 'box: %s, %s cores, %s\n' "$(uname -sr)" "$(nproc)" "$(sed -n 's/^model name[[:space:]]*:[[:space:]]*\(.*\)/\1/p' /proc/cpuinfo | head -1)"
 printf 'load: ab -n %s -c %s, %s rounds per cell\n' "$N" "$C" "$ROUNDS"
 printf 'servers: nginx %s, orbweb %s\n' "$(nginx -v 2>&1 | sed 's|.*/||')" "$($BIN check -c "$RUN/orbweb.yaml" 2>&1 | tail -1 | cut -c1-40)"
-printf '\n| server | job | connections | RPS (median of %s) | mean ms/req | P99 ms | failed | RSS MiB | threads |\n' "$ROUNDS"
-printf '| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n'
+printf '\n| server | job | connections | RPS (median of %s) | mean ms/req | P99 ms | failed | hey P50/P95/P99 ms | RSS MiB | threads |\n' "$ROUNDS"
+printf '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n'
 
-for job in static logged cache proxy; do
+for job in static staticfc logged cache proxy; do
   for mode in fresh keepalive; do
     extra=""
     label_conns="one per request"
     if [ "$mode" = keepalive ]; then extra="-k"; label_conns="keepalive"; fi
     for server in nginx orbweb; do
+      # The byte-cache row has no nginx side: it is the same server with the key on and off.
+      [ "$job" = staticfc ] && [ "$server" = nginx ] && continue
       case "$server/$job" in
         nginx/static) host=$NGINX_STATIC; pat='nginx: (master|worker)';;
         nginx/proxy) host=$NGINX_PROXY; pat='nginx: (master|worker)';;
@@ -294,6 +350,7 @@ for job in static logged cache proxy; do
         orbweb/proxy) host=$ORB_PROXY; pat="$BIN run -c $RUN/orbweb.yaml";;
         orbweb/logged) host=$ORB_LOGGED; pat="$BIN run -c $RUN/orbweb-logged.yaml";;
         orbweb/cache) host=$ORB_CACHE; pat="$BIN run -c $RUN/orbweb.yaml";;
+        orbweb/staticfc) host=$ORB_STATIC_FC; pat="$BIN run -c $RUN/orbweb-static-fc.yaml";;
       esac
       rps_list=""
       last=""
@@ -306,8 +363,9 @@ for job in static logged cache proxy; do
       mean=${last#* }; mean=${mean%% *}
       p99=${last#* }; p99=${p99#* }; p99=${p99%% *}
       failed=${last##* }
-      printf '| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
-        "$server" "$job" "$label_conns" "$med" "$mean" "$p99" "$failed" \
+      hey_p=$(run_hey "$job-$mode-$server" "$mode" "$host")
+      printf '| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+        "$server" "$job" "$label_conns" "$med" "$mean" "$p99" "$failed" "$hey_p" \
         "$(rss_mib "$pat")" "$(threads "$pat")"
     done
   done

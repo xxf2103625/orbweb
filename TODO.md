@@ -362,6 +362,34 @@
   - 顺手:整份文件都在一块里的那些请求不再造 `tokio::fs::File`(用不上的注册),body 从 `Bytes::from(head)` 切片而来,不再拷一份。
   - 现在两边的每请求系统调用一样多(`recvfrom`/`openat`/`fstat`/`read`/`sendto`×2 + 每连接一次 `accept`),`epoll_ctl` 0.005 次/请求、`futex` 0.002 次/请求 —— **第三轮记的「每请求 2 次 `epoll_ctl` 与 3–4 次 `futex` 唤醒」到第四轮已经不成立**,按实数改掉。多出来的那一次 `sendto` 是 pingora 把 header 与 body 分两次写(h1 没有 nginx `tcp_nopush` 的合并),要合得改 pingora 的写路径;再往下的差距是 pingora 每请求建 session 与解析的用户态时间。
 
+- 第五轮(同一容器、同一 fixture;`tmp/bench_linux.sh` 两处扩:多一格 `staticfc`(orbweb 自己开 `server.file_cache`,单起一个进程,nginx 没有对应行 —— 这一格比的是 orbweb 对自己),百分位列改由 `hey -z 3s -c 50` 量(`ab` 的百分位表是整毫秒,这个速度下全是 1 ms)。`ROUNDS=3` 取中位:
+
+| server | 格子 | 连接 | RPS | 均值 ms/req | hey P50/P95/P99 ms | RSS MiB | 线程 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| nginx | 静态 | 新建 | 40 620 | 1.231 | 0.5 / 1 / 1.6 | 14.0 | 3 |
+| orbweb | 静态 | 新建 | 44 981 | 1.132 | 1 / 1.5 / 2.1 | 43.5 | 12 |
+| nginx | 静态 | keepalive | 175 425 | 0.285 | 0.2 / 0.5 / 0.8 | 14.0 | 3 |
+| orbweb | 静态 | keepalive | 95 092 | 0.533 | 0.6 / 1 / 1.2 | 43.7 | 12 |
+| orbweb | 静态 + `file_cache` | 新建 | 47 659 | 1.049 | 0.9 / 1.3 / 1.8 | 28.9 | 7 |
+| orbweb | 静态 + `file_cache` | keepalive | 122 088 | 0.410 | 0.5 / 0.8 / 1 | 28.8 | 7 |
+| nginx | 带日志 | 新建 | 40 802 | 1.225 | 0.4 / 1 / 1.7 | 14.0 | 3 |
+| orbweb | 带日志 | 新建 | 44 587 | 1.121 | 1.1 / 1.6 / 2.1 | 28.4 | 7 |
+| nginx | 带日志 | keepalive | 202 782 | 0.247 | 0.2 / 0.4 / 0.6 | 14.4 | 3 |
+| orbweb | 带日志 | keepalive | 84 403 | 0.592 | 0.7 / 1.1 / 1.3 | 29.7 | 7 |
+| nginx | 缓存 | 新建 | 2 834 | 17.645 | 0.2 / 0.2 / 0.3 | 14.9 | 3 |
+| orbweb | 缓存 | 新建 | 38 551 | 1.334 | 1.5 / 2.2 / 2.6 | 48.2 | 12 |
+| nginx | 缓存 | keepalive | 3 292 | 15.190 | 0.1 / 0.1 / 0.2 | 15.1 | 3 |
+| orbweb | 缓存 | keepalive | 48 144 | 1.017 | 1.2 / 1.7 / 2 | 47.1 | 12 |
+| nginx | 反代 | 新建 | 42 282 | 1.182 | 0.6 / 0.9 / 1.6 | 15.0 | 3 |
+| orbweb | 反代 | 新建 | 38 842 | 1.287 | 1.5 / 2.2 / 2.6 | 53.8 | 12 |
+| nginx | 反代 | keepalive | 138 323 | 0.361 | 0.4 / 0.6 / 0.8 | 15.1 | 3 |
+| orbweb | 反代 | keepalive | 50 119 | 1.030 | 1.1 / 1.6 / 1.8 | 49.5 | 12 |
+
+  - `file_cache` 那一格就是 6.18 那笔钱在正式夹具上的读数:静态 keepalive **95 092 → 122 088(+28%)**,新建连接 44 981 → 47 659(+6%),P50 0.6 → 0.5 ms、P95 1.0 → 0.8 ms。6.18 的一次性脚本量的是每请求 CPU(18.0 → 14.5 µs,+29%),这一格量的是吞吐,同一个改动两条口径,数对得上。
+  - RSS 那两行**不可比**:`orbweb.yaml` 那个进程同时服务静态/缓存/反代三格(带着响应缓存与 upstream pools),`static-fc` 进程只服务静态一格。这一格要说的是「同一份文件开不开字节缓存」,不是「省了 15 MiB」。
+  - `hey` 与 `ab` 是两个口径,别对撞:`hey` 量的是请求写出去到收到响应头,不含建连;`ab` 的 `Time per request` 是「总时间 ÷ 请求数」,新建连接那几行里含建连。所以静态新建行的 `ab` 均值 1.13 ms 与 `hey` 的 P50 1 ms 只是碰巧接近。最刺眼的是 nginx 缓存那一格:`ab` 说 15–17 ms/req,`hey` 说 P50 0.1–0.2 ms,差两个数量级,这一格两边本来就不是同一层东西(nginx 的 `proxy_cache` 对 orbweb 的响应缓存),没去查为什么 —— 表里同时留两列就是为了让这种不一致看得见。`hey -q` 在 0.1.4 里是 QPS 限流而不是安静,照抄旧笔记会把整次跑量变成一次参数错误。
+  - 仍未做的:真机 Linux 的数(这台是笔记本上的容器,负载生成器同机,吞吐单轮能摆 ±20%);`hey` 的吞吐不进表(窗口制,与 `ab` 的请求数制不同口径)。
+
 ### 6.3 真机部署验证:xg(顶替 nginx,已执行)
 
 环境:Ubuntu 24.04.4,4 核 / 7.8G,域名在 Cloudflare 后面;原来跑 nginx 1.24.0 + certbot,四个站点(两个纯静态、两个「SPA + 反代」,其中一个带 WebSocket 路径)。node 从发行版的 18.19.1 换到 NodeSource 22.24.0(`web/engines.node >=22.22.0` 在 18 上装都装不上),`pnpm install --frozen-lockfile && pnpm build` 出 `web/dist`,`cargo build --release` 7m26s。切换就是 `systemctl stop nginx` → `orbweb run --test` → `systemctl start orbweb`,配置逐条翻译自 `sites-enabled/{book,manju,rust_ws}`,certbot 的四张证拷成副本预置进 ACME 目录。
@@ -910,7 +938,7 @@ pingora 那边的字段是 `HttpServerOptions.keepalive_request_limit`,它自己
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,40 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
 - [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 23 项,Linux 容器 + 部署机各一遍),见 6.2、6.3、6.7 与 6.8
-- [~] 基准:与 nginx 同容器对比跑过四轮(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 当时仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。第四轮把静态 keepalive 从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒,`strace` 数出来的系统调用与 nginx 齐平),`hey` 仍未用,真机 Linux 上的数字待补。6.7 另有一轮**同容器 A/B**(改前 `ecebba5` 与改后各三遍、顺序交错):四格全在同一二进制自身的重复散布之内,nginx 对照自己摆 5.6% —— 吞吐读不出变化,能读出来的是每请求分配次数(访问日志开着时 102 → 66)
+- [~] 基准:与 nginx 同容器对比跑过四轮(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 当时仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。第四轮把静态 keepalive 从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒,`strace` 数出来的系统调用与 nginx 齐平),真机 Linux 上的数字待补。6.7 另有一轮**同容器 A/B**(改前 `ecebba5` 与改后各三遍、顺序交错):四格全在同一二进制自身的重复散布之内,nginx 对照自己摆 5.6% —— 吞吐读不出变化,能读出来的是每请求分配次数(访问日志开着时 102 → 66)。第五轮(6.2)在夹具里加了 `server.file_cache` 那一格(静态 keepalive 95 092 → 122 088,+28%)并把百分位改由 `hey` 量,`ab` 只留吞吐与均值
 
 ## 待决策(需拍板)
 
