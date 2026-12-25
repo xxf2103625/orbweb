@@ -498,6 +498,8 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 存储有两个后端。`server.cache.dir` 没配就整份在内存里,重启即空;配了则 body 落成该目录下的文件(键、meta、URL 文本仍在内存的索引里,所以命中判定不多花一次系统调用),重启读回来 —— 启动日志里那条 `cache: N stored responses (B of M bytes) read from <dir>` 说的就是读回了几条。落成文件的写入是「临时文件写完再改名」,所以读者要么看到完整的 body、要么什么都看不到;不做 fsync,掉电可能丢最后写入的几条。读回时解析不了的文件、以及存储的 `Content-Length` 与文件里 body 长度不符的文件,当场删掉(启动日志末尾的 `N unreadable files dropped`)。
 
+重建索引只读每个文件的帧(几 KB),不读 body —— body 的长度就是文件大小。2000 个对象、381 MiB 的目录,`open`(扫描 + 反序列化 meta + 建索引 + 预算核对)37.4 ms(release 构建、页缓存已热、macOS/APFS;对照:逐个读整个文件要 58.9 ms,冷缓存下读的是 3 MiB 而不是 381 MiB)。
+
 主动失效有:`POST /cache/purge` 按完整 URL、前缀、站点名,或 `{"all":true}` 清掉这台进程存的全部,见 [07-admin-api.md](07-admin-api.md)。
 
 ## 响应压缩
