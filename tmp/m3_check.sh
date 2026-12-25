@@ -301,6 +301,17 @@ want "and answers with the version it wrote" "$(printf '%s' "$r" | field .versio
 ver=$((ver + 1))
 want "the site answers on its new name" "$(req alias.test / | code_of)" "200"
 has "the rewritten entry is what the file says" "$(api GET /sites/one | body_of)" 'alias.test'
+# 站点写在入口文件里,no-op 也不该再走整份 apply:同样的正文再 PUT 一遍,版本不动、说清没改。
+# 判据是**文件本身**已经是这段文字,不是「跑着的是不是它」—— 与 fragment 那条、与
+# `PUT /sites/{name}/enabled` 的提前返回同一条规则;一次没应用的外部编辑照旧留在 pending 里,
+# 那是 `GET /sites` 的 `live:false` 与 `POST /reload`(或 watcher)的活儿。
+r=$(api PUT /sites/one "$edited" "If-Match: $ver")
+want "rewriting the same block into the entry file spends no version" \
+  "$(printf '%s' "$r" | field .version)" "$ver"
+want "and says it changed nothing, the way a fragment write does" \
+  "$(printf '%s' "$r" | field .unchanged)" "true"
+has "  naming the file whose contents already said this" "$(printf '%s' "$r" | field .note)" \
+  "tmp/m3-live.yaml already holds this configuration"
 has "the other site is still there" "$(grep -c 'name: gone' $CFG)" "1"
 has "and the file's own comments survived" "$(grep -c '# Nothing listens here' $CFG)" "1"
 
@@ -541,17 +552,17 @@ want "the status view shows both backends" \
 has "the file holds the list in block form" "$(sed -n '/^  app-a:/,/^  app-b:/p' $CFG)" '- "127.0.0.1:19101"'
 has "with the weight written out" "$(sed -n '/^  app-a:/,/^  app-b:/p' $CFG)" 'weight: 2'
 has "and the neighbouring pool untouched" "$(grep -c 'servers: \["127.0.0.1:19102"\]' $CFG)" "1"
-# 条目写在入口文件里时,no-op 走的仍是整份 apply:文件重写一遍、配置重应用一遍,于是照旧发一个
-# 版本,也没有 `unchanged`(条目在 fragment 里时的对照见下面 `PUT /sites/frag` 那两条)。这里钉
-# 的是这个不对称本身 —— 哪天要把入口这条路径也接上 NoChange,先响的是这两条,那时一起要改的是
-# `docs/07` 的两行,而要想清楚的是「磁盘已经是这段文字、跑着的却不是它」时跳过 apply 会不会让
-# 一次外部编辑继续不生效。
+# 后端列表写在入口文件里也一样:no-op 不再重写文件、不再重应用、不再发版本 —— 三个写端点对
+# 「文件里已经是这段文字」的答案从此与条目写在哪个文件无关(条目在 fragment 里的对照见下面
+# `PUT /sites/frag` 那两条)。
 ver=$(api GET /status '' | field .version)
 r=$(api PUT /upstreams/app-a/servers '{"servers":["127.0.0.1:19101",{"addr":"127.0.0.1:19102","weight":2}]}' 'Content-Type: application/json' "If-Match: $ver")
-want "a pool that lives in the entry file spends a version even rewritten byte for byte" \
-  "$(printf '%s' "$r" | field .version)" "$((ver+1))"
-want "and does not say it changed nothing, because it did write and re-apply the file" \
-  "$(printf '%s' "$r" | field .unchanged)" "null"
+want "a pool that lives in the entry file spends no version when rewritten byte for byte" \
+  "$(printf '%s' "$r" | field .version)" "$ver"
+want "and says it changed nothing, like every other file" \
+  "$(printf '%s' "$r" | field .unchanged)" "true"
+has "  with the entry file named in the note" "$(printf '%s' "$r" | field .note)" \
+  "tmp/m3-live.yaml already holds this configuration"
 # Both echo backends answer, so a weighted pool has to reach both of them.
 seen=$(for _ in 1 2 3 4 5 6; do req one.test / | grep -o '"backend": "a[12]"'; done | sed 's/.*"\(a[12]\)".*/\1/' | sort -u | tr '\n' ' ')
 want "both backends serve" "$seen" "a1 a2 "

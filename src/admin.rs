@@ -1336,6 +1336,13 @@ async fn write_file(
     let who = actor.to_string();
     let outcome = blocking(move || {
         if path == entry {
+            // A byte-identical write to the entry file is the same nothing a byte-identical write to
+            // a fragment is. Without this question the entry-file answer to "I already wrote this"
+            // is a new version, a new audit line and a rollback slot -- and the `unchanged` field
+            // the page branches on means "the entry happens to live in a fragment".
+            if let Some(note) = applier.already_holds(&text) {
+                return Ok(Written::Unchanged(note));
+            }
             return applier
                 .apply(Source::Text(&text), &who)
                 .map(|applied| Written::Applied(applied.version))

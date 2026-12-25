@@ -465,6 +465,32 @@ impl Applier {
         std::fs::read_to_string(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
+    /// Whether the entry file already holds exactly this text, in which case the answer is the
+    /// `NoChange` sentence for it. This is the entry-file twin of what [`Self::apply_file_edit`]
+    /// answers for a fragment, and exists because one write path -- `admin::write_file` on an entry
+    /// that lives in the entry file -- goes through `apply(Source::Text)` rather than a file edit:
+    /// without this question a byte-identical rewrite there rewrites the file, re-applies the whole
+    /// configuration and spends a version, an audit line and a rollback slot on nothing, and the
+    /// `unchanged` answer means "the entry happens to live in a fragment".
+    ///
+    /// "Already" is judged against the file, not against what is serving, so a pending out-of-band
+    /// edit stays pending. That is the rule `PUT /sites/{name}/enabled` already answers with
+    /// (`edited == text`) and the rule the fragment path answers with; surfacing the pending edit is
+    /// `GET /sites`'s `live: false` and `POST /reload` (or the watcher), not this branch's job.
+    pub fn already_holds(&self, text: &str) -> Option<String> {
+        // `apply_locked` appends a newline when the text lacks one, so a candidate that differs from
+        // the file only by that last newline *is* the file.
+        let normalized = if text.ends_with('\n') {
+            text.to_string()
+        } else {
+            format!("{text}\n")
+        };
+        self.file_text()
+            .ok()
+            .filter(|current| *current == normalized)
+            .map(|_| held_note(&self.path, &self.path))
+    }
+
     /// `(version, text)` for the configurations that can be rolled back to.
     pub fn history(&self) -> Vec<u64> {
         self.history
@@ -572,15 +598,7 @@ impl Applier {
             Err(e) => return Err(EditError::Io(format!("{}: {e}", path.display()))),
         };
         if previous == text {
-            return Err(EditError::NoChange(format!(
-                "{} already holds this {}",
-                path.display(),
-                if path == self.path {
-                    "configuration"
-                } else {
-                    "fragment"
-                }
-            )));
+            return Err(EditError::NoChange(held_note(path, &self.path)));
         }
         if let Err(e) = write_atomic(path, text) {
             return Err(EditError::Io(e));
@@ -809,6 +827,21 @@ impl Applier {
             log::warn!("cannot write {}: {e}", path.display());
         }
     }
+}
+
+/// The `NoChange` sentence for one of the configuration's own files: which file already says this,
+/// and what kind of file it is. One place, because the note names the file, and a client that shows
+/// it should not see two spellings of the same fact depending on which file the entry lives in.
+fn held_note(path: &Path, entry: &Path) -> String {
+    format!(
+        "{} already holds this {}",
+        path.display(),
+        if path == entry {
+            "configuration"
+        } else {
+            "fragment"
+        }
+    )
 }
 
 /// Write `text` to `path` through a temporary file in the same directory, so a reader either sees
