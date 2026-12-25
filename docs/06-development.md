@@ -36,7 +36,7 @@ cd web && pnpm lint              # oxlint
 #   docker exec owlinux bash -c 'tar -C /src -cf - tmp | tar -C /work -xf - ; cd /work && \
 #     BIN=/target-linux/release/orbweb bash tmp/cache_check.sh'
 ./tmp/upgrade_check.sh           # 零停机升级:23 项断言,约 45 秒(要 Linux)
-./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存:静态、开着访问日志的静态、命中缓存的反代、反代,四格 × 两种连接方式,约 2 分钟(要 Linux + nginx + ab)
+./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存:静态、开着 `file_cache` 的静态、开着 `cache.dir` 的缓存命中、开着访问日志的静态、命中缓存的反代、反代,六格 × 两种连接方式,约 3 分钟;`JOBS="cache cachedisk"` 只跑其中几格(要 Linux + nginx + ab)
 ./tmp/x_alloc.sh                 # 分配计数(要先给 mimalloc 开 debug feature,见下表)
 ./tmp/x_cost.sh                  # 每请求成本:CPU 与上下文切换(STRACE=1 再加系统调用表),CASE=orbweb2|orbweb4|nginx2|ret|tiny(要 Linux + nginx + ab)
 ./tmp/proxy_profile.sh           # 反代剖析:吞吐 + wrk 百分位 + /proc 计时 + RSS 三时刻 + syscall,约 1 分钟(要 Linux + nginx + ab + wrk + strace)
