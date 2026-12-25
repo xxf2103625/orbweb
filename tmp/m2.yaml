@@ -10,6 +10,9 @@ server:
   user: nobody
   grace_period: 2s
   max_retries: 2
+  # Small so the check can count a whole connection's worth of requests (see the cap check in
+  # tmp/m2_check.sh). Everything else here asks with curl, which reconnects per request anyway.
+  keepalive_requests: 4
   access_log:
     enabled: true
     format: json

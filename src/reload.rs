@@ -81,7 +81,9 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
                 &s.group,
                 s.grace_period,
                 s.max_retries,
-                s.upstream_keepalive_pool_size,
+                // Both are read when the proxy services are built. Nested in one element because this
+                // tuple is at the 12-element `Debug` arity limit already.
+                (s.upstream_keepalive_pool_size, s.keepalive_requests),
                 // The watcher's interval is read when its service is built, so editing it is a
                 // restart, not a reload: refuse it by name instead of reporting a success that
                 // leaves the old interval polling on.

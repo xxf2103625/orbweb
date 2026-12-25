@@ -49,7 +49,7 @@
 
 ```text
 orbweb: conf/orbweb.yaml: unknown field `servr`, expected one of `server`, `include`, `listen`, `upstreams`, `sites`
-orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `watch_config`, `access_log`, `cache`, `admin` at line 2 column 3
+orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `watch_config`, `access_log`, `cache`, `admin`, `auto_tls` at line 2 column 3
 orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of `rate`, `burst`, `key`, `concurrent`, `status`, `retry_after` at line 4 column 7
 ```
 
@@ -74,6 +74,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `grace_period` | 时长 | `15s` | 无上下限校验;systemd 的 `TimeoutStopSec` 必须明显大于它 | `--upgrade` |
 | `max_retries` | 整数 | `3` | **含第一次尝试**,`>= 1`;`0` → error。upstream 的 `retries + 1` 超过它会 warn | `--upgrade` |
 | `upstream_keepalive_pool_size` | 整数 | `128` | 无校验 | `--upgrade` |
+| `keepalive_requests` | 整数 | `1000` | 无校验;`0` = 不限(pingora 自己的默认)。数的是**下游**一条连接总共服务多少个请求,与 nginx 的 `keepalive_requests` 同义:第 N 个响应带 `Connection: close`。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
 | `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | `--upgrade` |
 | `access_log` | 映射 | 见下 | 见下 | **热加载** |
 | `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` | 见 `server.cache` | `--upgrade` |
