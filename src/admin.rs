@@ -2098,6 +2098,9 @@ struct PurgeBody {
     url: Option<String>,
     prefix: Option<String>,
     site: Option<String>,
+    /// `{"all": true}`: drop everything this process stores. `false` is not a target, so it lands
+    /// in the "give exactly one" refusal like a body that named nothing.
+    all: Option<bool>,
 }
 
 /// A purge target that cannot be a cache key: the store would answer "purged 0" to a request that
@@ -2119,8 +2122,9 @@ fn looks_like_key(target: &str) -> bool {
 }
 
 /// `POST /cache/purge` `{"url": "https://one.test/logo.png"}`,
-/// `{"prefix": "https://one.test/img/"}` or `{"site": "one"}` — drop stored responses without
-/// waiting for them to expire, which is the whole point of deploying a new version of an asset.
+/// `{"prefix": "https://one.test/img/"}`, `{"site": "one"}` or `{"all": true}` — drop stored
+/// responses without waiting for them to expire, which is the whole point of deploying a new
+/// version of an asset.
 ///
 /// `url` and `prefix` are the key text the store kept (`scheme://host/path?query`, the same string
 /// [`crate::proxy::Orbweb::cache_key_callback`] makes), because the store keys on its hash and a
@@ -2143,8 +2147,8 @@ async fn purge_cache(
                 .to_string(),
         ));
     };
-    let (matcher, what) = match (body.url, body.prefix, body.site) {
-        (Some(url), None, None) => {
+    let (matcher, what) = match (body.url, body.prefix, body.site, body.all) {
+        (Some(url), None, None, _) => {
             if !looks_like_key(&url) {
                 return Err(not_a_key(&url));
             }
@@ -2154,7 +2158,7 @@ async fn purge_cache(
                 what,
             )
         }
-        (None, Some(prefix), None) => {
+        (None, Some(prefix), None, _) => {
             if !looks_like_key(&prefix) {
                 return Err(not_a_key(&prefix));
             }
@@ -2165,7 +2169,7 @@ async fn purge_cache(
                 what,
             )
         }
-        (None, None, Some(site)) => {
+        (None, None, Some(site), _) => {
             let tables = state.applier.tables().to_vec();
             if !tables
                 .iter()
@@ -2189,11 +2193,18 @@ async fn purge_cache(
             };
             (Box::new(matcher) as Box<dyn Fn(&str) -> bool>, what)
         }
+        // The deploy-everything case the other three cannot say without first asking `GET /status`
+        // which sites this process answers for.
+        (None, None, None, Some(true)) => (
+            Box::new(|_stored: &str| true) as Box<dyn Fn(&str) -> bool>,
+            "the whole cache".to_string(),
+        ),
         _ => {
             return Err(ApiError::Status(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "give exactly one of `url` (one key), `prefix` (a subtree) or `site` (every host \
-                 that site answers), e.g. `{\"url\":\"https://one.test/logo.png\"}`"
+                "give exactly one of `url` (one key), `prefix` (a subtree), `site` (every host \
+                 that site answers) or `all` (everything this process stores), e.g. \
+                 `{\"url\":\"https://one.test/logo.png\"}`"
                     .to_string(),
             ));
         }

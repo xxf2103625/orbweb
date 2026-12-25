@@ -152,6 +152,15 @@ sites:
       - path: /assets/
         root: /Users/xxf/work/orbweb/tmp/web
         index: [index.html]
+      # 一条链:第一环不在就让给第二环。`/nochain/` 两环都不在,用来对照「一个都不在还是 404」。
+      - path: /chain/
+        root: /Users/xxf/work/orbweb/tmp/web
+        index: [index.html]
+        fallback: [/nope/index.html, /index.html]
+      - path: /nochain/
+        root: /Users/xxf/work/orbweb/tmp/web
+        index: [index.html]
+        fallback: [/nope-a.html, /nope-b.html]
       - path: /
         root: /Users/xxf/work/orbweb/tmp/web
         index: [index.html]
@@ -249,6 +258,28 @@ sites:
         return:
           status: 200
           body: "secure\n"
+
+  # location 级 `redirect_https`:同站里只有 `/tls-only` 要 HTTPS,`/` 照旧收明文。`/both` 上显式的
+  # `rewrite ... 302` 比它更具体,所以明文请求拿到那条 302 而不是 301。
+  - name: redirect-part
+    server_names: [part.test]
+    listen: [web, tls]
+    locations:
+      - path: /tls-only
+        redirect_https: true
+        return:
+          status: 200
+          body: "tls-only\n"
+      - path: /both
+        redirect_https: true
+        rewrite: {to: /plain, status: 302}
+        return:
+          status: 200
+          body: "both\n"
+      - path: /
+        return:
+          status: 200
+          body: "plain\n"
 
   - name: deny
     server_names: [deny.test]

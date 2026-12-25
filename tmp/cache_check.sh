@@ -317,6 +317,21 @@ want "a site name nothing answers is refused by name" "$(purge_code '{"site":"no
 has "and says which names there are" "$(purge '{"site":"nosuch"}')" 'no site named `nosuch`'
 want "a site and a URL in one call is refused" \
   "$(purge_code '{"url":"http://cache.test/hit","site":"twin"}')" "422"
+# 「整个缓存」:一次调用清掉所有站点存下的东西,不必先问 `GET /status` 这台进程服务哪些名字。
+curl -sS -m 10 -o /dev/null -H 'Host: twin.test' "$BASE/hit?cc=max-age=60&slot=all1" 2>/dev/null
+get '/hit?cc=max-age=60&slot=all2' >/dev/null
+all_body="$(purge '{"all":true}')"
+all_purged="$(purged "$all_body")"
+if [ "${all_purged:-0}" -ge 2 ]; then
+  ok "an all purge takes what every site stores ($all_purged entries)"
+else
+  bad "an all purge takes what every site stores" "got $all_purged, want >= 2"
+fi
+want "and leaves nothing stored" \
+  "$(echo "$all_body" | sed -n 's/.*"entries_left":\([0-9]*\).*/\1/p')" "0"
+want "a purged-away entry serves from the origin again" "$(cache_state '/hit?cc=max-age=60&slot=all2')" "MISS"
+want "all: false is not a target" "$(purge_code '{"all":false}')" "422"
+has "and the refusal now lists the fourth target too" "$(purge '{}')" 'or `all` (everything this process stores)'
 
 want "purging a URL that was never stored says zero" \
   "$(purged "$(purge '{"url":"http://cache.test/nothing-stored-here"}')")" "0"

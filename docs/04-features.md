@@ -182,7 +182,9 @@ sites:
 
 跳转跑在 `basic_auth`、`access` 与 location 匹配**之前** —— nginx 的 `return` 也在 access 之前:明文连接上的请求没有先认证一次的道理,`/admin` 的 401 不会挡在 301 前面。方法不挑,`POST` 也跳。`$host` 是归一化后的名字(小写、去端口),所以 `http://host:8080/x` 跳到 `https://host/x`;TLS 不在 443 上时这条跳法目标就是错的,那种部署回去用带 `status` 的 `rewrite` 自己写目标。`auto_tls` 的连带要求也一起没了:站点自己挂着明文 listener,而 challenge 的处理先于站点查找,跳转挡不住签发。
 
-还需要两套站点的场景剩三种:跳转要按路径挑(只跳一部分),明文与 TLS 两侧内容根本不同,或者这个站点的 `server_names` 里有一个签不下名的名字 —— `auto_tls` 一旦跟着搬进内容站点,订单里就是它**全部**可签发的名字,一个没有 A 记录的名字会让整张 order 作废(见 [08-tls-acme.md](08-tls-acme.md)),那种站点在 DNS 修好之前只能继续把领证的那一半单独留在明文口。`redirect_https` 只管整站。`check` 会 warn:`listen` 里一个明文 listener 都没有(``site `app`: `redirect_https` has nothing to redirect``),配置写反了通常就是这个。
+跳转还能按路径挑:location 上同名的 `redirect_https: true` 只管落进这条 location 的明文请求,同站其余路径照旧收明文(见 [03-config-reference.md](03-config-reference.md) 的 location 表)。站点级那一格先跑,两边都写就是站点说了算;同一条 location 上写了带 `status` 的 `rewrite`,那条更具体,以它为准。
+
+还需要两套站点的场景剩两种:明文与 TLS 两侧内容根本不同,或者这个站点的 `server_names` 里有一个签不下名的名字 —— `auto_tls` 一旦跟着搬进内容站点,订单里就是它**全部**可签发的名字,一个没有 A 记录的名字会让整张 order 作废(见 [08-tls-acme.md](08-tls-acme.md)),那种站点在 DNS 修好之前只能继续把领证的那一半单独留在明文口。`check` 会 warn:`listen` 里一个明文 listener 都没有(``site `app`: `redirect_https` has nothing to redirect``),配置写反了通常就是这个。
 
 旧写法仍然有效,而且同一个名字在不同 listener 上由两个站点各自声明时 `check` 不判冲突(冲突只在**同一 listener** 内算,见虚拟主机匹配一节)。
 
@@ -240,11 +242,13 @@ sites:
 - 请求**不带尾斜杠**的目录 → **301** 到带斜杠形式,且这一步在找 index 之前。`Location` 用客户端发送的原样路径(保留其中的 percent-escape)加一个斜杠,并保留 query。不这么做,页面里的相对链接会解析到上一层。
 - 带斜杠 → 依次试 `index`(默认 `index.html`、`index.htm`),第一个「存在且是普通文件」的胜出;`index` 条目含 `.`/`..` 或指向目录的跳过。
 - 没有 index 且 `autoindex: true` → 目录列表(见下)。
-- 都没有 → 配了 `fallback` 就试它一次(见下),否则 404。
+- 都没有 → 配了 `fallback` 就按写下的顺序试那条链(见下),否则 404。
 
 ### SPA 回退:`fallback`
 
 `fallback: /index.html` 就是 `try_files $uri $uri/ /index.html` 里 SPA 真正需要的那一格:静态 location 在运行期发现「这个路径没有落上任何文件」(文件不存在,或目录里没有 `index`),就改发根目录下的入口文件,答复是 **200** 加上入口文件自己的 `ETag`/`Content-Type`。
+
+它也可以是一条**列表**,那就是 `try_files` 的逐级试:`fallback: [/en/index.html, /index.html]` 先试 `/en/index.html`,不在就交给 `/index.html`,第一个存在的文件答复;一个都不在才是原来的 404。多页站、按语言分入口的站、想要占位图的资源目录用的是同一格 —— 顺序就是写下来的顺序,不是「谁存在谁先」。
 
 ```yaml
 locations:
@@ -492,7 +496,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 命中响应由 pingora 生成:插入 `Age`,响应版本按存储时的 h1.1 处理,缺 `Content-Length` 时补 `Transfer-Encoding: chunked`。`response_headers` / `clear_response_headers` 对命中响应同样生效(`response_filter` 在命中路径上也会跑)。
 
-未实现:磁盘后端(重启即空)。主动失效有:`POST /cache/purge` 按完整 URL、前缀或站点名清,见 [07-admin-api.md](07-admin-api.md)。
+未实现:磁盘后端(重启即空)。主动失效有:`POST /cache/purge` 按完整 URL、前缀、站点名,或 `{"all":true}` 清掉这台进程存的全部,见 [07-admin-api.md](07-admin-api.md)。
 
 ## 响应压缩
 
@@ -666,9 +670,9 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `stale-if-error` | 已实现 | 上游报错时按窗口发过期体,`X-Cache: STALE`;上游的 `Cache-Control` 优先,location 的 `cache.stale_if_error` 兜底,`must-revalidate`/`proxy-revalidate`/`s-maxage` 关掉它。见响应缓存一节 |
 | `Vary` 变体键 | 已实现 | location 用 `cache.vary` 声明它按哪些请求头分档:声明齐了才存带 `Vary` 的响应,键里带上这些头的取值,同一 URL 的各变体互不覆盖;`Vary: *` 与没覆盖到的字段仍不存。见响应缓存一节 |
 | 按站点配证书路径 | 已实现 | `sites[].tls: {cert, key}` 把一个站点自己的证按 `server_names` 装进 SNI 仓库,热加载跟着换、撤掉就收回;`listen.tls.cert/key` 退回它该有的角色(这个地址的默认那一份)。已有证书也可以按 `server.auto_tls.dir` 的目录形态预置,区别是续期归谁,见 [08-tls-acme.md](08-tls-acme.md) |
-| `try_files` | 只有 SPA 那一格 | `fallback: /index.html`:文件没落上就发入口文件(顺序 `index` → `autoindex` → `fallback`)。不是完整的 `try_files` —— 没有「按列表逐级试多个候选」,见静态文件一节 |
+| `try_files` | 候选列表有了,`$uri/` 与 `=404` 没有 | `fallback: /index.html` 或 `fallback: [/en/index.html, /index.html]`:文件没落上就按顺序试候选(顺序 `index` → `autoindex` → `fallback`),见静态文件一节。没有的是 nginx 的 `$uri/`(把请求路径当目录再试)与 `=404`/`@named` 那两种收尾 |
 | location 级超时 | 已实现 | `connect_timeout`/`read_timeout`/`write_timeout` 写在 location 上就盖过 upstream 的那一份,没写的仍用 upstream 的;`0s` 被 `check` 拒,写在 `return`/静态 location 上 warn(不会被花掉)。见 [03-config-reference.md](03-config-reference.md) 的 location 表 |
-| scheme / 协议条件 | 只有整站那一格 | 站点级 `redirect_https: true` 顶掉「明文/TLS 两个站点各写一遍」;location 上仍没有「仅明文连接」这种条件,按路径挑跳转还是要拆站点,见 rewrite 一节 |
+| scheme / 协议条件 | 整站与按路径都有 | 站点级 `redirect_https: true` 顶掉「明文/TLS 两个站点各写一遍」;location 级同名的键只管落进那条 location 的明文请求,按路径挑跳转不必再拆站点,见 rewrite 一节。别的「仅当…」条件(按方法、按头)仍没有 |
 | OCSP stapling | M4 | 取决于 TLS 后端能力 |
 | HTTP/3 | 未开始 | |
 

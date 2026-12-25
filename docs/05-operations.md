@@ -180,6 +180,10 @@ curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
      -d '{"url":"https://one.test/img/logo.png"}' $A/cache/purge    # 发布后清掉一个 URL
 curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
      -d '{"prefix":"https://one.test/img/"}' $A/cache/purge         # 或清掉一整棵子树
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+     -d '{"site":"one"}' $A/cache/purge                             # 或清掉这个站点应答的全部主机
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
+     -d '{"all":true}' $A/cache/purge                               # 或清掉这台进程存的全部
 curl -s -H "$H" $A/certs | jq                                        # 每个 SNI 名用哪张证、还剩几天、
                                                                     # 哪些站点在等首次签发
 curl -s -X POST -H "$H" -H 'Content-Type: application/json' \

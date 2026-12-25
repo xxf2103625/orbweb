@@ -1,6 +1,6 @@
 # Admin API(M3,已实现)
 
-本文覆盖:已实现的接口与语义、配置字段、与热加载代码的接合点、审计与回滚的实际形态,以及仍停在设计部分的 purge 与证书视图。[TODO.md](../TODO.md) 第 3 节记录进度。
+本文覆盖:已实现的接口与语义、配置字段、与热加载代码的接合点、审计与回滚的实际形态,以及仍停在设计部分的证书视图。[TODO.md](../TODO.md) 第 3 节记录进度。
 
 ## 目标
 
@@ -92,7 +92,7 @@ server:
 | GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
 | GET | `/logs` | `?kind=access\|error\|both`(默认 `access`)、`?tail=N`(每种多少行,默认 100,1..500) | `200 {"kinds":[…],"capacity":500,"held":{"access":N,"error":N},"lines":[{"seq","kind","text"}]}`(按 `seq` 升序);`kind` 认不出来 `400` 并点名可写的三个值 |
 | GET | `/logs/stream` | 同上,再加 `?follow=0`(只要尾巴,读完就断);重连带 `Last-Event-ID: <seq>` | `200 text/event-stream`:`hello`(JSON:种类、容量、此刻各留多少、是否续传)→ 需要时一个 `gap`(`{"dropped":N,"since":seq}`)→ 每行一个事件,**事件名就是种类**(`access`/`error`),`id:` 是那行的 `seq`;空闲 15s 一个 `: ping` 注释 |
-| POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}`、`{"prefix":"https://one.test/img/"}` 或 `{"site":"one"}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;三个键给多于一或都不给、URL 不像键、站点名没人应答 → `422` |
+| POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}`、`{"prefix":"https://one.test/img/"}`、`{"site":"one"}` 或 `{"all":true}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;四个键给多于一或都不给、URL 不像键、站点名没人应答、`all` 写的是 `false` → `422` |
 
 `GET /certs` 的两个时间量是同一个来源:`not_after` 是 unix 秒(不是 RFC3339 串),`seconds_left` 是它减现在;`planned[].renewing` 是「为什么要续期」那句话,没在续期就是 `null`。页面把 `renewing` 当布尔用会丢掉这台机器唯一说得出口的续期理由。
 
@@ -162,6 +162,12 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 
 - `url` 精确匹配一个键;`prefix` 删掉所有以它开头的键,用于「这次发布改了 `/img/` 下的东西」——写 `{"prefix":"https://one.test/img/"}` 而不是 `{"prefix":"/img/"}`,末尾斜杠决定 `/img.png` 是否被带上。
 - 匹配不到就是 `purged: 0`,不是错误:条目可能已经过期被逐出,也可能 URL 写错了,响应里的 `bytes_held` 没变即说明什么都没发生。
+- `{"all":true}` 清掉这台进程存的全部,不需要目标:发完新版本不想数有哪些站点、哪些前缀时用它。`all: false` 不算目标,和什么都不给一样被拒。四个目标互斥,一起给 → `422`:
+
+  ```
+  give exactly one of `url` (one key), `prefix` (a subtree), `site` (every host that site answers) or `all` (everything this process stores), e.g. `{"url":"https://one.test/logo.png"}`
+  ```
+
 - 实现是一次全表扫描(键是哈希,反推不回 URL),用与写入同一把锁。一次发布调几次无所谓,不要拿它当每请求的接口。
 - 只清存储,不动配置:不要求 `If-Match`,不产生新版本,不进审计日志(审计记的是配置变更),但会在错误日志里留一行 `admin POST /cache/purge: N purged`。
 - `server.cache.max_bytes: 0` 时根本没有存储,返回 `409` 而不是 `200 purged:0`,免得脚本以为清干净了。

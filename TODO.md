@@ -926,6 +926,30 @@ pingora 那边的字段是 `HttpServerOptions.keepalive_request_limit`,它自己
 
 验证:`cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 209。端到端 `m2 296`(新增 3 项:同一条连接两个请求都在 1 秒之内 → `keep-alive keep-alive open`;跨过配成 `1s` 的那条线 → `keep-alive close closed`;配成 `0s` 的连接跨过多长时间都还复用)—— 两个进程各配一个值,`tmp/kat.yaml` / `tmp/kat0.yaml`,18102/18103,跑完即杀。`m3 274`、`cache 145`、`acme 66`(`respond_text` 那处删改影响的就是 ACME 那条答复)全绿。`server: unknown field` 那句实测文案多了 `keepalive_time`,docs/03 的引文跟着改了(顺带补上 6.18 漏掉的 `file_cache`)。
 
+### 6.22 配置 watcher 被文件系统叫醒(已执行)
+
+`server.watch_config` 一直是纯轮询:周期是正确性来源(`config_changed` 对「当前配置来自哪些文件」取 size+mtime 指纹,一次 `stat` 不会漏编辑),但周期同时就是延迟 —— 配 `30s` 就是手工存一次文件平均等十五秒。这一条把延迟拿掉,周期原样留着兜底:Linux 上用 `inotify` 盯住那些文件所在的**目录**,事件一到立刻做同一次比对。
+
+- **不加 `notify` 依赖。** 两个 mask、一次注册、一次 drain 就是全部的活,fd 反正要自己管;`src/fswatch.rs` 一个模块 250 行含测试,里面没有一层是转调别人。
+- **盯目录不盯文件。** 编辑器「写临时文件 + rename 覆盖」会把 inode 从文件级 watch 底下换走,目录级 watch 看得见那次 rename。父目录去重(入口文件与它 include 的 fragment 常在同一目录),`orbweb.yaml` 这种相对路径的父目录是空串,归一成 `.`(单测 `a_directory_is_watched_once_however_many_files_live_in_it` 钉的就是这两点)。
+- **kqueue 试过,删了。** 开发机是 darwin,本来想两边都给。`EVFILT_VNODE` 那套注册本身没问题(`kqueue()`/`open(O_DIRECTORY)`/`kevent()` 三步在探针程序里都返回成功),栽在下一步:tokio 在 BSD/macOS 上的驱动**本身就是 kqueue**,把 kqueue 描述符再注册进去 `AsyncFd::register` 返回 `EINVAL`(实测,不是推断)。接过去要再加一根管道与一个 parked 的阻塞线程,换来的只是开发机的延迟 —— 不值,代码里删干净并把原因写在模块头,`watch_check.sh` 的 macOS 分支反过来断言「两秒之内还没应用,而且日志不声称自己在盯目录」。
+- **`AsyncFd::new` 在 tokio 1.55 已弃用**(缺 I/O safety),用 `AsyncFd::register`,SAFETY 注释说清描述符由谁持有。它要求 runtime 有 IO 驱动:pingora 每个 service runtime 都是 `enable_all()`(`pingora-runtime-0.9.1/src/lib.rs:468-470`),单测里也都在 `block_on` 内部构造。
+- **踩到的真 bug:watch 永远装不上。** 第一版在 `start()` 里建一次事件源,而 `Applier::files()` 在第一次应用之前是**空的**(列表由 `apply()` 记账),于是 `directories()` 为空、`Backend::new` 返回 `None`、这个进程一辈子只轮询 —— 单元测试全绿(它自己传文件路径),容器里的 `watch_check.sh` 当场红了。改成每次醒来比一次目录集合、和已装的不一样就重装:第一次轮询记账完就装上,fragment 带来新目录也装上,内核把 watch 掉了(`changed()` 直接返回而不是睡着)也重装。
+
+验证:`cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 212(macOS)/ 213(容器 `owlinux`,含 `a_write_in_a_watched_directory_wakes_the_waiter`:注册之后写一下,`changed()` 在 10 秒内返回)。`tmp/watch_check.sh` 27 项,**两个平台各 27 项**:新起一个 `watch_config: 20s` 的进程(18097,与主实例共用同一份 fragment),从写下 fragment 到那个进程开始服务新内容,Linux 断言小于 5 秒并断言日志出现 `watching 2 configuration directories for changes`,macOS 断言等满了周期(`slow`)且日志里没有那句话。顺带把 `watch_check.sh` 的 `BIN` 改成可外部指定、`tmp/watch.yaml` 的 `error_log` 改成相对路径,这样同一份脚本能在容器里跑。
+
+
+### 6.23 三格补完:location 级 `redirect_https`、`fallback` 一条链、purge 整个缓存(已执行)
+
+三件都是「功能在,只差一格」的那种,各自一句话说清缺的那格:
+
+- **`redirect_https` 只有整站那一格。** 站点级那格跑在 location 匹配之前,所以「只跳一部分路径」必须拆站点。现在 location 上有同名的一格:只管**落进这条 location** 的明文请求,跑在**这条 location 的网关**之前(与站点级同一条理由:明文连接没有先认证一次的道理)。两条判定顺序:站点级先跑(两边都写就是站点说了算);同一条 location 上写了带 `status` 的 `rewrite`,那条更具体,以它为准 —— 这条优先级不是自然规律,是选的决定,`m2` 里 `/both` 那条钉着它(明文拿到 `302 /plain`,不是 `301 https://`)。`check` 的 warn 跟着搬:站点没挂明文 listener 时点名到 location(`site `app` location #0: ... every listener the site names terminates TLS ...`)。
+- **`fallback` 只有 SPA 那一格。** nginx 的 `try_files` 是候选列表,orbweb 只有一个文件。现在 `fallback` 收字符串**或**列表(untagged enum,老写法逐字不变),按写下的顺序试,第一个存在的文件答复,一个都不在才是原来的 404;`StaticSite::fallback` 从 `Option<PathBuf>` 变成 `Vec<PathBuf>`,`fallback_decision` 从「试一次」变成「走一遍这条链」,仍然不递归。校验逐环查形状(老句子原样,`got` 里是那一环);空列表是新 error;「入口文件不在」那条 warn 改成**只有每一环都不在**才说(链里缺几环是常态,缺的那环就是让下一环接的理由),单文件的老句子逐字留着,全缺时换成 `no `fallback` file exists, every miss here will still 404: <逗号分隔的路径>`。
+- **purge 只能按 URL/前缀/站点。** 发完新版本想全清,得先 `GET /status` 数这台进程服务哪些名字。`POST /cache/purge` 现在认第四个目标 `{"all":true}`(匹配器就是 `|_| true`),`all: false` 不算目标、与什么都不给一样被拒;那句「四个目标互斥」的文案跟着长了(实测原文已进 docs/07)。页面那侧的清理卡片加了第三段「整个缓存」,选中时输入框禁用。
+
+验证:`cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 212(新增 `fallback_chain_hands_over_to_the_next_candidate`:两环都在时第一环赢、第一环不在时第二环接住、全不在与「那一环是目录」都还是 404)。端到端 `m2 309`(新增 13 项:链的运行时两格 + `check` 的三种新句子与「有一环在就不吵」+ location 级跳转 6 项)、`cache 150`(新增 5 项:`all` 清掉多站点的存量、`entries_left` 归零、`all: false` 被拒、新文案在列)全绿。`m2` 的 TLS 断言要 `part.test` 在测试证的 SAN 里 —— 不在就握手直接失败(orbweb 按名字给证,没这个名字就没答案),SAN 生成条件与 `-addext` 都加了它。UI 侧 `pnpm test` 117、`tsc -b` 与 `oxlint` 干净。
+
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净

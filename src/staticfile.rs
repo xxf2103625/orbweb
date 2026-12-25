@@ -40,8 +40,10 @@ pub struct StaticSite {
     /// Served when the request names no file: the SPA answer to `/deep/route`.
     ///
     /// Relative to the same base as `index` and already stripped of its leading `/` (the router
-    /// does that from the configured `/index.html`). Tried once, after `index` and `autoindex`.
-    pub fallback: Option<PathBuf>,
+    /// does that from the configured `/index.html`). Tried in order, after `index` and `autoindex`,
+    /// and only once through the list: 请求没命中文件时按顺序试的那几个名字,空 = 不回落。
+    /// 见 [`Self::fallback_decision`]。
+    pub fallback: Vec<PathBuf>,
     /// `canonicalize` of the base directory, resolved on the first request that needs it and kept.
     ///
     /// The containment check has to compare against the *resolved* base on every request, and
@@ -395,19 +397,20 @@ impl StaticSite {
         resolved.into_decision(req.path)
     }
 
-    /// `fallback` 的那一次尝试:根目录下的入口文件在,就拿它当这个请求的答复。
+    /// `fallback` 的那一次尝试:按写下的顺序试,第一个在根目录里的文件就是这个请求的答复。
     ///
-    /// 只试一次,不递归(入口文件自己不会又回落一次)。逃出门外(`.`/`..`)与不是 GET/HEAD
+    /// 一条链也不递归(回落到的文件自己不会再回落一次)。逃出门外(`.`/`..`)与不是 GET/HEAD
     /// 的请求不走这里:前者是 orbweb 明确拒绝的路径,后者 nginx 也一样回 405。
     fn fallback_decision(&self, base: &Path, base_canon: &Path) -> Decision {
-        let Some(rel) = &self.fallback else {
-            return Decision::NotFound;
-        };
-        let path = base.join(rel);
-        match inside(base_canon, &path) {
-            Some(meta) if !meta.is_dir => Decision::Serve { path },
-            _ => Decision::NotFound,
+        for rel in &self.fallback {
+            let path = base.join(rel);
+            if let Some(meta) = inside(base_canon, &path)
+                && !meta.is_dir
+            {
+                return Decision::Serve { path };
+            }
         }
+        Decision::NotFound
     }
 
     /// 这份字节的响应头排版:命中就用,对不上(文件换了)就重排并顶掉旧的。
@@ -1132,7 +1135,7 @@ mod tests {
             alias: None,
             autoindex,
             index: indexed(index),
-            fallback: None,
+            fallback: Vec::new(),
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
@@ -1247,7 +1250,7 @@ mod tests {
             alias: Some(sandbox.dir.clone()),
             autoindex: false,
             index: Vec::new(),
-            fallback: None,
+            fallback: Vec::new(),
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
@@ -1311,7 +1314,7 @@ mod tests {
             alias: None,
             autoindex: true,
             index: Vec::new(),
-            fallback: None,
+            fallback: Vec::new(),
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
@@ -1386,7 +1389,7 @@ mod tests {
             alias: Some(sandbox.dir.clone()),
             autoindex: true,
             index: indexed(&index),
-            fallback: None,
+            fallback: Vec::new(),
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
@@ -1436,7 +1439,7 @@ mod tests {
         let none = HeaderMap::new();
         let entry = sandbox.dir.join("index.html");
         let site = StaticSite {
-            fallback: Some(PathBuf::from("index.html")),
+            fallback: vec![PathBuf::from("index.html")],
             ..site_at(&sandbox.dir, false, &["index.html"])
         };
         // 深链与缺掉的文件都落到入口文件,存在的文件仍然优先。
@@ -1452,7 +1455,7 @@ mod tests {
         ));
         // 入口文件自己不在就是原来的 404,回落不递归。
         let gone = StaticSite {
-            fallback: Some(PathBuf::from("nope.html")),
+            fallback: vec![PathBuf::from("nope.html")],
             ..site_at(&sandbox.dir, false, &["index.html"])
         };
         assert!(matches!(
@@ -1479,13 +1482,54 @@ mod tests {
         ));
     }
 
+    /// 一条链就是 nginx 的 `try_files` 列表:先命中的赢,缺的那环让给下一环,一个都不在才是 404。
+    /// 顺序是写下来的顺序,不是谁存在谁先。
+    #[test]
+    fn fallback_chain_hands_over_to_the_next_candidate() {
+        let sandbox = Sandbox::new("fallback-chain");
+        let shared = sandbox.write("index.html", "<html>shared</html>");
+        let english = sandbox.write("en/index.html", "<html>english</html>");
+        fs::create_dir_all(sandbox.dir.join("empty")).expect("create directory");
+        let none = HeaderMap::new();
+
+        let both = StaticSite {
+            fallback: vec![PathBuf::from("en/index.html"), PathBuf::from("index.html")],
+            ..site_at(&sandbox.dir, false, &["index.html"])
+        };
+        // 两环都在:第一环答复,和它后面那环是谁无关。
+        assert!(
+            matches!(&both.decide("/x", &request("/en/deep", &none)), Decision::Serve { path: hit } if *hit == english),
+            "the first candidate must answer while it exists"
+        );
+        // 第一环不在:第二环接住,深链与空目录一样。
+        let second = StaticSite {
+            fallback: vec![PathBuf::from("de/index.html"), PathBuf::from("index.html")],
+            ..site_at(&sandbox.dir, false, &["index.html"])
+        };
+        for path in ["/de/deep", "/assets/missing.css", "/empty/"] {
+            assert!(
+                matches!(&second.decide("/x", &request(path, &none)), Decision::Serve { path: hit } if *hit == shared),
+                "{path}"
+            );
+        }
+        // 一个都不在就是原来的 404;目录也不算「在」——回落只发文件。
+        let none_of_them = StaticSite {
+            fallback: vec![PathBuf::from("de/index.html"), PathBuf::from("empty")],
+            ..site_at(&sandbox.dir, false, &["index.html"])
+        };
+        assert!(matches!(
+            none_of_them.decide("/x", &request("/deep/route", &none)),
+            Decision::NotFound
+        ));
+    }
+
     #[test]
     fn fallback_never_shadows_a_file_that_shows_up_later() {
         let sandbox = Sandbox::new("fallback-late");
         sandbox.write("index.html", "<html>shell</html>");
         let none = HeaderMap::new();
         let site = StaticSite {
-            fallback: Some(PathBuf::from("index.html")),
+            fallback: vec![PathBuf::from("index.html")],
             ..site_at(&sandbox.dir, false, &["index.html"])
         };
         let entry = sandbox.dir.join("index.html");

@@ -480,6 +480,20 @@ impl ProxyHttp for Orbweb {
             matched = Some(index);
         }
 
+        // The location's own `redirect_https`, on the location the request ended up in and ahead of
+        // that location's gates -- the same order the site-wide rule keeps one level up, and the
+        // same reason: a plaintext request has no business authenticating over http. An explicit
+        // `rewrite ... 30x` from that location is the more specific instruction, so it wins.
+        if redirect.is_none()
+            && !is_tls(session)
+            && matched.is_some_and(|i| site.locations[i].redirect_https)
+        {
+            let target = expand_vars("https://$host$request_uri", session);
+            ctx.status = 301;
+            respond_with(session, 301, &[("location", target)], "redirecting\n", None).await?;
+            return Ok(true);
+        }
+
         // The gates run on the location the request ended up in, which is why they come after the
         // rewrite loop: `rewrite: /private/x` from an open location must not escape the auth that
         // location was given. A request that matched no location runs the site's own gates before
