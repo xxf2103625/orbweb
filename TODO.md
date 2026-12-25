@@ -416,15 +416,19 @@
 
 - 走查(headless Chromium 打 `http://127.0.0.1:8088/ui/`,经 ssh 端口转发):口令登录换到会话 cookie,页头变成 `token·可写` + 退出;概览报 12 站点 / 8 启用 / 2 监听口 / 6 张证与各自剩余天数、3 个 upstream 全绿、缓存 0 B / 64.0 MiB;站点表把「定义在哪个文件」列出来,`backrun.yaml` 与 `xg.yaml` 混排正确,`catchall` 带兜底标;后端页 3/3 可用并列出地址;证书页的 issuer 与 SAN 与 `openssl s_client` 看到的一致;配置页拿到 `/etc/orbweb/orbweb.yaml` 全文可编辑;日志页实时收到真访问行(带 `listener=`/`site=`/`rt=` 那些字段);指标页四张图,三张有曲线(请求速率、P50 1.00ms / P99 1.98ms、5xx 0% + 4xx 6%),缓存那张在无可缓存请求时写「这段时间没有可缓存的请求」而不是画一条 0 —— 空态是对的。
 - `real_ip_from` 上真链路:`book`/`mj`/`ws`/`rust-doc.com` 走 Cloudflare,对端永远是 CF 边缘,`book.log` 里改之前全是 `162.158.179.174`、`104.23.168.54` 这类地址;把 CF 的 22 段(取自 `https://api.cloudflare.com/client/v4/ips`)写进 `web` 与 `web-tls` 两个 listener,`PUT /config` 热加载 —— `version` 1 → 2、12 站点不变、进程没换(`listen` 的结构指纹只含 `addr`/`tls` 与条目增删,所以这个字段不需要 `--upgrade`)。之后同一份日志里就是真客户端 `103.150.181.145`;直连的 `backrun.cn` 不在这张表里,照旧按对端记 —— 只裁得动可信对端,说的就是这个。
+- 换上新二进制(`eba92b7`)再验一遍静态压缩:`rsync` 源码(排除 `target`/`node_modules`/`tmp`)→ xg 上 `cargo build --release` 3m36s → `install` 成 `/usr/local/bin/orbweb.new` 再 `mv -f` 覆盖(运行中的可执行文件不能就地覆盖)→ `systemctl restart`。五个域名的入口文件全部 `HTTP/2 200` + `content-encoding: gzip` + `vary: accept-encoding` + `w/"..."` + `server: orbweb`;三个 dist 目录里一个 `.gz` 替身都没有,走的是当场压那一条
+- 变体一致性在真机上复验:同一份入口文件的 GET 与 HEAD 描述同一份(都是 gzip、同一个弱校验符、都不带 `Content-Length`),拿这个弱校验符做 `If-None-Match` 得 304;不提 `Accept-Encoding` 的那一份是明文(强校验符、`content-length: 9318`、`accept-ranges: bytes`);`Range: bytes=0-99` 落在压过的响应上是 `content-range: bytes 0-99/9318`(区间基准仍是明文的)
+- 反代那一跳没改形状:`mj` 的 `/v1/health/live` 200、`POST /api/user/create` 405 与直连后端一致;`ws.rust-doc.com/api/room/` 带升级头的请求由后端自己答 404(那条路由要带房间号),orbweb 没有把它变成 502 或挂住。零停机升级用**部署产物**重跑 23 项全绿
+- 启动日志照旧一句 warn:`listen web-tls: no certificate for rust-doc.com`。这不是漏签:内容站点的 `server_names` 里留着 apex,而 apex 没有 A 记录,HTTP-01 证不了它,带上它整张 order 作废 —— 所以领证由明文口的 `rust-doc-http`(只带 www)完成,这句 warn 是对一个到不了的名字的准确描述。加上 A 记录之后把 apex 并回内容站点、删掉 `rust-doc-http`,这句自然消失
 - 找日志时绕了一下,不是 bug:`book`/`backrun` 这些站点自己写了 `access_log.file`,访问行只进各自的文件,全局 `access.log` 里当然找不到(口径见 docs/05「access log 有两种落点」)。
 
-### 6.4 全套回归(2026-12-25 05:40,HEAD 4e94f55,已执行)
+### 6.4 全套回归(2026-12-25 13:56,HEAD eba92b7,已执行)
 
 | 套件 | 结果 |
 | --- | --- |
 | `cargo test` | 191 项全绿 |
 | `cd web && pnpm test` | 117 项全绿 |
-| `tmp/m2_check.sh` | 245 项全绿 |
+| `tmp/m2_check.sh` | 247 项全绿 |
 | `tmp/ws_check.sh` | 44 项全绿 |
 | `tmp/cache_check.sh` | 134 项全绿 |
 | `tmp/h2_check.sh` | 20 项全绿 |
@@ -515,8 +519,8 @@ orbweb/
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh                                 # 229 项断言,约 45s
-./tmp/cache_check.sh                              # 响应缓存与压缩 129 项断言,约 30s
+./tmp/m2_check.sh                                 # 247 项断言,约 45s
+./tmp/cache_check.sh                              # 响应缓存与压缩 134 项断言,约 30s
 ./tmp/h2_check.sh                                 # 后端 HTTP/2:回源这一跳 20 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
 ./tmp/m3_check.sh                                 # Admin API、浏览器登录、站点启停与「页面挂在自己的站点后面」257 项断言,约 60s

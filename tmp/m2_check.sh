@@ -541,6 +541,15 @@ has "and says which bytes of the sidecar's total" \
 want "those two bytes are the sidecar's own first two" \
   "$(curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' "$BASE/side.txt" | od -An -tx1 | tr -d ' \n')" \
   "$(od -An -tx1 -N2 < tmp/web/side.txt.gz | tr -d ' \n')"
+# If-Range 与替身:客户端存的校验符说明的是明文那一份(或弱得不能用于 If-Range),判不合就整个发出去;
+# 按 .gz 的 Last-Modified 判合的,切的是 .gz 的字节
+want "an If-Range that describes the plain file does not slice the stand-in" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' -H "If-Range: $plain_tag" "$BASE/side.txt")" \
+  "200 $gzlen"
+gz_lm=$(curl -sSI -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/side.txt" | tr -d '\r' | sed -n 's/^Last-Modified: //p')
+has "and one that matches the stand-in slices its bytes" \
+  "$(curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' -H "If-Range: $gz_lm" "$BASE/side.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" \
+  "content-range: bytes 0-1/$gzlen"
 has "HEAD describes the bytes a GET would send" \
   "$(curl -sSI -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/side.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" 'content-encoding: gzip'
 # 同一个变体的三种形状必须说同一份话:200、HEAD、304 里 `Content-Encoding` 与 `ETag` 的强弱
