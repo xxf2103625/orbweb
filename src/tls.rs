@@ -310,14 +310,31 @@ impl CertStore {
         self.by_name.store(Arc::new(map));
     }
 
-    /// Drop every entry `owner` filed under a name `keep` does not name, and say which went.
+    /// Make `entries` exactly what `owner` files, in one swap, and say which names it held before
+    /// and this set drops.
     ///
     /// A reload replaces what the configuration file points at: a site that lost its `tls:`, or a
     /// name that left `server_names`, must stop answering with the certificate it no longer claims.
-    /// Filtering by `owner` is what keeps that from also deleting the certificate ACME issued for
-    /// the same name on another site.
-    pub fn retain_owned(&self, owner: Origin, keep: &BTreeSet<String>) -> Vec<String> {
+    /// Filtering the sweep by `owner` is what keeps that from also deleting the certificate ACME
+    /// issued for the same name on another site.
+    ///
+    /// One clone of the map for the whole set, and one store: [`Self::insert`] is the per-name form
+    /// for the handshake-time install -- an ACME order finishing with one certificate -- and a
+    /// configuration install is not per-name work. Inserting name by name is quadratic in the number
+    /// of names, and it lets a handshake land between two inserts and resolve a name against a
+    /// half-installed configuration: the site whose pair has not been filed yet gets whatever the
+    /// store held a moment ago, which after a withdrawal can be nothing.
+    pub fn replace_owned(
+        &self,
+        owner: Origin,
+        entries: Vec<(String, Arc<CertPair>)>,
+    ) -> Vec<String> {
         let mut map = (**self.by_name.load()).clone();
+        let mut keep: BTreeSet<String> = BTreeSet::new();
+        for (name, pair) in entries {
+            keep.insert(name.clone());
+            map.insert(name, pair);
+        }
         let gone: Vec<String> = map
             .iter()
             .filter(|(name, pair)| pair.origin == owner && !keep.contains(name.as_str()))
@@ -326,7 +343,7 @@ impl CertStore {
         for name in &gone {
             map.remove(name);
         }
-        if !gone.is_empty() {
+        if !keep.is_empty() || !gone.is_empty() {
             self.by_name.store(Arc::new(map));
         }
         gone
@@ -418,7 +435,8 @@ pub fn install_site_certs(cfg: &Config, store: &CertStore) -> Result<(), Vec<Str
     if !errors.is_empty() {
         return Err(errors);
     }
-    let mut filed = BTreeSet::new();
+    // Filed, then withdrawn, in one swap: see [`CertStore::replace_owned`].
+    let mut entries: Vec<(String, Arc<CertPair>)> = Vec::new();
     for (site, pair) in loaded {
         let cert_path = site
             .tls
@@ -439,9 +457,7 @@ pub fn install_site_certs(cfg: &Config, store: &CertStore) -> Result<(), Vec<Str
                     cert_path.display()
                 );
             }
-            let key = normalize_host(name).into_owned();
-            filed.insert(key.clone());
-            store.insert(&key, Arc::clone(&pair));
+            entries.push((normalize_host(name).into_owned(), Arc::clone(&pair)));
         }
         log::debug!(
             "site {}: tls {} filed for {} ({} name(s) on the certificate)",
@@ -454,7 +470,7 @@ pub fn install_site_certs(cfg: &Config, store: &CertStore) -> Result<(), Vec<Str
     // Whatever the previous configuration pointed at and this one does not is withdrawn: a site
     // that dropped its `tls:`, or a name that left `server_names`, must stop answering with the
     // certificate it no longer claims.
-    for name in store.retain_owned(Origin::Config, &filed) {
+    for name in store.replace_owned(Origin::Config, entries) {
         log::info!("certificate for {name} withdrawn: no enabled site points at it any more");
     }
     Ok(())
@@ -753,7 +769,8 @@ mod tests {
     }
 
     /// A reload replaces the certificates a configuration file points at and nothing else: the
-    /// certificate ACME issued for another name must survive the sweep of `sites[].tls`.
+    /// certificate ACME issued for another name must survive the sweep of `sites[].tls`, and what the
+    /// new configuration files has to be there in the same swap that withdrew what it dropped.
     #[test]
     fn a_reload_replaces_only_what_the_configuration_owns() {
         let store = CertStore::empty();
@@ -774,11 +791,26 @@ mod tests {
             Arc::new(owned("default.test", 30, Origin::Listener)),
         );
 
-        let keep = ["kept.test".to_string()].into_iter().collect();
-        let gone = store.retain_owned(Origin::Config, &keep);
+        let gone = store.replace_owned(
+            Origin::Config,
+            vec![
+                (
+                    "kept.test".to_string(),
+                    Arc::new(owned("kept.test", 20, Origin::Config)),
+                ),
+                (
+                    "fresh.test".to_string(),
+                    Arc::new(owned("fresh.test", 20, Origin::Config)),
+                ),
+            ],
+        );
 
         assert_eq!(gone, vec!["dropped.test".to_string()]);
         assert!(store.lookup("kept.test").is_some());
+        assert!(
+            store.lookup("fresh.test").is_some(),
+            "filed by this install"
+        );
         assert!(store.lookup("issued.test").is_some(), "ACME's own");
         assert!(store.lookup("default.test").is_some(), "the listener's own");
         assert!(

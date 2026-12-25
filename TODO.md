@@ -242,7 +242,7 @@
 - [x] **预置已有证书**(从 certbot / 自购证书迁移):把 `fullchain.pem`+`privkey.pem` 拷进 `dir/certs/<名字>/`,`restore()` 不问来路照样装进仓库并按 SAN 回答 SNI。配了 `server.auto_tls` 但不给任何站点 `auto_tls: true` 时仓库仍然装满,续期留在 certbot,代价是 `check` 一条 `nothing will be issued` 的 warn。要拷副本不要软链接到 certbot 的 `live/`(续期的 tmp+rename 会把那层链接换成普通文件)。见 [docs/08-tls-acme.md](docs/08-tls-acme.md) 的预置已有证书
 - [x] **真实域名签发**(生产 Let's Encrypt,域名在 Cloudflare 后面):`POST /certs/issue` 下单到装好 8 秒,`GET /certs` 与 `openssl s_client -servername` 都对得上;同一轮带一个没有 A 记录的名字下单得到 `order never became ready (status Invalid)`,摘掉之后立刻签成 —— 「一个名字验证不了整单作废」由此写进文档。自动续期要等窗口打开,见 6.3
 - [x] **作废的 order 点名那个名字**(2026-12-25 在生产 LE 上复验,见 6.3):LE 只把原因写在各 authorization 上,`poll_ready` 回来 `Ok(Invalid)`,原来整句话里没有任何名字;现在判负之后逐个 authorization 再问一次,回答与 `GET /certs` 的 `pending.error` 都是 `order never became ready (status Invalid): <名字>: <CA 的 problem>`
-- [x] **站点自己的证书** `sites[].tls: {cert, key}`:别人签的证(自购、企业内 CA、certbot 续的)按这个站点的 `server_names` 进同一个 SNI 仓库,不再只能当监听口的默认证书。四条设计:①进的是 `CertStore` 那张握手随时读的表,所以**热加载** —— 与 `listen[].tls`(结构指纹,要 `--upgrade`)正相反;②每条证书记录主人(`tls::Origin::{Listener,Acme,Config}`),reload 只替换 `Config` 那一批(站点删掉 `tls:` 或去掉名字 → `retain_owned` 把那张证收回,ACME 与监听口的一份不动),续期扫描只碰 `Acme` 那一批;③一个名字一个主人 —— `tls` 与 `auto_tls` 互斥、这个名字被别的 `auto_tls: true` 站点认领都是 error(否则两边轮流覆盖同一个键,而续期会一直替已经改成手工的域名下单);④orbweb 不续它,到期换文件再 reload。`check` 走同一套 `CertPair::from_files`(读不到、不配对、已过期都是 error),站点写的名字不在 SAN 上是 warn 不是 error(配置合法,只是那个名字拿不到这张证)。`GET /certs` 每张证多一个 `source`,页面证书表多一列「来源」,非 `acme` 的行不再给「强制续签」按钮(点下去只会 404)。见 [docs/08-tls-acme.md](docs/08-tls-acme.md) 的「站点自己的证书」
+- [x] **站点自己的证书** `sites[].tls: {cert, key}`:别人签的证(自购、企业内 CA、certbot 续的)按这个站点的 `server_names` 进同一个 SNI 仓库,不再只能当监听口的默认证书。四条设计:①进的是 `CertStore` 那张握手随时读的表,所以**热加载** —— 与 `listen[].tls`(结构指纹,要 `--upgrade`)正相反;②每条证书记录主人(`tls::Origin::{Listener,Acme,Config}`),reload 只替换 `Config` 那一批(站点删掉 `tls:` 或去掉名字 → `replace_owned` 连装带收把那张证收回,6.14 之前装是逐名 `insert`、收是 `retain_owned`,现在是同一次换表,ACME 与监听口的一份不动),续期扫描只碰 `Acme` 那一批;③一个名字一个主人 —— `tls` 与 `auto_tls` 互斥、这个名字被别的 `auto_tls: true` 站点认领都是 error(否则两边轮流覆盖同一个键,而续期会一直替已经改成手工的域名下单);④orbweb 不续它,到期换文件再 reload。`check` 走同一套 `CertPair::from_files`(读不到、不配对、已过期都是 error),站点写的名字不在 SAN 上是 warn 不是 error(配置合法,只是那个名字拿不到这张证)。`GET /certs` 每张证多一个 `source`,页面证书表多一列「来源」,非 `acme` 的行不再给「强制续签」按钮(点下去只会 404)。见 [docs/08-tls-acme.md](docs/08-tls-acme.md) 的「站点自己的证书」
 - [x] OCSP stapling —— **决定不做**,见「待决策」:LE 的 OCSP 服务 2025-08-06 关停,签出来的证书里 AIA 只剩 `CA Issuers`,没有 OCSP URL 可取,也就没有可 stapling 的东西
 - [x] **TLS-ALPN-01** `server.auto_tls.challenge: alpn01`:CA 在 443 的 TLS 握手裡读答案(RFC 8737),站点**不需要明文 listener** —— 代价是仍然签不了通配,握手里的答案是按主机名给的。四条设计:①一个 order 一对临时密钥,CSR 与握手用同一对,每个标识符的 `keyAuthorization` 摘要只活在内存表 `tlsalpn::Answers` 里,order 一结束(成功或失败)就撤,磁盘上不留东西;②那张自签证由 rcgen 写 `acmeIdentifier` 扩展(OID `1.3.6.1.5.5.7.1.31`,critical,值 = 32 字节 `sha256(keyAuthorization)`),单元测试直接查 DER 字节 —— openssl 没有这个扩展的 accessor,而草稿期那个 OID(1.3.6.1.5.2.3.4)只在老服务器上有;③握手侧两处让位:证书回调先问 `Answers`(验证进行中的名字此刻确实还没有证,不发这张自签证就会撞上「名字没有证 → 握手失败」那条规则),ALPN 回调整个换掉 pingora 的(`AlpnPicker`)—— 有待验证答案优先 `acme-tls/1`,否则回到原偏好顺序,换掉就要自己保住 `h2`/`http/1.1`,harness 里各有一项断言;④`check` 问的 listener 换掉:alpn01 要的是 **TLS listener**(只有明文口 → error),HTTP-01 那条「验证 listener 不在 80」的 warn 在 alpn01 下不再说。
 - [x] **多实例共用一个 ACME 账户与状态目录**:下单之前先 `flock` `server.auto_tls.dir/acme.lock`(排他、`LOCK_NB` 轮询,最多等 15 秒)。进程内那道 `in_flight` 只知道自己这个进程,而共用一个目录是真实形状:`--upgrade` 重叠的那几十秒、共享文件系统上的一对机器、同一台机器上的两个实例 —— 都是同一个目录、同一个账户,没有锁就各自注册(LE 按 IP 数注册)、各自为同一个名字下单(LE 按注册名每周计数)。拿到锁之后**先读磁盘**:邻居续过期,就把它写的 `certs/<primary>/` 装进仓库直接返回,不下单(仓库在每个进程自己内存里,邻居续了期,这边只有文件知道)。拿不到锁:`POST /certs/issue` 回 `409` 并点名 `acme.lock`,后台那一轮跳过、下一轮再来。锁的持有者就是那个 fd,进程崩了自然释放,没有陈锁要清;命令行的 `flock` 与它是同一把锁,所以运维能自己把目录冻住。文件系统不认 advisory lock(`ENOLCK`/`EINVAL`)就在启动时失败并带上路径,不等两个月后续期时才发现两个进程都在裸奔。见 [docs/08-tls-acme.md](docs/08-tls-acme.md)「多个实例共用一个状态目录」
@@ -713,6 +713,16 @@ P2 清单里那条「ACME 不处理 `429`/`Retry-After`」查了 `instant-acme` 
 `tmp/x_alloc.sh` 留在仓库里(`docs/06` 的覆盖表加了一行:要先手动给 `mimalloc` 开 `debug` feature,量完关回去)。
 
 回归:`cargo fmt --check` 干净、`cargo clippy --all-targets` 0 lint、`cargo test` 201(200 + 1)、`m2 268`、`m3 273`,全 0 失败。
+
+### 6.14 站点证书一次装完(P2 的 `CertStore` 那条,已执行)
+
+`CertStore` 是握手随时读的表,`insert` 每来一张证就 clone 整张 `BTreeMap` 再 store 一次 —— 对「ACME 完成一单、装一张证」是对的形状。但 `install_site_certs` 拿它逐个名字装 `sites[].tls`:N 个名字就是 N 次全表 clone(O(N²) 次 Arc 增引用)与 N 次换表。更要紧的是**换 N 次表意味着握手可以落在两次插入中间**,看见一份装到一半的配置:某个站点的证还没轮到,它拿到的是「刚才表里有的东西」,而紧跟其后的收回可能已经把那样东西删了。
+
+`retain_owned(keep)` 与那 N 次插入本来是一个动作(装上这一批、收回上一批),现在合成一个 `replace_owned(owner, entries)`:一次 clone、一次 store,被收回的名字照样返回给日志;`install_site_certs` 先把候选收进 `Vec` 再一次换表。`retain_owned` 没有别的调用方,删掉。
+
+断言:`a_reload_replaces_only_what_the_configuration_owns` 改走 `replace_owned`,并加一条「这一批装上的名字(`fresh.test`)与收回的(`dropped.test`)在同一次换表里都成立」;`Origin::Acme` 与 `Origin::Listener` 那两条断言不动(收回只碰 `Config` 那一批是这条设计的关键)。
+
+回归:`cargo fmt --check` 干净、`cargo clippy --all-targets` 0 lint、`cargo test` 201、`m2 268`、`acme 66`、`h2 20`、`ws 44`,全 0 失败。
 
 ## 7. 验证方案
 
