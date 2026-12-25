@@ -29,6 +29,7 @@ tmp/tls/
 !tmp/upgrade_check.sh
 !tmp/bench_linux.sh
 !tmp/x_alloc.sh
+!tmp/x_cost.sh
 !tmp/ws_check.sh
 !tmp/ws.yaml
 !tmp/ws_echo.py
