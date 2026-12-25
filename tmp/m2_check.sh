@@ -651,6 +651,16 @@ want "brotli bytes carry no gzip magic" \
 br_len=$(curl -sS -m 10 -H 'Host: coded.test' -H 'Accept-Encoding: br' "$BASE/big.txt" | wc -c | tr -d ' ')
 want "and smaller than the plain file it stands for" \
   "$([ "$br_len" -lt "$(wc -c < tmp/web/big.txt | tr -d ' ')" ] && echo smaller || echo same)" "smaller"
+# 字节还得是一个关得起来的流。pingora 的 brotli 压缩器收尾只 flush 不 finish,最后一块因此没被
+# 标成「最后一块」:libbrotli 到 EOF 就把已经解出来的数据交出去(curl --compressed 看不出毛病),
+# 而要求流必须闭合的解码器(浏览器、node、参考工具)说同一份字节是坏的。
+want "a brotli body is a stream a strict decoder closes" \
+  "$(curl -sS -m 10 -H 'Host: coded.test' -H 'Accept-Encoding: br' "$BASE/big.txt" | brotli -dc 2>/dev/null | md5_of)" \
+  "$(md5_of < tmp/web/big.txt)"
+want "and the one from a backend too" \
+  "$(curl -sS -m 10 -H 'Host: coded.test' -H 'Accept-Encoding: br' "$BASE/size?n=4096" | brotli -dc 2>/dev/null | wc -c | tr -d ' ')" \
+  "4096"
+has "which is brotli on the proxied path as well" "$(codedrs /size?n=4096 'gzip, deflate, br')" 'content-encoding: br'
 # `.gz` 替身说的是 gzip 字节,所以在这个 location 上会被压成 brotli 的客户端拿不到它
 want "a brotli client does not get the gzip stand-in" \
   "$(codedrs /side.txt 'br, gzip' | sed -n 's/^content-encoding: //p')" "br"

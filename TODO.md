@@ -102,6 +102,8 @@
 - [x] **brotli 与 zstd(`locations[].brotli` / `zstd`)**:形状与 `gzip:` 一样(`true` 取默认档,映射形式设级别,brotli 1..=11 默认 4、zstd 1..=22 默认 3,`level: 0` 是 error —— 关掉它是 `false` 的活),回源与静态都吃。关键不是把压缩器的另外两档从 0 抬起来(那只是一行 `adjust_algorithm_level`),而是**谁挑编码**:pingora 用 `Accept-Encoding` 里它认识的第一个编码压,而浏览器一律写 `gzip, deflate, br, zstd` —— 照客户端顺序,`brotli: true` 永远轮不到。所以 `cache::Codings` 定偏好(br > zstd > gzip,取客户端也认的第一档),`offer()` 只在真要改顺序时把那一档挪到最前、喂给压缩器自己那份请求头(发给后端的 `Accept-Encoding` 原样不动,后端自己协商编码不受影响),缓存键的编码维度与它同源。顺带修掉一条老行为:只开 gzip 的 location 上 `Accept-Encoding: br, gzip` 以前「第一个认识的编码压不出来 → 干脆不压」,现在拿 gzip。`.gz` 替身只顶替 gzip 那一档(它说的是 gzip 字节),会被压成 brotli 的客户端拿当场压的 brotli,校验符也是配置文件的不是 `.gz` 的;没有 `.br`/`.zstd` 替身。`describe_gzip_variant` 改名 `describe_variant(header, coding)`,304 说的是这一档的编码而不是写死 gzip。`return` location 上写了这几个键的 warn 现在点名是哪几个键
 - [x] **自查修订(压缩变体的三种形状一致)**:同一个变体的 `200`/`HEAD`/`304` 以前说法不一 —— `HEAD` 因为 `gzip_encoder` 里的方法判断拿不到压缩器,于是描述明文那一份(`Content-Length: 100`、强校验符、`Accept-Ranges`),而它的 `GET` 描述压缩那一份(chunked、`W/"..."`);`304` 更糟,压缩器根本不接它(门槛看 `Content-Length` 与 `Content-Type`,304 两个都没有),于是回一个强校验符、不写 `Content-Encoding`,而缓存会拿这些字段去更新存量 —— 等于给 gzip 的 body 换上一身明文的说明。改成:静态那条让 `HEAD` 也过压缩器(它只改头,body 本来就不发),`304` 由 `staticfile::describe_gzip_variant` 补上同样的 `Content-Encoding` 与弱校验符(不补 `Transfer-Encoding`,304 不许带);回源那条保持原样,那里的 `HEAD` 头是后端自己写的。顺带确认:压过的响应 `Accept-Ranges` 被去掉而 `.gz` 直发的留着(区间基准不同),`clear_response_headers: [server]` 与 `response_headers` 在静态 location 上同样说了算,一条连接上 HEAD→GET 框架不乱
 - [x] **自查修订第二轮(替身的边界与编码分档)**:四处。(1) `.gz` 替身以前只要 `open` 成功就用,而**目录能 open 成功**、读到一半才失败 —— 那时 `Content-Length` 已经发出去了,客户端拿到一个承诺了长度却没有 body 的响应、连接被掐;现在先 `lstat`,不是普通文件就不当替身存在。(2) 替身是**软链接**时也没人证明过它的目标在根目录里(`decide` 证明的是配置文件点名的那个文件),现在软链接一律不用。(3) 多段区间碰上替身会把信封写成 `Content-Encoding: gzip` 而信封本身是明文,现在这种请求整个发 200(RFC 允许忽略不肯服务的区间)。(4) 目录列表的 `HEAD` 以前把 `end=true` 喂给压缩器,而压缩器见 `end` 就跳过描述阶段,于是 HEAD 描述明文、GET 描述压缩体 —— 正是上一轮刚立的不变量,改成只把 `body.is_empty()` 当 `end`。另外把缓存键的编码维度从「gzip / 不是 gzip」两档改成按编码分档(`gzip`/`br`/`zstd`/`dcb`/`dcz`/不编码):后端自己协商编码时,`Accept-Encoding: zstd, br, gzip` 存下的 zstd 体会被发给一个连编码都没提的客户端(两者同档),实测 `Accept-Encoding: br` 与不给 AE 现在各一条(MISS/HIT 各验一次)
+- [x] **brotli 的响应是断的(部署机上才发现)**:xg 上开了 `brotli: true` 之后,`curl --compressed` 一切正常,而 node 与 brotli 参考工具对同一份字节说 `unexpected end of file` / `corrupt input` —— 浏览器会给 `ERR_CONTENT_DECODING_FAILED`。原因在 pingora:`compression::brotli::Compressor::encode(.., end=true)` 收尾调的是 `CompressorWriter::flush()`,那是 `BrotliEncoderOperation::Flush` —— 缓冲里的字节全出来、也对齐到字节边界,但**最后一块没被标成最后一块**,只有 `finish()` 会写那个标记,而它从不被调用。libbrotli 到 EOF 就把已解出的数据交出去,所以 curl 看不出毛病;要求流必须闭合的解码器看得出问题。修法在 orbweb 这一层(`proxy::Encoder::encode`):编码是 brotli 且这一段是最后一段时,在压缩器输出后面补上「空的最后一块」—— `ISLAST` + `ISLASTEMPTY` 两个比特按 LSB 在前写进一个字节,就是 `0x03`;补一个字节让参考工具接受整份流并还原出原文件(实测 162 字节 → 358 字节,md5 一致)。gzip 与 zstd 的压缩器自己写页脚,所以只有这一档要补,补错了反而把好的体弄坏 —— 三个编码各有一条用严格解码器的单测(`brotli::Decompressor` / `flate2::GzDecoder` / `zstd::stream::decode_all`),外加一条「把那个字节去掉就必须解不开」的反向断言,免得以后有人把它删了还算通过。回源与静态两条路径共用这个编码器,harness 里两条各验一次(`m2_check.sh` 用参考工具解)
+
 - [x] **`Server: orbweb`**(自查补齐):`101 Switching Protocols` 也盖 —— 隧道上客户端只看得到这一份头,`is_informational()` 把 101 一起挡在 `response_filter` 的改写之前,于是后端写在握手上的名字(`ws-backend/1.0`,固定测试里加了它)会带满一整条连接;握手仍不吃 `clear_*`/`response_headers`(那是响应的改写)。剩下三张改不到,都发生在钩子跑起来之前,已写进文档:请求头解析不出来(如 `curl https://host:80`)→ pingora 自己写 400 带 `Server: Pingora`;`CONNECT` → pingora 自己写 405(没开 `allow_connect_method_proxying`);管理口上同样的解析失败由 hyper 兜底,那张一个头都不带
 - [x] **`Server: orbweb`**:每一个响应都带,回源的响应由此盖掉后端写的(`gunicorn/21.2`),pingora 的错误页由此不再写 `Server: Pingora`(orbweb 侧的 `respond_error` 自己拼那份头),管理口的每个响应(含 `/ui/` 与未匹配的 404)由一层 axum 中间件带上。写在 `clear_response_headers`/`response_headers` **之前**,所以两者仍然说了算:`clear: [server]` 一个都不发,`response_headers: {server: x}` 换成 x
 - [x] 响应缓存(内存部分):location 级 `cache`,`pingora-cache` + 自带内存存储(`server.cache.max_bytes` 预算,满了按 LRU 淘汰);准入跟随上游 `Cache-Control`(`s-maxage` 优先、`no-store`/`private`/带 `Authorization` 的请求不存,带 `Vary` 的要 location 用 `cache.vary` 声明了同一批头才存,`no-cache`/`must-revalidate` 存下来但每次回源校验)与 `Expires`(只它一个也按它存,已过期或无法解析则不存),`max_ttl` 封顶,`default_ttl` 兜底,`stale-while-revalidate` 可配(上游 `must-revalidate` 时关闭);请求带 `Cache-Control: no-cache`/`max-age=0` 一律 BYPASS 回源;同键回源由 cache-key 锁合并,等锁上限 1s,过期条目在 stale 窗口内由一个请求后台刷新、其余吃旧 body;`X-Cache: HIT/MISS/STALE/REVALIDATED/BYPASS` 便于排查。未做:磁盘后端(当时 `purge` 接口与 `Vary` 变体键也还没做,现在都有了,见下面两条)
@@ -427,9 +429,9 @@
 
 | 套件 | 结果 |
 | --- | --- |
-| `cargo test` | 192 项全绿 |
+| `cargo test` | 195 项全绿 |
 | `cd web && pnpm test` | 117 项全绿 |
-| `tmp/m2_check.sh` | 260 项全绿 |
+| `tmp/m2_check.sh` | 263 项全绿 |
 | `tmp/ws_check.sh` | 44 项全绿 |
 | `tmp/cache_check.sh` | 145 项全绿 |
 | `tmp/h2_check.sh` | 20 项全绿 |
@@ -520,7 +522,7 @@ orbweb/
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh                                 # 260 项断言,约 45s
+./tmp/m2_check.sh # 263 项断言,约 45s
 ./tmp/cache_check.sh                              # 响应缓存与压缩 145 项断言,约 30s
 ./tmp/h2_check.sh                                 # 后端 HTTP/2:回源这一跳 20 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s

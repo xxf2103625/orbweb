@@ -48,6 +48,11 @@ mimalloc = "0.1"
 [dev-dependencies]
 # The tests sign throwaway certificates with these.
 time = "0.3"
+# Decoders that insist a coded body is a *closed* stream, which `curl --compressed` does not: the
+# brotli check in `proxy` is worth nothing without one. All three are already in the tree.
+brotli = "3.5"
+flate2 = "1"
+zstd = "0.14"
 
 [profile.release]
 lto = "thin"

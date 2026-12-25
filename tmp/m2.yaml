@@ -112,6 +112,13 @@ sites:
         gzip: true
         brotli: true
         zstd: true
+      # 回源那一条也要开编码:编码流的收尾要在最后一段之后才写出去,静态与回源共用同一个编码器,
+      # 但只有两条都验过,才知道后端分几块回来时收尾没有被弄丢或被写两遍。
+      - path: /size
+        upstream: app-a
+        gzip: true
+        brotli: true
+        zstd: true
 
   # `Server` 头的三种下场:默认写 orbweb;`clear` 把它整个摘掉;`response_headers` 换成别人的名字。
   - name: srv
