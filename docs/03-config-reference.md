@@ -49,7 +49,7 @@
 
 ```text
 orbweb: conf/orbweb.yaml: unknown field `servr`, expected one of `server`, `include`, `listen`, `upstreams`, `sites`
-orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `watch_config`, `access_log`, `cache`, `admin`, `auto_tls` at line 2 column 3
+orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `keepalive_time`, `watch_config`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
 orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of `rate`, `burst`, `key`, `concurrent`, `status`, `retry_after` at line 4 column 7
 ```
 
@@ -75,6 +75,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `max_retries` | 整数 | `3` | **含第一次尝试**,`>= 1`;`0` → error。upstream 的 `retries + 1` 超过它会 warn | `--upgrade` |
 | `upstream_keepalive_pool_size` | 整数 | `128` | 无校验 | `--upgrade` |
 | `keepalive_requests` | 整数 | `1000` | 无校验;`0` = 不限(pingora 自己的默认)。数的是**下游**一条连接总共服务多少个请求,与 nginx 的 `keepalive_requests` 同义:第 N 个响应带 `Connection: close`。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
+| `keepalive_time` | 时长 | `1h` | 无校验;`0` = 不限。一条**下游**连接的总寿命,从 `accept()` 算起:跨过这条线的请求正常答完,响应带 `Connection: close`,连接随后收尾 —— 与 nginx 的 `keepalive_time` 同义,也是它的默认值。判的是年龄而不是空闲:一条连接安静坐了一小时再来一个请求,那个请求就是最后一个。只有 HTTP/1 生效(HTTP/2 那边 pingora 没有 GOAWAY 的入口,`set_keepalive` 是空操作)。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
 | `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | `--upgrade` |
 | `access_log` | 映射 | 见下 | 见下 | **热加载** |
 | `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` | 见 `server.cache` | `--upgrade` |
@@ -329,7 +330,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 `level: 0` 是 error 不是「关掉」:压缩器把 0 读成「这一档没开」,而关掉它是 `<编码>: false` 的活。brotli 的档位到 11 为止、zstd 到 22 为止(再高它的编码器直接报错),两个刻度与 flate2 的 1..=9 互不相干。
 
-回源的响应与静态文件都吃这三个键;只有 `return` 的正文不压(写在它上面是 warning 并在建表时丢掉,warning 会点名是哪几个键:`gzip`, `brotli` compress the bytes this proxy sends out -- a backend's response, or a file; a `return` location has neither…)。静态那一侧有两种形态:旁边有 `<文件>.gz`(必须是普通文件,软链接不算)就直接发那一份字节(校验符与 `Range` 按 `.gz` 算,`Content-Type` 说明文的文件),没有就当场压。压不压还要看响应本身与客户端的 `Accept-Encoding`,那套规则见 [04-features.md](04-features.md) 的响应压缩 —— 其中与缓存的交互是:存进去的是压缩后的字节,缓存键里多出一个 `accept-encoding` 维度,按编码分档(`gzip`/`br`/`zstd`/`dcb`/`dcz`/不编码各一档,见 [04-features.md](04-features.md) 的响应压缩)。
+回源的响应与静态文件都吃这三个键;只有 `return` 的正文不压(写在它上面是 warning 并在建表时丢掉,warning 会点名是哪几个键:`gzip`, `brotli` compress the bytes this proxy sends out -- a backend's response, or a file; a `return` location has neither…)。静态那一侧有两种形态:旁边有替身(必须是普通文件,软链接不算)就直接发那一份字节 —— 名字跟着编码走,`<文件>.gz` / `<文件>.br` / `<文件>.zst`,要找哪一种由这个客户端会拿到的编码定(校验符与 `Range` 按替身算,`Content-Type` 说明文的文件),没有就当场压。压不压还要看响应本身与客户端的 `Accept-Encoding`,那套规则见 [04-features.md](04-features.md) 的响应压缩 —— 其中与缓存的交互是:存进去的是压缩后的字节,缓存键里多出一个 `accept-encoding` 维度,按编码分档(`gzip`/`br`/`zstd`/`dcb`/`dcz`/不编码各一档,见 [04-features.md](04-features.md) 的响应压缩)。
 
 ## `limits:`
 
@@ -381,7 +382,7 @@ YAML 里 IPv6 记得加引号:裸 `::1/128` 会被解析成隐式键(`mapping va
 orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expected a duration at line 2 column 17
 ```
 
-带时长字段(全部):`server.grace_period`、`server.watch_config`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`/`stale_if_error`。
+带时长字段(全部):`server.grace_period`、`server.keepalive_time`、`server.watch_config`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`/`stale_if_error`。
 
 ### 字节大小
 
