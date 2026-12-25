@@ -284,7 +284,13 @@ pub struct Applier {
     /// and an apply that read the file just before another one wrote it would otherwise swap its
     /// older tables in *after* the newer ones: the file ahead of the tables, the version advanced
     /// twice, both applies logged as a success, and with `watch_config: 0` nothing left to settle
-    /// it. Nothing here takes long enough for the queue to matter.
+    /// it.
+    ///
+    /// It is held across the whole apply -- read, parse, build every table, fsync -- so it is a
+    /// `std::sync::Mutex` waited on by blocking-pool threads: every caller goes through
+    /// `admin::blocking` now, which is what keeps a multi-second apply from parking a runtime thread
+    /// that has a shutdown signal to watch. Checks take it no longer (`check_file_edit` substitutes
+    /// the candidate in memory), so a `POST /check/site` cannot stand in a reload's way.
     apply_lock: Mutex<()>,
 }
 
@@ -380,46 +386,43 @@ impl Applier {
             .collect()
     }
 
-    /// Validate "this file would hold this text" without applying anything: the candidate goes to
-    /// the file, the whole configuration is parsed, the original goes back. That is the swap
-    /// [`Self::apply_file_edit`] makes, minus the apply, and it is why this takes the apply lock —
-    /// a watcher or a `SIGHUP` that read the file while the candidate was in place would apply a
-    /// configuration nobody asked for.
+    /// Validate "this file would hold this text" without applying anything and without writing
+    /// anything: the walk over the entry file and its fragments runs against the real files with
+    /// this one's text substituted in memory ([`Config::load_with`]), which is the same
+    /// configuration [`Self::apply_file_edit`] would end up applying.
+    ///
+    /// It used to put the candidate on disk, read everything back and put the original back. That
+    /// bought two things nobody wanted: the apply lock was held across a parse, a full table build
+    /// and two fsyncs, so a check could delay a reload; and the restore re-baselined the watcher, so
+    /// an out-of-band edit that landed inside that window was marked as seen and never applied until
+    /// somebody edited the file again.
     pub fn check_file_edit(&self, path: &Path, text: &str) -> Vec<String> {
         if path == self.path {
             return self.check_text(text);
         }
-        let _guard = self
-            .apply_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) => return vec![format!("{}: {e}", path.display())],
-        };
-        if let Err(e) = write_atomic(path, text) {
-            return vec![e];
+        // The file has to exist for this to be an edit of it -- and that answer is the caller's, not
+        // the loader's, because the substitution below would happily supply text for a fragment
+        // nobody has written yet.
+        if let Err(e) = std::fs::read_to_string(path) {
+            return vec![format!("{}: {e}", path.display())];
         }
-        let mut errors = match Config::load(&self.path) {
+        // The walk spells paths the way the `include:` that reached them spells them, and the caller
+        // spells it the way its own file list does; comparing what both resolve to is the only
+        // comparison that survives a symlinked configuration tree.
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        match Config::load_with(&self.path, &|file| {
+            if std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf()) == target {
+                Ok(text.to_string())
+            } else {
+                std::fs::read_to_string(file)
+            }
+        }) {
             Ok(cfg) => match SiteTable::build_all(&cfg) {
                 Ok(_) => Vec::new(),
                 Err(errors) => errors,
             },
             Err(errors) => errors,
-        };
-        match write_atomic(path, &previous) {
-            Ok(()) => {
-                // The file is back where the running configuration says it is. Without this the
-                // watcher would see the new mtime and reload a change nobody made, bumping the
-                // version for a `POST /check`.
-                self.forgive_change();
-            }
-            Err(e) => errors.push(format!(
-                "{} could not be put back after the check and now holds the candidate: {e}",
-                path.display()
-            )),
         }
-        errors
     }
 
     /// Take what is on disk as seen, without applying it. A file the parser dislikes is not worth
@@ -903,9 +906,16 @@ impl ReloadService {
         ReloadService { applier }
     }
 
-    /// Reload from the entry file.
-    pub fn reload_once(&self) -> Result<Applied, Reject> {
-        self.applier.apply(Source::File, "sighup")
+    /// Reload from the entry file, on the blocking pool.
+    ///
+    /// `apply_lock` is a `std::sync::Mutex` and an apply holds it across every blocking step in it;
+    /// doing that on this service's own runtime thread parks the only thread this service has, with
+    /// `shutdown.changed()` unable to be polled until the configuration is done being read, parsed,
+    /// built and fsynced. The Admin API's applies have been on the pool since P1; this is the same
+    /// rule with the other two callers.
+    pub async fn reload_once(&self) -> Result<Applied, Reject> {
+        let applier = self.applier.clone();
+        crate::admin::blocking(move || applier.apply(Source::File, "sighup")).await
     }
 }
 
@@ -923,7 +933,7 @@ impl BackgroundService for ReloadService {
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
-                _ = hangup.recv() => match self.reload_once() {
+                _ = hangup.recv() => match self.reload_once().await {
                     Ok(_) => {}
                     Err(e) => {
                         log::error!("reload failed, keeping the running configuration: {}", e.message())
@@ -967,7 +977,11 @@ impl BackgroundService for ConfigWatcher {
                     if !self.applier.config_changed() {
                         continue;
                     }
-                    match self.applier.apply_watched("watch") {
+                    // Same reason as `ReloadService::reload_once`: the poll is cheap, the apply it
+                    // triggers is not, and this runtime also owns the interval timer that decides
+                    // when the next poll happens.
+                    let applier = self.applier.clone();
+                    match crate::admin::blocking(move || applier.apply_watched("watch")).await {
                         // The change was ours after all: an API write that was refused put the old
                         // text back while this poll was on its way to the lock.
                         Ok(None) => {}
@@ -1429,6 +1443,121 @@ sites:
         assert!(
             applier.config_changed(),
             "the fragment is watched, not just the entry file"
+        );
+    }
+
+    /// Checking an edit of a fragment used to put the candidate in the file, read the whole
+    /// configuration back and put the original back: two fsyncs under the apply lock, and a watcher
+    /// baseline taken from a file the check itself had just touched -- so an operator's edit that
+    /// landed inside that window was marked as seen and never applied until somebody edited the file
+    /// again. The candidate is substituted in memory now, so there is nothing to leave behind and
+    /// nothing to forgive.
+    #[test]
+    fn checking_a_fragment_edit_writes_nothing_and_forgives_nothing() {
+        let dir = Dir::new("checkedit");
+        let frag_dir = dir.0.join("conf.d");
+        std::fs::create_dir_all(&frag_dir).expect("conf.d");
+        let fragment = frag_dir.join("10-site.yaml");
+        // A `return:` site rather than an `upstream:` one: a pool this `Applier` does not have yet
+        // is refused by `Pools::apply` as a structural change, which would hide what is being
+        // measured here. A dangling `listen:` is refused by the table build, same as a dangling
+        // pool, and `m3_check.sh` covers the pool reference end to end.
+        let on_disk = r#"
+sites:
+  - name: two
+    server_names: [two.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "two\n"
+"#;
+        std::fs::write(&fragment, on_disk).expect("write");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(
+            &path,
+            "server:\n  threads: 1\n  daemon: false\ninclude: [conf.d]\nlisten:\n  - id: web\n    addr: 127.0.0.1:18099\n",
+        )
+        .expect("write");
+        let applier = applier(&path);
+
+        let bad = on_disk.replace("listen: [web]", "listen: [nosuch]");
+        let errors = applier.check_file_edit(&fragment, &bad);
+        assert!(
+            errors.iter().any(|error| error.contains("nosuch")),
+            "a listener that nobody defined is caught before the save, and named: {errors:?}"
+        );
+        assert!(
+            applier
+                .check_file_edit(&fragment, &on_disk.replace("two.test", "also.test"))
+                .is_empty(),
+            "a candidate that fits the rest of the configuration passes"
+        );
+        assert_eq!(
+            applier
+                .check_file_edit(&dir.0.join("nowhere.yaml"), on_disk)
+                .first()
+                .map(String::as_str)
+                .unwrap_or_default(),
+            format!(
+                "{}: No such file or directory (os error 2)",
+                dir.0.join("nowhere.yaml").display()
+            )
+            .as_str(),
+            "a fragment that is not on disk is not an edit of anything"
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&fragment).expect("read"),
+            on_disk,
+            "the fragment still holds exactly what it held"
+        );
+        let left = std::fs::read_dir(&frag_dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            left.iter().all(|name| !name.contains(".tmp.")),
+            "and a check leaves no temporary file behind: {left:?}"
+        );
+
+        // The hazard the disk swap had: an edit that shows up while a check is running used to be
+        // re-baselined by the restore, so the watcher never applied it.
+        std::fs::write(&fragment, on_disk.replace("two.test", "edited.test")).expect("write");
+        assert!(applier.config_changed(), "the edit is pending");
+        assert!(
+            !applier.check_file_edit(&fragment, &bad).is_empty(),
+            "a check runs over the middle of it"
+        );
+        assert!(
+            applier.config_changed(),
+            "and the check leaves it pending: taking a file the check never applied as seen is how \
+             an operator's edit goes missing"
+        );
+        assert!(
+            applier.apply(Source::File, "watch").is_ok(),
+            "so the edit is still there to be applied"
+        );
+    }
+
+    /// `apply_locked` nudges the load balancers with `tokio::spawn(pools.refresh())`, guarded by
+    /// `Handle::try_current().is_ok()` so that running an apply from a unit test -- outside any
+    /// runtime -- is not a panic. Every apply now runs on the blocking pool (this file's two
+    /// services and the Admin API alike), so the guard has to hold *there* too: if a blocking task
+    /// had no runtime around it, a reload would quietly stop moving traffic to a changed `servers:`
+    /// line until the next health-check refresh, and nothing would say so.
+    #[tokio::test]
+    async fn a_blocking_apply_still_has_a_runtime_to_spawn_on() {
+        assert!(
+            crate::admin::blocking(|| tokio::runtime::Handle::try_current().is_ok()).await,
+            "a blocking apply must still be able to `tokio::spawn` the pool refresh"
         );
     }
 }

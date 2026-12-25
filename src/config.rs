@@ -1186,6 +1186,18 @@ pub struct Report {
 impl Config {
     /// Read the entry file and every file it includes (transitively).
     pub fn load(path: &Path) -> Result<Config, Vec<String>> {
+        Self::load_with(path, &|file| fs::read_to_string(file))
+    }
+
+    /// The same walk with the file reads handed to `read`. `Applier::check_file_edit` uses it to
+    /// validate a candidate fragment with its text substituted in memory: the alternative is to put
+    /// the candidate on disk for the duration of the check, which means the apply lock is held
+    /// across a parse, a full table build and two fsyncs -- long enough for a `POST /check/site` to
+    /// delay a reload nobody asked it to delay.
+    pub fn load_with(
+        path: &Path,
+        read: &dyn Fn(&Path) -> std::io::Result<String>,
+    ) -> Result<Config, Vec<String>> {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         // Set when a file could not be read, parsed, or expanded: whatever it declared is
@@ -1213,7 +1225,7 @@ impl Config {
             // Recorded even when the read or parse below fails: a file that is there and broken
             // is still part of what the configuration came from.
             out.files.push(file.clone());
-            let text = match fs::read_to_string(&file) {
+            let text = match read(&file) {
                 Ok(t) => t,
                 Err(e) => {
                     unreadable = true;

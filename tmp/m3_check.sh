@@ -396,6 +396,28 @@ want "and a site nobody defined is 404" \
 want "checking does not apply: the site still serves what it served" \
   "$(req one.test / | grep -o '"backend": "a[12]"')" '"backend": "a2"'
 
+# A check of a fragment must not touch the disk at all. The candidate used to be written into the
+# fragment, read back as part of the whole configuration, and written back: two fsyncs inside the
+# apply lock (so a `POST /check/site` could delay a reload that nobody asked it to delay), and a
+# watcher re-baselined off a file the check itself had just touched. Bytes and mtime are the visible
+# half of that -- the half a configuration manager and anyone watching `mtime` actually sees.
+frag_file=tmp/m3-live.d/10-site.yaml
+frag_good='name: frag
+server_names: [frag.test]
+listen: [web]
+locations:
+  - path: /
+    return:
+      status: 200
+      body: "the candidate\n"'
+frag_sum=$(cksum < "$frag_file")
+frag_mtime=$(stat -f %m "$frag_file")
+want "a fragment's own block checks out" "$(check_site frag "$frag_good" | code_of)" "200"
+want "and the dangling-listener variant is still caught" \
+  "$(check_site frag "$(sed 's/listen: \[web\]/listen: [nosuch]/' <<<"$frag_good")" | code_of)" "422"
+want "checking a fragment leaves the file's bytes alone" "$(cksum < "$frag_file")" "$frag_sum"
+want "  and its mtime does not move either" "$(stat -f %m "$frag_file")" "$frag_mtime"
+
 # `GET /whoami` answers, from the decision the middleware already made, which buttons to draw.
 want "the shorthand token is an admin, named after the setting it comes from" \
   "$(api GET /whoami '' | field '.role + "/" + .name')" "admin/token"

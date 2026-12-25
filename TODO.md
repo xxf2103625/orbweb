@@ -503,7 +503,7 @@
 - `PUT /sites/{name}` 的正文原来还带 `sites_before`/`sites_after`:只有 `PUT /config` 那条有文档,也只有 `Config.tsx` 读。归一后按文档的 `{ok,version,site,file}` 答,整份配置那条仍带这两个字段。
 - 中途踩到过 `err()` → `IntoResponse` → `err()` 的无限递归(第一个 412 就把 admin runtime 的栈打爆),现在 `{"error": …}` 由 `IntoResponse` 自己拼。
 - 入口文件那条写路径没有 NoChange:条目写在入口文件里时,逐字节相同的再写仍会重写文件、重应用配置、发一个版本、留一条审计与一个回滚槽,而 fragment 里同样的再写什么都不花。补上之前要想清楚「磁盘已是这段文字、跑着的不是它」时跳过 apply 的代价(见「复审」那节记的 `m3:520-530`)。
-- `apply_lock` 是 `std::sync::Mutex`,持有期间读文件、解析、建表、fsync。管理口这侧已经挪到 blocking pool,不再占 axum 的 worker;但 `ReloadService`/`ConfigWatcher` 仍在自己的 runtime 上内联调 `apply_watched`,同一份停顿换了个 service —— 留 P2。`write_atomic` 在锁里 fsync,所以 `POST /check`(要写探测文件)会挡住一次真 apply:这是有意的,只是两边现在共用默认 512 线程的 blocking pool。
+- `apply_lock` 是 `std::sync::Mutex`,持有期间读文件、解析、建表、fsync。管理口这侧已经挪到 blocking pool,不再占 axum 的 worker;但 `ReloadService`/`ConfigWatcher` 仍在自己的 runtime 上内联调 `apply_watched`,同一份停顿换了个 service —— 留 P2。`write_atomic` 在锁里 fsync,所以 `POST /check`(要写探测文件)会挡住一次真 apply:这是有意的,只是两边现在共用默认 512 线程的 blocking pool。两条都在 6.9 收掉了(两个 service 上池;而 `POST /check/site` 改成内存里替换候选,根本不碰盘,也就不再需要那把锁 —— 顺带修掉它顺手 `forgive_change` 吞掉外部编辑的那条)。
 
 回归(2026-12-25 19:2x–19:3x,工作区 = ecebba5 + 6.5 与 6.6 两批未提交改动;`cargo fmt` 后 `cargo build --all-targets` 与 `cargo clippy --all-targets` 都是 0 warning,`cd web && pnpm lint && pnpm build` 干净):
 
@@ -619,6 +619,24 @@
 - `upgrade_check.sh` 按 `dirname $0/..` 找 `tmp/echo.py` 起上游。只把脚本单独拷到 `/root/` 跑,十个走反代的断言全红在 `502`(`the first process serves` 也红),看着像回归,其实是上游进程压根没起来。要么放进 `/root/tmp/upgrade_check.sh` + `/root/tmp/echo.py`,要么连着 `tmp/` 一起拷。
 
 部署机上的完整记录:`/root/orbweb-xg-issues.md`。待观察的还是那条:`auto_tls` 的自动续期等窗口打开(orbweb 自己签的那张 2027-02-22 进窗口)。
+
+### 6.9 两处阻塞点(P2,已执行)
+
+P1 收尾时记下的两条:管理口的重活挪上 blocking pool 之后,同样的活儿还剩两处留在 runtime 线程上。这轮收掉,顺带发现第二条不只是慢。
+
+**`SIGHUP` 与 watcher 的 apply 上池**:`ReloadService::reload_once` 与 `ConfigWatcher` 轮询命中之后,都改走 `admin::blocking`(那个 helper 从私有改成 `pub(crate)`,一条规则一处实现)。为什么值得动:`apply_lock` 是 `std::sync::Mutex`,一次 apply 从头到尾持有它 —— 读文件、解析、逐 listener 重建表(bcrypt 用户每次 reload 重验,`router.rs`)、`write_atomic` 的 fsync;而 pingora 给每个 background service 一个自己的 runtime,`BG reload` 那根线程在 apply 期间被 park,`shutdown.changed()` 轮不到 —— SIGTERM 落在一次大配置的 apply 中间时,这个 service 要等 apply 走完才应停。现在等的还是同样的活儿,但等的是池里的任务,这个 runtime 的定时器与 watch 在那期间照跑。说清一点:这条**不是**「停了 proxy 的 worker」—— 每个 service 一个 runtime,worker 不在上面 —— 是别把一根 runtime 线程拿去 park。口径:`apply` / `apply_file_edit` / `check_*` 的每个生产调用点现在都在 `admin::blocking` 里(grep 过一遍)。
+
+**`POST /check/site` 不再碰磁盘**:`check_file_edit` 原来把候选写进那个 fragment、整份读回来解析建表、再把原文写回去,为的是「候选在盘上的那段时间里,别让 watcher 或 `SIGHUP` 读到它」。代价有两条:锁被一次 parse + 全表 build + 两次 fsync 占住,一次 check 能挡一次真 apply;更要紧的是还原那一下顺手 `forgive_change()`,把 watcher 的基线重取了一遍 —— **落在这个窗口里的操作员手改被当成已看过,在文件下次再动之前永远不会被应用**。现在候选在内存里替换:`Config::load_with(path, read)` 收一个读文件的闭包(`load` 成了它的 `fs::read_to_string` 特例),`check_file_edit` 只在进去之前读一次那个文件(为的是「文件不存在」那句答复仍归调用方答,替换本身会替一个还没人写过的 fragment 凭空供上文字),然后拿替换过的读法走整份配置。盘上什么都没发生,锁也不用拿了。
+
+新增断言:
+
+- `checking_a_fragment_edit_writes_nothing_and_forgives_nothing`(单测):候选里 dangling 的 `listen:` 被点名、合得来的候选过检、不存在的 fragment 仍回 `{path}: No such file or directory`;fragment 的字节一字未动、目录里没有 `.tmp.` 留下;最后一段是那条真 bug 的钉子 —— 先手改 fragment(成为 pending),跑一次 check,断言它**仍然 pending** 且随后能被应用。
+- `a_blocking_apply_still_has_a_runtime_to_spawn_on`(单测):`admin::blocking` 里 `Handle::try_current()` 仍是 `Ok`。`apply_locked` 里那句 `tokio::spawn(pools.refresh())` 靠 `is_ok()` 兜着(单元测试在 runtime 之外跑,不能 panic),而现在**每一个** apply 都在池里 —— 要是池里的任务没有 runtime 上下文,改了 `servers:` 之后负载均衡不会立刻重取后端,要等下一次健康检查刷新,而且一声不响。
+- `m3` +4(265 → 269):fragment 里那个站点自己的块过检、dangling listener 仍被点名、check 之后 `cksum` 与 `stat -f %m` 都没动 —— 后半句是配置管理器与任何盯 `mtime` 的人真正看得见的那一半。
+
+文档:`docs/07` 的 `/check/site` 那行与 `docs/06` 的 m3 覆盖行补上「校验不落盘」;答复形状与状态码没动。
+
+回归:`cargo fmt --check` 干净、`cargo clippy --all-targets` 0 warning、`cargo test` 200(198 + 2),`m3 269`、`watch 25`、`m2 268`、`logs 36`、`cache 145`、`metrics 55`、`ws 44`、`h2 20`、`acme 66`、`dns01 32`,全 0 失败。
 
 ## 7. 验证方案
 
