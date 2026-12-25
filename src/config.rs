@@ -781,10 +781,16 @@ pub struct LocationConfig {
     pub autoindex: bool,
     /// Files to try for a directory request.
     pub index: Vec<String>,
-    /// Serve this instead when the request names no file: the SPA answer to `/deep/route`.
-    /// Absolute, relative to the same base as `index` (`/index.html` is `<root>/index.html`),
-    /// tried once — a missing entry file is the plain 404. See [`LocationConfig::index`].
-    pub fallback: Option<String>,
+    /// Serve this instead when the request names no file: the SPA answer to `/deep/route`. One
+    /// file, or a chain of them tried in order -- `fallback: [/en/index.html, /index.html]` answers
+    /// a miss under `/en/` with the per-language entry file and everything else with the shared one.
+    /// Each is absolute and relative to the same base as `index` (`/index.html` is
+    /// `<root>/index.html`); none of them existing is the plain 404. See [`LocationConfig::index`].
+    pub fallback: Option<Fallback>,
+    /// Plaintext requests that land in *this* location get `301 https://$host$request_uri`; the
+    /// rest of the site is served normally. The site-wide key is the same rule for every path --
+    /// this is for the site that wants TLS on the app and plaintext on one path beside it.
+    pub redirect_https: bool,
     /// Internal path rewrite, or a redirect when `status` is set.
     pub rewrite: Option<RewriteRule>,
     /// Per-location request body cap, overrides the site value; `0` means no cap.
@@ -854,6 +860,7 @@ impl Default for LocationConfig {
             autoindex: false,
             index: vec!["index.html".into(), "index.htm".into()],
             fallback: None,
+            redirect_https: false,
             rewrite: None,
             max_body_size: None,
             connect_timeout: None,
@@ -866,6 +873,26 @@ impl Default for LocationConfig {
             access: Vec::new(),
             basic_auth: None,
             limits: None,
+        }
+    }
+}
+
+/// `fallback:` takes one file or a chain of them, tried in order, first one that exists answers.
+/// The chain is what nginx's `try_files` list is for; the single form stays the common case, so it
+/// stays what the documentation and most files write.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Fallback {
+    One(String),
+    Chain(Vec<String>),
+}
+
+impl Fallback {
+    /// The candidates, in the order they are tried.
+    pub fn candidates(&self) -> &[String] {
+        match self {
+            Fallback::One(one) => std::slice::from_ref(one),
+            Fallback::Chain(chain) => chain,
         }
     }
 }
@@ -2064,6 +2091,19 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
         );
         for (i, loc) in site.locations.iter().enumerate() {
             let at = format!("{at} location #{i}");
+            if loc.redirect_https
+                && !site
+                    .listen
+                    .iter()
+                    .any(|id| *plain.get(id.as_str()).unwrap_or(&false))
+            {
+                // Same shape as the site-wide check one level up: a redirect the client can never
+                // trigger by arriving in plaintext is a line nobody will ever read again.
+                warnings.push(format!(
+                    "{at}: `redirect_https` has nothing to redirect: every listener the site names \
+                     terminates TLS, so no plaintext request ever reaches this location"
+                ));
+            }
             validate_gates(
                 &at,
                 &loc.access,
@@ -2124,7 +2164,14 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                      a prefix to replace; use `root`"
                 ));
             }
-            if files && loc.index.is_empty() && !loc.autoindex && loc.fallback.is_none() {
+            if files
+                && loc.index.is_empty()
+                && !loc.autoindex
+                && loc
+                    .fallback
+                    .as_ref()
+                    .is_none_or(|f| f.candidates().is_empty())
+            {
                 warnings.push(format!(
                     "{at}: no `index` file and `autoindex` off, directory requests will 404"
                 ));
@@ -2133,35 +2180,64 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 if !files {
                     errors.push(format!("{at}: `fallback` needs `root` or `alias`"));
                 }
-                // 它是相对 base 的文件名,不是 URL:`/spa/index.html` 就是 `<base>/spa/index.html`。
-                let rel = fallback.trim_start_matches('/');
-                let shaped = !fallback.is_empty()
-                    && fallback.starts_with('/')
-                    && !fallback.contains('\0')
-                    && !rel.is_empty()
-                    && rel
-                        .split('/')
-                        .all(|c| !c.is_empty() && c != "." && c != "..");
-                if !shaped {
+                let candidates = fallback.candidates();
+                if candidates.is_empty() {
                     errors.push(format!(
-                        "{at}: `fallback` must be an absolute path inside the base without `.`, \
-                         `..` or empty segments (got `{fallback}`)"
+                        "{at}: `fallback` is an empty list, there is nothing to fall back to"
                     ));
                 }
-                if files && shaped {
+                let mut shaped = Vec::with_capacity(candidates.len());
+                for candidate in candidates {
+                    // 它是相对 base 的文件名,不是 URL:`/spa/index.html` 就是 `<base>/spa/index.html`。
+                    let rel = candidate.trim_start_matches('/');
+                    if candidate.is_empty()
+                        || !candidate.starts_with('/')
+                        || candidate.contains('\0')
+                        || rel.is_empty()
+                        || !rel
+                            .split('/')
+                            .all(|c| !c.is_empty() && c != "." && c != "..")
+                    {
+                        errors.push(format!(
+                            "{at}: `fallback` must be an absolute path inside the base without `.`, \
+                             `..` or empty segments (got `{candidate}`)"
+                        ));
+                    } else {
+                        shaped.push(candidate);
+                    }
+                }
+                if files && shaped.len() == candidates.len() && !shaped.is_empty() {
                     let base = loc
                         .root
                         .as_ref()
                         .or(loc.alias.as_ref())
                         .expect("root or alias");
                     // 根不在的情况上面那条 warn 已经说了,这里只在根确实在的时候找入口文件。
-                    if fs::metadata(base).is_ok_and(|m| m.is_dir())
-                        && !fs::metadata(base.join(rel)).is_ok_and(|m| m.is_file())
-                    {
-                        warnings.push(format!(
-                            "{at}: `fallback` `{}` is not a file, every miss here will still 404",
-                            base.join(rel).display()
-                        ));
+                    if fs::metadata(base).is_ok_and(|m| m.is_dir()) {
+                        let missing: Vec<_> = shaped
+                            .iter()
+                            .map(|rel| base.join(rel.trim_start_matches('/')))
+                            .filter(|path| !fs::metadata(path).is_ok_and(|m| m.is_file()))
+                            .collect();
+                        // 一条链里缺几环是常态(缺的那一环就是让下一环接的理由),所以只有「一个
+                        // 都不在」才值得说 —— 那时每一次 miss 确实还是 404。单文件的老句子原样留着。
+                        if missing.len() == shaped.len() {
+                            if let [only] = missing.as_slice() {
+                                warnings.push(format!(
+                                    "{at}: `fallback` `{}` is not a file, every miss here will \
+                                     still 404",
+                                    only.display()
+                                ));
+                            } else {
+                                let names: Vec<_> =
+                                    missing.iter().map(|p| p.display().to_string()).collect();
+                                warnings.push(format!(
+                                    "{at}: no `fallback` file exists, every miss here will still \
+                                     404: {}",
+                                    names.join(", ")
+                                ));
+                            }
+                        }
                     }
                 }
             }

@@ -72,10 +72,11 @@ mkdir -p tmp/tls
 # fixture older than its own 30 days, or older than the SAN list, fails the suite for a reason that
 # has nothing to do with the change under test.
 if ! openssl x509 -checkend 864000 -noout -in tmp/tls/tls.test.crt >/dev/null 2>&1 \
-  || ! openssl x509 -noout -ext subjectAltName -in tmp/tls/tls.test.crt 2>/dev/null | grep -q redirect.test; then
+  || ! openssl x509 -noout -ext subjectAltName -in tmp/tls/tls.test.crt 2>/dev/null | grep -q redirect.test \
+  || ! openssl x509 -noout -ext subjectAltName -in tmp/tls/tls.test.crt 2>/dev/null | grep -q part.test; then
   openssl req -x509 -newkey rsa:2048 -nodes \
     -keyout tmp/tls/tls.test.key -out tmp/tls/tls.test.crt -days 30 \
-    -subj '/CN=tls.test' -addext 'subjectAltName=DNS:tls.test,DNS:redirect.test' >/dev/null 2>&1
+    -subj '/CN=tls.test' -addext 'subjectAltName=DNS:tls.test,DNS:redirect.test,DNS:part.test' >/dev/null 2>&1
 fi
 
 # --- config validation -------------------------------------------------------
@@ -248,6 +249,52 @@ sites:
     locations:
       - {path: /, return: 200}
 YAML
+cat > tmp/bad12.yaml <<YAML
+listen:
+  - {id: tls, addr: "127.0.0.1:18499", tls: {cert: $PWD/tmp/tls/tls.test.crt, key: $PWD/tmp/tls/tls.test.key}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [tls]
+    locations:
+      - {path: /, return: 200, redirect_https: true}
+YAML
+$BIN check -c tmp/bad12.yaml 2>&1 | grep -q 'location #0.*nothing to redirect' \
+  && ok "check warns when a location's redirect_https names only TLS listeners" || bad "check warns when a location's redirect_https names only TLS listeners" "$($BIN check -c tmp/bad12.yaml 2>&1 | grep -i redirect | head -2)"
+# 一条链:形状按每一环查,空链没有可回落的目标。
+cat > tmp/bad13.yaml <<YAML
+listen: [{id: web, addr: "127.0.0.1:18498"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /, root: $PWD/tmp/web, fallback: [/index.html, ../outside.html]}
+      - {path: /e, root: $PWD/tmp/web, fallback: []}
+YAML
+$BIN check -c tmp/bad13.yaml 2>&1 | grep -q 'fallback` must be an absolute path' \
+  && ok "check rejects a bad link inside a fallback chain" || bad "check rejects a bad link inside a fallback chain" "$($BIN check -c tmp/bad13.yaml 2>&1 | grep -i fallback | head -2)"
+$BIN check -c tmp/bad13.yaml 2>&1 | grep -q 'fallback` is an empty list' \
+  && ok "check rejects an empty fallback chain" || bad "check rejects an empty fallback chain" "$($BIN check -c tmp/bad13.yaml 2>&1 | grep -i fallback | head -2)"
+# 链里有一环在就不吵;一个都不在才说,而且说清缺的是哪几个。
+cat > tmp/good11.yaml <<YAML
+listen: [{id: web, addr: "127.0.0.1:18498"}]
+sites:
+  - name: some
+    server_names: [some.test]
+    listen: [web]
+    locations:
+      - {path: /, root: $PWD/tmp/web, fallback: [/nope-a.html, /index.html]}
+  - name: none
+    server_names: [none.test]
+    listen: [web]
+    locations:
+      - {path: /, root: $PWD/tmp/web, fallback: [/nope-a.html, /nope-b.html]}
+YAML
+want "only the site whose chain is entirely missing is warned about" \
+  "$($BIN check -c tmp/good11.yaml 2>&1 | grep -c 'no `fallback` file exists')" "1"
+$BIN check -c tmp/good11.yaml 2>&1 | grep 'no `fallback` file exists' | grep -q 'site `none`' \
+  && ok "and the warning names that site and the links it is missing" || bad "and the warning names that site and the links it is missing" "$($BIN check -c tmp/good11.yaml 2>&1 | grep -i fallback | head -2)"
 $BIN check -c tmp/bad11.yaml 2>&1 | grep -q 'nothing to redirect' \
   && ok "check warns when redirect_https names only TLS listeners" || bad "check warns when redirect_https names only TLS listeners" "$($BIN check -c tmp/bad11.yaml 2>&1 | grep -i redirect | head -2)"
 $BIN check -c $CFG 2>&1 | grep -q 'nothing to redirect' \
@@ -256,6 +303,7 @@ $BIN check -c $CFG 2>&1 | grep -q 'nothing to redirect' \
 
 rm -f tmp/bad.yaml tmp/bad2.yaml tmp/bad3.yaml tmp/bad4.yaml tmp/bad5.yaml tmp/bad6.yaml \
       tmp/bad7.yaml tmp/bad8.yaml tmp/bad9.yaml tmp/good9.yaml tmp/bad10.yaml tmp/good10.yaml \
+      tmp/bad11.yaml tmp/bad12.yaml tmp/bad13.yaml tmp/good11.yaml \
       tmp/bad11.yaml tmp/dup.yaml tmp/htpasswd-bad tmp/htpasswd-ok tmp/lc_slow_* tmp/lc_fast_*
 
 # --- servers ----------------------------------------------------------------
@@ -931,6 +979,9 @@ want "a real file keeps its own body" "$(req spa.test /data.txt | tail -n +2)" "
 want "a missing file falls back too (nginx try_files 的同一条代价)" \
   "$(req spa.test /theme.css | tail -n +2)" '<h1>root index</h1>'
 want "a location without fallback still 404s" "$(status spa.test /assets/nope.css)" "404"
+want "a fallback chain hands over to the link that exists" \
+  "$(req spa.test /chain/deep | tail -n +2)" '<h1>root index</h1>'
+want "a chain whose links are all missing is still a 404" "$(status spa.test /nochain/deep)" "404"
 want "fallback does not swallow POST" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Host: spa.test' "$BASE/deep/route")" "405"
 want "fallback does not swallow a refused path" "$(status spa.test /%2e%2e%2fetc/passwd)" "404"
@@ -998,6 +1049,14 @@ want 'the 301 runs before basic_auth' "$(status redirect.test / 'Authorization: 
 want 'a POST is redirected too' "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: redirect.test' -X POST -d hi "$BASE/")" "301"
 want 'https serves the site' "$(curl -ksS -m 5 -u alice:secret --resolve redirect.test:18443:127.0.0.1 https://redirect.test:18443/)" "secure"
 want 'https still asks for credentials' "$(curl -ksS -m 5 -o /dev/null -w '%{http_code}' --resolve redirect.test:18443:127.0.0.1 https://redirect.test:18443/)" "401"
+# location 级 redirect_https:只影响它自己那条路径,同站其余路径照旧收明文。
+want 'the location that wants TLS redirects plaintext' "$(status part.test /tls-only)" "301"
+want 'and the 301 keeps the path' "$(hdrs part.test /tls-only | grep '^location:')" 'location: https://part.test/tls-only'
+want 'the rest of the same site still serves plaintext' "$(req part.test / | tail -n +2)" "plain"
+want 'the redirected location serves normally over TLS' \
+  "$(curl -ksS -m 5 --resolve part.test:18443:127.0.0.1 https://part.test:18443/tls-only)" "tls-only"
+want 'an explicit rewrite is the more specific instruction' "$(hdrs part.test /both | grep '^location:')" 'location: /plain'
+want 'and it stays the status that was written' "$(status part.test /both)" "302"
 
 # fd handover is a Linux-only pingora feature; elsewhere orbweb must say so up front
 if [ "$(uname -s)" != Linux ]; then

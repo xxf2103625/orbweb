@@ -45,6 +45,10 @@ pub struct Location {
     /// `root`/`alias` file serving, `None` for proxying and `return` locations.
     pub static_site: Option<StaticSite>,
     pub rewrite: Option<Rewrite>,
+    /// Plaintext requests that end up in this location get `301 https://$host$request_uri`, before
+    /// this location's gates. The site-wide flag is checked earlier, before any location is looked
+    /// up, so a site with both is decided by the site.
+    pub redirect_https: bool,
     /// Parsed `max_body_size`; `None` falls back to the site value, `Some(0)` means no cap.
     pub max_body_size: Option<u64>,
     /// Per-location overrides of the upstream's timeouts; `None` each means "use the upstream's".
@@ -451,6 +455,7 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
         host_rewrite: lc.host_rewrite.clone(),
         static_site: build_static(lc),
         rewrite: build_rewrite(lc)?,
+        redirect_https: lc.redirect_https,
         max_body_size: lc
             .max_body_size
             .as_deref()
@@ -473,11 +478,13 @@ fn build_static(lc: &LocationConfig) -> Option<StaticSite> {
         alias: lc.alias.clone(),
         autoindex: lc.autoindex,
         index: lc.index.clone(),
-        // 配置里写的是 `/index.html`,这一层要的是相对 base 的名字。
+        // 配置里写的是 `/index.html`,这一层要的是相对 base 的名字;一条链就按写的顺序试。
         fallback: lc
             .fallback
-            .as_deref()
-            .map(|rel| PathBuf::from(rel.trim_start_matches('/'))),
+            .iter()
+            .flat_map(|chain| chain.candidates())
+            .map(|rel| PathBuf::from(rel.trim_start_matches('/')))
+            .collect(),
         base_canon: OnceLock::new(),
         resolve_cache: ResolveCache::default(),
         header_cache: Default::default(),

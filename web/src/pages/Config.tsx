@@ -407,14 +407,20 @@ function LogLevel({ writable }: { writable: boolean }) {
 function Purge({ writable }: { writable: boolean }) {
   const { message } = App.useApp();
   const client = useQueryClient();
-  const [mode, setMode] = useState<"url" | "prefix">("url");
+  const [mode, setMode] = useState<"url" | "prefix" | "all">("url");
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
 
   const run = async () => {
     setBusy(true);
     try {
-      const result = await purge(mode === "url" ? { url: value.trim() } : { prefix: value.trim() });
+      const result = await purge(
+        mode === "url"
+          ? { url: value.trim() }
+          : mode === "prefix"
+            ? { prefix: value.trim() }
+            : { all: true },
+      );
       message.success(
         `清掉 ${result.purged} 条、释放 ${bytes(result.bytes_freed)};还剩 ${result.entries_left} 条 / ${bytes(result.bytes_held)}`,
       );
@@ -432,10 +438,11 @@ function Purge({ writable }: { writable: boolean }) {
       <Space direction="vertical" size={8} style={{ width: "100%" }}>
         <Segmented
           value={mode}
-          onChange={(next) => setMode(next as "url" | "prefix")}
+          onChange={(next) => setMode(next as "url" | "prefix" | "all")}
           options={[
             { value: "url", label: "一个 URL" },
             { value: "prefix", label: "一个前缀" },
+            { value: "all", label: "整个缓存" },
           ]}
         />
         <Space.Compact style={{ width: "100%" }}>
@@ -444,18 +451,20 @@ function Purge({ writable }: { writable: boolean }) {
             onChange={(event) => setValue(event.target.value)}
             placeholder={mode === "url" ? "https://one.test/img/logo.png" : "https://one.test/img/"}
             aria-label="要清理的目标"
+            disabled={mode === "all"}
           />
           <Button
             type="primary"
             loading={busy}
-            disabled={!writable || !value.trim()}
+            disabled={!writable || (mode !== "all" && !value.trim())}
             onClick={() => void run()}
           >
             清理
           </Button>
         </Space.Compact>
         <Typography.Text type="secondary">
-          要完整 URL(含 scheme 与 Host)。没开缓存会回 409;清掉的是存储的响应,不影响后端。
+          要完整 URL(含 scheme 与 Host);「整个缓存」不需要目标。没开缓存会回 409;清掉的是存储的
+          响应,不影响后端。
         </Typography.Text>
       </Space>
     </Card>

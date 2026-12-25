@@ -74,8 +74,9 @@ export const issueCert = (site: string, force = false) =>
 export const setLogLevel = (level: string, target?: string) =>
   api.put<LogLevel>("/log/level", target ? { level, target } : { level });
 
-export const purge = (body: { url: string } | { prefix: string } | { site: string }) =>
-  api.post<PurgeResult>("/cache/purge", body);
+export const purge = (
+  body: { url: string } | { prefix: string } | { site: string } | { all: true },
+) => api.post<PurgeResult>("/cache/purge", body);
 
 /**
  * 写接口的 `If-Match` 只有两个合法来源:`GET /config`/`GET /sites/{name}` 回的那个 `ETag`,

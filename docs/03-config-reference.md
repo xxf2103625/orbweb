@@ -116,7 +116,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 `challenge: alpn01` 只改掉一条:站点要的是 **TLS listener**(CA 拨的是 443),只有明文口 → error,那条「验证 listener 不在 80」的 warn 同样不再说。通配名照旧签不出来 —— 握手里的答案是按主机名给的。
 
-`check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe、`PUT /config` 要写回这里;`fallback` 指的那个入口文件不在 → warn `is not a file, every miss here will still 404`。这些都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
+`check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe、`PUT /config` 要写回这里;`fallback` 指的那个入口文件不在 → warn `is not a file, every miss here will still 404`(写成一条链时,只有每一环都不在才 warn,句子改成 `no \`fallback\` file exists, …` 并列出缺的是哪几个)。这些都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
 
 两件 `check` 看不出来的事:
 
@@ -231,6 +231,7 @@ servers:
 | `limits` | 映射 | 未配 = 不限 | 见 `limits:` | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限 | 热加载 |
 | `redirect_https` | bool | `false` | 明文连接进来先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`;跳转跑在 `basic_auth`/`access`/location 匹配之前,方法不挑。`listen` 里一个明文 listener 都没有 → warn。TLS 不在 443 时 `$host` 去端口会跳错目标,那种部署用带 `status` 的 `rewrite` 自己写 | 热加载 |
+| `redirect_https` | bool | `false` | 站点表里这一格是整站;location 上同名的一格只管**落进这条 location** 的请求:明文请求在网关(`basic_auth`/`access`)之前先答 `301 https://$host$request_uri`,TLS 请求照常服务。同一条 location 上写了带 `status` 的 `rewrite` 时以那条为准(它更具体)。站点级的那格先跑,两边都写就是站点说了算。`listen` 里一个明文 listener 都没有 → warn | 热加载 |
 | `auto_tls` | bool | `false` | 需要 `server.auto_tls`;`server_names` 里至少一个可签发名(`*.` 要 DNS-01、`~` 是集合不是名字,都不行),否则 error;`listen` 里至少一个明文 listener 供 CA 回访,全是 TLS listener → error;那个 listener 端口不是 80 → warn | 热加载(改完下一次扫描就进签发队列,不用重启) |
 | `tls` | `{cert, key}` | 未写 = 没有 | 别人签的证,按这个站点的 `server_names` 进 SNI 仓库(见 [08-tls-acme.md](08-tls-acme.md) 的「站点自己的证书」)。与 `auto_tls` 互斥;这个名字又被另一个 `auto_tls: true` 站点认领 → error;`server_names` 为空或含 regex 名 `~` → error(`*` 只 warn);文件读不到、key 与证不配对、证已过期 → error(`check` 就报,不等启动);站点写的名字不在 SAN 上 → warn | 热加载(换证与撤证都跟着 reload 走;要换的是 `listen[].tls` 才需要 `--upgrade`) |
 
@@ -286,7 +287,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `alias` | 路径 | 未配 | 与 `root` 互斥;不能配 `match: regex`(正则没有可替换的前缀) | 热加载 |
 | `autoindex` | bool | `false` | 必须有 `root` 或 `alias` | 热加载 |
 | `index` | 字符串列表 | `["index.html", "index.htm"]` | 清空且 `autoindex: false` → warn(目录请求必然 404) | 热加载 |
-| `fallback` | 路径 | 未配 | 静态 location 的 `try_files`:请求没有落上任何文件时改发这个入口文件(深链 `/deep/route` 拿到 SPA 外壳)。必须以 `/` 开头、相对 `root`/`alias`、不含 `.`/`..` 或空段(否则 error);没有 `root`/`alias` → error;根在而入口文件不在 → warn。顺序 `index` → `autoindex` → `fallback`,只试一次,不递归 | 热加载 |
+| `fallback` | 路径或列表 | 未配 | 静态 location 的 `try_files`:请求没有落上任何文件时改发这个入口文件(深链 `/deep/route` 拿到 SPA 外壳)。也可以给一个列表,按写下的顺序逐级试,第一个存在的文件答复(`[/en/index.html, /index.html]`)。每一项都必须以 `/` 开头、相对 `root`/`alias`、不含 `.`/`..` 或空段(否则 error,报错点名是哪一项);没有 `root`/`alias` → error;空列表 → error;根在而**一个都不在** → warn。顺序 `index` → `autoindex` → `fallback`,整条链只走一遍,不递归 | 热加载 |
 | `rewrite` | 字符串 或 映射 | 未配 | 字符串 = 内部重写;映射 = `{to, status}` 跳转。目标非空且 `/` 开头或含 `://`;内部重写含 `://` → error;`status` 只能 301/302/303/307/308;相对目标 → warn | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 用站点值 | `parse_byte_size`;`0` = 解除站点上限 | 热加载 |
 | `connect_timeout` | 时长 | 未配 = 用 upstream 值 | `humantime_serde`(`300ms`、`5s`);`0s` → error;本条 location 不接后端(是 `return`/静态)→ warn(写了也不会被花掉) | 热加载 |
@@ -516,7 +517,8 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | 动作键一个都没有(`validate_features` 侧的同一判定) | ``site `app` location #3: needs one of `upstream`, `return`, `root`/`alias` or `rewrite` `` |
 | 动作键写了两个以上 | ``site `app` location #3: `upstream`, `return` and `root`/`alias` are mutually exclusive`` |
 | `autoindex` 没有 `root`/`alias` | ``site `app` location #3: `autoindex` needs `root` or `alias` `` |
-| `fallback` 形状不对 | ``site `app` location #3: `fallback` must be an absolute path inside the base without `.`, `..` or empty segments (got `../outside.html`)`` |
+| `fallback` 形状不对 | ``site `app` location #3: `fallback` must be an absolute path inside the base without `.`, `..` or empty segments (got `../outside.html`)``(一条链里逐环查,`got` 里是那一环) |
+| `fallback` 是空列表 | ``site `app` location #2: `fallback` is an empty list, there is nothing to fall back to`` |
 | `fallback` 配在不发文件的 location | ``site `app` location #1: `fallback` needs `root` or `alias` `` |
 | `cache.default_ttl` > `cache.max_ttl` | ``site `app` location #1: `cache.default_ttl` 7200s exceeds `cache.max_ttl` 3600s, entries will live at most the shorter of the two`` |
 | `alias` 配 `match: regex` | ``site `app` location #3: `alias` cannot be used with `match: regex`, the matched pattern is not a prefix to replace; use `root` `` |
@@ -590,7 +592,9 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `auto_tls` 站点只有通配名,却是 HTTP-01 | ``site `app`: `auto_tls` needs at least one issuable name in `server_names`: `*.example.com` needs `server.auto_tls.challenge: dns01` and a `~` regex names a set, not a certificate`` |
 | `auto_tls` 站点在 HTTP-01 下没有明文 listener | ``site `app`: `auto_tls` needs one plain (non-TLS) listener for the HTTP-01 validation, and every listener it names terminates TLS`` |
 | `fallback` 指的入口文件不在(根在) | ``site `app` location #0: `fallback` `/var/www/dist/index.html` is not a file, every miss here will still 404`` |
+| `fallback` 一条链一个都不在(根在) | ``site `app` location #1: no `fallback` file exists, every miss here will still 404: /var/www/dist/de/index.html, /var/www/dist/index.html``(链里缺几环是常态,只有全缺才说) |
 | `redirect_https` 的站点没挂明文 listener | ``site `app`: `redirect_https` has nothing to redirect: every listener it names terminates TLS, so no plaintext request ever reaches this site`` |
+| `redirect_https` 的 location 所在站点没挂明文 listener | ``site `app` location #0: `redirect_https` has nothing to redirect: every listener the site names terminates TLS, so no plaintext request ever reaches this location`` |
 | `real_ip_from` 里有 `all` | ``listen `web`: `real_ip_from` trusts `all`, so any peer can name the client in `X-Forwarded-For`; an `access:` rule and a `client_ip` limit are then only as honest as that header`` |
 
 另外两条与配置有关但只在**运行时**出现(`server.error_log`、`server.user`/`group` 在前景模式下不生效),原文与原因见 [05-operations.md](05-operations.md) 的前台与 daemon。
