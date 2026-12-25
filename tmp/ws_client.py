@@ -140,6 +140,7 @@ def mode_handshake(args):
         "status": status,
         "upgrade": response.get("upgrade"),
         "connection": response.get("connection"),
+        "server": response.get("server"),
         "accept_ok": response.get("sec-websocket-accept") == expect,
         "backend": report,
     }

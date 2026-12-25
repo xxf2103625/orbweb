@@ -529,7 +529,13 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜杠 301、rewrite 跳转)走 `apply_location_headers`,因为 `response_filter` 只看得到上游响应。它带 nginx 的状态过滤:只在 `200 201 204 206 301 302 303 304 307 308` 上应用,其它状态一个都不加 —— 但 `Server` 在状态过滤之前写,所以 403、429、404 也带。
 
-还剩一处改不了的:请求线本身不合法、或请求头大到没解析完时,pingora 在任何一个 orbweb 钩子跑起来之前就把 400 写完了,那张响应带的是 `Server: Pingora`(它的 `SERVER_NAME` 是编译期常量,没有配置入口)。
+改不到的三处,都发生在 orbweb 的钩子跑起来之前:
+
+- 请求头解析不出来(最常见的是拿 TLS 客户端连明文口:`curl https://host:80`)→ pingora 自己写 400,带 `Server: Pingora`。
+- `CONNECT` → pingora 自己写 405(`allow_connect_method_proxying` 没开),同样带 `Server: Pingora`。它的 `SERVER_NAME` 是编译期常量,没有配置入口。
+- 管理口上同样的解析失败由 hyper 兜底,那张响应**一个头都不带**,自然也没有 `Server`。
+
+`101 Switching Protocols` 带 `Server: orbweb`(隧道上客户端只看得到这一份头,不盖就等于把后端的名字带满一整条连接),但它不吃 `clear_response_headers` / `response_headers` —— 那套改写针对的是响应,这是一次握手。
 
 `respond_with` 自己拼的头(`Location`、`WWW-Authenticate`、`Retry-After`)若含非 ASCII 字节会被 percent-encode;值非法到无法构造头时响应照样发出,并 `warn` 一条 `response header ... rejected`。
 
