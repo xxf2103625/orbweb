@@ -11,9 +11,21 @@
 #   docker exec owlinux bash -c 'mkdir -p /work/tmp && cp /src/tmp/bench_linux.sh /work/tmp/ && \
 #     cd /work && BIN=/target-linux/release/orbweb RUN=/work/bench ./tmp/bench_linux.sh'
 #
-# Both servers get the same two jobs -- serve a 4 KiB file, and proxy to the same upstream -- from
-# the same nginx upstream process, so the difference being measured is the proxy layer and nothing
-# else. Both get 2 threads/workers, which is what a small entry box would run.
+# Both servers get the same four jobs -- serve a 4 KiB file, the same file with the access log on,
+# and proxy to the same upstream, plain and through a response cache -- from the same nginx upstream
+# process, so the difference being measured is the layer and nothing else. Both get 2
+# threads/workers, which is what a small entry box would run.
+#
+# Two of the four exist because the first two hide something. The plain cells run with
+# `access_log: false` on both servers, so a regression in the access-log path cannot be seen there;
+# `logged` turns it on for both. And nothing in the plain cells touches the response cache at all, so
+# `cache` proxies the same upstream through one -- an in-memory store against nginx's `proxy_cache`
+# files, which is a comparison of layers rather than a like-for-like one, and is read as "what does
+# the cache layer cost on a hit".
+#
+# `access_log` is a server-wide key, not a listener one, so `logged` runs as a second orbweb process;
+# the RSS and thread columns count each instance on its own `-c` argument, so the two never add up
+# together.
 #
 # The numbers are only as good as the box: a container on a laptop, with the load generator inside
 # it too. What they are good for is a regression you can see, and a baseline to put next to the
@@ -30,6 +42,10 @@ NGINX_STATIC=127.0.0.1:18380
 ORB_STATIC=127.0.0.1:18381
 NGINX_PROXY=127.0.0.1:18382
 ORB_PROXY=127.0.0.1:18383
+NGINX_LOGGED=127.0.0.1:18384
+ORB_LOGGED=127.0.0.1:18385
+NGINX_CACHE=127.0.0.1:18386
+ORB_CACHE=127.0.0.1:18387
 UPSTREAM=127.0.0.1:18390
 
 if [ "$(uname -s)" != Linux ]; then
@@ -59,6 +75,7 @@ http {
   sendfile on;
   tcp_nopush on;
   keepalive_timeout 65s;
+  proxy_cache_path $RUN/nginx-cache levels=1:2 keys_zone=bench:8m max_size=64m inactive=60s;
   # The upstream both proxies front: the same file, the same process, for both of them.
   server {
     listen $UPSTREAM;
@@ -75,6 +92,30 @@ http {
     server_name bench-proxy;
     location / { proxy_pass http://$UPSTREAM; }
   }
+  # The same static file, with the access log this time: the http-level "access_log off" above is
+  # what the plain cells run under, and this block is what the logged cell runs under. (No backticks
+  # in here: this heredoc is unquoted so the run directory expands, and a backtick is a command
+  # substitution.)
+  server {
+    listen $NGINX_LOGGED;
+    server_name bench-logged;
+    access_log $RUN/nginx-access.log combined;
+    root $RUN/www;
+  }
+  server {
+    listen $NGINX_CACHE;
+    server_name bench-cache;
+    location / {
+      proxy_cache bench;
+      proxy_cache_valid 200 60s;
+      proxy_cache_lock on;
+      # Escaped: this heredoc is unquoted so the run directory expands, which means an unquoted nginx
+      # variable aborts the script under set -u -- and a backtick would run a command instead of
+      # commenting. Both traps are why this note is here.
+      add_header X-Cache \$upstream_cache_status;
+      proxy_pass http://$UPSTREAM;
+    }
+  }
 }
 CONF
 
@@ -85,11 +126,17 @@ server:
   upgrade_sock: $RUN/orbweb.sock
   access_log:
     enabled: false
+  # Room for the one 4 KiB object many times over, so nothing in the cache cell is eviction.
+  cache:
+    max_bytes: 8m
+    max_object_size: 1m
 listen:
   - id: static
     addr: $ORB_STATIC
   - id: proxy
     addr: $ORB_PROXY
+  - id: cached
+    addr: $ORB_CACHE
 sites:
   - name: static
     default_site: true
@@ -104,13 +151,48 @@ sites:
     locations:
       - path: /
         upstream: up
+  # The same proxied job with a cache in front of it. The upstream says nothing about freshness, so
+  # default_ttl is what makes the object storable at all.
+  - name: cached
+    default_site: true
+    listen: [cached]
+    locations:
+      - path: /
+        upstream: up
+        cache:
+          default_ttl: 60s
 upstreams:
   up:
     servers: ["$UPSTREAM"]
 YAML
 
+# The logged cell cannot share the process: `access_log` is a server-wide key, and running the plain
+# cells with logging off is the point of them.
+cat > "$RUN/orbweb-logged.yaml" <<YAML
+server:
+  threads: 2
+  pid_file: $RUN/orbweb-logged.pid
+  upgrade_sock: $RUN/orbweb-logged.sock
+  access_log:
+    enabled: true
+    format: text
+    file: $RUN/orbweb-access.log
+listen:
+  - id: logged
+    addr: $ORB_LOGGED
+sites:
+  - name: logged
+    default_site: true
+    listen: [logged]
+    locations:
+      - path: /
+        root: $RUN/www
+        index: [bench.html]
+YAML
+
 cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
+  [ -n "${ORB_LOG:-}" ] && kill "$ORB_LOG" 2>/dev/null
   [ -n "${NGX:-}" ] && nginx -c "$RUN/nginx.conf" -s quit 2>/dev/null
   wait 2>/dev/null
 }
@@ -121,6 +203,8 @@ nginx -c "$RUN/nginx.conf" & NGX=$!
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$UPSTREAM/bench.html" 2>/dev/null && break; sleep 0.25; done
 "$BIN" run -c "$RUN/orbweb.yaml" > "$RUN/orbweb.log" 2>&1 & ORB=$!
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_STATIC/bench.html" 2>/dev/null && break; sleep 0.25; done
+"$BIN" run -c "$RUN/orbweb-logged.yaml" > "$RUN/orbweb-logged.log" 2>&1 & ORB_LOG=$!
+for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_LOGGED/bench.html" 2>/dev/null && break; sleep 0.25; done
 
 # Both must actually serve the same bytes, or the comparison is between a response and an error.
 want_same() {
@@ -130,6 +214,8 @@ want_same() {
 }
 want_same "$NGINX_STATIC" "$ORB_STATIC"
 want_same "$NGINX_PROXY" "$ORB_PROXY"
+want_same "$NGINX_LOGGED" "$ORB_LOGGED"
+want_same "$NGINX_CACHE" "$ORB_CACHE"
 
 median() { sort -n | awk '{a[NR]=$1} END{if (NR==0) print "n/a"; else print a[int((NR+1)/2)]}'; }
 
@@ -173,7 +259,7 @@ printf 'servers: nginx %s, orbweb %s\n' "$(nginx -v 2>&1 | sed 's|.*/||')" "$($B
 printf '\n| server | job | connections | RPS (median of %s) | mean ms/req | P99 ms | failed | RSS MiB | threads |\n' "$ROUNDS"
 printf '| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n'
 
-for job in static proxy; do
+for job in static logged cache proxy; do
   for mode in fresh keepalive; do
     extra=""
     label_conns="one per request"
@@ -182,8 +268,14 @@ for job in static proxy; do
       case "$server/$job" in
         nginx/static) host=$NGINX_STATIC; pat='nginx: (master|worker)';;
         nginx/proxy) host=$NGINX_PROXY; pat='nginx: (master|worker)';;
-        orbweb/static) host=$ORB_STATIC; pat="$BIN run";;
-        orbweb/proxy) host=$ORB_PROXY; pat="$BIN run";;
+        nginx/logged) host=$NGINX_LOGGED; pat='nginx: (master|worker)';;
+        nginx/cache) host=$NGINX_CACHE; pat='nginx: (master|worker)';;
+        # Each orbweb cell names the config its process was started with: the two instances share a
+        # binary, and a pattern that matched both would report one process's RSS for the other.
+        orbweb/static) host=$ORB_STATIC; pat="$BIN run -c $RUN/orbweb.yaml";;
+        orbweb/proxy) host=$ORB_PROXY; pat="$BIN run -c $RUN/orbweb.yaml";;
+        orbweb/logged) host=$ORB_LOGGED; pat="$BIN run -c $RUN/orbweb-logged.yaml";;
+        orbweb/cache) host=$ORB_CACHE; pat="$BIN run -c $RUN/orbweb.yaml";;
       esac
       rps_list=""
       last=""

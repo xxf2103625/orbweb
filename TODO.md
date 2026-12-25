@@ -591,7 +591,7 @@
 - 它打印的数只有 2–4 位有效数字(`7.7 GiB`、`3.0 M`),所以**别拿字节当尺子**,拿各 size-class 的次数相加;字节那栏的粒度是 0.1 GiB ≈ 每请求 0.55 KiB,比要看的小改动粗。
 - shell 里 `local a=$1 b=/x-$a` 的 `$a` 在赋值生效前就展开了,四个 run 全写进同一个目录 —— 分成两行 `local`。
 
-留下的口子:`tmp/bench_linux.sh` 四格全是 `access_log.enabled: false`,日志路径的改动在这份基准里永远是隐形的 —— 要么加一格开着日志的,要么默认开着(它测的是「代理层相对 nginx 的差」,开着日志才像真机)。分配计数那套依赖给 `mimalloc` 加 feature 重编,不适合原样收成仓库脚本。
+留下的口子:`tmp/bench_linux.sh` 四格全是 `access_log.enabled: false`,日志路径的改动在这份基准里永远是隐形的 —— 要么加一格开着日志的,要么默认开着(它测的是「代理层相对 nginx 的差」,开着日志才像真机)。分配计数那套依赖给 `mimalloc` 加 feature 重编,不适合原样收成仓库脚本。口子在 6.11 补上了。
 
 ### 6.8 部署到 xg:6.5/6.6 那批上真机 + 真机热升级(已执行)
 
@@ -653,6 +653,45 @@ P1 收尾时记下的两条:管理口的重活挪上 blocking pool 之后,同样
 踩到一次假红:`cargo test` 不产出 `target/debug/orbweb`,而 `tmp/m3_check.sh` 自己也不 build —— 改了 Rust 不 `cargo build` 就跑 m3,跑的是上一版的二进制,新断言全红而其余 267 条照绿。
 
 回归:`cargo fmt --check` 干净、`cargo clippy --all-targets` 0 lint、`cargo test` 200、`m3 273`、`m2 268`、`watch 25`、`cache 145`,全 0 失败。改动只在管理口的写路径与 `reload.rs` 的一个 helper,`logs`/`metrics`/`ws`/`h2`/`acme`/`dns01` 不经过 `write_file`,这轮没重跑(6.9 那批刚全绿过)。
+
+### 6.11 基准补上「开着日志」与「命中缓存」两格(已执行)
+
+6.7 末留的口子:基准四格全是 `access_log.enabled: false`,日志路径的改动在这份基准里永远隐形。补两格,顺便把「热路径仅剩的那把缓存锁值不值得动」问清楚。
+
+- `logged` —— 同一个 4 KiB 静态文件,两边都开着访问日志(nginx 侧 `access_log … combined`,orbweb 侧 `access_log: {enabled: true, format: text, file: …}`)。`access_log` 是 server 级键而不是监听口级,所以这一格的 orbweb 是**第二个进程**;RSS 与线程两栏原来用 `pgrep -f "$BIN run"` 会把两个进程加在一起,现在按各自的 `-c` 参数分别匹配。
+- `cache` —— 反代同一个后端,前面加一层缓存(orbweb 侧 `cache: default_ttl: 60s`,nginx 侧 `proxy_cache` 文件缓存)。上游不给 `Cache-Control`,是 `default_ttl` 让它可存。实测第一发 `X-Cache: MISS`、第二发 `HIT`,所以三 × 20 000 请求量的是命中。nginx 那一格是磁盘上的缓存文件,与内存档不同类,读法是「这一层要多少钱」而不是逐格对撞。
+
+容器(linuxkit,10 核)、`ab -n 20000 -c 50`、3 轮取中位、两边 2 worker/进程。修完下面那两个 heredoc 坑之后又跑了一遍,这张是**干净脚本那一遍**:
+
+| 格 | 连接 | nginx RPS | orbweb RPS | orbweb mean ms | orbweb 相对 |
+| --- | --- | --- | --- | --- | --- |
+| static | 新建 | 43 229 | 46 468 | 1.124 | +7% |
+| static | keepalive | 174 474 | 92 791 | 0.539 | −47% |
+| logged | 新建 | 44 056 | 45 896 | 1.089 | +4% |
+| logged | keepalive | 184 476 | 80 026 | 0.625 | −57% |
+| cache | 新建 | 2 832 | 37 880 | 1.320 | ×13 |
+| cache | keepalive | 3 600 | 49 157 | 0.997 | ×14 |
+| proxy | 新建 | 48 479 | 38 894 | 1.271 | −20% |
+| proxy | keepalive | 52 122 | 49 896 | 1.002 | −4% |
+
+改脚本之前那一遍(注释被反引号吃掉几个词,生成的配置里指令本身没缺)读出的东西与这一遍一致,所以下面两条按两跑的范围记。
+
+读出来的两件事:
+
+1. **日志要的钱终于看得见**:orbweb 静态 keepalive 92.8k → 80.0k(**−14%**;上一遍 94.1k → 84.5k,−10%)。新建连接两遍都在噪声里(+4% / +15%)—— 那格开销被连接建立盖住。nginx 侧这两格自相矛盾(开着日志的 184.5k 比不开日志的 174.5k 还高,上一遍同向),说明这台盒子上 nginx 静态 keepalive 不是被日志决定的,那两格别当尺子;orbweb 侧两格两遍都自洽。
+2. **缓存层在命中时几乎不要钱**:orbweb proxy keepalive 49.9k → cache keepalive 49.2k(**−1.5%**;上一遍 45.7k → 44.4k,−2.9%),新建连接 −2.6% / +1.9%。这一两个百分点是**整条命中路径**的钱:算键、拿 `MemoryCache` 那把 `Mutex`、命中写 LRU、`Arc` 引用、新鲜度判断、`X-Cache` 头。所以 P2 里「`MemoryCache` 单锁 + 命中写 LRU 是热路径仅剩的一把锁」这条**不动了**:换成分片锁能收回的是这一两个点里的一小截,代价是字节预算与淘汰要跟着分片走,而 `cache_check` 那 145 条覆盖的是现在这套整体一致的表 + `BTreeMap` LRU 索引。49k RPS、50 连接、10 核都撞不出它的 contention。哪天缓存命中成了主流量,再拿这一格当尺子重测。nginx 那两格顺带说明另一件事:同一份工作交给磁盘上的缓存文件,这台盒子上要 12.6–17.7ms/请求。
+
+heredoc 咬人两次,记下来:`tmp/bench_linux.sh` 的两个 heredoc 是**不带引号**的(要展开 `$RUN`),而我往里写的注释用了反引号 —— 反引号在 heredoc 里是命令替换,`` `access_log: false` `` 被当命令跑了一遍,注释里那几个词从生成的配置里消失;`$upstream_cache_status` 更狠,`set -u` 撞上 nginx 自己那个未绑定的变量直接把脚本打断,生成的 nginx.conf 缺了 `events` 段,nginx 起不来,`want_same` 报「一边 0 字节」。heredoc 里的注释别写反引号,nginx 自己的变量写 `\$`。
+
+### 6.12 ACME 的 429 与 Retry-After:查完不用动
+
+P2 清单里那条「ACME 不处理 `429`/`Retry-After`」查了 `instant-acme` 0.8.6 的源码,结论是**一半本来就处理,另一半轮不到我们**:
+
+- 订单轮询那条长路(`order.rs:218` 把响应的 `Retry-After` 存进 `Order.retry_after`,`:171`/`:194` 把它交给 `RetryPolicy::wait` 当下限)—— CA 要等多久就等多久,已经是按 CA 说的来。
+- 一次性请求(`lib.rs:149` 的 newNonce:非 200 一律 `Err("error response from newNonce resource")`)—— 状态码与 `Retry-After` 都被丢掉,我们只看得到一句字符串。要在这里认出 429,只能在别人的错误文案上做字符串匹配,升级依赖就会咬人。
+- 我们这层已有的是按名字递增的重试:`failed()`(`src/acme.rs:1060`)60s、2m、4m…… 封顶 6h,所以一次限流多花的是几次请求,不是一串。
+
+不加代码。真要处理得让 crate 把状态码带出来,那是上游的事。
 
 ## 7. 验证方案
 
