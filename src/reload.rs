@@ -260,6 +260,11 @@ pub struct Applier {
     /// The SNI store, so `sites[].tls` can be re-filed when the configuration changes. Certificates
     /// a site points at are reloadable; the pair baked into a listener is not.
     certs: Arc<crate::tls::CertStore>,
+    /// The access-log handles, reopened at the start of every apply: logrotate's `postrotate` step
+    /// only sends `orbweb reload`, so the moved-away file has to be let go here or it keeps the old
+    /// fd forever. Held rather than reached through a global, because the reloader is the one thing
+    /// that has to touch it on every path — `SIGHUP`, the watcher and the Admin API.
+    logs: Arc<crate::logging::LogFiles>,
     /// Structural fingerprint of the configuration now live.
     key: Mutex<Vec<(String, String)>>,
     /// Bumped on every accepted change; the Admin API's `ETag`.
@@ -292,6 +297,7 @@ impl Applier {
         tables: Vec<Arc<ReloadableTable>>,
         pools: Arc<crate::pool::Pools>,
         certs: Arc<crate::tls::CertStore>,
+        logs: Arc<crate::logging::LogFiles>,
         cfg: &Config,
         audit: Option<PathBuf>,
     ) -> Arc<Self> {
@@ -303,6 +309,7 @@ impl Applier {
         Arc::new(Applier {
             path,
             tables,
+            logs,
             pools,
             certs,
             key: Mutex::new(structural_parts(cfg)),
@@ -623,7 +630,7 @@ impl Applier {
     /// version, an audit line and a rollback slot on text identical to what is already serving,
     /// which is the phantom this watcher's own contract promises not to make.
     pub fn apply_watched(&self, actor: &str) -> Result<Option<Applied>, Reject> {
-        crate::logging::files().reopen();
+        self.logs.reopen();
 
         let _one_at_a_time = self
             .apply_lock
@@ -642,7 +649,7 @@ impl Applier {
         // Reopen the log files first, before anything can bail out: logrotate's `postrotate`
         // step only sends `orbweb reload`, and the moved-away file keeps the old fd until this
         // runs. A refused change or a broken configuration must not stop the rotation.
-        crate::logging::files().reopen();
+        self.logs.reopen();
 
         let _one_at_a_time = self
             .apply_lock
@@ -1190,6 +1197,7 @@ sites:
             tables,
             Arc::new(Pools::empty()),
             Arc::new(crate::tls::CertStore::empty()),
+            Arc::new(crate::logging::LogFiles::new()),
             &cfg,
             None,
         )

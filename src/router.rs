@@ -14,7 +14,7 @@ use crate::access::{Acl, BasicAuth, RealIp};
 use crate::cache::{CachePolicy, Codings};
 use crate::config::{
     AccessLog, Config, DEFAULT_BROTLI_LEVEL, DEFAULT_ZSTD_LEVEL, LimitsConfig, LocationConfig,
-    MatchKind, ReturnRule, RewriteRule, SiteConfig, parse_byte_size,
+    MatchKind, ReturnRule, RewriteRule, SiteConfig, byte_size,
 };
 use crate::staticfile::{ResolveCache, StaticSite};
 
@@ -338,9 +338,8 @@ fn build_site(
     let max_body_size = sc
         .max_body_size
         .as_deref()
-        .map(parse_byte_size)
-        .transpose()
-        .map_err(|e| format!("site `{}`: `max_body_size` {e}", sc.name))?;
+        .map(|raw| byte_size(&format!("site `{}`", sc.name), "max_body_size", raw))
+        .transpose()?;
     Ok(Site {
         name: sc.name.as_str().into(),
         patterns,
@@ -454,9 +453,8 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
         max_body_size: lc
             .max_body_size
             .as_deref()
-            .map(parse_byte_size)
-            .transpose()
-            .map_err(|e| format!("location `{}`: `max_body_size` {e}", lc.path))?,
+            .map(|raw| byte_size(&format!("location `{}`", lc.path), "max_body_size", raw))
+            .transpose()?,
         connect_timeout: lc.connect_timeout,
         read_timeout: lc.read_timeout,
         write_timeout: lc.write_timeout,

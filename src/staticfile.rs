@@ -548,7 +548,7 @@ pub fn describe_variant(header: &mut ResponseHeader, coding: &str) {
     header
         .insert_header(http::header::CONTENT_ENCODING, coding)
         .ok();
-    header.remove_header("Accept-Ranges");
+    header.remove_header(&http::header::ACCEPT_RANGES);
     let tag = header
         .headers
         .get(http::header::ETAG)
@@ -631,10 +631,17 @@ pub fn response_header(
     // representation I meant?" before anything gets done to it. A failed precondition is `412`,
     // ahead of both freshness answers -- which bytes to send, or whether the client may keep its
     // copy, is moot once the answer is "not this one".
+    // Most names below are `http::header` constants: a text spelling is parsed into a `HeaderName`
+    // on every call, and the ones past 12 bytes (`Content-Length`, `Accept-Ranges`) allocate on top
+    // of that, once per static response. `ETag` and `Last-Modified` stay text: pingora writes a
+    // `HeaderName` with the spelling from its own titled table and lowercases every name outside it
+    // (`pingora-http/src/case_header_name.rs`), and neither of these two is in that table, so the
+    // constant would put `etag:` and `last-modified:` where the wire has always said `ETag:` and
+    // `Last-Modified:`.
     if precondition_fails(etag, meta, req) {
         let mut header = new_header(StatusCode::PRECONDITION_FAILED, 2);
         header.append_header("ETag", etag).ok();
-        header.append_header("Content-Length", "0").ok();
+        header.append_header(http::header::CONTENT_LENGTH, "0").ok();
         return header;
     }
     if not_modified(etag, meta, req) {
@@ -646,9 +653,15 @@ pub fn response_header(
     let mut header = new_header(StatusCode::OK, 5);
     header.append_header("ETag", etag).ok();
     header.append_header("Last-Modified", &t.last_modified).ok();
-    header.append_header("Content-Type", t.content_type).ok();
-    header.append_header("Content-Length", &t.length).ok();
-    header.append_header("Accept-Ranges", "bytes").ok();
+    header
+        .append_header(http::header::CONTENT_TYPE, t.content_type)
+        .ok();
+    header
+        .append_header(http::header::CONTENT_LENGTH, &t.length)
+        .ok();
+    header
+        .append_header(http::header::ACCEPT_RANGES, "bytes")
+        .ok();
     header
 }
 

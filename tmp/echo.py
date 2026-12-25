@@ -110,6 +110,9 @@ class Handler(BaseHTTPRequestHandler):
                 "path": path,
                 "host": self.headers.get("Host"),
                 "xff": self.headers.get("X-Forwarded-For"),
+                # The names exactly as they arrived: a proxy that rewrites a header name's case is
+                # invisible to every lookup above, all of which match case-insensitively.
+                "names": list(self.headers.keys()),
                 "xa": self.headers.get("X-Alpha"),
                 "upgrade": self.headers.get("Upgrade"),
             }

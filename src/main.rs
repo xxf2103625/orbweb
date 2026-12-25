@@ -52,7 +52,7 @@ use pingora::server::configuration::ServerConf;
 use pingora::services::background::BackgroundService;
 
 use crate::admin::AdminService;
-use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, TlsConfig, parse_byte_size};
+use crate::config::{Config, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, TlsConfig, byte_size};
 use crate::limits::Limiters;
 use crate::pool::build_pools;
 use crate::proxy::Orbweb;
@@ -319,11 +319,18 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     };
 
     let limits = Arc::new(Limiters::new());
+    // One set of open access-log handles for the process, handed to whoever writes to or rotates
+    // them: every listener's proxy, the reloader (logrotate) and the maintenance service (flush).
+    let logs = Arc::new(logging::LogFiles::new());
     // One store for the whole process, sized by `server.cache`. Like the other `server:` settings
     // it is read once: `structural_parts` refuses a reload that changes the budget.
     let cache = match (
-        parse_byte_size(&cfg.server.cache.max_bytes),
-        parse_byte_size(&cfg.server.cache.max_object_size),
+        byte_size("server.cache", "max_bytes", &cfg.server.cache.max_bytes),
+        byte_size(
+            "server.cache",
+            "max_object_size",
+            &cfg.server.cache.max_object_size,
+        ),
     ) {
         (Ok(max_bytes), Ok(max_object)) => cache::global(max_bytes as usize, max_object as usize),
         // `validate` rejects bad sizes before any service is built, so this arm only keeps the
@@ -396,6 +403,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             cfg.server.access_log.clone(),
             cache,
             challenge_answers.clone(),
+            logs.clone(),
         );
         let mut service = http_proxy_service(&server.configuration, app);
         match &listen.tls {
@@ -467,6 +475,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         reloadable,
         pools.clone(),
         Arc::clone(&certs),
+        logs.clone(),
         &cfg,
         cfg.server
             .admin
@@ -520,6 +529,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         "maintenance",
         Maintenance {
             limits: limits.clone(),
+            logs: logs.clone(),
         },
     ));
 
@@ -567,6 +577,9 @@ fn write_pid_file(path: &str) -> std::io::Result<()> {
 /// grow the table without bound.
 struct Maintenance {
     limits: Arc<Limiters>,
+    /// The same access-log registry the proxies write through; this is the half that gets those
+    /// buffered bytes to the OS.
+    logs: Arc<logging::LogFiles>,
 }
 
 /// Longest the shutdown drain keeps flushing after the signal, in case a slow upstream keeps
@@ -581,30 +594,30 @@ impl BackgroundService for Maintenance {
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
-                _ = flush.tick() => logging::files().flush(),
+                _ = flush.tick() => self.logs.flush(),
                 _ = sweep.tick() => {
                     let dropped = self.limits.rate.evict_idle(Duration::from_secs(600));
                     if dropped > 0 {
                         log::debug!(
                             "limits: forgot {dropped} idle bucket(s), {} left, {} log file(s) open",
                             self.limits.rate.len(),
-                            logging::files().len(),
+                            self.logs.len(),
                         );
                     }
                 }
             }
         }
         // pingora stops this service at the *start* of shutdown, while the proxy keeps
-        // answering for the grace period, and the log registry is a `static` whose `Drop`
-        // never runs: without this the last requests of every restart are buffered when the
-        // process exits and never reach the file. Flush until the traffic stops, capped in
-        // case a slow upstream keeps requests alive, then hand over whatever is left.
+        // answering for the grace period, and nothing drops the log registry on the way out:
+        // without this the last requests of every restart are buffered when the process exits
+        // and never reach the file. Flush until the traffic stops, capped in case a slow
+        // upstream keeps requests alive, then hand over whatever is left.
         let deadline = tokio::time::Instant::now() + DRAIN_WINDOW;
-        while logging::files().dirty() && tokio::time::Instant::now() < deadline {
+        while self.logs.dirty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            logging::files().flush();
+            self.logs.flush();
         }
-        logging::files().flush();
+        self.logs.flush();
     }
 }
 

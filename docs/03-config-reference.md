@@ -294,7 +294,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
 | `gzip` | `true`/`false` 或映射 | 未配 = 不压缩 | 见下 | 热加载 |
 
-头名的合法定义(`valid_header_name`):非空、长度 < 200、只含字母数字与 `-` `_` `.` `!`、不以 `:` 开头。头值在**建表时**解析成 `HeaderValue`,非法值是 `check`/启动错误而不是运行期丢头。
+头名的合法定义(`valid_header_name`):`http::HeaderName::from_bytes` 装得下的都算 —— RFC 7230 的 token 字符(字母数字与 `!` `#` `$` `%` `&` `'` `*` `+` `-` `.` `^` `_` `` ` `` `|` `~`,不含空格),长度上限就是类型自己的 65535。`:` 开头被拒不是额外规则:`HeaderName` 把 `:method` 这类伪头放在另一张表里,本来就不当普通字段名收。头值在**建表时**解析成 `HeaderValue`,非法值是 `check`/启动错误而不是运行期丢头。
 
 ### `locations[].cache`
 

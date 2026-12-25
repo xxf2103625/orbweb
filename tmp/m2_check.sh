@@ -547,6 +547,15 @@ want "an If-Range that describes the plain file does not slice the stand-in" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' -H "If-Range: $plain_tag" "$BASE/side.txt")" \
   "200 $gzlen"
 gz_lm=$(curl -sSI -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/side.txt" | tr -d '\r' | sed -n 's/^Last-Modified: //p')
+# 上面那条 If-Range 断言读的是这里 `sed` 出来的值:头名一旦换了大小写,`sed` 取空,发出去的就是
+# 一个空的 `If-Range:`,Range 照样切中,断言就空转通过了。所以先把校验符本身钉住。
+[ -n "$gz_lm" ] && ok "the stand-in answers a Last-Modified worth sending back" \
+  || bad "the stand-in answers a Last-Modified worth sending back" "empty, so the If-Range check below proves nothing"
+# 头名的大小写是线上字节:pingora 只对 `case_header_name.rs` 那张表里的名字保留首字母大写,
+# 表外的名字一旦写成 `HeaderName` 常量就全小写出去。`ETag` 与 `Last-Modified` 都不在表里,
+# 而它们从第一天起就是这个拼法 —— 大小写敏感的读取方(有些 If-Range 的搬运)靠的就是这个。
+want "a static response spells its validators exactly as it always did" \
+  "$(curl -sSI -m 10 -H 'Host: gz.test' "$BASE/side.txt" | tr -d '\r' | grep -cE '^(ETag|Last-Modified): ')" "2"
 has "and one that matches the stand-in slices its bytes" \
   "$(curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' -H "If-Range: $gz_lm" "$BASE/side.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" \
   "content-range: bytes 0-1/$gzlen"
@@ -900,6 +909,15 @@ want "no header leaves the proxy itself as the client" \
 # The address the backend is told about is the one the rules were applied to.
 has "the backend sees the resolved client appended to the chain" \
   "$(real_body realxff.test / 'X-Forwarded-For: 203.0.113.7')" '"xff": "203.0.113.7, 203.0.113.7"'
+# 值对还不够:那三个头是转发给 origin 的,名字的大小写也是它看到的字节。`X-Forwarded-*` 不在
+# pingora 的 titled 表里,写成常量就全小写上去,手写了头表匹配的 origin 会看不见这三个头。
+xff_names=$(real_body realxff.test / 'X-Forwarded-For: 203.0.113.7' | jq -r '.names | join(",")')
+for name in X-Forwarded-For X-Forwarded-Proto X-Forwarded-Host; do
+  case ",$xff_names," in
+    *",$name,"*) ok "the origin is handed \`$name\` under that spelling" ;;
+    *) bad "the origin is handed \`$name\` under that spelling" "the origin saw: $xff_names" ;;
+  esac
+done
 # The log is buffered; give the maintenance service a beat to hand the lines over.
 sleep 1.3
 grep -q '"client":"203.0.113.7:' tmp/access.log \
@@ -938,8 +956,11 @@ sites:
     locations:
       - {path: /, return: {status: 200, body: "ok\n"}}
 YAML
+# 整句而不是子串:这句是文档 `docs/03-config-reference.md` 里逐字承诺的那一条,前缀
+# (`listen \`web\`:`)与后半句的措辞都是运维拿去判断「该不该信这个头」的依据。
 has "check warns that trusting \`all\` believes any peer" \
-  "$($BIN check -c tmp/real-ip-warn.yaml 2>&1)" "trusts \`all\`"
+  "$($BIN check -c tmp/real-ip-warn.yaml 2>&1)" \
+  "listen \`web\`: \`real_ip_from\` trusts \`all\`, so any peer can name the client in \`X-Forwarded-For\`; an \`access:\` rule and a \`client_ip\` limit are then only as honest as that header"
 rm -f tmp/real-ip-bad.yaml tmp/real-ip-warn.yaml
 
 # --- sites[].tls:一张证只属于一个站点 ----------------------------------------

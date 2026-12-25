@@ -13,6 +13,8 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use arc_swap::ArcSwap;
+
 use chrono::Local;
 use log::{LevelFilter, Metadata, Record};
 
@@ -24,35 +26,36 @@ pub const LEVEL_NAMES: [&str; 6] = ["off", "error", "warn", "info", "debug", "tr
 /// Shared between the logger, which reads it for every line, and the Admin API, which moves it.
 /// `log::set_max_level` is kept at the widest rule in here, because the `log` crate drops a call
 /// before the logger is ever consulted when its own static threshold is narrower.
+/// The rules are read on every log line and written when an operator moves a threshold, so they
+/// are an `ArcSwap`: a reader takes no lock, and `PUT /log/level` is rare enough that rebuilding
+/// and publishing the whole list is cheaper than a lock every `log::info!` would pay.
 struct Levels {
     default: AtomicU8,
-    overrides: Mutex<Vec<(String, u8)>>,
+    overrides: ArcSwap<Vec<(String, u8)>>,
+    /// Writes only. Reading the rules takes no lock, which is the point of the `ArcSwap`; moving a
+    /// threshold is a read-modify-write of the whole list, so it needs a lock of its own or two
+    /// operators naming two targets lose one of them.
+    write_lock: Mutex<()>,
 }
 
 impl Levels {
     fn new(default: LevelFilter, overrides: Vec<(String, u8)>) -> Levels {
-        let levels = Levels {
+        Levels {
             default: AtomicU8::new(default as u8),
-            overrides: Mutex::new(overrides),
-        };
-        levels.sort_overrides();
-        levels
+            overrides: ArcSwap::from_pointee(sorted(overrides)),
+            write_lock: Mutex::new(()),
+        }
     }
 
-    /// Longest target first, so the most specific rule is the one that answers for a line.
-    fn sort_overrides(&self) {
-        if let Ok(mut rules) = self.overrides.lock() {
-            rules.sort_by(|a, b| b.0.cmp(&a.0));
-        }
+    /// Replace the whole override list, kept longest-target-first so the most specific rule is
+    /// the one that answers for a line.
+    fn set_overrides(&self, overrides: Vec<(String, u8)>) {
+        self.overrides.store(Arc::new(sorted(overrides)));
     }
 
     /// Does a line from `target` at `level` get written?
     fn allows(&self, target: &str, level: LevelFilter) -> bool {
-        // A panic in the Admin API mid-change leaves the rules readable, not the log silent.
-        let rules = self
-            .overrides
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rules = self.overrides.load();
         let ceiling = rules
             .iter()
             .find(|(name, _)| matches_target(name, target))
@@ -62,10 +65,7 @@ impl Levels {
 
     /// The widest threshold in effect, which is what `log`'s own fast path has to allow through.
     fn widest(&self) -> LevelFilter {
-        let overrides = self
-            .overrides
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let overrides = self.overrides.load();
         let widest = overrides
             .iter()
             .map(|(_, max)| *max)
@@ -77,11 +77,22 @@ impl Levels {
     }
 }
 
+/// Longest target first, so the most specific rule is the one that answers for a line.
+fn sorted(mut overrides: Vec<(String, u8)>) -> Vec<(String, u8)> {
+    overrides.sort_by(|a, b| b.0.cmp(&a.0));
+    overrides
+}
+
 /// Does the rule written as `rule` cover the log target `target`? A rule names a module, so it
 /// covers that module and everything under it — `orbweb::pool` covers `orbweb::pool::health` but
-/// not `orbweb::pooling`.
+/// not `orbweb::pooling`. The `::` boundary is compared byte by byte: this runs once per rule per
+/// log line, and `format!("{rule}::")` allocated on every one of them.
 fn matches_target(rule: &str, target: &str) -> bool {
-    rule == "*" || target == rule || target.starts_with(&format!("{rule}::"))
+    rule == "*"
+        || target == rule
+        || (target.starts_with(rule)
+            && target.as_bytes().get(rule.len()) == Some(&b':')
+            && target.as_bytes().get(rule.len() + 1) == Some(&b':'))
 }
 
 fn to_level(raw: u8) -> LevelFilter {
@@ -183,11 +194,7 @@ pub fn init() -> Result<LevelFilter, String> {
     let (default, overrides, junk) = parse(if spec.is_empty() { "info" } else { &spec });
     let shared = levels();
     shared.default.store(default as u8, Ordering::Relaxed);
-    *shared
-        .overrides
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = overrides;
-    shared.sort_overrides();
+    shared.set_overrides(overrides);
     log::set_boxed_logger(Box::new(Logger {
         levels: Arc::clone(&shared),
     }))
@@ -207,17 +214,16 @@ pub fn set(level: LevelFilter, target: Option<&str>) {
     match target {
         None => levels.default.store(level as u8, Ordering::Relaxed),
         Some(target) => {
-            {
-                let mut rules = levels
-                    .overrides
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match rules.iter_mut().find(|(name, _)| name == target) {
-                    Some(rule) => rule.1 = level as u8,
-                    None => rules.push((target.to_string(), level as u8)),
-                }
+            let _writing = levels
+                .write_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut rules = (**levels.overrides.load()).clone();
+            match rules.iter_mut().find(|(name, _)| name == target) {
+                Some(rule) => rule.1 = level as u8,
+                None => rules.push((target.to_string(), level as u8)),
             }
-            levels.sort_overrides();
+            levels.set_overrides(rules);
         }
     }
     log::set_max_level(levels.widest());
@@ -227,10 +233,8 @@ pub fn set(level: LevelFilter, target: Option<&str>) {
 /// `RUST_LOG` spells it and like `PUT /log/level` takes it back.
 pub fn report() -> serde_json::Value {
     let levels = levels();
-    let overrides: serde_json::Map<String, serde_json::Value> = levels
-        .overrides
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    let held = levels.overrides.load();
+    let overrides: serde_json::Map<String, serde_json::Value> = held
         .iter()
         .map(|(name, max)| {
             (
@@ -313,5 +317,63 @@ mod tests {
         );
         assert!(levels().allows("orbweb::harness-only", LevelFilter::Error));
         assert!(!levels().allows("orbweb::harness-only", LevelFilter::Warn));
+    }
+
+    /// Two rules that both match a target: the one naming it more closely answers for the line,
+    /// whichever order they were written in. `RUST_LOG=warn,orbweb::pool=trace` and
+    /// `RUST_LOG=warn,orbweb::pool::health=debug,orbweb::pool=trace` are the shapes an operator
+    /// actually types, and a first-match lookup gets the second one wrong.
+    #[test]
+    fn a_narrower_override_answers_inside_the_rule_it_sits_under() {
+        let error = LevelFilter::Error as u8;
+        let trace = LevelFilter::Trace as u8;
+        for rules in [
+            // broad first, as `RUST_LOG` spells it and as `PUT /log/level` appends it
+            vec![
+                ("orbweb::pool".to_string(), error),
+                ("orbweb::pool::health".to_string(), trace),
+            ],
+            // narrow first, which is what happens when the operator narrows an existing rule
+            vec![
+                ("orbweb::pool::health".to_string(), trace),
+                ("orbweb::pool".to_string(), error),
+            ],
+        ] {
+            let levels = Levels::new(LevelFilter::Info, rules);
+            assert!(
+                levels.allows("orbweb::pool::health", LevelFilter::Trace),
+                "the narrow rule has to answer for its own module"
+            );
+            assert!(
+                levels.allows("orbweb::pool::health", LevelFilter::Error),
+                "and everything below it"
+            );
+            assert!(
+                levels.allows("orbweb::pool::other", LevelFilter::Error),
+                "the wider rule still holds for the rest of the module"
+            );
+            assert!(
+                !levels.allows("orbweb::pool::other", LevelFilter::Warn),
+                "and no wider than it said"
+            );
+            // `log`'s own gate drops a call before this filter is consulted, so it has to be
+            // opened as wide as the widest rule in here.
+            assert_eq!(levels.widest(), LevelFilter::Trace);
+        }
+    }
+
+    /// `*` is the widest rule there is and the least specific, so it answers last: a `*=warn`
+    /// alongside `orbweb::pool=trace` must not silence the pool.
+    #[test]
+    fn a_wildcard_rule_never_shadows_a_named_one() {
+        let levels = Levels::new(
+            LevelFilter::Info,
+            vec![
+                ("*".to_string(), LevelFilter::Warn as u8),
+                ("orbweb::pool".to_string(), LevelFilter::Trace as u8),
+            ],
+        );
+        assert!(levels.allows("orbweb::pool::health", LevelFilter::Trace));
+        assert!(!levels.allows("something::else", LevelFilter::Info));
     }
 }

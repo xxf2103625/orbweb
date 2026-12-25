@@ -99,6 +99,11 @@ has "check rejects \`unix:\` with no path behind it" \
 admin_cfg '    listen: 127.0.0.1:18099\n    allow: [10.0.0.0/8, nope]' tmp/m3-allow-bad.yaml
 has "check rejects an \`allow\` entry that is not an address or a block" \
   "$($BIN check -c tmp/m3-allow-bad.yaml 2>&1)" "is not an IP address"
+printf 'listen:\n  - id: web\n    addr: 127.0.0.1:18090\nsites:\n  - name: app\n    server_names: [app.test]\n    listen: [web]\n    access:\n      - allow: 10.0.0/8\n' > tmp/m3-access-bad.yaml
+# 这一句此前零可执行覆盖(只有 `docs/03` 举了整例),而它是 `access:` 写错时唯一的那句话。
+has "check names the whole sentence for an \`access\` value that is neither an address, a block nor \`all\`" \
+  "$($BIN check -c tmp/m3-access-bad.yaml 2>&1)" \
+  'site `app`: `access` value `10.0.0/8` is not an IP, a CIDR like 10.0.0.0/8, or `all`'
 admin_cfg '    listen: 127.0.0.1:18099\n    tokens:\n      - token: dup\n      - token: dup' tmp/m3-dup.yaml
 has "check rejects one token written twice, whose role would be a coin flip" \
   "$($BIN check -c tmp/m3-dup.yaml 2>&1)" "configured twice"
@@ -345,6 +350,8 @@ has "and kept the comment on the pool it did not touch" "$(grep -c '# Nothing li
 ver=$(api GET /status '' | field .version)
 r=$(api PUT /sites/gone/enabled '{"enabled":false}' 'Content-Type: application/json' "If-Match: $ver")
 want "switching something already off produces no version" "$(printf '%s' "$r" | field .unchanged)" "true"
+# 没改也要说清是哪一个文件:这条分支补上了 `file`,三个写端点的 no-op 形状才真的一致。
+want "and still names the file whose contents already said this" "$(printf '%s' "$r" | field .file)" "tmp/m3-live.yaml"
 want "and the version did not move" "$(printf '%s' "$r" | field .version)" "$ver"
 want "switching it back on is a write like any other" \
   "$(api PUT /sites/gone/enabled '{"enabled":true}' 'Content-Type: application/json' 'If-Match: *' | code_of)" "200"
@@ -512,6 +519,17 @@ want "the status view shows both backends" \
 has "the file holds the list in block form" "$(sed -n '/^  app-a:/,/^  app-b:/p' $CFG)" '- "127.0.0.1:19101"'
 has "with the weight written out" "$(sed -n '/^  app-a:/,/^  app-b:/p' $CFG)" 'weight: 2'
 has "and the neighbouring pool untouched" "$(grep -c 'servers: \["127.0.0.1:19102"\]' $CFG)" "1"
+# 条目写在入口文件里时,no-op 走的仍是整份 apply:文件重写一遍、配置重应用一遍,于是照旧发一个
+# 版本,也没有 `unchanged`(条目在 fragment 里时的对照见下面 `PUT /sites/frag` 那两条)。这里钉
+# 的是这个不对称本身 —— 哪天要把入口这条路径也接上 NoChange,先响的是这两条,那时一起要改的是
+# `docs/07` 的两行,而要想清楚的是「磁盘已经是这段文字、跑着的却不是它」时跳过 apply 会不会让
+# 一次外部编辑继续不生效。
+ver=$(api GET /status '' | field .version)
+r=$(api PUT /upstreams/app-a/servers '{"servers":["127.0.0.1:19101",{"addr":"127.0.0.1:19102","weight":2}]}' 'Content-Type: application/json' "If-Match: $ver")
+want "a pool that lives in the entry file spends a version even rewritten byte for byte" \
+  "$(printf '%s' "$r" | field .version)" "$((ver+1))"
+want "and does not say it changed nothing, because it did write and re-apply the file" \
+  "$(printf '%s' "$r" | field .unchanged)" "null"
 # Both echo backends answer, so a weighted pool has to reach both of them.
 seen=$(for _ in 1 2 3 4 5 6; do req one.test / | grep -o '"backend": "a[12]"'; done | sed 's/.*"\(a[12]\)".*/\1/' | sort -u | tr '\n' ' ')
 want "both backends serve" "$seen" "a1 a2 "
@@ -604,6 +622,10 @@ want "the entry file was not touched" "$(grep -c 'name: frag' $CFG)" "0"
 want "and the fragment holds exactly one definition" \
   "$(grep -c 'name: frag' tmp/m3-live.d/10-site.yaml)" "1"
 ver=$(api GET /status '' | field .version)
+# 同一段文字再写一次:没动文件就不该发新版本,但正文要说出「没变」—— 页面的提示条按这个字段分支。
+want "再写一遍同样的文字不产生新版本" \
+  "$(api PUT /sites/frag "$frag" "If-Match: $ver" | field .unchanged)" "true"
+want "而且版本还是原来那个" "$(api GET /status '' | field .version)" "$ver"
 want "a fragment edit the configuration rejects is refused" \
   "$(api PUT /sites/frag "$(printf '%s' "$frag" | sed 's/listen: \[web\]/listen: [nosuch]/')" "If-Match: $ver" | code_of)" \
   "422"
@@ -927,7 +949,8 @@ has "check rejects a \`real_ip_from\` entry that is not an address" \
   "$($BIN check -c tmp/m3-front/bad.yaml 2>&1)" 'is not an IP, a CIDR'
 printf 'server:\n  admin:\n    listen: 127.0.0.1:18107\n    real_ip_from: [all]\n' > tmp/m3-front/all.yaml
 has "and warns when the API would believe any client's own header" \
-  "$($BIN check -c tmp/m3-front/all.yaml 2>&1)" 'trusts `all`'
+  "$($BIN check -c tmp/m3-front/all.yaml 2>&1)" \
+  'server.admin: `real_ip_from` trusts `all`, so any client can name itself in `X-Forwarded-For`; the login throttle and the log line are then only as honest as that header (`allow` still reads the peer address)'
 kill "$FRONT_PID" 2>/dev/null
 wait "$FRONT_PID" 2>/dev/null
 rm -rf tmp/m3-front /tmp/m3_front /tmp/m3_front_jar /tmp/m3_front_sse /tmp/m3_front_429

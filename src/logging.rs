@@ -1,14 +1,17 @@
 //! Access-log line building and per-site log files.
 //!
-//! [`line`] renders one finished request into one line per configured format — nginx
-//! `combined`-like text and/or a JSON object — and [`LogFiles`] appends those lines to one
-//! file per path, keeping the handles open for the life of the process.
+//! [`line`] renders one finished request into one line in the site's configured format - nginx
+//! `combined`-like text or a JSON object - and [`LogFiles`] appends those lines to one file per
+//! path, keeping the handles open for the life of the process.
 //!
 //! Flush policy: a file is buffered in memory and handed to the OS once [`FLUSH_BYTES`] has
 //! piled up for it, the same trade nginx makes with `access_log … buffer=64k`. A `kill -9`
 //! can therefore lose at most the bytes still sitting in that in-memory buffer — the last
-//! ≤ 64 KiB of that one file, and only for it. The registry is a `static`, so it is never
-//! dropped: the maintenance service flushes every second and drains once more on shutdown.
+//! ≤ 64 KiB of that one file, and only for it. One [`LogFiles`] is built at start-up and handed
+//! to whoever writes to it — the proxy, the reloader, the maintenance service — so nothing has to
+//! be reachable through a global in order to log. The maintenance service flushes every second and
+//! drains once more on shutdown: pingora stops it before the proxy stops answering, and the last
+//! requests of a restart would otherwise exit still buffered.
 //! Nothing is `fsync`ed, so a kernel crash can lose whatever the OS had not written back.
 //! A caller can cap that loss by time instead of by bytes with [`LogFiles::flush`] (nginx's
 //! `flush=…`); [`LogFiles::reopen`] flushes and reopens every path, which is what logrotate
@@ -20,11 +23,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use serde_json::{Map, Number, Value};
 
 use crate::config::LogFormat;
 
@@ -100,11 +102,6 @@ fn push_kv(dst: &mut String, key: &str, value: &str) {
     push_escaped(dst, value);
 }
 
-/// nginx's `$request_time`: seconds with millisecond resolution.
-fn secs(ms: u128) -> String {
-    format!("{}.{:03}", ms / 1000, ms % 1000)
-}
-
 /// nginx `combined`: `client - user [time] "METHOD path proto" status sent "referer" "ua"`,
 /// then a `key=value` tail (`listener= site= location= upstream= backend= rt= ut= recv=
 /// attempts=`, plus `err="…"` when the request failed). One line, no trailing newline; the
@@ -115,10 +112,11 @@ pub fn format_text(f: &AccessFields<'_>) -> String {
     line.push_str(" - ");
     push_escaped(&mut line, f.user.unwrap_or("-"));
     line.push_str(" [");
-    let stamp = Local::now().format(TIME_LOCAL).to_string();
-    line.push_str(&stamp);
+    // The timestamp goes straight into the line: `DelayedFormat` is `Display`, so building the
+    // stamp as its own `String` was one allocation per logged request for nothing.
+    let _ = write!(&mut line, "{}", Local::now().format(TIME_LOCAL));
     line.push_str("] ");
-    push_quoted(&mut line, &format!("{} {} {}", f.method, f.path, f.proto));
+    push_quoted_request(&mut line, f.method, f.path, f.proto);
     let _ = write!(&mut line, " {} {} ", f.status, f.sent);
     push_quoted(&mut line, f.referer.unwrap_or("-"));
     line.push(' ');
@@ -128,14 +126,11 @@ pub fn format_text(f: &AccessFields<'_>) -> String {
     push_kv(&mut line, "location", f.location);
     push_kv(&mut line, "upstream", f.upstream);
     push_kv(&mut line, "backend", f.backend);
-    let _ = write!(
-        &mut line,
-        " rt={rt} ut={ut} recv={recv} attempts={attempts}",
-        rt = secs(f.total_ms),
-        ut = secs(f.upstream_ms),
-        recv = f.recv,
-        attempts = f.attempts,
-    );
+    line.push_str(" rt=");
+    push_secs(&mut line, f.total_ms);
+    line.push_str(" ut=");
+    push_secs(&mut line, f.upstream_ms);
+    let _ = write!(&mut line, " recv={} attempts={}", f.recv, f.attempts);
     if let Some(err) = f.err {
         line.push_str(" err=");
         push_quoted(&mut line, err);
@@ -143,12 +138,20 @@ pub fn format_text(f: &AccessFields<'_>) -> String {
     line
 }
 
-fn put_str(entry: &mut Map<String, Value>, key: &str, value: &str) {
-    entry.insert(key.to_owned(), Value::String(value.to_owned()));
+/// The quoted `"METHOD path proto"` of nginx's combined format, escaped into the line itself.
+fn push_quoted_request(dst: &mut String, method: &str, path: &str, proto: &str) {
+    dst.push('"');
+    for field in [method, path, proto] {
+        push_escaped(dst, field);
+        dst.push(' ');
+    }
+    dst.pop();
+    dst.push('"');
 }
 
-fn put_num(entry: &mut Map<String, Value>, key: &str, value: impl Into<Number>) {
-    entry.insert(key.to_owned(), Value::Number(value.into()));
+/// nginx's `$request_time`: seconds with millisecond resolution, written in place.
+fn push_secs(dst: &mut String, ms: u128) {
+    let _ = write!(dst, "{}.{:03}", ms / 1000, ms % 1000);
 }
 
 /// JSON integers past `u64::MAX` need serde_json's `arbitrary_precision`, which is not on;
@@ -157,84 +160,69 @@ fn millis(ms: u128) -> u64 {
     ms.try_into().unwrap_or(u64::MAX)
 }
 
-/// Absent optional fields become `null` so every line has the same shape for shippers.
-fn put_opt(entry: &mut Map<String, Value>, key: &str, value: Option<&str>) {
-    let value = match value {
-        Some(v) => Value::String(v.to_owned()),
-        None => Value::Null,
-    };
-    entry.insert(key.to_owned(), value);
-}
-
 /// One JSON object, no pretty printing, no trailing newline: every [`AccessFields`] key plus
-/// an RFC 3339 `time` with the local offset. Key order is fixed by `serde_json`'s map, and
-/// escaping (control characters included) is `serde_json`'s, not ours.
+/// an RFC 3339 `time` with the local offset, in the order [the field table](docs/04-features.md)
+/// lists them. Escaping (control characters included) is `serde_json`'s, not ours.
+///
+/// The entries are written straight into the output buffer. A `serde_json::Map` has to own every
+/// key and every value before the first byte of text exists — 20 key strings, 20 value strings,
+/// the tree that holds them, then the serialization pass over all of it — and this runs once per
+/// logged request.
 pub fn format_json(f: &AccessFields<'_>) -> String {
-    let mut entry = Map::with_capacity(20);
-    entry.insert("time".to_owned(), Value::String(Local::now().to_rfc3339()));
-    put_str(&mut entry, "listener", f.listener);
-    put_str(&mut entry, "client", f.client);
-    put_str(&mut entry, "site", f.site);
-    put_str(&mut entry, "location", f.location);
-    put_str(&mut entry, "method", f.method);
-    put_str(&mut entry, "path", f.path);
-    put_str(&mut entry, "proto", f.proto);
-    put_num(&mut entry, "status", f.status);
-    put_str(&mut entry, "upstream", f.upstream);
-    put_str(&mut entry, "backend", f.backend);
-    put_num(&mut entry, "upstream_ms", millis(f.upstream_ms));
-    put_num(&mut entry, "total_ms", millis(f.total_ms));
-    put_num(&mut entry, "sent", f.sent);
-    put_num(&mut entry, "recv", f.recv);
-    put_num(&mut entry, "attempts", f.attempts);
-    put_opt(&mut entry, "user", f.user);
-    put_opt(&mut entry, "referer", f.referer);
-    put_opt(&mut entry, "user_agent", f.user_agent);
-    put_opt(&mut entry, "err", f.err);
-
-    serde_json::to_string(&Value::Object(entry)).unwrap_or_else(|err| {
-        // A map of strings and integers cannot fail to serialize; still emit one line.
-        format!("{{\"error\":\"{err}\"}}")
-    })
-}
-
-/// The name the configuration uses for a format.
-fn name_of(format: LogFormat) -> &'static str {
-    match format {
-        LogFormat::Text => "text",
-        LogFormat::Json => "json",
-    }
-}
-
-/// The access lines for one finished request as `(name, line)` pairs, in the order the
-/// configuration asked for them, duplicates collapsed to their first occurrence. An empty
-/// list renders the default `text` line, so the result is never empty.
-pub fn format_lines(formats: &[LogFormat], f: &AccessFields<'_>) -> Vec<(&'static str, String)> {
-    let mut rendered: Vec<(&'static str, String)> = Vec::with_capacity(formats.len().max(1));
-    for &format in formats {
-        let name = name_of(format);
-        if rendered.iter().any(|(have, _)| *have == name) {
-            continue;
+    let mut buf = Vec::with_capacity(512);
+    match serde_json::to_writer(&mut buf, &Line(f)) {
+        Ok(()) => String::from_utf8(buf)
+            .unwrap_or_else(|_| "{\"error\":\"json is not utf-8\"}".to_string()),
+        Err(err) => {
+            // A map of strings and integers cannot fail to serialize; still emit one line.
+            format!("{{\"error\":\"{err}\"}}")
         }
-        let line = match format {
-            LogFormat::Text => format_text(f),
-            LogFormat::Json => format_json(f),
-        };
-        rendered.push((name, line));
     }
-    if rendered.is_empty() {
-        rendered.push(("text", format_text(f)));
-    }
-    rendered
 }
 
-/// The access lines for one finished request, one per configured format, in configuration
-/// order (text only when nothing was configured).
-pub fn line(formats: &[LogFormat], f: &AccessFields<'_>) -> Vec<String> {
-    format_lines(formats, f)
-        .into_iter()
-        .map(|(_, line)| line)
-        .collect()
+/// [`AccessFields`] as the twenty-key object, written as it is walked.
+struct Line<'a>(&'a AccessFields<'a>);
+
+impl serde::Serialize for Line<'_> {
+    /// An absent optional field is `null`, so every line has the same shape for shippers.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let f = self.0;
+        let mut map = serializer.serialize_map(Some(20))?;
+        map.serialize_entry("time", &Local::now().to_rfc3339())?;
+        map.serialize_entry("listener", f.listener)?;
+        map.serialize_entry("client", f.client)?;
+        map.serialize_entry("site", f.site)?;
+        map.serialize_entry("location", f.location)?;
+        map.serialize_entry("method", f.method)?;
+        map.serialize_entry("path", f.path)?;
+        map.serialize_entry("proto", f.proto)?;
+        map.serialize_entry("status", &f.status)?;
+        map.serialize_entry("upstream", f.upstream)?;
+        map.serialize_entry("backend", f.backend)?;
+        map.serialize_entry("upstream_ms", &millis(f.upstream_ms))?;
+        map.serialize_entry("total_ms", &millis(f.total_ms))?;
+        map.serialize_entry("sent", &f.sent)?;
+        map.serialize_entry("recv", &f.recv)?;
+        map.serialize_entry("attempts", &f.attempts)?;
+        map.serialize_entry("user", &f.user)?;
+        map.serialize_entry("referer", &f.referer)?;
+        map.serialize_entry("user_agent", &f.user_agent)?;
+        map.serialize_entry("err", &f.err)?;
+        map.end()
+    }
+}
+
+/// The access line for one finished request in one format.
+///
+/// A site has exactly one `format` ([`AccessLog`][crate::config::AccessLog] is a single value, not
+/// a list), so the request path renders one line and hands it over by value — no `Vec` of lines,
+/// no second pass to pick the format out.
+pub fn line(format: LogFormat, f: &AccessFields<'_>) -> String {
+    match format {
+        LogFormat::Text => format_text(f),
+        LogFormat::Json => format_json(f),
+    }
 }
 
 /// One open append handle per path. `Arc` so the map lock is only held long enough to look
@@ -261,6 +249,12 @@ pub struct LogFiles {
     /// Last failure per path, so a broken path is retried on [`RETRY_GAP`] instead of on
     /// every request, and so the warning above has something to space itself against.
     failures: Mutex<HashMap<PathBuf, Failure>>,
+    /// Whether any path has failed since the process started. Every logged request asks
+    /// [`LogFiles::retry_now`] whether its path is in cooldown, and that question is a lock on
+    /// `failures` — which is a lock every worker takes per request to answer "no" for a disk
+    /// that has never failed. Once a path has failed the map is consulted again, and stays
+    /// consulted: a full disk is not going to fix itself between two requests.
+    any_failure: AtomicBool,
 }
 
 struct Failure {
@@ -288,6 +282,7 @@ impl LogFiles {
         LogFiles {
             files: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
+            any_failure: AtomicBool::new(false),
         }
     }
 
@@ -358,6 +353,9 @@ impl LogFiles {
     /// `Some(last message)` while a failure is too recent to retry; marks the path as tried
     /// again once the gap has passed, so the next write touches the file system.
     fn retry_now(&self, path: &Path) -> Option<String> {
+        if !self.any_failure.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut failures = self
             .failures
             .lock()
@@ -373,6 +371,7 @@ impl LogFiles {
     /// Remember that `path` failed, keeping `last_warn` so a stream of failing requests does
     /// not reset the spacing [`warn_failure`] is meant to hold.
     fn note_failure(&self, path: &Path, error: &std::io::Error) {
+        self.any_failure.store(true, Ordering::Relaxed);
         self.failures
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -498,17 +497,11 @@ fn open_append(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().create(true).append(true).open(path)
 }
 
-/// Process-wide registry, so log files stay open across requests.
-static FILES: LazyLock<LogFiles> = LazyLock::new(LogFiles::new);
-
-/// The process-wide [`LogFiles`] the proxy writes through.
-pub fn files() -> &'static LogFiles {
-    &FILES
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the tests build a parsed copy of a line; the request path never touches `Value`.
+    use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A fixed request: every formatting test asserts on this exact data.
@@ -550,7 +543,7 @@ mod tests {
 
     #[test]
     fn text_line_has_the_nginx_combined_shape() {
-        let line = line(&[LogFormat::Text], &fields()).pop().expect("one line");
+        let line = line(LogFormat::Text, &fields());
         // The timestamp is the only non-deterministic part: assert around it, exactly.
         let (head, tail) = line.split_once("] ").expect("bracketed timestamp");
         let (identity, stamp) = head.split_once(" [").expect("timestamp is bracketed");
@@ -606,44 +599,20 @@ mod tests {
     }
 
     #[test]
-    fn format_lines_follows_the_configured_order() {
-        let names = |formats: &[LogFormat]| -> Vec<&str> {
-            format_lines(formats, &fields())
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect()
-        };
-        assert_eq!(
-            names(&[LogFormat::Text, LogFormat::Json]),
-            vec!["text", "json"]
-        );
-        assert_eq!(
-            names(&[LogFormat::Json, LogFormat::Text]),
-            vec!["json", "text"]
-        );
-        assert_eq!(names(&[LogFormat::Json]), vec!["json"]);
-        // Duplicates collapse, and nothing configured means the default text line.
-        assert_eq!(
-            names(&[LogFormat::Json, LogFormat::Json, LogFormat::Text]),
-            vec!["json", "text"]
-        );
-        assert_eq!(names(&[]), vec!["text"]);
-    }
-
-    #[test]
     fn every_format_line_is_one_line_and_well_formed() {
-        let rendered = format_lines(&[LogFormat::Text, LogFormat::Json], &fields());
-        assert!(rendered[0].1.starts_with("203.0.113.7:52134 - bob ["));
-        let entry: Value = serde_json::from_str(&rendered[1].1).expect("json line");
+        let text = line(LogFormat::Text, &fields());
+        assert!(text.starts_with("203.0.113.7:52134 - bob ["));
+        let entry: Value =
+            serde_json::from_str(&line(LogFormat::Json, &fields())).expect("json line");
         assert_eq!(entry["site"], Value::String("example.com".into()));
-        for (_, line) in &rendered {
+        for line in [text, line(LogFormat::Json, &fields())] {
             assert_eq!(line.lines().count(), 1, "one line per format");
         }
     }
 
     #[test]
     fn json_line_parses_back_with_the_expected_fields() {
-        let raw = line(&[LogFormat::Json], &fields()).pop().expect("one line");
+        let raw = line(LogFormat::Json, &fields());
         assert_eq!(raw.lines().count(), 1);
         let entry: Value = serde_json::from_str(&raw).expect("one JSON object");
         let entry = entry.as_object().expect("JSON object");
@@ -671,6 +640,39 @@ mod tests {
         let time = want_str("time");
         chrono::DateTime::parse_from_rfc3339(time).expect("time is RFC 3339 with an offset");
         assert_eq!(entry.len(), 20);
+
+        // The keys come out in the order the field table in `docs/04-features.md` lists them, not
+        // in the order a `Map` sorts them into, so the line read left to right matches the table an
+        // operator configured the shipper against.
+        let mut at = 0usize;
+        for key in [
+            "time",
+            "listener",
+            "client",
+            "site",
+            "location",
+            "method",
+            "path",
+            "proto",
+            "status",
+            "upstream",
+            "backend",
+            "upstream_ms",
+            "total_ms",
+            "sent",
+            "recv",
+            "attempts",
+            "user",
+            "referer",
+            "user_agent",
+            "err",
+        ] {
+            let pat = format!("\"{key}\":");
+            let found = raw[at..]
+                .find(&pat)
+                .unwrap_or_else(|| panic!("`{key}` is missing or out of order in {raw}"));
+            at += found + pat.len();
+        }
     }
 
     #[test]

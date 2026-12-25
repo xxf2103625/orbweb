@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use pingora::lb::health_check::{HealthCheck, HttpHealthCheck, TcpHealthCheck};
 use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
 use pingora::lb::{Backends, LoadBalancer};
 use pingora::prelude::{Result, background_service};
+use pingora::protocols::l4::socket::SocketAddr;
 use pingora::protocols::tls::ALPN;
 use pingora::server::Server;
 use pingora::upstreams::peer::HttpPeer;
@@ -32,7 +33,10 @@ static PICK_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// moment would point a whole burst at whichever backend the new rotation happened to start on.
 #[derive(Default)]
 pub struct InflightTable {
-    slots: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    /// Keyed by the address itself. `SocketAddr` is `Hash` + `Eq`, so finding a backend's own
+    /// counter needs no formatted spelling of it — which every attempt of every request was paying
+    /// for, and `least_conn` paid once per backend per request.
+    slots: RwLock<HashMap<SocketAddr, Arc<AtomicU64>>>,
 }
 
 /// Hands one count back when the request that took it is over.
@@ -48,7 +52,7 @@ impl Drop for InflightGuard {
 
 impl InflightTable {
     /// Outstanding requests on one backend; zero for a backend nobody is using.
-    pub fn count(&self, addr: &str) -> u64 {
+    pub fn count(&self, addr: &SocketAddr) -> u64 {
         self.slots
             .read()
             .ok()
@@ -57,7 +61,7 @@ impl InflightTable {
     }
 
     /// Count one request against this backend until the returned guard is dropped.
-    pub fn track(&self, addr: &str) -> InflightGuard {
+    pub fn track(&self, addr: &SocketAddr) -> InflightGuard {
         // The common case is a backend that already has a slot, which a read lock answers; only
         // a first sight of an address pays for the write lock.
         if let Some(slot) = self.slots.read().ok().and_then(|m| m.get(addr).cloned()) {
@@ -69,7 +73,7 @@ impl InflightTable {
             Err(poisoned) => poisoned.into_inner(),
         };
         let slot = slots
-            .entry(addr.to_owned())
+            .entry(addr.clone())
             .or_insert_with(|| Arc::new(AtomicU64::new(0)))
             .clone();
         // Discovery can rotate a whole fleet through a long-lived process; empty slots are the
@@ -137,8 +141,18 @@ impl BackendSelection for LeastConn {
             // The `+ 1` is the request being placed, which is what nginx's `least_conn` divides:
             // without it two idle backends of different weight tie, and the heavier one earns
             // nothing for being heavier.
+            // One read lock for the whole ranking, and no formatted addresses in it: asking
+            // `count` per backend took N acquisitions and N `SocketAddr` renderings to read
+            // numbers that are eight bytes wide, which at a thousand backends was the most
+            // expensive thing a `least_conn` selection did.
+            let counts = self.table.slots.read().ok();
             seq.sort_by_key(|b| {
-                let inflight = self.table.count(&b.addr.to_string()) + 1;
+                let inflight = counts
+                    .as_ref()
+                    .and_then(|m| m.get(&b.addr))
+                    .map(|slot| slot.load(Ordering::Relaxed))
+                    .unwrap_or(0)
+                    + 1;
                 inflight * 1000 / b.weight.max(1) as u64
             });
         }
@@ -362,12 +376,12 @@ impl UpstreamGroup {
     /// Count this request against its backend until the returned guard is dropped. Every
     /// algorithm is counted, so the status view can show what each backend is carrying.
     pub fn track(&self, backend: &Backend) -> InflightGuard {
-        self.inflight.track(&backend.addr.to_string())
+        self.inflight.track(&backend.addr)
     }
 
     /// Requests in flight on one backend, for the status view.
     pub fn inflight(&self, backend: &Backend) -> u64 {
-        self.inflight.count(&backend.addr.to_string())
+        self.inflight.count(&backend.addr)
     }
 
     /// What the passive counters say about one backend, for the status view.
@@ -801,6 +815,13 @@ fn strip_port(addr: &str) -> String {
 #[derive(Debug, Default)]
 struct Passive {
     state: Mutex<BTreeMap<Backend, PassiveState>>,
+    /// Whether something may be marked down. A healthy fleet leaves this `false` for the whole
+    /// life of the process, and that is worth a flag: [`Passive::note_success`] runs on every
+    /// successful response and [`Passive::available`] on every selection candidate, so without it
+    /// every request takes this pool's mutex several times to discover there is nothing to clear
+    /// and nothing to skip. Over-marking costs a lock; under-marking would serve a backend the
+    /// pool thinks is down, so it is set before the entry is written and again after.
+    marked: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -827,6 +848,7 @@ impl Passive {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.retain(|backend, _| keep.contains(backend));
+        self.marked.store(!state.is_empty(), Ordering::Relaxed);
     }
 
     /// The counters for one backend, with the cooldown already turned into "seconds left".
@@ -851,7 +873,7 @@ impl Passive {
     }
 
     fn available(&self, backend: &Backend, cfg: &PassiveConfig) -> bool {
-        if !cfg.enabled {
+        if !cfg.enabled || !self.marked.load(Ordering::Relaxed) {
             return true;
         }
         let Ok(state) = self.state.lock() else {
@@ -867,6 +889,7 @@ impl Passive {
         if !cfg.enabled {
             return;
         }
+        self.marked.store(true, Ordering::Relaxed);
         let fall = cfg.fall.max(1);
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -876,6 +899,9 @@ impl Passive {
             down_until: None,
         });
         entry.fails += 1;
+        // Again with the entry in place: a `note_success` that emptied the table between the
+        // store above and this lock would otherwise have cleared the flag behind our back.
+        self.marked.store(true, Ordering::Relaxed);
         if entry.fails >= fall {
             entry.fails = 0;
             entry.down_until = Some(Instant::now() + cfg.fail_timeout);
@@ -889,6 +915,9 @@ impl Passive {
     }
 
     fn note_success(&self, backend: &Backend) {
+        if !self.marked.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -897,6 +926,9 @@ impl Passive {
             .is_some_and(|s| s.fails != 0 || s.down_until.is_some())
         {
             state.remove(backend);
+        }
+        if state.is_empty() {
+            self.marked.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -920,8 +952,8 @@ mod tests {
         set.insert(idle.clone());
         let sel = Arc::new(LeastConn::build_with_config(&set, &table));
 
-        let _held: Vec<_> = (0..3).map(|_| table.track("127.0.0.1:19001")).collect();
-        assert_eq!(table.count("127.0.0.1:19001"), 3);
+        let _held: Vec<_> = (0..3).map(|_| table.track(&busy.addr)).collect();
+        assert_eq!(table.count(&busy.addr), 3);
 
         let mut iter = sel.iter(b"any-key");
         assert_eq!(
@@ -937,7 +969,63 @@ mod tests {
 
         // The guard is the whole bookkeeping: handing them back is what empties the counter.
         drop(_held);
-        assert_eq!(table.count("127.0.0.1:19001"), 0);
+        assert_eq!(table.count(&busy.addr), 0);
+    }
+
+    /// The empty-table fast path is the one thing here that marking can get wrong: `available`
+    /// answers from the flag before it takes the lock, so a mark that failed to raise the flag
+    /// would keep serving a backend the pool believes is down. Nothing else covers it — the
+    /// end-to-end scripts never take a backend down.
+    #[test]
+    fn passive_marking_beats_the_empty_table_fast_path() {
+        let passive = Passive::default();
+        let backend = Backend::new_with_weight("127.0.0.1:19003", 1).expect("test backend");
+        let cfg = PassiveConfig {
+            enabled: true,
+            fall: 2,
+            fail_timeout: Duration::from_secs(60),
+        };
+
+        assert!(
+            passive.available(&backend, &cfg),
+            "nothing has failed yet, and the fast path is what answers"
+        );
+        passive.note_failure(&backend, &cfg);
+        assert!(
+            passive.available(&backend, &cfg),
+            "one failure is below `fall`, the backend stays in"
+        );
+        passive.note_failure(&backend, &cfg);
+        assert!(
+            !passive.available(&backend, &cfg),
+            "the second failure marks it down, and the flag went up with it"
+        );
+        assert!(
+            passive.snapshot(&backend).down_secs_left.is_some(),
+            "and `/status` says how long it stays down"
+        );
+
+        passive.note_success(&backend);
+        assert!(
+            passive.available(&backend, &cfg),
+            "a success clears the mark"
+        );
+        assert_eq!(
+            passive.snapshot(&backend).fails,
+            0,
+            "and the counter with it"
+        );
+
+        // The other way the table empties: a reload dropped the backend. Its cooldown must not
+        // outlive its membership, and the flag has to go back down with the entry.
+        passive.note_failure(&backend, &cfg);
+        passive.note_failure(&backend, &cfg);
+        assert!(!passive.available(&backend, &cfg), "down again");
+        passive.forget_except(&BTreeSet::new());
+        assert!(
+            passive.available(&backend, &cfg),
+            "a backend the pool no longer has is not held down"
+        );
     }
 
     /// Weight is the divisor, not a decoration: an idle backend with three times the weight takes
@@ -952,7 +1040,7 @@ mod tests {
         set.insert(heavy.clone());
         let sel = Arc::new(LeastConn::build_with_config(&set, &table));
 
-        let _held: Vec<_> = (0..2).map(|_| table.track("127.0.0.1:19002")).collect();
+        let _held: Vec<_> = (0..2).map(|_| table.track(&heavy.addr)).collect();
         let mut iter = sel.iter(b"any-key");
         assert_eq!(
             iter.next().map(|b| b.addr.to_string()).as_deref(),

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -96,14 +97,37 @@ pub(crate) fn parse_networks(value: &str) -> Option<Vec<IpNet>> {
 }
 
 /// A password verifier parsed out of one htpasswd line.
-#[derive(Debug)]
+///
+/// `Clone` is cheap on purpose: a request that names a user hands its credential to whoever does
+/// the comparing, and for bcrypt that is another thread ([`BasicAuth::authenticate_async`]).
+#[derive(Debug, Clone)]
 enum Credential {
-    /// bcrypt `$2a$`/`$2b$`/`$2y$` hash, kept verbatim for `bcrypt::verify`.
-    Bcrypt(String),
+    /// bcrypt `$2a$`/`$2b$`/`$2y$` hash, kept verbatim for `bcrypt::verify`. Shared rather than
+    /// copied: the hash is 60 bytes the blocking pool has to own.
+    Bcrypt(Arc<str>),
     /// Apache `{SHA}`: base64 of the SHA-1 of the password.
     Sha1([u8; 20]),
     /// Everything else that is not a hash marker.
-    Plain(Vec<u8>),
+    Plain(Arc<[u8]>),
+}
+
+/// A named user and the password offered for them, with the comparison not yet done.
+struct Attempt {
+    name: String,
+    password: Vec<u8>,
+    credential: Credential,
+}
+
+impl Attempt {
+    /// The comparison itself, on whatever thread the caller is on.
+    fn verify(self) -> Option<String> {
+        let ok = match &self.credential {
+            Credential::Bcrypt(hash) => bcrypt::verify(&self.password, hash).unwrap_or(false),
+            Credential::Sha1(digest) => ct_eq(&sha1(&self.password), digest),
+            Credential::Plain(expected) => ct_eq(&self.password, expected),
+        };
+        ok.then_some(self.name)
+    }
 }
 
 /// A site's `basic_auth:` realm and its users.
@@ -172,25 +196,56 @@ impl BasicAuth {
         })
     }
 
-    /// The user a valid `Authorization` header names, `None` when it is missing or wrong.
+    /// The comparison done on the caller's own thread. The request path has only
+    /// [`BasicAuth::authenticate_async`]; this twin exists so the tests below can talk about the
+    /// verifier — which hash accepts which password — without each of them building a runtime.
     ///
     /// bcrypt compares the first 72 bytes of the password only, exactly like Apache's
     /// `mod_auth_basic`: bytes past 72 are ignored, so two passwords sharing a 72-byte prefix
     /// authenticate as the same user.
-    pub fn authenticate(&self, header_value: Option<&str>) -> Option<&str> {
+    #[cfg(test)]
+    fn authenticate(&self, header_value: Option<&str>) -> Option<String> {
+        self.attempt(header_value)?.verify()
+    }
+
+    /// The user a valid `Authorization` header names, `None` when it is missing or wrong — the
+    /// entry point the request path uses.
+    ///
+    /// bcrypt is the reason this exists: it costs 50-100 ms of pure CPU, and a worker thread that
+    /// spends it serves nobody else for the duration. A client spraying requests at a
+    /// `basic_auth:` location with bcrypt hashes therefore freezes the listener one request per
+    /// worker — the rate limit in front of it does not help, because each of those requests is
+    /// admitted and then blocks. `{SHA}` and plain comparisons are microseconds and stay inline;
+    /// only a bcrypt credential is handed to the blocking pool, so the common case pays no hop.
+    pub async fn authenticate_async(
+        self: &Arc<Self>,
+        header_value: Option<&str>,
+    ) -> Option<String> {
+        let attempt = self.attempt(header_value)?;
+        if !matches!(attempt.credential, Credential::Bcrypt(_)) {
+            return attempt.verify();
+        }
+        // A blocking-pool task that panicked or was cancelled verified nothing: deny.
+        tokio::task::spawn_blocking(move || attempt.verify())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Who the header names and what was offered, without comparing anything: the lookup is a
+    /// hash of the user name and a base64 decode, and it belongs on the calling thread.
+    fn attempt(&self, header_value: Option<&str>) -> Option<Attempt> {
         let decoded = encoded_credentials(header_value)?;
         let colon = decoded.iter().position(|byte| *byte == b':')?;
         // `split_at` leaves the `:` at the head of the second half; skip it.
         let (user, rest) = decoded.split_at(colon);
-        let password = &rest[1..];
         let name = std::str::from_utf8(user).ok()?;
-        let (name, credential) = self.users.get_key_value(name)?;
-        let ok = match credential {
-            Credential::Bcrypt(hash) => bcrypt::verify(password, hash).unwrap_or(false),
-            Credential::Sha1(digest) => ct_eq(&sha1(password), digest),
-            Credential::Plain(expected) => ct_eq(password, expected),
-        };
-        ok.then_some(name.as_str())
+        let credential = self.users.get(name)?.clone();
+        Some(Attempt {
+            name: name.to_string(),
+            password: rest[1..].to_vec(),
+            credential,
+        })
     }
 
     /// Value for the `WWW-Authenticate` response header.
@@ -213,7 +268,7 @@ fn parse_credential(hash: &str) -> Option<Credential> {
         .copied()
         .any(|prefix| hash.starts_with(prefix))
     {
-        return Some(Credential::Bcrypt(hash.to_string()));
+        return Some(Credential::Bcrypt(Arc::from(hash)));
     }
     if let Some(digest) = hash.strip_prefix("{SHA}") {
         let digest = STANDARD.decode(digest).ok()?;
@@ -225,7 +280,7 @@ fn parse_credential(hash: &str) -> Option<Credential> {
     if hash.starts_with('$') || hash.starts_with('{') {
         return None;
     }
-    Some(Credential::Plain(hash.as_bytes().to_vec()))
+    Some(Credential::Plain(Arc::from(hash.as_bytes())))
 }
 
 /// Decode the `user:password` bytes of a `Basic` `Authorization` value.
@@ -596,8 +651,51 @@ mod tests {
         assert!(auth.authenticate(Some(&header("bob", "hunter2"))).is_none());
         assert_eq!(
             auth.authenticate(Some(&header("alice", "hunter2"))),
-            Some("alice")
+            Some("alice".to_string())
         );
+    }
+
+    /// The async entry point answers exactly like the blocking one, including the case that
+    /// motivated it: a bcrypt credential, whose comparison runs on another thread.
+    #[test]
+    fn async_authentication_answers_like_the_blocking_one() {
+        let hash = bcrypt::hash("hunter2", 4).expect("hashes");
+        let auth = Arc::new(
+            Htpasswd::new(&format!(
+                "alice:{hash}\ncarol:{{SHA}}5en6G6MezRroT3XKqkdPOmY/BfQ=\n"
+            ))
+            .load()
+            .expect("loads"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime to await on");
+        runtime.block_on(async {
+            assert_eq!(
+                auth.authenticate_async(Some(&header("alice", "hunter2")))
+                    .await,
+                Some("alice".to_string()),
+                "bcrypt through the blocking pool"
+            );
+            assert_eq!(
+                auth.authenticate_async(Some(&header("carol", "secret")))
+                    .await,
+                Some("carol".to_string()),
+                "{{SHA}} stays inline and still answers"
+            );
+            assert!(
+                auth.authenticate_async(Some(&header("alice", "hunter3")))
+                    .await
+                    .is_none(),
+                "a wrong password is still no user"
+            );
+            assert!(
+                auth.authenticate_async(Some(&header("mallory", "hunter2")))
+                    .await
+                    .is_none(),
+                "an unknown user is still no user"
+            );
+        });
     }
 
     #[test]

@@ -446,6 +446,153 @@
 
 一次假失败值得记下来:m2 头一轮红了 10 条,根因是本地一条 ssh 隧道占着 `127.0.0.1:18088` —— m2 的 `listen: behind-proxy` 正是这个口,绑不上那台实例就没起来,于是那一段 9 条断言全收到主实例的 404,而先红的是 `run --test preflights and exits`(它要绑同一批口)。也就是说端口冲突的样子是「一条 preflight 红 + 某一段整片 404」,而不是脚本自己报 bind 失败;跑端到端之前 `lsof -nP -iTCP -sTCP:LISTEN | grep 18` 看一眼,或者先把隧道停掉。
 
+### 6.5 每请求的分配与全局锁(P0,已执行)
+
+架构复审性能那一栏的 P0 一批。口径只有一条:请求路径上「每次都要、而每次算出来都一样」的活儿挪走 —— 挪到配置编译期,或者换成一次原子加。基准与热升级的 Linux 侧读数在 6.7:吞吐读不出变化,分配计数上每请求少 36 次(访问日志开着时)。
+
+- **日志阈值** `logger.rs`:`Levels::overrides` 由 `Mutex<Vec<..>>` 换成 `ArcSwap<Vec<..>>`,`enabled()` 从「每条日志一次锁」变成一次 `load`(`PUT /log/level` 重建整张表发布,它够稀);`matches_target` 不再 `format!("{rule}::")`,`::` 边界逐字节比;规则按名字降序存,`allows` 取第一条命中的 —— 前缀嵌套时更窄的那条先答,`*` 一定排在具名规则之后。补两条单测(嵌套规则的两种写入顺序、`*` 不遮蔽具名规则)。带 `target` 的 `PUT /log/level` 另外单独起实例验了一遍:ceiling 不动,只有 `orbweb::tls` 的 debug 行出现,调回 error 就停。
+- **指标** `metrics.rs`:直方图改存「落进这一格」的增量,`write` 时前缀和成 Prometheus 要的累计值 —— 一次观测从最多 13 次 `fetch_add` 降到 1 次,代价是每次 scrape 多一个 13 步循环。`X-Cache` verdict 计数从 `Registry`(拿锁 + 格式化 key)换成 `static [AtomicU64; 5]`,顺带删掉只为它存在的 `Registry::get_if`。
+- **访问日志** `logging.rs`:`retry_now` 加 `any_failure: AtomicBool` 快路径,没坏过的磁盘不再让每个请求去碰 `failures` 锁;`format_json` 不再先搭一棵 `serde_json::Map`(20 个 key 串 + 20 个 value 串 + 树 + 再序列化一遍),改成 `Serialize` 直接写进输出缓冲;`format_text` 的时间戳与 `"METHOD path proto"` 就地写,少 3 次分配;`line()` 收单个 `format`、返回 `String`(站点只有一个 format),多格式的 `format_lines`/`name_of` 没有生产调用方,删。JSON 键序由 `Map` 的字母序变成文档表格的顺序,补一条按序断言。
+- **日志流** `live.rs`:加 `publish_owned`,访问日志那份写完文件就没人再读的 `String` 直接交进环形缓冲,每条日志少一次整行拷贝。
+- **转发头** `access.rs`/`proxy.rs`:`X-Forwarded-Proto`/`X-Forwarded-Host` 收成 `HeaderName` 常量,与 `X_FORWARDED_FOR` 放一处;`X-Forwarded-*` 的 append/insert、`clear_request_headers`/`clear_response_headers` 的 `remove_header`、`host_header` 读 `Host` 全改传 `&HeaderName` —— pingora 的大小写保留表对文本名每次都要 parse 回 `HeaderName`,超过 12 字节还要额外分配,而这些名字在配置编译期就定了。`respond_with` 的头名由 `String` 改 `&'static str`(调用方本来就写字面量)。
+- **静态响应** `staticfile.rs`:`ETag`/`Last-Modified`/`Content-Type`/`Content-Length`/`Accept-Ranges` 全用 `http::header` 常量,理由同上。
+
+两条复审结论核对之后不算数:
+
+- `cache.rs::strip_listed_headers`「没有 `private=`/`no-cache=` 也白 clone 一份 `ResponseHeader`」:pingora 的 `response_cache_filter` 给的是 `&ResponseHeader`,而 `CacheMeta` 要自己留一份,这份 clone 是接口要求的,先判空再 clone 只是写法。
+- 流式下载每 64 KiB 一次 `vec![0u8; want]`(一次分配 + 一次 memset):分配换不掉(块的所有权要交给 writer,又没有缓冲池),memset 可以用 `read_buf` 省掉,但 `BytesMut::with_capacity` 的 capacity 可能大于还欠客户端的字节数,读过头就得把余下那截留在缓冲里,尾部截断那条路径要重写 —— 留到有读数可对的时候再做。
+
+三处脚本毛病(会让人误判成产品问题):
+
+- `tmp/cache_check.sh` 唤醒后端的探测写的是 `curl -sS`,而后端还没 bind 上时代理回 502、`curl` 照样退出 0,于是 gzip 三条固定红;探测改 `-fsS` 之后 145/145。
+- `tmp/h2_check.sh` 收尾的 `for f in "${fails[@]}"` 在 bash 3.2 + `set -u` 下,零失败反而报 unbound variable;改成 `${fails[@]+"${fails[@]}"}`。
+- `tmp/acme_check.sh` 那两条 flock 检查要 `flock(1)`,macOS 自带没有:直接 `./tmp/acme_check.sh` 会红 2 条(锁没持有,订单直接成功返回 200),换成带 `flock` builtin 的 bash 跑(`bash tmp/acme_check.sh`)就 66/66。
+
+回归(2026-12-25 18:2x,工作区 = ecebba5 + 这批未提交改动):
+
+| 套件 | 结果 |
+| --- | --- |
+| `cargo test` | 196 项全绿(比上一轮 +2 条日志阈值单测,−1 条删掉的多格式测试) |
+| `cd web && pnpm test` | 117 项全绿 |
+| `tmp/m2_check.sh` | 263 项全绿 |
+| `tmp/ws_check.sh` | 44 项全绿 |
+| `tmp/cache_check.sh` | 145 项全绿 |
+| `tmp/h2_check.sh` | 20 项全绿 |
+| `tmp/watch_check.sh` | 25 项全绿 |
+| `tmp/metrics_check.sh` | 55 项全绿(含「桶是累计值且不超过总数」那条 awk) |
+| `tmp/logs_check.sh` | 35 项全绿 |
+| `tmp/m3_check.sh` | 259 项全绿 |
+| `tmp/acme_check.sh` | 66 项全绿(见上,要用带 `flock` 的 bash) |
+| `tmp/dns01_check.sh` | 32 项全绿 |
+| `tmp/upgrade_check.sh` | 本轮没跑(Linux only,上一轮在部署机上跑过) |
+
+### 6.6 结构归一与两处阻塞点挪走(P1,已执行)
+
+6.5 那一批之后的第二批,收的是复审清单里**逐条核对之后仍然成立**的部分。两条口径:同一件事在两个地方各写一遍的,合成一处;请求路径与管理口上「按设计要烧 CPU 或要等磁盘」的调用,从异步 runtime 上挪走。错误句子、状态码、JSON 字段逐字没动 —— `tmp/*.sh` 与 `web/src` 就是这套 API 的契约测试,归一只能改代码路径。
+
+- **管理口的错误表示** `admin.rs`:原来六套并存(`Reject`、`EditError`、`IssueError`、`err(status, msg)`、`unauthorized()`、handler 直接回 `Vec<String>`),同一个 `Reject` 在 `:1172` 与 `:2100` 各映射一次状态码(Structural→409 / Invalid→422),两份自由漂移。现在一个 `ApiError` + 一个 `IntoResponse`:`status()` 是 crate 里唯一一处 `Reject`→状态码的 `match`,`message()` 既是响应正文也是一条拒绝日志 —— 同一次拒绝不会在两边各讲一个故事。`err()` 退化成 `ApiError::Status` 的包装,`unauthorized()` 删。改成 `Result<Response, ApiError>` 的:`logs`/`logs_stream`/`get_config`/`check`/`put_config`/`reload`/`rollback`/`list_sites`/`get_site`/`put_site`/`put_site_enabled`/`check_site`/`put_servers`/`issue_cert`/`purge_cache`,以及 `locate`/`not_found`/`one_site_yaml`/`body_name_matches_path`/`not_a_key`/`who_calls`;`status`/`readyz`/`scrape`/`login`/`logout`/`whoami`/`list_certs`/日志级别/`gate`/`precondition`/ui 那几个要么没有错误分支要么正文是定制的,仍是 `-> Response`。
+- **写操作前言** `admin.rs`:`write_file()`(入口文件 vs fragment 的分叉 ×3、`{"ok":true,"version":N}` 尾巴 ×5、applied/refused 日志)与 `apply_config()`(整份配置那条,带 `sites_before`/`sites_after`)。顺带归一:`body_name_matches_path`(两份 20 行的正文名 vs 路径名检查)、`lines_of_span`(取 span 前后各几行 ×2)、`defined_names(text, section)`(原来 `defines_site`/`defines_key`/`site_names_in` 各自把文件扫一遍)、purge 的键名判定。role 字符串改口 `config::AdminRole::name()`,`admin.rs` 里不再自己 `match` 一遍。
+- **配置校验规则** `config.rs`/`router.rs`/`acme.rs`:四条重复规则各留一份实现。① 「IP / CIDR / `all`」:validate 侧不再自己 `parse::<IpNet>() || parse::<IpAddr>() || matches!("all"|"any")`,改调 ACL 编译用的 `access::parse_networks` —— 能过校验与能进 ACL 从此是同一个判定;listen 与 admin 两处「信任 `all`」警告合成 `trusts_all_warning(at, entries, consequence)`,两边只交自己那句后果。② 可签发名:`config::issuable_name(name, dns01)`,`validate_auto_tls` 拒没有名字的站点与 `acme::build_plan` 挑进订单的名字问的是同一处。③ header 名:`valid_header_name` 改问 `http::HeaderName::from_bytes`,手写字符类删掉(它比 `HeaderName` 严,会把 header 层收得下的名字判成配置错误);`HeaderName` 收得下而这里仍拒的只有 `:` 开头 —— 那是 HTTP/2 伪头,`headers:`/`cache.vary` 写的是普通字段。代价:`cache.vary` 那句报错(`letters, digits, -、_、. 和 !`)现在是低估;`cache_check` 断言的 `bad name` 与 `m3` 断言的 admin `allow` 那句都照旧拒。④ 字节数:`config::byte_size(at, field, raw)` 统一「`<位置>`: `<字段>` <为什么>」这句话,站点 `max_body_size`、location `max_body_size`、`server.cache.max_bytes`/`max_object_size`、`router::build_site`、`router::build_location`、`main.rs` 六处用它,`parse_byte_size` 只留语法。
+- **bcrypt 出 worker** `access.rs`/`proxy.rs`:`bcrypt::verify` 按设计要烧 50–100 ms CPU,跑在 listener 的 worker 上就是这一条 worker 谁也服务不了,而洪水请求每一条都会走到它前面(限速只挡超出配额的那部分)。`Credential::Bcrypt` 改存 `Arc<str>`,查用户与解 base64 留在当场,比较交给 `spawn_blocking`;`{SHA}` 与明文是微秒级,仍当场比完,不付这一跳。`authenticate()` 只剩 `#[cfg(test)]` 那份(单测谈的是哪种哈希收哪种口令,不该各自搭一个 runtime),请求路径只有 `authenticate_async`。blocking 任务 panic 或被取消 → 当作验证失败,不是 500。
+- **日志句柄归属** `logging.rs`/`main.rs`/`reload.rs`/`proxy.rs`:`static FILES: LazyLock<LogFiles>` 与 `logging::files()` 删掉,`main.rs` 建一个 `Arc<LogFiles>` 交给每个 listener 的 `Orbweb`、`Applier`、`Maintenance` —— `docs/02-architecture.md` 画的本来就是这条注入边。`static` 的 `Drop` 永不跑(6.5 记过),`Maintenance` 的收尾 drain 只是补偿;现在句柄有明确的持有者,logrotate 那条 `reopen()` 在 `Applier` 手里。
+- **后端计数** `pool.rs`:`InflightTable` 的 key 由 `String` 改 `SocketAddr` —— `least_conn` 排名原来每个候选一次读锁 + 一次地址格式化,现在整轮一次读锁、零分配,每次尝试也少一次 `to_string`;`Passive` 加 `marked: AtomicBool`,没有后端被标记时 `available`/`note_success` 不再抢池 mutex(健康集群里这是每请求「候选数 + 1」次锁)。补一条单测把 flag 的三条路径钉住:标记到 `fall`、成功解除、reload 把后端摘掉。端到端脚本从不把后端打下来,这条快路径只有单测兜着。
+
+核对之后不算数、以及归一时踩到的:
+
+- **一条加字段的漂移(有意保留)**:`PUT /sites/{name}`、`PUT /upstreams/{name}/servers`、`PUT /sites/{name}/enabled` 在「文件里本来就是这段文字」时,原来答 `{ok,version,site,file}`,现在多带 `unchanged:true` 与 `note`。原因不是归一写错了,而是旧 handler 拿到 `apply_edit` 的 `Response` 之后,只要状态是成功就**整份覆写**成正文自己的 `{ok,version,site,file}`,把 `EditError::NoChange` 那句 `note` 和 `unchanged` 一起丢掉(`ecebba5` 的 `admin.rs:1463-1472`,`apply_edit` 的 NoChange 分支在 `:2091`),于是 `web/src/pages/SiteEditor.tsx:81` 那句「文件里已经是这个内容」在这三个端点上永远不出现。归一之后 `write_file` 读这个分支,字段就出来了 —— 加字段,不减字段,老客户端忽略即可。`m3` 补两条断言钉住(再写一遍同样的文字 → `unchanged:true` 且版本不动),259 项变 261 项。写进磁盘的字节两版逐字节相同(同一份 fragment 各写一次,`diff` 干净)。
+- `PUT /sites/{name}` 的正文原来还带 `sites_before`/`sites_after`:只有 `PUT /config` 那条有文档,也只有 `Config.tsx` 读。归一后按文档的 `{ok,version,site,file}` 答,整份配置那条仍带这两个字段。
+- 中途踩到过 `err()` → `IntoResponse` → `err()` 的无限递归(第一个 412 就把 admin runtime 的栈打爆),现在 `{"error": …}` 由 `IntoResponse` 自己拼。
+- 入口文件那条写路径没有 NoChange:条目写在入口文件里时,逐字节相同的再写仍会重写文件、重应用配置、发一个版本、留一条审计与一个回滚槽,而 fragment 里同样的再写什么都不花。补上之前要想清楚「磁盘已是这段文字、跑着的不是它」时跳过 apply 的代价(见「复审」那节记的 `m3:520-530`)。
+- `apply_lock` 是 `std::sync::Mutex`,持有期间读文件、解析、建表、fsync。管理口这侧已经挪到 blocking pool,不再占 axum 的 worker;但 `ReloadService`/`ConfigWatcher` 仍在自己的 runtime 上内联调 `apply_watched`,同一份停顿换了个 service —— 留 P2。`write_atomic` 在锁里 fsync,所以 `POST /check`(要写探测文件)会挡住一次真 apply:这是有意的,只是两边现在共用默认 512 线程的 blocking pool。
+
+回归(2026-12-25 19:2x–19:3x,工作区 = ecebba5 + 6.5 与 6.6 两批未提交改动;`cargo fmt` 后 `cargo build --all-targets` 与 `cargo clippy --all-targets` 都是 0 warning,`cd web && pnpm lint && pnpm build` 干净):
+
+| 套件 | 结果 |
+| --- | --- |
+| `cargo test` | 198 项全绿(6.6 新增:bcrypt 走线程池与走当场两条路答案一致、passive 标记的三条路径) |
+| `cd web && pnpm test` | 117 项全绿 |
+| `tmp/m2_check.sh` | 263 项全绿(含 `bcrypt entry -> 200` 那条,以及归一后的四条校验文案) |
+| `tmp/ws_check.sh` | 44 项全绿 |
+| `tmp/cache_check.sh` | 145 项全绿 |
+| `tmp/h2_check.sh` | 20 项全绿 |
+| `tmp/watch_check.sh` | 25 项全绿 |
+| `tmp/metrics_check.sh` | 55 项全绿 |
+| `tmp/logs_check.sh` | 35 项全绿(`LogFiles` 注入之后:写文件、`reopen`、每秒 flush 都照旧) |
+| `tmp/m3_check.sh` | 261 项全绿(259 + 上面那两条 `unchanged`) |
+| `tmp/acme_check.sh` | 66 项全绿(要用带 `flock` 的 bash 跑,见 6.5) |
+| `tmp/dns01_check.sh` | 32 项全绿 |
+| `tmp/upgrade_check.sh` | 本轮没跑(Linux only,上一轮在部署机上跑过) |
+
+**换二进制对拍**(证明这批改的是结构不是行为):在 `ecebba5` 的 worktree 里编出改动前的二进制,拿它跑**新**套件 —— logs 35/0、metrics 55/0、m2 263/0、cache 145/0 全绿;m3 255/5,其中 4 条是 worktree 里 `web/dist` 是空的(`build.rs` 会建一个空目录,`include_dir!` 于是什么都没编进去,`/ui/` 自然 404),剩下 1 条就是上面那条加字段的 `unchanged`(旧版没这个字段,断言读到 `null`)。反向(旧套件 + 新二进制)在 worktree 里跑不干净:`tmp/m2.yaml` 与 `tmp/m3-front/front.yaml` 里烘的是 `/Users/xxf/work/orbweb/...` 绝对路径,日志与 fixture 落进本仓,断言读的却是 worktree 的相对路径,于是 m2 红 17 条、m3 红 24 条,全在访问日志与 `/ui/` 那两段;同一批断言在新仓里跑新二进制是 263/0 与 261/0。顺带记一笔:`tmp/logs_check.sh` 不在版本库里(`git ls-files tmp/` 没有它),换机器就丢。
+
+**复审(`ecebba5..988e4a8`)**:三份并行只读审查(admin 面 / 校验面 / 数据面)+ 上面那组换二进制对拍。审出 5 条真漂移,全部当场改掉并补了断言;另外两处文档过期、一处死条件。
+
+| 漂移 | 用户可见面 | 成因 | 修法 | 钉住它的断言 |
+| --- | --- | --- | --- | --- |
+| `ETag`、`Last-Modified` 换成 `http::header` 常量 | 静态 200/206/304/412 的头名成了 `etag:`、`last-modified:` | pingora 只对 `case_header_name.rs` 那张表里的十几个名字保留 titled 拼写,表外的 `HeaderName` 一律按 `as_str()` 小写写出;文字拼写(`&'static str`)才是原样上线 | 这两个名字回到文字拼写(文字拼写不额外付解析代价,`&'static str` 免解析) | `m2`:大小写敏感地数 `^(ETag\|Last-Modified): ` 必须是 2;`gz_lm` 取空即红 —— 之前那条 If-Range 断言取到空串,发的是空校验符,Range 照切,断言空转通过 |
+| `X-Forwarded-For/-Proto/-Host` 换成常量 | origin 看到的三个头名全小写;客户端自己发来的那行在出口也被改成小写 | 同上,这三个都不在 pingora 的表里 | 四处写回文字拼写;读(访问规则、`append_xff` 数行数)仍走 `HeaderName` 常量 | `echo.py` 多回一个 `names`(收到的头名,原样),`realxff.test` 断言三个拼法都在 |
+| `slow` 副本提到访问行之前 | 错误日志与 `GET /logs?kind=both` 里同一请求的两行先后反了;`docs/04-features.md` 说的是同一行「再打一次」 | 为了 `live::publish_owned(line)` 移动所有权顺手前移 | 访问行先发,慢副本 `line.clone()` 之后发 —— 只有慢到值得再看一眼的请求付这次拷贝 | `logs`:`kind=both` 里同一请求 access 行的 `seq` 必须小于 slow 行的 `seq` |
+| `write_file` 的 `Err` 分支共用一句 `refused` | 磁盘 I/O 的 500 在错误日志里长得像一次配置被拒(`grep refused` 会一并捞出 500) | 三处 `match` 合成一处时没分错误种类 | `ApiError::Io` 走 `log::error!("admin {what}: …")`,真正的拒绝仍记 `refused` | —(日志措辞,脚本不断言) |
+| `PUT /log/level` 带 `target` 的读改写没有锁 | 两条并发的 target 级写会丢一条,`GET /log/level` 只报一个 | levels 换 `ArcSwap` 时把旧的 `Mutex` 一起换掉了 | 写侧一把 `write_lock`,读侧仍然无锁 | —(并发,单测不便) |
+
+顺带修掉的:
+
+- `docs/03-config-reference.md` 的头名规则还写着旧集(非空、长度 < 200、只含 `alnum - _ . !`)。改成 `HeaderName::from_bytes` 的 token 集与类型自己的长度上限,并说明 `:` 被拒不是额外规则。实测(`orbweb check` 的 `response_headers`):`X#A` 与 250 字符的名字都收,`:method`、`:status`、`bad name`、空串仍拒,报错句子逐字未变。
+- `valid_header_name` 里 `!name.starts_with(':')` 是死条件 —— `HEADER_CHARS` 把 `:` 映射成 0,类型自己就拒伪头。删掉,上面那组实测就是删掉之后的行为。
+- `docs/07-admin-api.md` 的 `PUT /sites/{name}`、`PUT /upstreams/{name}/servers` 两行补上 no-op 时的 `unchanged`/`note`(见「核对之后不算数」第一条)。
+
+两条文档/实现不符也一起收掉了(都是本提交之前就有的):`docs/07` 的 `POST /certs/issue` 那行原来写「站点不存在或没开 `auto_tls` → `404`」,而没配 `server.auto_tls` 时实现答的是 `422`(`admin.rs:2070-2077`,站点不存在才是 `404`)—— 改文档,状态码是契约,422 的语义也更对(请求没毛病,是服务器没 CA 可下单)。`PUT /sites/{name}/enabled` 的 no-op 分支补上了 `file`:三个写端点现在形状一致,`web/src/pages/Sites.tsx:82-87` 只读 `unchanged`/`version`,所以是纯加字段。
+
+补上的可执行覆盖(此前只有文档钉全句、脚本匹子串,下次归一不会有测试响):`m2:961` 与 `m3:944` 的两条 `trusts \`all\`` 换成整句(含 `listen \`web\`:` / `server.admin:` 前缀与后半句措辞,实测逐字取自 `$BIN check` 的输出);`cache_check.sh:65` 从只匹前缀 `server.cache` 换成整句 ``server.cache: `max_bytes` unknown size unit `x` in `8x` ``;`m3:103-106` 新增一条 `access` 值非法的整句断言(这句此前**零**可执行覆盖)。
+
+顺带钉住一个此前没人写的不对称:`unchanged` 只在条目**写在 fragment 里**时出现。条目在入口文件里时 `write_file` 走的是整份 `apply(Source::Text)` —— 文件重写、配置重应用,所以逐字节相同的再写**照旧发一个版本**(`m3` 实测 13 → 14),也没有 `unchanged`。这个分叉 `ecebba5` 就有(旧 `put_site` 同样按 `path == entry` 分岔),不是这批引入的。要把入口这条路也接上 NoChange,得先想清楚「磁盘已经是这段文字、跑着的却不是它」时跳过 apply 会不会让一次外部编辑继续不生效 —— 留 P2,`m3:520-530` 两条断言会先响。
+
+`tmp/logs_check.sh` 之前没进版本库(那 36 项日志断言只活在本机),已补进仓库。
+
+复审确认逐字节或逐值一致的大面(不用再自己读 diff):访问日志两种格式(时间戳、`"METHOD path proto"` 的逐字段转义、`rt=`/`ut=` 的三位小数、json 的 20 个键与类型,只有键序按上面有意改动)、写日志的时机与 `reopen` 的调用点(SIGHUP / watcher / 管理口三条路都汇进 `apply` 与 `apply_watched`)、htpasswd 的三种答案与 bcrypt 的 72 字节截断、LB 的选择顺序与 `/status` 的 `inflight`/`marked_down`、`/metrics` 的 exposition 逐行、`real_ip_from`/`access`/`byte_size`/`issuable_name` 的接受集与整句、`docs/07` 表格逐行。
+
+复审之后的回归(2026-12-25 20:1x,`cargo fmt` 之后 `cargo build --all-targets` 与 `cargo clippy --all-targets` 都是 0 warning,`cargo test` 198 全绿):`logs 36`(+1 慢副本顺序)、`m2 268`(+5 头名大小写)、`m3 265`(+1 `access` 值整句、+2 入口/fragment 的 no-op 不对称、+1 no-op 也报 `file`)、`cache 145`(错误句换成整句)、`ws 44`、`h2 20`、`metrics 55`、`watch 25`、`acme 66`、`dns01 32`,全 0 失败。`web/` 这轮没动,`pnpm test` 117 沿用上一轮;`upgrade_check` 是 Linux only,补跑在 6.7(23 项全绿)。
+
+### 6.7 这批欠的两项 Linux 侧验证(已执行)
+
+6.5 与 6.6 各欠一项,一起补了。容器还是 6.2 那个 `owlinux`(`rust:1-bookworm`,linux/arm64,10 核),`/src` 只读挂仓库、`CARGO_TARGET_DIR=/target-linux`;对照的改前二进制是把 `ecebba5` 的树 `docker cp` 进容器单独编的 release(`CARGO_TARGET_DIR=/target-linux-old`),所以 A/B 是同一台机器、同一晚、同一 fixture。
+
+**零停机升级**:`tmp/upgrade_check.sh` **23 项全绿**(HEAD 的 debug 二进制)。这批动了 `cmd_run` 组合根(`LogFiles` 在这里建好,注入给每个 listener 的 proxy、`Applier`、maintenance;`logging::files()` 删掉)与启动顺序,而 `--upgrade` 走的正是「新进程建自己的组合根 + 从旧进程手里接 listener fd」那条路:交接、在途请求不掉、新 listener 起来、冷启动 `--upgrade` 自己 bind,四条都在。
+
+**吞吐**:每格三轮 × 三遍(第二遍起把两个二进制的顺序倒过来,抵消机器漂移),取中位。
+
+| 格子(RPS) | `ecebba5`(改前) | HEAD(改后) | 差 | 同一二进制三遍的散布 |
+| --- | --- | --- | --- | --- |
+| 静态 新建连接 | 43 286 / 43 621 / 44 552 → **43 621** | 44 594 / 44 987 / 43 602 → **44 594** | +2.2% | ±1.6% |
+| 静态 keepalive | 96 976 / 97 271 / 96 200 → **96 976** | 95 222 / 96 850 / 96 094 → **96 094** | −0.9% | ±0.9% |
+| 反代 新建连接 | 36 566 / 36 648 / 36 270 → **36 566** | 38 888 / 36 305 / 36 912 → **36 912** | +0.9% | ±3.5% |
+| 反代 keepalive | 47 379 / 47 183 / 46 671 → **47 183** | 47 346 / 46 792 / 46 602 → **46 792** | −0.8% | ±0.8% |
+
+同容器的 nginx 1.22.1 对照这几轮自己在 179.8k–190.5k(静态 keepalive)之间摆,单这一项就 5.6%。**结论:吞吐读不出变化。** 第一遍的「反代新建连接 +6.4%」在第二、三遍里没复现(36 305 / 36 912 对 36 648 / 36 270),是噪声;那一格本身也是四格里最不稳的(±3.5%)。RSS 两版重叠(静态 34.5–38.5 MiB、反代 39.0–44.1 MiB),P99 两边都是 1–2 ms。
+
+**为什么 `ab` 看不见这批**:基准 fixture 的 `server.access_log.enabled: false`(`tmp/bench_linux.sh` 里写死的),而 P0 的主战场就是访问日志那条路 —— 格式化、`publish_owned`、`LogFiles` 的失败快路径,一行都没走到;静态侧剩下的头名常量收益又被大小写修复抵掉一截(`ETag`/`Last-Modified` 回到文本拼写,每次调用回到一次 parse)。
+
+**换成数分配**(mimalloc 的 `debug` feature 把统计编进去,`MIMALLOC_SHOW_STATS=1` 退出时打印;两版同待,这个 build 的吞吐不作数,只数次数):
+
+| 静态 keepalive,200 000 请求 | `ecebba5` | HEAD | 差 |
+| --- | --- | --- | --- |
+| 访问日志关 —— 分配次数 | 9 530 665(47.7 次/请求) | 9 530 664(47.7 次/请求) | 0(同一档) |
+| 访问日志关 —— 分配字节 | 6.7 GiB(35 KiB/请求) | 6.7 GiB | 0 |
+| **访问日志开(JSON)—— 分配次数** | **20 454 322(102.3 次/请求)** | **13 124 940(65.6 次/请求)** | **−36%,每请求少 36.7 次** |
+| 访问日志开(JSON)—— 分配字节 | 7.7 GiB(41.2 KiB/请求) | 7.1 GiB(37.9 KiB/请求) | −7.8%,每请求少 3.3 KiB |
+
+所以这批的账这样记:**每请求少掉 36 次分配是真的,吞吐上看不见也是真的** —— 36 次小对象分配相对 pingora 自己那几十次与一次系统调用的开销,本来就够不着 `ab` 的噪声底。日志关掉时两版逐 size-class 相同(400.2 K / 3.0 M / 1.4 M / 200.3 K),也说明静态那条路确实没被这批动到。
+
+复现的坑,记下来免得下次再踩:
+
+- `docker exec ... bash -lc` 是登录 shell,会把 `/usr/local/cargo/bin` 洗出 PATH,三条构建全没跑而脚本不响 —— 用 `bash -c`。
+- 往容器里拷 `tmp/` 时 `cp -r` 与 `cp -a` 都会栽在 m2 那个故意做坏的 `tmp/web/unreadable.txt`(悬空 + 0 权限)上,用 `tar -C /src -cf - tmp | tar -C /work -xf -`。
+- mimalloc 的统计要 feature 编进去才打印:`mimalloc = { version = "0.1", features = ["debug"] }`(默认 build 下 `MIMALLOC_SHOW_STATS=1` 一声不响)。
+- 它打印的数只有 2–4 位有效数字(`7.7 GiB`、`3.0 M`),所以**别拿字节当尺子**,拿各 size-class 的次数相加;字节那栏的粒度是 0.1 GiB ≈ 每请求 0.55 KiB,比要看的小改动粗。
+- shell 里 `local a=$1 b=/x-$a` 的 `$a` 在赋值生效前就展开了,四个 run 全写进同一个目录 —— 分成两行 `local`。
+
+留下的口子:`tmp/bench_linux.sh` 四格全是 `access_log.enabled: false`,日志路径的改动在这份基准里永远是隐形的 —— 要么加一格开着日志的,要么默认开着(它测的是「代理层相对 nginx 的差」,开着日志才像真机)。分配计数那套依赖给 `mimalloc` 加 feature 重编,不适合原样收成仓库脚本。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
