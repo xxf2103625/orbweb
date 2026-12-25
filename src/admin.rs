@@ -1253,8 +1253,9 @@ fn accepted(version: u64, sites_before: usize, sites_after: usize) -> Response {
 /// rebuild every site table, fsync the write. Seconds on a big configuration -- the bcrypt users
 /// are re-verified on every reload (`router.rs`) -- and this runtime is the one every `/logs/stream`
 /// connection is sitting on, so an apply run inline freezes the log tail of everyone watching while
-/// someone else's save goes through.
-async fn blocking<T, F>(work: F) -> T
+/// someone else's save goes through. `src/reload.rs`'s own two services (the `SIGHUP` handler and
+/// the config watcher) go through here too: their applies are the same work on a different runtime.
+pub(crate) async fn blocking<T, F>(work: F) -> T
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -1937,7 +1938,8 @@ async fn check_site(
     };
     let block = edit::site_text(&body.text, span.item_indent, span.anchor.as_deref());
     let edited = edit::splice(&text, &span.span, &block);
-    // The candidate goes to the file and back again, which is a write, an fsync and a full parse.
+    // The candidate is substituted into the file walk in memory: no write, no fsync, and no standing
+    // in the apply lock's way while a reload is trying to take it.
     let applier = state.applier.clone();
     let errors = blocking(move || applier.check_file_edit(&path, &edited)).await;
     if errors.is_empty() {
