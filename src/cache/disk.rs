@@ -21,6 +21,7 @@
 
 use std::any::Any;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,32 +98,42 @@ struct Frame {
     mtime: u64,
 }
 
-/// Read and parse one stored file. `None` means "this is not a stored response, or not a whole
-/// one": the caller deletes the file, which is also the repair for a crash between `write` and
-/// `rename` of an earlier version.
+/// Read and parse one stored file's *frame*, and nothing else: the body's length comes from the
+/// file size, so rebuilding the index reads a few kilobytes per entry rather than every stored
+/// body. `None` means "this is not a stored response, or not a whole one": the caller deletes the
+/// file, which is also the repair for a crash between `write` and `rename` of an earlier version.
 fn read_frame(path: &Path) -> Option<Frame> {
-    let data = fs::read(path).ok()?;
-    if data.len() < FRAME || &data[..4] != MAGIC {
+    let mut file = fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len() as usize;
+    if size < FRAME {
+        return None;
+    }
+    let mut head = [0u8; FRAME];
+    file.read_exact(&mut head).ok()?;
+    if &head[..4] != MAGIC {
         return None;
     }
     let mut lens = [0usize; 4];
     for (i, len) in lens.iter_mut().enumerate() {
-        *len = u32::from_be_bytes(data[4 + i * 4..8 + i * 4].try_into().ok()?) as usize;
+        *len = u32::from_be_bytes(head[4 + i * 4..8 + i * 4].try_into().ok()?) as usize;
     }
     let (url_len, tag_len, internal_len, header_len) = (lens[0], lens[1], lens[2], lens[3]);
     let need = FRAME + url_len + tag_len + internal_len + header_len;
-    if data.len() < need {
+    if size < need {
         return None;
     }
-    let at = FRAME;
-    let url = String::from_utf8(data[at..at + url_len].to_vec()).ok()?;
-    let at = at + url_len;
-    let tag = String::from_utf8(data[at..at + tag_len].to_vec()).ok()?;
-    let at = at + tag_len;
-    let internal = data[at..at + internal_len].to_vec();
-    let at = at + internal_len;
-    let header = data[at..at + header_len].to_vec();
-    let mtime = fs::metadata(path)
+    let mut sections = vec![0u8; need - FRAME];
+    file.read_exact(&mut sections).ok()?;
+    let mut at = 0;
+    let url = String::from_utf8(sections[at..at + url_len].to_vec()).ok()?;
+    at += url_len;
+    let tag = String::from_utf8(sections[at..at + tag_len].to_vec()).ok()?;
+    at += tag_len;
+    let internal = sections[at..at + internal_len].to_vec();
+    at += internal_len;
+    let header = sections[at..at + header_len].to_vec();
+    let mtime = file
+        .metadata()
         .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -132,7 +143,7 @@ fn read_frame(path: &Path) -> Option<Frame> {
         url,
         tag,
         meta: (internal, header),
-        body: data.len() - need,
+        body: size - need,
         mtime,
     })
 }
@@ -198,7 +209,9 @@ impl DiskCache {
 
     /// Read every shard directory and put what parses back into the index, oldest file first so the
     /// rebuilt LRU order matches the one the files were written in. Returns how many files could not
-    /// be read at all; those are deleted, which is also the repair for a crash mid-write.
+    /// be read at all; those are deleted, which is also the repair for a crash mid-write. A warm
+    /// directory of tens of thousands of objects costs one small read per object here, which is what
+    /// keeps a restart's cold window short.
     fn scan(&self) -> std::result::Result<usize, String> {
         let mut found: Vec<Frame> = Vec::new();
         let mut unreadable = 0;
@@ -1247,8 +1260,7 @@ mod tests {
         assert_eq!(&bytes[16..20], &(meta.1.len() as u32).to_be_bytes());
 
         let path = root.join("frame.bin");
-        let mut file = vec![0u8; 0];
-        file.extend_from_slice(&bytes);
+        let mut file = bytes.clone();
         file.extend_from_slice(b"body bytes");
         fs::write(&path, &file).expect("write");
         let frame = read_frame(&path).expect("the frame reads back");
