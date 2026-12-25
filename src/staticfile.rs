@@ -544,9 +544,9 @@ fn with_trailing_slash(raw_path: &str) -> String {
 /// `W/"..."` with a gzipped body revalidates into a `304` saying strong and uncoded, and updates
 /// its stored body with headers that no longer say what the body is. `Transfer-Encoding` is the
 /// one change not mirrored: a `304` must not carry it (RFC 9110 §15.4.5).
-pub fn describe_gzip_variant(header: &mut ResponseHeader) {
+pub fn describe_variant(header: &mut ResponseHeader, coding: &str) {
     header
-        .insert_header(http::header::CONTENT_ENCODING, "gzip")
+        .insert_header(http::header::CONTENT_ENCODING, coding)
         .ok();
     header.remove_header("Accept-Ranges");
     let tag = header

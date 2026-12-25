@@ -58,6 +58,14 @@ sites:
       # No cache at all: the response must not carry X-Cache.
       - path: /nocache
         upstream: echo
+      # 三种编码都开在这一条上:选哪一种由 orbweb 定(客户端的顺序不算偏好),而「顺序不同、拿到的
+      # 体相同」的两条请求因此共用一条缓存。
+      - path: /coded
+        upstream: echo
+        cache: true
+        gzip: true
+        brotli: true
+        zstd: true
       # Compressing a response nothing stores, under a path of its own so the checks above cannot
       # reach it by prefix.
       - path: /gz9

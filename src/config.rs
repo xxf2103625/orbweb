@@ -770,10 +770,17 @@ pub struct LocationConfig {
     /// Gzip the response body on the way to the client. `gzip: true` compresses at level 6; the
     /// mapping form sets the level. Absent (the default) sends out what the backend produced.
     ///
-    /// Only a proxied response is compressed: a location that answers by itself (`root`/`alias`,
-    /// `return`) has no body to compress on this path, and `check` says so when it is configured
-    /// there anyway.
+    /// Works on a proxied response and on a file (`root`/`alias`); a location that only `return`s a
+    /// body written in the configuration has nothing to compress, and `check` says so when it is
+    /// configured there anyway.
     pub gzip: Option<LocationGzip>,
+    /// The same, with brotli: the smallest body for text, the most CPU of the three. `brotli: true`
+    /// compresses at level 4. Which coding a client gets when more than one is on is orbweb's call,
+    /// not the client's -- see [04-features.md](../docs/04-features.md) 的响应压缩.
+    pub brotli: Option<LocationCoding>,
+    /// The same, with zstd: close to brotli's ratio at a fraction of its CPU, and named by
+    /// `Accept-Encoding` only by recent browsers. `zstd: true` compresses at level 3.
+    pub zstd: Option<LocationCoding>,
     /// `access:` rules for this location only. A non-empty list here *replaces* the site's -- the
     /// whole list, not the entries it happens to share, which is how nginx's `allow`/`deny`
     /// inheritance works. Absent means the site's list.
@@ -814,6 +821,8 @@ impl Default for LocationConfig {
             write_timeout: None,
             cache: None,
             gzip: None,
+            brotli: None,
+            zstd: None,
             access: Vec::new(),
             basic_auth: None,
             limits: None,
@@ -896,6 +905,47 @@ impl LocationGzip {
         }
     }
 }
+
+/// `brotli: true` / `zstd: true` take that coding's default level; the mapping form sets it. One
+/// type for both because the shape is the same and only the default and the ceiling differ
+/// ([DEFAULT_BROTLI_LEVEL], [DEFAULT_ZSTD_LEVEL]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum LocationCoding {
+    Enabled(bool),
+    Rules(CodingRules),
+}
+
+/// The mapping form of `brotli:` / `zstd:`, a named struct so a misspelt key is an error rather
+/// than the default level. See [`LocationCache`] for why that matters inside an `untagged` enum.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodingRules {
+    /// Left unset, the coding's own default (4 for brotli, 3 for zstd). The range is checked per
+    /// coding in [Config::validate]: 1..=11 for brotli, 1..=22 for zstd, which are what the
+    /// compressors are built with -- a zstd level past 22 is an error out of its encoder.
+    #[serde(default)]
+    pub level: Option<u32>,
+}
+
+impl LocationCoding {
+    /// The level to compress at, `None` when this coding is off. `default` is that coding's
+    /// default, so the two codings share these types without sharing a number.
+    pub fn level(&self, default: u32) -> Option<u32> {
+        match self {
+            LocationCoding::Enabled(false) => None,
+            LocationCoding::Enabled(true) => Some(default),
+            LocationCoding::Rules(rules) => Some(rules.level.unwrap_or(default)),
+        }
+    }
+}
+
+/// The level `brotli: true` means. Brotli's cost curve is steep past 5 and the ratio gain is
+/// small, which is why the web default sits at 4 (nginx's brotli module ships 1, Cloudflare's
+/// public numbers are around 4-5).
+pub const DEFAULT_BROTLI_LEVEL: u32 = 4;
+/// The level `zstd: true` means, which is also zstd's own default.
+pub const DEFAULT_ZSTD_LEVEL: u32 = 3;
 
 impl LocationCache {
     /// `Some(policy)` when this location caches.
@@ -1634,24 +1684,75 @@ impl Config {
                         err(format!("{where_id}: `{field}` must be longer than 0"));
                     }
                 }
-                if let Some(GzipRules { level }) = loc.gzip.as_ref().and_then(|g| match g {
-                    LocationGzip::Rules(rules) => Some(rules),
-                    _ => None,
-                }) && !(1..=9).contains(level)
-                {
-                    err(format!(
-                        "{where_id}: `gzip.level` must be 1..=9, got {level}"
-                    ));
+                // Each coding has its own scale, and the compressor is built with it: a zstd level
+                // past 22 comes back as an error out of its encoder, and brotli has no quality
+                // past 11. `0` is out too -- the compressor reads 0 as "this coding is off", which
+                // is what `brotli: false` is for, not what a level means.
+                let levels = [
+                    (
+                        "gzip",
+                        loc.gzip.as_ref().and_then(|g| match g {
+                            LocationGzip::Rules(rules) => Some(rules.level),
+                            _ => None,
+                        }),
+                        9u32,
+                    ),
+                    (
+                        "brotli",
+                        loc.brotli.as_ref().and_then(|c| match c {
+                            LocationCoding::Rules(rules) => rules.level,
+                            _ => None,
+                        }),
+                        11u32,
+                    ),
+                    (
+                        "zstd",
+                        loc.zstd.as_ref().and_then(|c| match c {
+                            LocationCoding::Rules(rules) => rules.level,
+                            _ => None,
+                        }),
+                        22u32,
+                    ),
+                ];
+                for (field, level, max) in levels {
+                    if let Some(level) = level.filter(|level| *level == 0 || *level > max) {
+                        err(format!(
+                            "{where_id}: `{field}.level` must be 1..={max}, got {level}"
+                        ));
+                    }
                 }
-                if loc.gzip.as_ref().is_some_and(|g| g.level().is_some())
+                let pointless: Vec<&str> = [
+                    ("gzip", loc.gzip.as_ref().and_then(|g| g.level())),
+                    (
+                        "brotli",
+                        loc.brotli
+                            .as_ref()
+                            .and_then(|c| c.level(DEFAULT_BROTLI_LEVEL)),
+                    ),
+                    (
+                        "zstd",
+                        loc.zstd.as_ref().and_then(|c| c.level(DEFAULT_ZSTD_LEVEL)),
+                    ),
+                ]
+                .into_iter()
+                .filter(|(_, level)| level.is_some())
+                .map(|(field, _)| field)
+                .collect();
+                if !pointless.is_empty()
                     && loc.upstream.is_none()
                     && loc.root.is_none()
                     && loc.alias.is_none()
                 {
+                    let keys = pointless
+                        .iter()
+                        .map(|field| format!("`{field}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     warnings.push(format!(
-                        "{where_id}: `gzip` compresses the bytes this proxy sends out -- a \
+                        "{where_id}: {keys} compress{} the bytes this proxy sends out -- a \
                          backend's response, or a file; a `return` location has neither, so \
-                         nothing here is ever compressed"
+                         nothing here is ever compressed",
+                        if pointless.len() == 1 { "es" } else { "" }
                     ));
                 }
                 if loc.upstream.is_none()

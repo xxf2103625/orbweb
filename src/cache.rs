@@ -121,19 +121,93 @@ pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> Stri
     tag
 }
 
+/// The codings a location is willing to produce, and at what level. The order the fields are
+/// declared in is the order orbweb prefers them in: `br` gets the smallest body for text, `zstd`
+/// comes close for a fraction of the CPU, `gzip` is the one every client can decode.
+///
+/// The client's own order is deliberately not the rule. Browsers list `gzip` first in
+/// `Accept-Encoding` whatever they would rather have (`gzip, deflate, br, zstd` is what Chrome
+/// actually sends), so a proxy that obeys the client's order serves nothing but gzip forever. The
+/// compressor pingora hands us works the same way -- it compresses with the *first* coding it
+/// parses -- so the preference is put on the wire before that parser sees it ([`Codings::offer`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Codings {
+    pub br: Option<u32>,
+    pub zstd: Option<u32>,
+    pub gzip: Option<u32>,
+}
+
+/// The codings `Accept-Encoding` names that a compressor has a concept of, in the client's order.
+/// `*` counts as one (`"anything"`, which is a coding nobody specifically asked for) and q-values are
+/// ignored, both of which are the compressor's own rules, copied rather than asked about.
+fn offered_codings(headers: &http::HeaderMap) -> Vec<&'static str> {
+    let Some(raw) = headers.get(http::header::ACCEPT_ENCODING) else {
+        return Vec::new();
+    };
+    let Some(raw) = raw.to_str().ok() else {
+        return Vec::new();
+    };
+    // The fast path the compressor takes, and the header an old client actually sends, spelled so.
+    if raw == "gzip" {
+        return vec!["gzip"];
+    }
+    raw.split(',')
+        .filter_map(|item| {
+            let token = item.split(';').next().unwrap_or("").trim();
+            ["gzip", "br", "zstd", "dcb", "dcz", "*"]
+                .into_iter()
+                .find(|known| token.eq_ignore_ascii_case(known))
+        })
+        .collect()
+}
+
+impl Codings {
+    pub fn none(&self) -> bool {
+        self.br.is_none() && self.zstd.is_none() && self.gzip.is_none()
+    }
+
+    /// The coding this client's body carries because *orbweb* produced it, `None` when this
+    /// location produces none for it (nothing enabled, or nothing the client can decode is
+    /// enabled). `dcb`/`dcz` never come back: they are names orbweb can recognise in a backend's
+    /// answer but has no encoder for.
+    pub fn produced(&self, headers: &http::HeaderMap) -> Option<&'static str> {
+        if self.none() {
+            return None;
+        }
+        let offered = offered_codings(headers);
+        [("br", self.br), ("zstd", self.zstd), ("gzip", self.gzip)]
+            .into_iter()
+            .find(|(name, level)| level.is_some() && offered.iter().any(|o| o == name))
+            .map(|(name, _)| name)
+    }
+
+    /// The `Accept-Encoding` to hand the compressor so it picks what [`Codings::produced`] says:
+    /// the chosen coding first, then the rest in the client's order. `None` when the client's own
+    /// order already picks the same thing, which is the common case and needs no new header.
+    pub fn offer(&self, headers: &http::HeaderMap) -> Option<String> {
+        let chosen = self.produced(headers)?;
+        let offered = offered_codings(headers);
+        if offered.first().copied() == Some(chosen) {
+            return None;
+        }
+        let mut out = String::from(chosen);
+        for other in offered.iter().filter(|o| **o != chosen) {
+            out.push_str(", ");
+            out.push_str(other);
+        }
+        Some(out)
+    }
+}
+
 /// Which body a compressing location will hand this client, spelled the way [`variant_key`] spells
-/// its dimensions: the coding named first in `Accept-Encoding`, `"identity"` when nothing there is
-/// a coding at all, and `None` when the location does not compress and the key needs no new
-/// dimension.
+/// its dimensions: the coding orbweb would produce for it, the coding it named but orbweb was not
+/// told to produce (the backend's answer goes out as it came, and that body is still a variant),
+/// `"identity"` when nothing in `Accept-Encoding` is a coding at all, and `None` when the location
+/// does not compress and the key needs no new dimension.
 ///
 /// The rule is copied from the compressor rather than asked of it, because the key is built before
-/// the response exists: the coding that *first* appears in `Accept-Encoding` among the ones the
-/// compressor knows (`br`, `zstd`, `dcb`, `dcz`, `gzip`, `*`) decides what it will do, q-values
-/// ignored, and a coding it knows but was not told to produce means the body goes out as it came.
-/// So `Accept-Encoding: br, gzip` gets uncompressed bytes from a gzip-only proxy -- and must not be
-/// handed the entry stored for a gzip client. `deflate` and `identity` are not codings the
-/// compressor knows at all, so they are passed over like the whitespace around them: `deflate, gzip`
-/// asks for gzip and gets it.
+/// the response exists. `deflate` and `identity` are not codings the compressor knows at all, so
+/// they are passed over like the whitespace around them: `deflate, gzip` asks for gzip and gets it.
 ///
 /// Each coding keeps its own class instead of everything-but-gzip collapsing into `identity`,
 /// because the body is not only orbweb's to decide: a backend that negotiates codings itself answers
@@ -141,37 +215,19 @@ pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> Stri
 /// `Accept-Encoding` at all would hand those bytes to it -- undecodable, and self-consistent enough
 /// that nothing downstream would notice. The class is a function of the request header, and so is
 /// the body a well-behaved backend returns for it, which is what makes the entry safe to replay.
-pub fn encoding_class(headers: &http::HeaderMap, compresses: bool) -> Option<&'static str> {
-    if !compresses {
+pub fn encoding_class(headers: &http::HeaderMap, codings: Codings) -> Option<&'static str> {
+    if codings.none() {
         return None;
     }
-    // The names come back lower-cased from `first_coding`, which matches them case-insensitively
-    // against this list. `*` says "anything", which is not a coding anyone asked for, and nothing
-    // named is the same answer: both get the bytes as they came.
-    Some(match first_coding(headers) {
-        Some("gzip") => "gzip",
-        Some("br") => "br",
-        Some("zstd") => "zstd",
-        Some("dcb") => "dcb",
-        Some("dcz") => "dcz",
-        _ => "identity",
-    })
-}
-
-/// The first coding in `Accept-Encoding` that the compressor has a name for. `None` when the header
-/// is absent or names nothing it knows, which is the same answer as `*`: nothing to negotiate for.
-fn first_coding(headers: &http::HeaderMap) -> Option<&str> {
-    let raw = headers.get(http::header::ACCEPT_ENCODING)?.to_str().ok()?;
-    // The fast path the compressor takes, and the header a browser actually sends, spelled so.
-    if raw == "gzip" {
-        return Some("gzip");
+    if let Some(coding) = codings.produced(headers) {
+        return Some(coding);
     }
-    raw.split(',').find_map(|item| {
-        let token = item.split(';').next().unwrap_or("").trim();
-        // An empty item is `*` to the compressor, which is "anything", which is not gzip.
-        ["gzip", "br", "zstd", "dcb", "dcz", "*"]
-            .into_iter()
-            .find(|known| token.eq_ignore_ascii_case(known))
+    // Nothing to produce for. The body is whatever the backend sends for this header, which is
+    // still per-coding: `*` says "anything", which is not a coding anyone asked for, and nothing
+    // named is the same answer as something named.
+    Some(match offered_codings(headers).first().copied() {
+        Some("*") | None => "identity",
+        Some(other) => other,
     })
 }
 
@@ -1645,47 +1701,115 @@ mod tests {
 
     #[test]
     fn the_compressed_variant_is_a_dimension_of_its_own() {
-        let class = |ae: &str| encoding_class(&request_headers(&[("accept-encoding", ae)]), true);
+        let gzip_only = Codings {
+            gzip: Some(6),
+            ..Default::default()
+        };
+        let every = Codings {
+            br: Some(4),
+            zstd: Some(3),
+            gzip: Some(6),
+        };
+        let headers = |ae: &str| request_headers(&[("accept-encoding", ae)]);
+        let class = |ae: &str, codings: Codings| encoding_class(&headers(ae), codings);
         // A location that does not compress adds nothing to the key: its stored bytes are the
         // response, whoever asked for it.
+        assert_eq!(class("gzip", Codings::default()), None);
+        assert_eq!(class("gzip", gzip_only), Some("gzip"));
+        // The client's order is a capability list, not a preference -- every browser writes `gzip`
+        // first whatever it would rather have -- so with brotli on that client gets brotli, and the
+        // key has to say which body it is holding.
+        assert_eq!(class("gzip, br", gzip_only), Some("gzip"));
         assert_eq!(
-            encoding_class(&request_headers(&[("accept-encoding", "gzip")]), false),
-            None
-        );
-        assert_eq!(class("gzip"), Some("gzip"), "the fast path a browser sends");
-        assert_eq!(
-            class("gzip, br"),
-            Some("gzip"),
-            "gzip is the first coding the compressor knows"
-        );
-        assert_eq!(
-            class("br, gzip"),
+            class("gzip, br", every),
             Some("br"),
-            "brotli comes first, and a gzip-only proxy will not produce either, so this client \
-             must not be handed the entry stored for a gzip one"
+            "orbweb's preference decides, not the order on the wire"
         );
-        // A backend that negotiates codings itself answers these with its own bytes, so each
-        // family needs a shelf of its own -- `identity` is the client that asked for nothing.
-        assert_eq!(class("zstd, br, gzip"), Some("zstd"));
-        assert_eq!(class("dcb"), Some("dcb"));
-        assert_eq!(class("dcz;q=0.9, gzip"), Some("dcz"));
+        assert_eq!(
+            class("gzip, deflate, br, zstd", every),
+            Some("br"),
+            "what a browser actually sends"
+        );
+        assert_eq!(
+            class("gzip, zstd", every),
+            Some("zstd"),
+            "brotli was not offered"
+        );
+        assert_eq!(
+            class("br, gzip", gzip_only),
+            Some("gzip"),
+            "a client that prefers brotli still gets the one coding this location produces"
+        );
+        // A coding the client named that orbweb was not told to produce keeps a shelf of its own:
+        // the backend answers it with bytes of its own choosing. `identity` is the client that
+        // asked for nothing at all.
+        assert_eq!(class("br", gzip_only), Some("br"));
+        assert_eq!(class("zstd, br, gzip", Codings::default()), None);
+        assert_eq!(class("dcb", every), Some("dcb"));
+        assert_eq!(class("dcz;q=0.9", every), Some("dcz"));
+        assert_eq!(
+            class("dcz;q=0.9, gzip", every),
+            Some("gzip"),
+            "the coding it can produce wins over the one it cannot"
+        );
         assert_ne!(
-            class("zstd, br, gzip"),
-            class("identity"),
+            class("zstd, br, gzip", gzip_only),
+            class("identity", gzip_only),
             "a zstd answer must not be the answer for a client that named no coding"
         );
         assert_eq!(
-            class("deflate, gzip;q=1.0"),
+            class("deflate, gzip;q=1.0", gzip_only),
             Some("gzip"),
             "`deflate` is not a coding the compressor has a name for, so it is passed over, and \
              q-values are ignored exactly as the compressor ignores them"
         );
         for ae in ["*", "compress", "", "identity"] {
             assert_eq!(
-                class(ae),
+                class(ae, every),
                 Some("identity"),
                 "`{ae}` asks for nothing the compressor would produce"
             );
         }
+    }
+
+    #[test]
+    fn the_preference_is_put_on_the_wire_before_the_compressor_sees_it() {
+        let headers = |ae: &str| request_headers(&[("accept-encoding", ae)]);
+        let gzip_only = Codings {
+            gzip: Some(6),
+            ..Default::default()
+        };
+        let every = Codings {
+            br: Some(4),
+            zstd: Some(3),
+            gzip: Some(6),
+        };
+        // The compressor compresses with the first coding it parses, so that is the one that has to
+        // come first -- and only when reordering actually changes the answer.
+        assert_eq!(
+            every.offer(&headers("gzip, br")),
+            Some("br, gzip".to_owned())
+        );
+        assert_eq!(every.offer(&headers("br, gzip")), None, "already first");
+        assert_eq!(
+            every.offer(&headers("gzip, deflate, br, zstd")),
+            Some("br, gzip, zstd".to_owned()),
+            "the names it does not produce stay on the list, in the client's order"
+        );
+        assert_eq!(
+            gzip_only.offer(&headers("br, gzip")),
+            Some("gzip, br".to_owned()),
+            "a gzip-only proxy asks for gzip first even of a client that prefers brotli"
+        );
+        assert_eq!(
+            gzip_only.offer(&headers("br")),
+            None,
+            "nothing to produce for: the header goes to the compressor as it came"
+        );
+        assert_eq!(
+            Codings::default().offer(&headers("gzip")),
+            None,
+            "a location that compresses nothing rewrites nothing"
+        );
     }
 }

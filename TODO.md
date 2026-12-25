@@ -99,6 +99,7 @@
 - [x] 客户端地址:`listen[].real_ip_from` 点名「哪些代理可以替客户端报名」,名单里的对端送来的 `X-Forwarded-For` 从右往左取**第一个不在名单里**的地址;默认空 = 只认套接字对端,客户端自己写的头一概不信。判定一次,`access:`、`key: client_ip` 的桶、`ip_hash` 的键、追加给后端的 XFF、访问日志的 `client` 五处共用
 - [x] **响应压缩** `locations[].gzip`(`true`/`false` 或 `{level: 1..=9}`,默认 6):回源响应在发给客户端之前被 gzip,压缩发生在写缓存之前,所以存进去的就是第一个读者拿到的那份字节。缓存键因此多一个 `accept-encoding` 维度(`cache::encoding_class` 照压缩器的规则算「这个客户端会拿到哪一种体」:它认识的编码里排最前那个,不看 `q` 值),而压缩器自己写上的 `Vary: Accept-Encoding` 正是被这一维覆盖的字段 —— 不认它,开了 gzip 的 location 一份响应都存不下。`HEAD`/`204`/`304` 不压,后端已压的原样透传,`return` location 上写了是 warn 并在建表时丢掉
 - [x] **静态响应的压缩**:`root`/`alias` 的 location 也吃 `gzip:`。旁边有 `<文件>.gz` 就直接发那一份字节(校验符、`Content-Length`、`Range` 按 `.gz` 自己算,`Content-Type` 说明文的文件,零拷贝、不缓冲);没有就当场压 —— 同一个 `ResponseCompressionCtx`,所以头的变化与回源那条一致,`Range` 仍是明文的区间。`Vary: Accept-Encoding` 写在每一份上(包括没压的那一份),判据是 orbweb 自己那份 `staticfile::compressible`,与压缩器的私有门槛同一条线(同一份 MIME 名单、同样 20 字节、名字带 `zip` 不压);压缩器嫌短的片段原样发,不会被空转的编码器吞掉。`autoindex` 的列表也压
+- [x] **brotli 与 zstd(`locations[].brotli` / `zstd`)**:形状与 `gzip:` 一样(`true` 取默认档,映射形式设级别,brotli 1..=11 默认 4、zstd 1..=22 默认 3,`level: 0` 是 error —— 关掉它是 `false` 的活),回源与静态都吃。关键不是把压缩器的另外两档从 0 抬起来(那只是一行 `adjust_algorithm_level`),而是**谁挑编码**:pingora 用 `Accept-Encoding` 里它认识的第一个编码压,而浏览器一律写 `gzip, deflate, br, zstd` —— 照客户端顺序,`brotli: true` 永远轮不到。所以 `cache::Codings` 定偏好(br > zstd > gzip,取客户端也认的第一档),`offer()` 只在真要改顺序时把那一档挪到最前、喂给压缩器自己那份请求头(发给后端的 `Accept-Encoding` 原样不动,后端自己协商编码不受影响),缓存键的编码维度与它同源。顺带修掉一条老行为:只开 gzip 的 location 上 `Accept-Encoding: br, gzip` 以前「第一个认识的编码压不出来 → 干脆不压」,现在拿 gzip。`.gz` 替身只顶替 gzip 那一档(它说的是 gzip 字节),会被压成 brotli 的客户端拿当场压的 brotli,校验符也是配置文件的不是 `.gz` 的;没有 `.br`/`.zstd` 替身。`describe_gzip_variant` 改名 `describe_variant(header, coding)`,304 说的是这一档的编码而不是写死 gzip。`return` location 上写了这几个键的 warn 现在点名是哪几个键
 - [x] **自查修订(压缩变体的三种形状一致)**:同一个变体的 `200`/`HEAD`/`304` 以前说法不一 —— `HEAD` 因为 `gzip_encoder` 里的方法判断拿不到压缩器,于是描述明文那一份(`Content-Length: 100`、强校验符、`Accept-Ranges`),而它的 `GET` 描述压缩那一份(chunked、`W/"..."`);`304` 更糟,压缩器根本不接它(门槛看 `Content-Length` 与 `Content-Type`,304 两个都没有),于是回一个强校验符、不写 `Content-Encoding`,而缓存会拿这些字段去更新存量 —— 等于给 gzip 的 body 换上一身明文的说明。改成:静态那条让 `HEAD` 也过压缩器(它只改头,body 本来就不发),`304` 由 `staticfile::describe_gzip_variant` 补上同样的 `Content-Encoding` 与弱校验符(不补 `Transfer-Encoding`,304 不许带);回源那条保持原样,那里的 `HEAD` 头是后端自己写的。顺带确认:压过的响应 `Accept-Ranges` 被去掉而 `.gz` 直发的留着(区间基准不同),`clear_response_headers: [server]` 与 `response_headers` 在静态 location 上同样说了算,一条连接上 HEAD→GET 框架不乱
 - [x] **自查修订第二轮(替身的边界与编码分档)**:四处。(1) `.gz` 替身以前只要 `open` 成功就用,而**目录能 open 成功**、读到一半才失败 —— 那时 `Content-Length` 已经发出去了,客户端拿到一个承诺了长度却没有 body 的响应、连接被掐;现在先 `lstat`,不是普通文件就不当替身存在。(2) 替身是**软链接**时也没人证明过它的目标在根目录里(`decide` 证明的是配置文件点名的那个文件),现在软链接一律不用。(3) 多段区间碰上替身会把信封写成 `Content-Encoding: gzip` 而信封本身是明文,现在这种请求整个发 200(RFC 允许忽略不肯服务的区间)。(4) 目录列表的 `HEAD` 以前把 `end=true` 喂给压缩器,而压缩器见 `end` 就跳过描述阶段,于是 HEAD 描述明文、GET 描述压缩体 —— 正是上一轮刚立的不变量,改成只把 `body.is_empty()` 当 `end`。另外把缓存键的编码维度从「gzip / 不是 gzip」两档改成按编码分档(`gzip`/`br`/`zstd`/`dcb`/`dcz`/不编码):后端自己协商编码时,`Accept-Encoding: zstd, br, gzip` 存下的 zstd 体会被发给一个连编码都没提的客户端(两者同档),实测 `Accept-Encoding: br` 与不给 AE 现在各一条(MISS/HIT 各验一次)
 - [x] **`Server: orbweb`**(自查补齐):`101 Switching Protocols` 也盖 —— 隧道上客户端只看得到这一份头,`is_informational()` 把 101 一起挡在 `response_filter` 的改写之前,于是后端写在握手上的名字(`ws-backend/1.0`,固定测试里加了它)会带满一整条连接;握手仍不吃 `clear_*`/`response_headers`(那是响应的改写)。剩下三张改不到,都发生在钩子跑起来之前,已写进文档:请求头解析不出来(如 `curl https://host:80`)→ pingora 自己写 400 带 `Server: Pingora`;`CONNECT` → pingora 自己写 405(没开 `allow_connect_method_proxying`);管理口上同样的解析失败由 hyper 兜底,那张一个头都不带
@@ -426,11 +427,11 @@
 
 | 套件 | 结果 |
 | --- | --- |
-| `cargo test` | 191 项全绿 |
+| `cargo test` | 192 项全绿 |
 | `cd web && pnpm test` | 117 项全绿 |
-| `tmp/m2_check.sh` | 247 项全绿 |
+| `tmp/m2_check.sh` | 260 项全绿 |
 | `tmp/ws_check.sh` | 44 项全绿 |
-| `tmp/cache_check.sh` | 134 项全绿 |
+| `tmp/cache_check.sh` | 145 项全绿 |
 | `tmp/h2_check.sh` | 20 项全绿 |
 | `tmp/watch_check.sh` | 25 项全绿 |
 | `tmp/metrics_check.sh` | 55 项全绿 |
@@ -462,7 +463,7 @@
 | --- | --- | --- |
 | TLS 后端 | openssl / boringssl / s2n / rustls | `openssl`(生态最稳;rustls 仍标注 highly experimental) |
 | HTTP/3 (QUIC) | 首版做 / 预留 | **已定:预留**,首版只做 HTTP/1.1 + HTTP/2 + WebSocket |
-| 响应压缩 | 自研 filter / 交给上游应用 | **已定:交给上游**,orbweb 首版不压缩(避免破坏流式转发) |
+| 响应压缩 | 自研 filter / 交给上游应用 | 首版交给上游(不压缩,保住流式转发);**后来推翻**:`locations[].gzip` 打开就压,压的是要写进缓存的那份字节,静态那侧旁边有 `.gz` 就直发替身 —— 流式转发没被破坏(压的是 chunk 流,不是先攒满),见 docs/04 响应压缩 |
 | ACME 库 | `acme-lib 0.9.1` / `instant-acme 0.8.6` / 自研 | 先 `instant-acme`(更活跃、纯 Rust),不满足再退 `acme-lib` |
 | Admin API 框架 | axum / poem / 手写 | `axum`(与 tokio 生态一致) |
 | 前端形态 | 独立 SPA 部署 / 静态资源内嵌二进制 | 内嵌(`include_dir`),单文件部署 |
@@ -475,7 +476,7 @@
 | 里程碑 | 内容 | 退出标准 | 状态 |
 | --- | --- | --- | --- |
 | M1 | 第 1 节 MVP | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 1.1 验证记录 |
-| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 2.1;热加载已打流验证,零停机升级已在 Linux 容器与部署机上打流验证(`tmp/upgrade_check.sh` 23 项,见 6.2 与 6.3) |
+| M2 | 第 2 节 nginx 基础功能 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划先不做,后来补上了,见 2.1 末尾与 `tmp/m2_check.sh`);热加载已打流验证,零停机升级已在 Linux 容器与部署机上打流验证(`tmp/upgrade_check.sh` 23 项,见 6.2 与 6.3) |
 | M3 | 第 3 节动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复已过 `tmp/m3_check.sh`(238 项),purge 已过 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade` |
 | M4 | 第 4 节 ACME | pebble 全链路通过,真实域名签发+自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 47 项,首次签发手动触发);**真实域名签发已过**两次(生产 LE,一次穿过 Cloudflare、一次 `backrun.cn` 直连,见 6.3);自动续期待窗口打开(预置进来的证到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口) |
 | M5 | 第 5 节 Web UI + 第 6 节可观测性 | 浏览器完成建站→签发→看指标全流程 | **已完成**:页面内嵌在 admin 口的 `/ui/`,浏览器走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读(见 5.1);可观测性 55 项(`tmp/metrics_check.sh`)。日志实时流已做(`tmp/logs_check.sh` 35 项),指标图已做(浏览器里对着 127/s 的流量验过四张图与窗口/筛选/暂停),签发本身仍要人点第一次 |
@@ -519,8 +520,8 @@ orbweb/
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh                                 # 247 项断言,约 45s
-./tmp/cache_check.sh                              # 响应缓存与压缩 134 项断言,约 30s
+./tmp/m2_check.sh                                 # 260 项断言,约 45s
+./tmp/cache_check.sh                              # 响应缓存与压缩 145 项断言,约 30s
 ./tmp/h2_check.sh                                 # 后端 HTTP/2:回源这一跳 20 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 25 项断言,约 45s
 ./tmp/m3_check.sh                                 # Admin API、浏览器登录、站点启停与「页面挂在自己的站点后面」257 项断言,约 60s

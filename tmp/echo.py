@@ -48,7 +48,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/size"):
             n = int(path.split("n=")[1].split("&")[0]) if "n=" in path else 1000
             body = b"x" * n
-        elif path.startswith(("/hit", "/vary", "/sie")):
+        elif path.startswith(("/hit", "/vary", "/sie", "/coded")):
             global FETCHES
             cc = args.get("cc")
             etag = f'"{name}-{FETCHES}"'

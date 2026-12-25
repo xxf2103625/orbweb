@@ -419,6 +419,20 @@ want "which is then its own entry" "$(cache_state "$BE" 'Accept-Encoding: ')" "H
 hasnt "and neither is a client that names no coding at all" "$(hdrs "$GZ")" "content-encoding:"
 has "naming gzip after a coding the compressor does not know still asks for gzip" \
   "$(hdrs "$GZ" 'Accept-Encoding: deflate, gzip;q=1.0')" "content-encoding: gzip"
+# 三种编码都开的 location:选哪种由 orbweb 定,而「顺序不同、拿到的体相同」的两次请求就该共用
+# 一条缓存 —— 浏览器一律把 gzip 写在最前面,照客户端顺序存的代理会把同一份体存成两条。
+CD="/coded?cc=max-age=60&slot=coding"
+want "the first reader of a coding stores its own body" \
+  "$(cache_state "$CD" 'Accept-Encoding: gzip, br')" "MISS"
+has "and that body is brotli, though the client wrote gzip first" \
+  "$(hdrs "$CD" 'Accept-Encoding: gzip, br')" 'content-encoding: br'
+want "a client that wrote brotli first reads the same entry" \
+  "$(cache_state "$CD" 'Accept-Encoding: br, gzip')" "HIT"
+want "one that named only gzip gets a different body, so a different entry" \
+  "$(cache_state "$CD" 'Accept-Encoding: gzip')" "MISS"
+want "and zstd a third entry" "$(cache_state "$CD" 'Accept-Encoding: zstd')" "MISS"
+has "each entry describes the coding it actually holds" \
+  "$(hdrs "$CD" 'Accept-Encoding: zstd')" 'content-encoding: zstd'
 has "a strong ETag is weakened by the transformation" \
   "$(hdrs '/hit?cc=max-age=60&slot=gzetag&etag=1' 'Accept-Encoding: gzip')" 'etag: w/"'
 has "the mapping form of gzip compresses too" \
@@ -447,6 +461,43 @@ out=$($BIN check -c tmp/cache_bad9.yaml 2>&1)
 [ "$?" != 0 ] && has "check rejects gzip.level 0" "$out" '`gzip.level` must be 1..=9' \
   || bad "check rejects gzip.level 0" "exit 0: $out"
 
+# 另外两种编码各有各的刻度,越界的样子也各有各的数:11 与 22 是那两个压缩器的上限。
+cat > tmp/cache_bad10.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+        brotli: {level: 12}
+        zstd: {level: 23}
+YAML
+out=$($BIN check -c tmp/cache_bad10.yaml 2>&1)
+[ "$?" != 0 ] && has "check rejects brotli.level 12" "$out" '`brotli.level` must be 1..=11' \
+  || bad "check rejects brotli.level 12" "exit 0: $out"
+has "and zstd.level 23" "$out" '`zstd.level` must be 1..=22'
+cat > tmp/cache_bad11.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+        brotli: {level: 0}
+YAML
+out=$($BIN check -c tmp/cache_bad11.yaml 2>&1)
+[ "$?" != 0 ] && has 'and brotli.level 0 (off is brotli: false, not level 0)' "$out" '`brotli.level` must be 1..=11' \
+  || bad 'and brotli.level 0' "exit 0: $out"
+# 三种编码都真起来了:bool 形式取各自的默认档,映射形式覆盖它
+has "brotli and zstd parse in both forms" \
+  "$($BIN check -c tmp/cache.yaml 2>&1)" 'is valid'
+
 cat > tmp/cache_warn1.yaml <<'YAML'
 listen: [{id: web, addr: "127.0.0.1:18199"}]
 upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
@@ -458,9 +509,13 @@ sites:
       - path: /
         return: {status: 200, body: "x\n"}
         gzip: true
+        brotli: true
 YAML
 has 'check warns that gzip on a self-answering location compresses nothing' \
   "$($BIN check -c tmp/cache_warn1.yaml 2>&1)" 'a `return` location has neither'
+# 点名点到具体哪几个键:三个键长得很像,只说「你配的压缩没用上」不够定位
+has 'and it names every coding that is pointless there' \
+  "$($BIN check -c tmp/cache_warn1.yaml 2>&1)" '`gzip`, `brotli` compress the bytes'
 
 # --- the budget is a start-up setting ---------------------------------------
 # Changing it must be refused by name, not silently applied to a live store.
