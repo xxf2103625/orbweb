@@ -72,8 +72,8 @@ server:
 | GET | `/status` | — | `200` 版本、pid、uptime、配置路径、每个 listener 的站点数、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
 | GET | `/config` | — | `200` 入口文件原文,`ETag: "<version>"` |
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
-| PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;站点定义在 fragment 里、而文件本来就是这段文字 → 同一个 `200` 但 `"unchanged":true`、多带 `"note"`,版本不动。定义在入口文件里的走整份 apply:文件重写、配置重应用,照旧发一个版本,也不带 `unchanged` |
-| PUT | `/upstreams/{name}/servers` | `{"servers":["127.0.0.1:9001",{"addr":"…","weight":2}]}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"upstream":…,"servers":[…]}`;后端列表定义在 fragment 里且一个字没改 → 同上,`"unchanged":true` + `"note"`,版本不动(定义在入口文件里的同上一条:照旧发版本) |
+| PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;文件本来就是这段文字(不管条目定义在入口文件还是 fragment 里)→ 同一个 `200` 但 `"unchanged":true`、多带 `"note"`,版本不动、不写文件、不重应用 |
+| PUT | `/upstreams/{name}/servers` | `{"servers":["127.0.0.1:9001",{"addr":"…","weight":2}]}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"upstream":…,"servers":[…]}`;列表一个字没改 → 同上,`"unchanged":true` + `"note"`,版本不动,条目定义在入口文件里还是 fragment 里都一样 |
 | GET | `/sites` | — | `200 {"sites":[{"name","server_names","listen","default_site","enabled","live","locations","upstreams","auto_tls","max_body_size","file"}]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件 |
 | PUT | `/sites/{name}/enabled` | `{"enabled":true}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"enabled":true,"file":…}`;文件里本来就是这个值 → 同一个 `200` 但 `"unchanged":true`、版本不动 | 只把那一行的 `enabled:` 键指过去,注释与其余字段原样(`edit::set_enabled`);写成单行 flow 的条目(`- {name: …}`)没有那一行可改 → `422` |
 | POST | `/check/site` | `{"name":"…","text":"<一个站点的 YAML>"}` | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` | 把这块拼回**运行中的那份配置**再校验(站点定义在 fragment 里时,候选是在内存里替换那个文件的内容去走整份配置的,**盘上什么都不写**——文件的字节与 mtime 都不动),所以 `upstream:` 指不存在的后端、`listen:` 写了没有的监听口都会被抓住;正文里的 `name` 与路径不一致 → `422` |

@@ -502,7 +502,7 @@
 - **一条加字段的漂移(有意保留)**:`PUT /sites/{name}`、`PUT /upstreams/{name}/servers`、`PUT /sites/{name}/enabled` 在「文件里本来就是这段文字」时,原来答 `{ok,version,site,file}`,现在多带 `unchanged:true` 与 `note`。原因不是归一写错了,而是旧 handler 拿到 `apply_edit` 的 `Response` 之后,只要状态是成功就**整份覆写**成正文自己的 `{ok,version,site,file}`,把 `EditError::NoChange` 那句 `note` 和 `unchanged` 一起丢掉(`ecebba5` 的 `admin.rs:1463-1472`,`apply_edit` 的 NoChange 分支在 `:2091`),于是 `web/src/pages/SiteEditor.tsx:81` 那句「文件里已经是这个内容」在这三个端点上永远不出现。归一之后 `write_file` 读这个分支,字段就出来了 —— 加字段,不减字段,老客户端忽略即可。`m3` 补两条断言钉住(再写一遍同样的文字 → `unchanged:true` 且版本不动),259 项变 261 项。写进磁盘的字节两版逐字节相同(同一份 fragment 各写一次,`diff` 干净)。
 - `PUT /sites/{name}` 的正文原来还带 `sites_before`/`sites_after`:只有 `PUT /config` 那条有文档,也只有 `Config.tsx` 读。归一后按文档的 `{ok,version,site,file}` 答,整份配置那条仍带这两个字段。
 - 中途踩到过 `err()` → `IntoResponse` → `err()` 的无限递归(第一个 412 就把 admin runtime 的栈打爆),现在 `{"error": …}` 由 `IntoResponse` 自己拼。
-- 入口文件那条写路径没有 NoChange:条目写在入口文件里时,逐字节相同的再写仍会重写文件、重应用配置、发一个版本、留一条审计与一个回滚槽,而 fragment 里同样的再写什么都不花。补上之前要想清楚「磁盘已是这段文字、跑着的不是它」时跳过 apply 的代价(见「复审」那节记的 `m3:520-530`)。
+- 入口文件那条写路径没有 NoChange:条目写在入口文件里时,逐字节相同的再写仍会重写文件、重应用配置、发一个版本、留一条审计与一个回滚槽,而 fragment 里同样的再写什么都不花。补上之前要想清楚「磁盘已是这段文字、跑着的不是它」时跳过 apply 的代价(见「复审」那节记的 `m3:520-530`)。6.10 收掉了:那个代价两处已有的规则早就付过了。
 - `apply_lock` 是 `std::sync::Mutex`,持有期间读文件、解析、建表、fsync。管理口这侧已经挪到 blocking pool,不再占 axum 的 worker;但 `ReloadService`/`ConfigWatcher` 仍在自己的 runtime 上内联调 `apply_watched`,同一份停顿换了个 service —— 留 P2。`write_atomic` 在锁里 fsync,所以 `POST /check`(要写探测文件)会挡住一次真 apply:这是有意的,只是两边现在共用默认 512 线程的 blocking pool。两条都在 6.9 收掉了(两个 service 上池;而 `POST /check/site` 改成内存里替换候选,根本不碰盘,也就不再需要那把锁 —— 顺带修掉它顺手 `forgive_change` 吞掉外部编辑的那条)。
 
 回归(2026-12-25 19:2x–19:3x,工作区 = ecebba5 + 6.5 与 6.6 两批未提交改动;`cargo fmt` 后 `cargo build --all-targets` 与 `cargo clippy --all-targets` 都是 0 warning,`cd web && pnpm lint && pnpm build` 干净):
@@ -545,7 +545,7 @@
 
 补上的可执行覆盖(此前只有文档钉全句、脚本匹子串,下次归一不会有测试响):`m2:961` 与 `m3:944` 的两条 `trusts \`all\`` 换成整句(含 `listen \`web\`:` / `server.admin:` 前缀与后半句措辞,实测逐字取自 `$BIN check` 的输出);`cache_check.sh:65` 从只匹前缀 `server.cache` 换成整句 ``server.cache: `max_bytes` unknown size unit `x` in `8x` ``;`m3:103-106` 新增一条 `access` 值非法的整句断言(这句此前**零**可执行覆盖)。
 
-顺带钉住一个此前没人写的不对称:`unchanged` 只在条目**写在 fragment 里**时出现。条目在入口文件里时 `write_file` 走的是整份 `apply(Source::Text)` —— 文件重写、配置重应用,所以逐字节相同的再写**照旧发一个版本**(`m3` 实测 13 → 14),也没有 `unchanged`。这个分叉 `ecebba5` 就有(旧 `put_site` 同样按 `path == entry` 分岔),不是这批引入的。要把入口这条路也接上 NoChange,得先想清楚「磁盘已经是这段文字、跑着的却不是它」时跳过 apply 会不会让一次外部编辑继续不生效 —— 留 P2,`m3:520-530` 两条断言会先响。
+顺带钉住一个此前没人写的不对称:`unchanged` 只在条目**写在 fragment 里**时出现。条目在入口文件里时 `write_file` 走的是整份 `apply(Source::Text)` —— 文件重写、配置重应用,所以逐字节相同的再写**照旧发一个版本**(`m3` 实测 13 → 14),也没有 `unchanged`。这个分叉 `ecebba5` 就有(旧 `put_site` 同样按 `path == entry` 分岔),不是这批引入的。要把入口这条路也接上 NoChange,得先想清楚「磁盘已经是这段文字、跑着的却不是它」时跳过 apply 会不会让一次外部编辑继续不生效 —— 留 P2,`m3:520-530` 两条断言会先响。(6.10 接上了,两条断言反过来钉住了新形状。)
 
 `tmp/logs_check.sh` 之前没进版本库(那 36 项日志断言只活在本机),已补进仓库。
 
@@ -637,6 +637,22 @@ P1 收尾时记下的两条:管理口的重活挪上 blocking pool 之后,同样
 文档:`docs/07` 的 `/check/site` 那行与 `docs/06` 的 m3 覆盖行补上「校验不落盘」;答复形状与状态码没动。
 
 回归:`cargo fmt --check` 干净、`cargo clippy --all-targets` 0 warning、`cargo test` 200(198 + 2),`m3 269`、`watch 25`、`m2 268`、`logs 36`、`cache 145`、`metrics 55`、`ws 44`、`h2 20`、`acme 66`、`dns01 32`,全 0 失败。
+
+### 6.10 入口文件的写路径也接上 NoChange(P2,已执行)
+
+6.6 记下过这个不对称:`unchanged` 只在条目写在 fragment 里时出现 —— 条目在入口文件里时 `write_file` 走的是整份 `apply(Source::Text)`,逐字节相同的再写照旧重写文件、重应用配置、发一个版本、留一条审计与一个回滚槽。当时留着的问号是「磁盘已经是这段文字、跑着的却不是它」时跳过 apply 会不会让一次外部编辑继续不生效。
+
+答案是**会,而这条代价两处已有的规则早就付过了**:`PUT /sites/{name}/enabled` 的提前返回比的是 `edited == text`(拼完的整份文件对文件本身),`apply_file_edit` 的 `NoChange` 比的也是 `previous == text` —— 两处都只看文件,不看跑着什么。入口这条路接上同一条判据之后,三个写端点对「文件里已经是这段文字」的回答与条目写在哪个文件无关;一次没应用的外部编辑照旧 pending,那是 `GET /sites` 的 `live:false` 与 `POST /reload`(或 watcher)的活儿,不是这条分支的活儿。
+
+实现:`Applier::already_holds(text) -> Option<String>`,归一掉 `apply_locked` 写文件时会补的那个尾换行,命中就回那句 note。note 的拼法从 `apply_file_edit` 里抽出来成一个 `held_note(path, entry)`,两处共用 —— 它要点名文件,同一个事实不该因为条目在哪个文件而有两种写法。`write_file` 的入口分支在 `apply` 之前问一次;读不到文件就照常走 apply,让原来的读错误自己报。
+
+`web/src/pages/SiteEditor.tsx` 那句「文件里已经是这个内容」在入口文件定义的站点上从此也会出现 —— 6.6 记的那条漂移说的就是它,此前它只在 fragment 站点上活着。
+
+断言:`m3` +4(269 → 273)—— 入口文件里的站点块原样再 PUT 一遍:版本不动、`unchanged:true`、`note` 是 `tmp/m3-live.yaml already holds this configuration`;`PUT /upstreams/app-a/servers` 同样三份,原来钉不对称的那两条反过来钉新形状。`docs/07` 的两行去掉「定义在入口文件里的照旧发版本」那半句。
+
+踩到一次假红:`cargo test` 不产出 `target/debug/orbweb`,而 `tmp/m3_check.sh` 自己也不 build —— 改了 Rust 不 `cargo build` 就跑 m3,跑的是上一版的二进制,新断言全红而其余 267 条照绿。
+
+回归:`cargo fmt --check` 干净、`cargo clippy --all-targets` 0 lint、`cargo test` 200、`m3 273`、`m2 268`、`watch 25`、`cache 145`,全 0 失败。改动只在管理口的写路径与 `reload.rs` 的一个 helper,`logs`/`metrics`/`ws`/`h2`/`acme`/`dns01` 不经过 `write_file`,这轮没重跑(6.9 那批刚全绿过)。
 
 ## 7. 验证方案
 
