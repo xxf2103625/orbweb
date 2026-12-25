@@ -41,6 +41,7 @@ cleanup() {
   [ -n "${E2:-}" ] && kill "$E2" 2>/dev/null
   [ -n "${E3:-}" ] && kill "$E3" 2>/dev/null
   [ -n "${E4:-}" ] && kill "$E4" 2>/dev/null
+  [ -n "${FC:-}" ] && kill "$FC" 2>/dev/null
   wait 2>/dev/null
 }
 trap cleanup EXIT
@@ -524,6 +525,74 @@ want "unreadable file -> 403" "$(status static.test /unreadable.txt)" "403"
 want "If-Range that matches keeps the 206" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H "If-Range: $etag" -H 'Range: bytes=5-' "$BASE/data.txt")" "206 95"
 want "If-Range from an older file -> full 200" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H 'If-Range: "1-1"' -H 'Range: bytes=5-9' "$BASE/data.txt")" "200 100"
 want "non-ascii directory keeps its Location" "$(hdrs static.test /café | grep '^location:')" 'location: /caf%c3%a9/'
+
+# --- 小热文件的字节缓存(server.file_cache)------------------------------------
+# 主进程没写这个键(默认关),所以上面那些「文件改了下一个请求就跟着变」的断言说的还是默认行为。
+# 这一节另起一个进程,把窗口那笔交易量清楚:窗口之内一个文件系统调用都不做,代价是被就地改写的
+# 文件最多旧一个窗口 —— 字节与校验符一起旧,不会一半新一半旧。
+mkdir -p tmp/fcache-web
+printf 'abcdefgh' > tmp/fcache-web/a.txt
+cat > tmp/fcache.yaml <<'YAML'
+server:
+  threads: 1
+  pid_file: /tmp/orbweb_fcache.pid
+  upgrade_sock: /tmp/orbweb_fcache.sock
+  error_log: /Users/xxf/work/orbweb/tmp/fcache-error.log
+  access_log: {enabled: false}
+  file_cache: 1m
+listen:
+  - {id: web, addr: "127.0.0.1:18101"}
+sites:
+  - name: f
+    server_names: [f.test]
+    listen: [web]
+    locations:
+      - path: /
+        root: /Users/xxf/work/orbweb/tmp/fcache-web
+        index: [a.txt]
+        gzip: true
+YAML
+$BIN run -c tmp/fcache.yaml > tmp/fcache-run.log 2>&1 & FC=$!
+for _ in $(seq 50); do
+  curl -fsS -m 1 -o /dev/null http://127.0.0.1:18101/a.txt 2>/dev/null && break
+  sleep 0.2
+done
+FCB=http://127.0.0.1:18101
+want "第一份字节是从磁盘上来的" "$(curl -sS -m 10 -H 'Host: f.test' "$FCB/a.txt" 2>/dev/null)" "abcdefgh"
+# 就地改写:窗口之内发出去的还是缓存里那一份
+printf 'XYZ' > tmp/fcache-web/a.txt
+want "窗口之内改写的字节还没进来" "$(curl -sS -m 10 -H 'Host: f.test' "$FCB/a.txt" 2>/dev/null)" "abcdefgh"
+fcetag=$(curl -sS -m 10 -D - -o /dev/null -H 'Host: f.test' "$FCB/a.txt" 2>/dev/null | tr -d '\r' \
+  | awk -F': ' '/^[Ee][Tt]ag:/{print $2}')
+want "校验符说的是发出去的那份字节,不是磁盘上那份" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: f.test' -H "If-None-Match: $fcetag" "$FCB/a.txt" 2>/dev/null)" "304"
+# 区间也从同一份字节里切:缓存里那份没有描述符可以回去读第二个块
+want "单区间是从缓存的字节里切的" \
+  "$(curl -sS -m 10 -H 'Host: f.test' -r 0-2 "$FCB/a.txt" 2>/dev/null)" "abc"
+want "多区间也是,而且每一段都在" \
+  "$(curl -sS -m 10 -H 'Host: f.test' -r 0-2,4-6 "$FCB/a.txt" 2>/dev/null | tr -d '\r' | tr -d ' ' | grep -c 'abc\|efg')" "2"
+# 压缩过的那一份也进表:进表的是这次真正发出去的字节,不是被它代表的那个文件
+printf 'plain text for the sidecar\n' > tmp/fcache-web/g.txt
+python3 -c "import gzip;open('tmp/fcache-web/g.txt.gz','wb').write(gzip.compress(b'plain text for the sidecar\n'))"
+gzof() { curl -sS -m 10 -D - -o "/tmp/orb_$1" -H 'Host: f.test' -H 'Accept-Encoding: gzip' "$FCB/g.txt" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]'; }
+has "旁边有 .gz 就发那一份字节" "$(gzof gz1)" 'content-encoding: gzip'
+want "解开来就是那个文件" "$(gunzip -c /tmp/orb_gz1 2>/dev/null)" "plain text for the sidecar"
+has "第二次从表里拿,还是那一份 gzip" "$(gzof gz2)" 'content-encoding: gzip'
+want "从表里拿的那份也解得开" "$(gunzip -c /tmp/orb_gz2 2>/dev/null)" "plain text for the sidecar"
+has "两种编码都提一句" "$(gzof gz2)" 'vary: accept-encoding'
+rm -f /tmp/orb_gz1 /tmp/orb_gz2
+
+# 窗口自己会走完:不用 reload,也不用重启
+sleep 1.2
+want "窗口过去之后就是磁盘上那份了" "$(curl -sS -m 10 -H 'Host: f.test' "$FCB/a.txt" 2>/dev/null)" "XYZ"
+# 比预算还大的文件不进缓存,该流还是流
+dd if=/dev/urandom of=tmp/fcache-web/big.bin bs=1024 count=2048 2>/dev/null
+want "比整张表还大的文件照样发得出去" \
+  "$(curl -sS -m 20 -o /tmp/orb_big -w '%{http_code} %{size_download}' -H 'Host: f.test' "$FCB/big.bin" 2>/dev/null)" \
+  "200 2097152"
+kill "$FC" 2>/dev/null
+wait "$FC" 2>/dev/null
+rm -rf tmp/fcache-web tmp/fcache.yaml tmp/fcache-run.log
 
 # --- 静态压缩 ---------------------------------------------------------------
 # 同一份目录,gzip 开着:旁边有 `.gz` 就直接发那一份字节,没有就当场压。

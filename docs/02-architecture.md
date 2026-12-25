@@ -108,6 +108,7 @@ flowchart LR
 | `logging.rs` | 访问日志行(text/JSON)、文件表、缓冲与 flush | 请求上下文构造 |
 | `staticfile.rs` | `root`/`alias` 决策、条件请求、Range、autoindex | pingora session、写响应 |
 | `cache.rs` | 响应缓存:`Storage` 实现、字节预算与 LRU 淘汰、`Cache-Control` 准入判定、`X-Cache` 取值 | 请求阶段判断、写响应(都在 `proxy.rs`) |
+| `filecache.rs` | 静态路径的小文件字节缓存:整份字节连 metadata 存 1 秒、字节预算与整表重开 | 读写都在 `proxy.rs` 的静态路径上,它自己不认识 HTTP |
 | `reload.rs` | `Applier`:校验→换表、结构指纹、版本与历史、`SIGHUP`、`ConfigWatcher` 轮询 | 新配置字段的语义 |
 | `admin.rs` | 控制 API 的路由、token、`ETag`/`If-Match`、审计行 | 自己实现一遍校验或换表 |
 | `proxy.rs` | `ProxyHttp`:准入 → 路由 → rewrite → 静态/上游 → 日志、错误映射 | 配置解析 |

@@ -78,6 +78,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | `--upgrade` |
 | `access_log` | 映射 | 见下 | 见下 | **热加载** |
 | `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` | 见 `server.cache` | `--upgrade` |
+| `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [TODO.md](../TODO.md) 的 6.18) | `--upgrade` |
 | `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 启动 |
 | `auto_tls` | 映射 | 未配 = 不自动签发 | 见 `server.auto_tls` | 启动 |
 
@@ -525,6 +526,7 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | `cache.max_bytes` 解析失败 | ``server.cache: `max_bytes` unknown size unit `x` in `256x` `` |
 | `cache.max_object_size` 解析失败 | ``server.cache: `max_object_size` `8.5m` is not a size`` |
 | `max_object_size` > `max_bytes` | ``server.cache: `max_object_size` 8m exceeds `max_bytes` 4m, so no response of that size can ever be stored`` |
+| `file_cache` 写法不对 | ``server: `file_cache` unknown size unit `lots` in `lots` `` |
 | `admin.listen` 既不是数字 `IP:port` 也不是 `unix:/path` | ``server.admin: `listen` must be a numeric IP:port or `unix:/path`, got `localhost:8088` `` |
 | `admin.listen` 写成 `unix:` 后面没有路径 | ``server.admin: `listen` is `unix:` with no path behind it`` |
 | `admin.allow` 里一项解不出 | ``server.admin: `allow` entry `nope` is not an IP address, a CIDR block or `all` `` |

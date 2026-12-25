@@ -58,6 +58,11 @@ pub struct ServerConfig {
     pub access_log: AccessLog,
     /// Budget for the in-memory response cache; locations opt in with `cache:`.
     pub cache: CacheConfig,
+    /// Budget for the byte cache the static path keeps for its small hot files; absent (the
+    /// default) means every request reads the file again, which is also what `0` says out loud.
+    /// Inside its window a static request does no filesystem call at all, so a file rewritten in
+    /// place can be served -- bytes and validators together -- up to one window stale.
+    pub file_cache: Option<String>,
     /// The control API. Absent (the default) opens no listener at all.
     pub admin: Option<AdminConfig>,
     /// Automatic certificates. Absent (the default) means no ACME traffic at all, whatever the
@@ -69,6 +74,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
             threads: DEFAULT_THREADS,
+            file_cache: None,
             daemon: false,
             pid_file: None,
             upgrade_sock: None,
@@ -2289,6 +2295,11 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
         }
     }
 
+    if let Some(raw) = cfg.server.file_cache.as_deref()
+        && let Err(e) = byte_size("server", "file_cache", raw)
+    {
+        errors.push(e);
+    }
     if let Err(e) = byte_size("server.cache", "max_bytes", &cfg.server.cache.max_bytes) {
         errors.push(e);
     }

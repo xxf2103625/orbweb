@@ -88,9 +88,9 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
                 // restart, not a reload: refuse it by name instead of reporting a success that
                 // leaves the old interval polling on.
                 s.watch_config,
-                // The response cache is allocated once with the services, so its budget belongs
-                // with the other settings that need `--upgrade`, not with the sites.
-                &s.cache,
+                // Both caches are allocated once with the services, so their budgets belong with
+                // the other settings that need `--upgrade`, not with the sites.
+                (&s.cache, &s.file_cache),
             )
         ),
     )];
@@ -799,6 +799,15 @@ impl Applier {
                 "cache: {} of {} bytes held",
                 cache.bytes_held(),
                 cache.budget()
+            );
+        }
+        // Same for the static byte cache: the window empties it on its own, so the number is only
+        // interesting next to the budget it is allowed to use.
+        if let Some(cache) = crate::filecache::handle() {
+            log::info!(
+                "file cache: {} of {} bytes held",
+                cache.held(),
+                cache.max_bytes()
             );
         }
         // What is on disk now is what is serving, so the watcher starts from here: an Admin API
