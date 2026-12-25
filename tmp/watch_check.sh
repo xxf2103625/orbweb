@@ -4,7 +4,7 @@
 # never reloads on top of a change it made itself. Run from the project root.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-BIN=target/debug/orbweb
+BIN="${BIN:-target/debug/orbweb}"
 CFG=tmp/watch.yaml
 FRAG=tmp/watch.d/10-site.yaml
 BASE=http://127.0.0.1:18090
@@ -38,6 +38,7 @@ settled() { sleep 2.5; }
 
 cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
+  [ -n "${ORB_SLOW:-}" ] && kill "$ORB_SLOW" 2>/dev/null
   site "first"
   wait 2>/dev/null
 }
@@ -138,6 +139,59 @@ python3 - <<'PY'
 s = open('tmp/watch.yaml').read()
 open('tmp/watch.yaml', 'w').write(s.replace('\n# touched', ''))
 PY
+
+# --- 事件先到,轮询兜底 --------------------------------------------------------
+# 同一份配置、周期改成 20 秒,再起一个进程(同一份 fragment,所以它应用的是同一批文字)。
+# Linux 上文件系统先把它叫醒,一秒之内就该看见新内容;开发机(macOS)没有这个事件源 ——
+# `src/fswatch.rs` 记着为什么:tokio 在那种平台上的驱动本身就是 kqueue,把 kqueue 描述符再注册进
+# 去是 EINVAL,实测。所以那边要断言的恰好相反:两秒之内还没应用,这一台确实只能等周期。
+CFG_SLOW=tmp/watch-slow.yaml
+SLOW=http://127.0.0.1:18097
+cat > "$CFG_SLOW" <<'YAML'
+server:
+  threads: 1
+  daemon: false
+  pid_file: /tmp/orbweb_watch_slow.pid
+  upgrade_sock: /tmp/orbweb_watch_slow.sock
+  error_log: tmp/watch-slow-error.log
+  watch_config: 20s
+include: [watch.d]
+listen:
+  - id: web
+    addr: 127.0.0.1:18097
+YAML
+rm -f tmp/watch-slow-error.log
+$BIN run -c $CFG_SLOW > tmp/watch-slow-run.log 2>&1 & ORB_SLOW=$!
+for _ in $(seq 40); do
+  curl -sS -m 2 -H 'Host: watch.test' "$SLOW/" >/dev/null 2>&1 && break
+  sleep 0.25
+done
+slow_logs() { cat tmp/watch-slow-error.log tmp/watch-slow-run.log 2>/dev/null; }
+# 从写下 fragment 到那个进程开始服务新内容,过了多少秒(等满 6 秒就报 6)
+site slow
+slow_wait=$(python3 - <<PY
+import time, urllib.request
+start = time.monotonic()
+while time.monotonic() - start < 6.0:
+    try:
+        req = urllib.request.Request("$SLOW/", headers={"Host": "watch.test"})
+        if urllib.request.urlopen(req, timeout=1).read().decode().strip() == "slow":
+            break
+    except Exception:
+        pass
+    time.sleep(0.05)
+print("fast" if time.monotonic() - start < 5 else "slow")
+PY
+)
+if [ "$(uname -s)" = Linux ]; then
+  want "20 秒的周期之内就应用了,是文件系统先叫醒的" "$slow_wait" "fast"
+  has "并且日志说清楚了盯住几个目录" "$(slow_logs)" 'watching 2 configuration directories for changes'
+else
+  want "没有事件源的机器不假装自己收到了事件" "$slow_wait" "slow"
+  want "并且日志不声称自己在盯目录" "$(slow_logs | grep -c 'configuration director.* for changes')" "0"
+fi
+kill "$ORB_SLOW" 2>/dev/null; wait "$ORB_SLOW" 2>/dev/null
+rm -f "$CFG_SLOW" tmp/watch-slow-run.log tmp/watch-slow-error.log /tmp/orbweb_watch_slow.pid /tmp/orbweb_watch_slow.sock
 
 echo
 if [ "${#fails[@]}" -eq 0 ]; then

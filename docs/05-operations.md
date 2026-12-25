@@ -108,7 +108,7 @@ curl -s -X PUT -H "$H" -H 'Content-Type: application/json' \
 
 ### 让文件自己触发(可选)
 
-`server.watch_config: 5s` 会多起一个 watcher,按周期检查「当前配置来自哪些文件」有没有变,变了就交给同一个 `apply`,不用发信号:
+`server.watch_config: 5s` 会多起一个 watcher,按周期检查「当前配置来自哪些文件」有没有变,变了就交给同一个 `apply`,不用发信号。Linux 上它还同时盯着这些文件所在的目录(`inotify`),事件一到就立刻检查一次,所以周期是兜底而不是延迟 —— 配 `30s` 也是毫秒级生效;其它平台只有周期,延迟就是周期本身:
 
 ```yaml
 server:
@@ -348,7 +348,7 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | `server.threads` | `4`(`DEFAULT_THREADS`) | pingora 的工作线程数,**所有 listener 共享**,不是每 listener 一份。写 `0` 不报错,运行期按 `max(1)` 当 1 用。CPU 密集(大量 TLS)时按核数加。反代新建连接的量也按它加:2 线程 40.9k RPS、4 线程 46.0k、8 线程 42.0k(同机 nginx 2 worker 48.5k,但加到 4 worker 反而掉到 37.6k),所以按核数给,别照抄 nginx 的 `worker_processes`;每个线程约 1–2 MiB 常驻,见 [11-roadmap.md](11-roadmap.md) 的基准 | `--upgrade` |
 | `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | `--upgrade` |
 | `server.max_retries` | `3` | **总尝试次数(含第一次)**,pingora 的循环是 `while retries < max_retries`;`0` 被 `check` 拒(会导致空回复)。upstream 的 `retries` 超过它时会被全局上限压住并告警。 | `--upgrade` |
-| `server.watch_config` | 未设 = 关 | 配置文件轮询周期。开了就不用记得发 `SIGHUP`,代价是每秒/每几秒 `stat` 一遍配置文件的开销(可忽略)与「两个写入者」的风险。 | `--upgrade` |
+| `server.watch_config` | 未设 = 关 | 配置文件轮询周期。开了就不用记得发 `SIGHUP`,代价是每秒/每几秒 `stat` 一遍配置文件的开销(可忽略)与「两个写入者」的风险。Linux 上目录事件会提前触发同一次检查,周期只兜底;其它平台的延迟等于周期本身。 | `--upgrade` |
 | `server.grace_period` | `15s` | 优雅停机排空存量请求的上限,也是 `TimeoutStopSec` 必须大于的数。WebSocket 等长连接多的场景要放大,同时放大 systemd 的 `TimeoutStopSec`。 | `--upgrade` |
 | `server.cache.max_bytes` | `256m` | 响应缓存的总字节预算,满了按 LRU 淘汰。`0` 全局关掉响应缓存。条目数 ≈ 预算 / 平均对象大小,预算打满时淘汰扫描才成为热点。 | `--upgrade` |
 | `server.cache.max_object_size` | `4m` | 超过它的响应照常流式转发,只是不存储。调大它前先确认对象分布,否则只是把预算喂给少数大对象。 | `--upgrade` |
