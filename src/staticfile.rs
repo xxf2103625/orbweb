@@ -535,6 +535,32 @@ fn with_trailing_slash(raw_path: &str) -> String {
     location
 }
 
+/// The gzip variant's own description, for the responses that never reach the encoder.
+///
+/// A `200` gets this from the encoder itself: `Content-Encoding`, a weakened `ETag`, no
+/// `Accept-Ranges`, no `Content-Length`. A `304` has no body to feed it and the encoder would
+/// decline it anyway -- its gate reads `Content-Length` and `Content-Type`, and a `304` carries
+/// neither -- so without this the same variant is described two ways: a client that stored
+/// `W/"..."` with a gzipped body revalidates into a `304` saying strong and uncoded, and updates
+/// its stored body with headers that no longer say what the body is. `Transfer-Encoding` is the
+/// one change not mirrored: a `304` must not carry it (RFC 9110 §15.4.5).
+pub fn describe_gzip_variant(header: &mut ResponseHeader) {
+    header
+        .insert_header(http::header::CONTENT_ENCODING, "gzip")
+        .ok();
+    header.remove_header("Accept-Ranges");
+    let tag = header
+        .headers
+        .get(http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if let Some(tag) = tag.filter(|tag| !tag.starts_with("W/")) {
+        header
+            .insert_header(http::header::ETAG, format!("W/{tag}"))
+            .ok();
+    }
+}
+
 /// What a file at this name is: the extension's guess, `application/octet-stream` when nothing
 /// matches. Also the type a precompressed sidecar has to claim, since what the client decodes is
 /// the file it asked for, not the `.gz` it was served.

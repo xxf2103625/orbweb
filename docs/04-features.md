@@ -502,6 +502,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 - 没有 `.gz` 就当场压:同一个压缩器,所以头的变化与回源那条一模一样(chunked、强 `ETag` 削弱成 `W/"..."`、`Vary`),`Range` 仍是明文的区间,压的是那一段。压缩器自己嫌短的片段(那条 20 字节的线在两边是同一条)原样发出去,不为压而压。
 - `Vary: Accept-Encoding` 在每一份响应上,包括没压的那一份:缓存看不见这个头,就会把压过的字节发给没要的人。
 - `autoindex` 生成的目录列表也压。`return` 的正文不压:那是配置里写的几十字节,压它省不出什么,写在它上面是 warning 并在建表时丢掉。
+- 同一个变体的三种形状说同一份话:`200`、`HEAD`、`304` 上的 `Content-Encoding` 与 `ETag` 强弱一致。`HEAD` 走同一个压缩器(它只改头,没有 body 可喂);`304` 压缩器不接(它的门槛看 `Content-Length` 与 `Content-Type`,而 304 两个都没有),所以 orbweb 自己补上同样的 `Content-Encoding` 与弱校验符 —— 缓存拿 304 的头部字段更新存量,说法一变就等于给 gzip 的 body 换上一身明文的说明。`Accept-Ranges` 在压过的响应上被去掉(区间压的是那一段),`.gz` 直发的响应留着它(区间就是 `.gz` 的字节)。回源那条不同:`HEAD` 的响应头由后端自己写,orbweb 不代它改。
 
 可验证的表述(`tmp/cache_check.sh` 的 gzip 一节是回源那条,`tmp/m2_check.sh` 的静态压缩一节是文件这条):
 
@@ -526,7 +527,9 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 所以 `clear_response_headers: [server]` 与 `response_headers: {server: "edge-1"}` 同时写,结果是 `server: edge-1`;只写 `clear` 就是一个 `Server` 都不发。
 
-orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜杠 301、rewrite 跳转)走 `apply_location_headers`,因为 `response_filter` 只看得到上游响应。它带 nginx 的状态过滤:只在 `200 201 204 206 301 302 303 304 307 308` 上应用,其它状态一个都不加。
+orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜杠 301、rewrite 跳转)走 `apply_location_headers`,因为 `response_filter` 只看得到上游响应。它带 nginx 的状态过滤:只在 `200 201 204 206 301 302 303 304 307 308` 上应用,其它状态一个都不加 —— 但 `Server` 在状态过滤之前写,所以 403、429、404 也带。
+
+还剩一处改不了的:请求线本身不合法、或请求头大到没解析完时,pingora 在任何一个 orbweb 钩子跑起来之前就把 400 写完了,那张响应带的是 `Server: Pingora`(它的 `SERVER_NAME` 是编译期常量,没有配置入口)。
 
 `respond_with` 自己拼的头(`Location`、`WWW-Authenticate`、`Retry-After`)若含非 ASCII 字节会被 percent-encode;值非法到无法构造头时响应照样发出,并 `warn` 一条 `response header ... rejected`。
 

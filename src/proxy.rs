@@ -520,7 +520,13 @@ impl ProxyHttp for Orbweb {
         // The last thing before the request goes out, because it is only about the answer: the
         // encoder is built here so the coding it negotiates is settled before the cache key is
         // built from that same request header.
-        ctx.gzip = gzip_encoder(location, session.req_header());
+        // A `HEAD` has no body to feed an encoder, and what comes back from the backend already
+        // describes the bytes a `GET` would send there -- so on this path the method is skipped.
+        // A static `HEAD` is different: the description is ours to write, and it has to be the one
+        // a `GET` gets (`serve_file`).
+        ctx.gzip = (session.req_header().method != Method::HEAD)
+            .then(|| gzip_encoder(location, session.req_header()))
+            .flatten();
         Ok(false)
     }
 
@@ -1094,13 +1100,15 @@ fn opt_str(value: &str) -> Option<&str> {
 /// is built once per request and carried in [`Ctx`] rather than reconstructed per chunk. Level 0
 /// first and then gzip alone: `ResponseCompressionCtx::new` hands its level to every coding it
 /// knows, while `gzip:` promises gzip, so a client that prefers brotli gets the bytes as they came
-/// instead of a second encoder nobody asked for. A HEAD has no body: announcing
-/// `Content-Encoding` over bytes that never arrive is a promise the response cannot keep.
+/// instead of a second encoder nobody asked for.
+///
+/// Whether a `HEAD` gets one is the caller's call, not this function's: on the upstream path it
+/// does not (the backend's own `HEAD` headers already describe the bytes a `GET` would send, and
+/// there is no body to feed the encoder), on the static path it does (the description is ours to
+/// write, and a `HEAD` that describes a different representation than its `GET` is the same bug as
+/// the `304` [`staticfile::describe_gzip_variant`] exists to avoid).
 fn gzip_encoder(location: &Location, req: &RequestHeader) -> Option<ResponseCompressionCtx> {
     let level = location.gzip?;
-    if req.method == Method::HEAD {
-        return None;
-    }
     let mut encoder = ResponseCompressionCtx::new(0, false, false);
     encoder.adjust_algorithm_level(Algorithm::Gzip, level);
     encoder.request_filter(req);
@@ -1869,6 +1877,11 @@ async fn serve_file(
         (header, outcome)
     };
     if header.status == StatusCode::NOT_MODIFIED {
+        // The variant this request would have got, described the way its `200` describes it: the
+        // encoder never sees a response with no body to feed it.
+        if varies && gz_client && !precompressed {
+            staticfile::describe_gzip_variant(&mut header);
+        }
         apply_location_headers(&mut header, location);
         session
             .write_response_header(Box::new(header), true)

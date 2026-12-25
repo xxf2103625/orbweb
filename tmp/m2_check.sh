@@ -538,6 +538,44 @@ want "those two bytes are the sidecar's own first two" \
   "$(od -An -tx1 -N2 < tmp/web/side.txt.gz | tr -d ' \n')"
 has "HEAD describes the bytes a GET would send" \
   "$(curl -sSI -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/side.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" 'content-encoding: gzip'
+# 同一个变体的三种形状必须说同一份话:200、HEAD、304 里 `Content-Encoding` 与 `ETag` 的强弱
+# 不能三种说法 —— 缓存拿 304 更新存量头部字段,说法一变就等于给 gzip 的 body 换了一身明文的说明。
+gz_shape() { # gz_shape METHOD PATH [COND] -> 该形状里描述变体的那几个头
+  # HEAD 用 -I:curl 自己发 HEAD 并且不等 body(`-X HEAD` 会等,等到超时)
+  if [ "$1" = HEAD ]; then
+    curl -sSI -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' ${3:+-H "$3"} "$BASE$2"
+  elif [ -n "${3:-}" ]; then
+    curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H "$3" "$BASE$2"
+  else
+    curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE$2"
+  fi | tr -d '\r' | tr '[:upper:]' '[:lower:]' | grep -E '^(content-encoding|etag|accept-ranges):' | sort
+}
+want "a streamed variant says the same thing on GET and HEAD" \
+  "$(gz_shape GET /data.txt | grep -vE '^accept-ranges:')" "$(gz_shape HEAD /data.txt | grep -vE '^accept-ranges:')"
+tag=$(gz_shape GET /data.txt | sed -n 's/^etag: //p')
+want "and the same thing again on the 304 that revalidates it" \
+  "$(gz_shape GET /data.txt "If-None-Match: $tag" | grep -vE '^accept-ranges:')" "$(gz_shape GET /data.txt | grep -vE '^accept-ranges:')"
+has "the streamed variant's tag is weak, on all three shapes" "$tag" 'w/"'
+want "a sidecar variant says the same thing on GET and HEAD" \
+  "$(gz_shape GET /side.txt | grep -vE '^accept-ranges:')" "$(gz_shape HEAD /side.txt | grep -vE '^accept-ranges:')"
+want "and the same thing again on its 304" \
+  "$(gz_shape GET /side.txt "If-None-Match: $(gz_shape GET /side.txt | sed -n 's/^etag: //p')" | grep -vE '^accept-ranges:')" \
+  "$(gz_shape GET /side.txt | grep -vE '^accept-ranges:')"
+has "a sidecar's tag stays strong -- those bytes are the file" "$(gz_shape GET /side.txt)" 'etag: "'
+# 压缩过的响应不再承诺区间(区间压的是那一段,不是原文件的第 N 字节)
+hasnt "a compressed streamed response stops advertising ranges" "$(gzhdrs /data.txt gzip)" 'accept-ranges:'
+has "a sidecar still advertises them" "$(gzhdrs /side.txt gzip)" 'accept-ranges: bytes'
+# 一条连接上的 HEAD 之后还能接着用这条连接(压缩过的 HEAD 只发头,不能把框架弄乱)
+want "HEAD then GET on one connection both answer" \
+  "$(python3 -c "
+import http.client as c
+cn = c.HTTPConnection('127.0.0.1', ${BASE#http://127.0.0.1:}, timeout=5)
+cn.request('HEAD', '/data.txt', headers={'Host': 'gz.test', 'Accept-Encoding': 'gzip'})
+a = cn.getresponse(); a.read()
+cn.request('GET', '/data.txt', headers={'Host': 'gz.test', 'Accept-Encoding': 'gzip'})
+b = cn.getresponse(); body = b.read()
+print(a.status, b.status, len(body))
+" 2>/dev/null)" "200 200 24"
 has "a direct request for the .gz keeps its own type" "$(gzhdrs /side.txt.gz)" 'content-type: application/gzip'
 hasnt "and is not compressed a second time" "$(gzhdrs /side.txt.gz gzip)" 'content-encoding:'
 # 当场压的那条:区间照旧是明文的区间,压的是那一段
