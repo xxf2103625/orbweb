@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{HeaderValue, Method, StatusCode, header};
 use pingora::cache::cache_control::CacheControl;
 use pingora::cache::key::CacheKey;
@@ -26,7 +26,7 @@ use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 use crate::acme::Challenges;
-use crate::cache::{self, MemoryCache};
+use crate::cache::{self, Codings, MemoryCache};
 use crate::config::{AccessLog, ReturnRule};
 use crate::limits::{Limiters, Permit, limit_key};
 use crate::live;
@@ -170,7 +170,7 @@ pub struct Ctx {
     /// header` -> `response header` -> `body`), so it lives with the request rather than being
     /// rebuilt per chunk, and pingora's own module for it cannot be used here: a module is built
     /// once for the whole service, while the codings are per location.
-    compress: Option<ResponseCompressionCtx>,
+    compress: Option<Encoder>,
 }
 
 impl Default for Ctx {
@@ -525,7 +525,7 @@ impl ProxyHttp for Orbweb {
         // A static `HEAD` is different: the description is ours to write, and it has to be the one
         // a `GET` gets (`serve_file`).
         ctx.compress = (session.req_header().method != Method::HEAD)
-            .then(|| compressor(location, session.req_header()))
+            .then(|| compressor(location.codings, session.req_header()))
             .flatten();
         Ok(false)
     }
@@ -661,7 +661,7 @@ impl ProxyHttp for Orbweb {
         {
             ctx.compress = self
                 .location(ctx)
-                .and_then(|location| compressor(location, session.req_header()));
+                .and_then(|location| compressor(location.codings, session.req_header()));
         }
         let Some(encoder) = ctx.compress.as_mut() else {
             return Ok(());
@@ -670,7 +670,9 @@ impl ProxyHttp for Orbweb {
         // body phase. `304` is the one that matters -- revalidation answers with headers only, and
         // it is most of what a compressing location says all day.
         let status = upstream_response.status.as_u16();
-        encoder.response_header_filter(upstream_response, matches!(status, 204 | 304));
+        encoder
+            .ctx
+            .response_header_filter(upstream_response, matches!(status, 204 | 304));
         Ok(())
     }
 
@@ -693,7 +695,7 @@ impl ProxyHttp for Orbweb {
         // The encoder answers `None` for a chunk it has swallowed without producing bytes, which is
         // normal mid-stream. The last call -- no data, stream ended -- is where the footer comes
         // from, so a response that ends without it is a truncated gzip stream, not a short one.
-        if let Some(compressed) = encoder.response_body_filter(body.as_ref(), end_of_stream) {
+        if let Some(compressed) = encoder.encode(body.as_ref(), end_of_stream) {
             *body = Some(compressed);
         }
         Ok(None)
@@ -1120,8 +1122,7 @@ fn opt_str(value: &str) -> Option<&str> {
 /// there is no body to feed the encoder), on the static path it does (the description is ours to
 /// write, and a `HEAD` that describes a different representation than its `GET` is the same bug as
 /// the `304` [`staticfile::describe_variant`] exists to avoid).
-fn compressor(location: &Location, req: &RequestHeader) -> Option<ResponseCompressionCtx> {
-    let codings = location.codings;
+fn compressor(codings: Codings, req: &RequestHeader) -> Option<Encoder> {
     if codings.none() {
         return None;
     }
@@ -1145,7 +1146,53 @@ fn compressor(location: &Location, req: &RequestHeader) -> Option<ResponseCompre
         }
         None => encoder.request_filter(req),
     }
-    Some(encoder)
+    Some(Encoder {
+        coding: codings.produced(&req.headers),
+        ctx: encoder,
+    })
+}
+
+/// The encoder for one response, and the coding it will produce for this client.
+///
+/// The coding rides along because the last byte of a brotli body is not pingora's to write: see
+/// [`Encoder::encode`]. `None` means the encoder exists but has nothing to produce for (the client
+/// named no coding this location offers), so its bytes go through unchanged.
+struct Encoder {
+    ctx: ResponseCompressionCtx,
+    coding: Option<&'static str>,
+}
+
+/// The end of a brotli stream: an empty final block. `ISLAST` and `ISLASTEMPTY`, two bits written
+/// least-significant-bit first, which lands in one byte.
+const BROTLI_END: &[u8] = &[0x03];
+
+impl Encoder {
+    fn is_header_phase(&self) -> bool {
+        self.ctx.is_header_phase()
+    }
+
+    /// One chunk through pingora's encoder, plus the byte pingora forgets.
+    ///
+    /// Brotli's stream is not finished when pingora says it is: its compressor ends it with
+    /// `CompressorWriter::flush()`, which is `BrotliEncoderOperation::Flush` -- every buffered byte
+    /// comes out, aligned to a byte boundary, but the final block is never marked last, because only
+    /// `finish()` writes that and pingora never calls it. libbrotli stops reading at EOF and hands
+    /// over what it decoded, so `curl --compressed` sees a good body; a decoder that insists the
+    /// stream be closed (browsers, node, the reference tool) calls the same bytes corrupt. The gzip
+    /// and zstd encoders do write their footer, which is why only this coding needs the help.
+    fn encode(&mut self, chunk: Option<&Bytes>, end: bool) -> Option<Bytes> {
+        let out = self.ctx.response_body_filter(chunk, end);
+        if !end || self.coding != Some("br") {
+            return out;
+        }
+        let mut tail =
+            BytesMut::with_capacity(out.as_ref().map_or(0, Bytes::len) + BROTLI_END.len());
+        if let Some(bytes) = out {
+            tail.extend_from_slice(&bytes);
+        }
+        tail.extend_from_slice(BROTLI_END);
+        Some(tail.freeze())
+    }
 }
 
 fn version_of(version: http::version::Version) -> &'static str {
@@ -1629,7 +1676,7 @@ async fn serve_static(
                 header.append_header(header::VARY, "accept-encoding").ok();
             }
             let mut compress = if varies && coding_for(location, session.req_header()).is_some() {
-                compressor(location, session.req_header())
+                compressor(location.codings, session.req_header())
             } else {
                 None
             };
@@ -1638,7 +1685,9 @@ async fn serve_static(
                 // `end` here would mean "no body follows", and the encoder takes that to mean there
                 // is nothing to describe: it moves past its header phase and stamps nothing. A
                 // `HEAD` has no body to feed it but still has to describe what a `GET` would send.
-                encoder.response_header_filter(&mut header, body.is_empty());
+                encoder
+                    .ctx
+                    .response_header_filter(&mut header, body.is_empty());
                 if !header.headers.contains_key(header::CONTENT_ENCODING) {
                     compress = None;
                 }
@@ -1781,12 +1830,12 @@ async fn write_body(
     session: &mut Session,
     chunk: Option<Bytes>,
     end: bool,
-    compress: &mut Option<ResponseCompressionCtx>,
+    compress: &mut Option<Encoder>,
 ) -> Result<()> {
     let Some(encoder) = compress.as_mut() else {
         return session.write_response_body(chunk, end).await;
     };
-    match encoder.response_body_filter(chunk.as_ref(), end) {
+    match encoder.encode(chunk.as_ref(), end) {
         Some(bytes) => session.write_response_body(Some(bytes), end).await,
         None if end => session.write_response_body(None, true).await,
         None => Ok(()),
@@ -1998,10 +2047,10 @@ async fn serve_file(
     let mut compress = if precompressed || !varies || coding.is_none() {
         None
     } else {
-        compressor(location, session.req_header())
+        compressor(location.codings, session.req_header())
     };
     if let Some(encoder) = compress.as_mut() {
-        encoder.response_header_filter(&mut header, length == 0);
+        encoder.ctx.response_header_filter(&mut header, length == 0);
         // Marking the header is how the encoder says it took the job. When it did not -- a slice too
         // short for its own floor, a type it will not touch -- the bytes go out as they are, rather
         // than being fed to something that swallows them and answers nothing.
@@ -2066,4 +2115,142 @@ async fn serve_file(
         }
     }
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn request(accept_encoding: &str) -> RequestHeader {
+        let mut req = RequestHeader::build(Method::GET, b"/", None).unwrap();
+        req.insert_header(header::ACCEPT_ENCODING, accept_encoding)
+            .unwrap();
+        req
+    }
+
+    /// One response through the encoder the way the proxy drives it: headers, then chunks, then the
+    /// end. Returns the bytes as they went out.
+    fn compress(codings: Codings, accept_encoding: &str, chunks: &[&str]) -> Vec<u8> {
+        let req = request(accept_encoding);
+        let mut encoder = compressor(codings, &req).expect("a coding is on");
+        // A header the encoder will accept the job on: its own floor is a type it knows and a body
+        // long enough to be worth a stream, both of which the real paths carry from the start.
+        let plain: usize = chunks.iter().map(|c| c.len()).sum();
+        let mut headers = ResponseHeader::build(200, Some(2)).unwrap();
+        headers
+            .append_header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .unwrap();
+        headers
+            .append_header(header::CONTENT_LENGTH, plain.to_string())
+            .unwrap();
+        encoder.ctx.response_header_filter(&mut headers, false);
+        assert!(
+            headers.headers.contains_key(header::CONTENT_ENCODING),
+            "the encoder took the job"
+        );
+        let last = chunks.len() - 1;
+        let mut out = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let body = Bytes::from(chunk.to_string());
+            if let Some(bytes) = encoder.encode(Some(&body), i == last) {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        out
+    }
+
+    /// A body over the encoder's own floor and over one brotli block.
+    fn body() -> String {
+        "orbweb compresses on the way out ".repeat(24)
+    }
+
+    #[test]
+    fn a_brotli_body_is_a_closed_stream() {
+        let body = body();
+        let out = compress(
+            Codings {
+                br: Some(4),
+                ..Default::default()
+            },
+            "br",
+            &[&body],
+        );
+        assert_eq!(
+            out.last(),
+            Some(&0x03),
+            "the empty final block pingora's flush never writes"
+        );
+        let mut plain = Vec::new();
+        brotli::Decompressor::new(&out[..], 4096)
+            .read_to_end(&mut plain)
+            .expect("a decoder that insists the stream be closed must accept it");
+        assert_eq!(plain, body.as_bytes());
+
+        // That byte is the whole difference: these are the bytes pingora used to hand over, and a
+        // browser calls them `ERR_CONTENT_DECODING_FAILED` while curl shrugs and moves on.
+        let mut lenient = Vec::new();
+        assert!(
+            brotli::Decompressor::new(&out[..out.len() - 1], 4096)
+                .read_to_end(&mut lenient)
+                .is_err(),
+            "the same body without the final block is a truncated stream"
+        );
+    }
+
+    #[test]
+    fn a_brotli_body_split_across_chunks_is_still_one_stream() {
+        // The terminator belongs to the stream, not to the chunk that happened to carry the end of
+        // the body: a file served in pieces ends with one final block, not one per write.
+        let first = "a".repeat(4096);
+        let second = "b".repeat(4096);
+        let out = compress(
+            Codings {
+                br: Some(4),
+                ..Default::default()
+            },
+            // The client's order puts gzip first; orbweb still answers with brotli.
+            "gzip, deflate, br",
+            &[&first, &second],
+        );
+        assert_eq!(out.last(), Some(&0x03));
+        let mut plain = Vec::new();
+        brotli::Decompressor::new(&out[..], 4096)
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert_eq!(plain, format!("{first}{second}").into_bytes());
+    }
+
+    #[test]
+    fn a_coding_with_its_own_footer_gets_no_extra_byte() {
+        // Gzip and zstd close their streams themselves; appending brotli's terminator to those would
+        // corrupt a body no one had broken.
+        let body = body();
+        let gzip = compress(
+            Codings {
+                gzip: Some(6),
+                ..Default::default()
+            },
+            "gzip",
+            &[&body],
+        );
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&gzip[..])
+            .read_to_end(&mut plain)
+            .expect("a complete gzip stream");
+        assert_eq!(plain, body.as_bytes());
+
+        let zstd = compress(
+            Codings {
+                zstd: Some(3),
+                ..Default::default()
+            },
+            "zstd",
+            &[&body],
+        );
+        assert_eq!(
+            zstd::stream::decode_all(&zstd[..]).expect("a complete zstd frame"),
+            body.as_bytes()
+        );
+    }
 }
