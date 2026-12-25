@@ -13,6 +13,7 @@ ok()   { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
 bad()  { fails+=("$1"); printf 'FAIL %s\n       got: %s\n' "$1" "$2"; }
 want() { [ "$2" = "$3" ] && ok "$1" || bad "$1" "want $3, got $2"; }
 has()  { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "no '$3' in: $2";; esac; }
+hasnt() { case "$2" in *"$3"*) bad "$1" "unexpected '$3' in: $2";; *) ok "$1";; esac; }
 
 req() { # req HOST PATH -> "<status>\n<body>"
   local code
@@ -252,6 +253,11 @@ printf 'top secret\n' > tmp/web/admin/secret.txt
 printf '<h1>sub index</h1><a href="rel.txt">rel</a>' > tmp/web/sub/index.html
 printf 'relative target\n' > tmp/web/sub/rel.txt
 printf 'listing only\n' > tmp/web/listing/nofile.txt
+# 预压缩的替身:旁边有 `.gz` 时 orbweb 直接发那一份字节(校验符也按它算),没有才当场压。
+printf 'the bytes a shipped .gz stands for, repeated aaaaaaaaaaaaaaaaaaaaaaaaaa\n' > tmp/web/side.txt
+gzip -9 -c tmp/web/side.txt > tmp/web/side.txt.gz
+# 短到不值得压:2 字节,gzip 的头与尾比省下来的还多
+printf 'xy\n' > tmp/web/tiny.txt
 printf 'x\n' > tmp/web/unreadable.txt
 chmod 000 tmp/web/unreadable.txt
 rm -f tmp/access.log tmp/error.log tmp/site-access.log
@@ -283,6 +289,21 @@ for _ in $(seq 6); do
 done
 [ "$a1" -ge 1 ] && [ "$a2" -ge 3 ] && ok "weighted 1:2 spread (a1=$a1 a2=$a2)" || bad "weighted 1:2 spread" "a1=$a1 a2=$a2"
 want "Host kept by default" "$(req app.test / | grep -o '"host": "app.test"')" '"host": "app.test"'
+
+# --- Server -----------------------------------------------------------------
+# 回源的响应本来带的是后端的名字(python 的 http.server 会写 `Server: Python/...`),
+# orbweb 自己生成的那些本来一个字都不写,pingora 的错误页本来写 `Server: Pingora`。
+has "a proxied response says who proxied it" "$(hdrs app.test /)" 'server: orbweb'
+hasnt "and not who the backend was" "$(hdrs app.test /)" 'server: python'
+has "a return location says it too" "$(hdrs app.test /healthz)" 'server: orbweb'
+has "a static file says it too" "$(hdrs static.test /data.txt)" 'server: orbweb'
+has "an unknown host's 404 says it too" "$(hdrs nobody.test /)" 'server: orbweb'
+has "a refused request says it too" "$(hdrs deny.test /)" 'server: orbweb'
+has "a 413 from the body cap says it too" \
+  "$(curl -sS -m 5 -D - -o /dev/null -H 'Host: body.test' -X POST --data-binary @/dev/null "$BASE/" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" 'server: orbweb'
+hasnt "clear_response_headers takes it off" "$(hdrs srv.test /clear)" 'server:'
+has "response_headers replaces it" "$(hdrs srv.test /custom)" 'server: not-orbweb'
+has "and the default holds where neither is written" "$(hdrs srv.test /)" 'server: orbweb'
 
 # --- access control ---------------------------------------------------------
 want "deny 127.0.0.0/8 -> 403" "$(status deny.test /)" "403"
@@ -468,6 +489,81 @@ want "unreadable file -> 403" "$(status static.test /unreadable.txt)" "403"
 want "If-Range that matches keeps the 206" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H "If-Range: $etag" -H 'Range: bytes=5-' "$BASE/data.txt")" "206 95"
 want "If-Range from an older file -> full 200" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H 'If-Range: "1-1"' -H 'Range: bytes=5-9' "$BASE/data.txt")" "200 100"
 want "non-ascii directory keeps its Location" "$(hdrs static.test /café | grep '^location:')" 'location: /caf%c3%a9/'
+
+# --- 静态压缩 ---------------------------------------------------------------
+# 同一份目录,gzip 开着:旁边有 `.gz` 就直接发那一份字节,没有就当场压。
+gzhdrs() { # gzhdrs PATH [AE] -> gz.test 的响应头(小写)
+  if [ -n "${2:-}" ]; then
+    curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' -H "Accept-Encoding: $2" "$BASE$1" 2>/dev/null
+  else
+    curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' "$BASE$1" 2>/dev/null
+  fi | tr -d '\r' | tr '[:upper:]' '[:lower:]'
+}
+has "a static file is compressed for a client that can take gzip" "$(gzhdrs /data.txt gzip)" 'content-encoding: gzip'
+has "and the answer says it depends on Accept-Encoding" "$(gzhdrs /data.txt gzip)" 'vary: accept-encoding'
+hasnt "the plain length is not promised for a compressed body" "$(gzhdrs /data.txt gzip)" 'content-length: 100'
+curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -o /tmp/orb_gz.body "$BASE/data.txt"
+want "and it decodes back to the file" "$(gzip -dc < /tmp/orb_gz.body | wc -c | tr -d ' ')" "100"
+want "the same URL for a client that cannot take gzip is the plain file" \
+  "$(curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: br' "$BASE/data.txt" | md5_of)" "$(md5_of < tmp/web/data.txt)"
+hasnt "which is never handed gzip bytes" "$(gzhdrs /data.txt br)" 'content-encoding:'
+has "but is told the answer varies anyway" "$(gzhdrs /data.txt br)" 'vary: accept-encoding'
+has "a client naming no encoding is told the same" "$(gzhdrs /data.txt)" 'vary: accept-encoding'
+hasnt "a location without gzip says nothing about encodings" "$(hdrs static.test /data.txt)" 'vary:'
+hasnt "a file too short to be worth compressing is left alone" "$(gzhdrs /tiny.txt gzip)" 'content-encoding:'
+hasnt "and carries no claim that it varies" "$(gzhdrs /tiny.txt gzip)" 'vary:'
+# 预压缩的那一份:旁边有 `.gz` 就不压了,直接发它
+gzlen=$(wc -c < tmp/web/side.txt.gz | tr -d ' ')
+has "a shipped .gz is served for the name it stands for" "$(gzhdrs /side.txt gzip)" 'content-encoding: gzip'
+has "under the type of the file it decodes to" "$(gzhdrs /side.txt gzip)" 'content-type: text/plain'
+has "measured by the sidecar's own bytes" "$(gzhdrs /side.txt gzip)" "content-length: $gzlen"
+curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -o /tmp/orb_side.body "$BASE/side.txt"
+want "which decodes to the file it stands for" "$(gzip -dc < /tmp/orb_side.body)" "$(cat tmp/web/side.txt)"
+plain_tag=$(gzhdrs /side.txt | sed -n 's/^etag: //p')
+gz_tag=$(gzhdrs /side.txt gzip | sed -n 's/^etag: //p')
+{ [ -n "$plain_tag" ] && [ -n "$gz_tag" ] && [ "$plain_tag" != "$gz_tag" ]; } \
+  && ok "the two variants carry different validators ($plain_tag vs $gz_tag)" \
+  || bad "the two variants carry different validators" "plain=$plain_tag gz=$gz_tag"
+want "the plain variant's tag does not answer for the compressed one" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H "If-None-Match: $plain_tag" "$BASE/side.txt")" "200"
+want "the compressed variant's own tag does" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H "If-None-Match: $gz_tag" "$BASE/side.txt")" "304"
+want "a range of a sidecar is a range over its own bytes" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' "$BASE/side.txt")" "206 2"
+has "and says which bytes of the sidecar's total" \
+  "$(curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' "$BASE/side.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" \
+  "content-range: bytes 0-1/$gzlen"
+want "those two bytes are the sidecar's own first two" \
+  "$(curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' "$BASE/side.txt" | od -An -tx1 | tr -d ' \n')" \
+  "$(od -An -tx1 -N2 < tmp/web/side.txt.gz | tr -d ' \n')"
+has "HEAD describes the bytes a GET would send" \
+  "$(curl -sSI -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/side.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" 'content-encoding: gzip'
+has "a direct request for the .gz keeps its own type" "$(gzhdrs /side.txt.gz)" 'content-type: application/gzip'
+hasnt "and is not compressed a second time" "$(gzhdrs /side.txt.gz gzip)" 'content-encoding:'
+# 当场压的那条:区间照旧是明文的区间,压的是那一段
+curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=100-199' -o /tmp/orb_gzrange.body "$BASE/big.txt"
+want "a range of a streamed file is compressed as the slice it asked for" \
+  "$(gzip -dc < /tmp/orb_gzrange.body | md5_of)" "$(slice_md5 tmp/web/big.txt 100 199)"
+has "a generated listing is compressed too" "$(gzhdrs /listing/ gzip)" 'content-encoding: gzip'
+# 短到压缩器自己不肯接的那一段:字节得原样出去,不能被一个空转的编码器吞掉
+want "a slice too short for the compressor still arrives whole" \
+  "$(curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-3' "$BASE/data.txt")" "xxxx"
+# 配置防呆:`return` 的正文是配置里那几十字节,压它没有意义;静态文件有正文,不再告警
+cat > tmp/gz-warn.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18099"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /r, return: 200, gzip: true}
+      - {path: /, root: /Users/xxf/work/orbweb/tmp/web, gzip: true}
+YAML
+has "check warns about gzip on a return location" "$($BIN check -c tmp/gz-warn.yaml 2>&1)" \
+  "a \`return\` location has neither"
+want "and only there -- a static location has bytes to compress" \
+  "$($BIN check -c tmp/gz-warn.yaml 2>&1 | grep -c 'gzip')" "1"
+rm -f tmp/gz-warn.yaml
 
 # --- static fallback (SPA 要的 try_files) -------------------------------------
 want "fallback answers a deep link with the entry file" \

@@ -449,7 +449,7 @@ sites:
         gzip: true
 YAML
 has 'check warns that gzip on a self-answering location compresses nothing' \
-  "$($BIN check -c tmp/cache_warn1.yaml 2>&1)" 'answers by itself, so nothing here is ever compressed'
+  "$($BIN check -c tmp/cache_warn1.yaml 2>&1)" 'a `return` location has neither'
 
 # --- the budget is a start-up setting ---------------------------------------
 # Changing it must be refused by name, not silently applied to a live store.

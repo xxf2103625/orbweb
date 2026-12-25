@@ -27,13 +27,13 @@
 | ACME 自动签发与续期 | 已实现 | HTTP-01、TLS-ALPN-01(站点没有明文口时用 443 的握手)与 DNS-01(后者签 `*.example.com`,站点可以完全连不通);首次签发要人点一下(`POST /certs/issue`),续期自动;真实域名签发+续期待验,见 [08-tls-acme.md](08-tls-acme.md) |
 | Web 配置页面 | 已实现 | 内嵌单页挂在 admin 口的 `/ui/`:token 登录换会话 cookie(带 CSRF 与登录限速)、站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(SSE)、指标图(QPS/延迟分位/错误率/命中率),见 [09-web-ui.md](09-web-ui.md) |
 | `/metrics` | 已实现 | Prometheus 文本 + `/healthz`、`/readyz`、运行期调日志级别,见 [10-metrics.md](10-metrics.md) |
-| 响应压缩 | 已实现 | location 级 `gzip`,逐块流式压缩(不整包缓冲);与缓存配合:存的是压缩后的字节,键里带 `accept-encoding`,见 [04-features.md](04-features.md) 的响应压缩 |
+| 响应压缩 | 已实现 | location 级 `gzip`,逐块流式压缩(不整包缓冲);回源的响应与静态文件都压,静态另有「旁边有 `.gz` 就直发」的零拷贝形态;与缓存配合:存的是压缩后的字节,键里带 `accept-encoding`,见 [04-features.md](04-features.md) 的响应压缩 |
 | HTTP/3 (QUIC) | 预留 | 首版 HTTP/1.1 + H2 + WebSocket |
 | gRPC(h2 上游) | h2 已验证,gRPC 未验证 | `tmp/h2_check.sh` 断言了回源那一跳的 ALPN 协商、头与多帧请求体、错误透传;gRPC 要一个真 gRPC 后端才好验 |
 
 ## 明确不做的
 
-- **静态响应的压缩**:回源响应走的是逐块的流式压缩器,所以压缩并不要求整包缓冲 —— 早先「压缩 = 在代理路径上缓冲整包,因此不做」的判断在这个压缩器面前不成立,已改。但静态文件由 orbweb 自己写出,不经过那条流水线,既不即时压缩也没有「旁边有 `.gz` 就直接发」的零拷贝形态,要压静态站目前得让后端压(见 [11-roadmap.md](11-roadmap.md) 的已知限制)。
+- **除 gzip 之外的编码**:`gzip:` 只承诺 gzip。压缩器认得 br、zstd,但 orbweb 没有给它们配置入口,也不按客户端能力在多种编码之间挑(那要连「同一 URL 的多种形态各存一份」一起做,是磁盘后端那批事)。
 - **nginx 模块 API / Lua**:不打算提供脚本扩展点。需要动态决策时走 Admin API 或配置字段,而不是在请求路径上跑解释器。
 - **邮件代理、TCP/UDP 流代理**:pingora 的强项是 HTTP,流代理属于另一类工具。
 

@@ -20,6 +20,7 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::lb::Backend;
 use pingora::prelude::{Error, ErrorSource, HTTPStatus, HttpPeer, Result};
 use pingora::protocols::http::compression::{Algorithm, ResponseCompressionCtx};
+use pingora::protocols::http::error_resp::gen_error_response;
 use pingora::protocols::l4::socket::SocketAddr;
 use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
@@ -60,6 +61,7 @@ async fn respond_text(session: &mut Session, status: u16, body: &[u8]) -> Result
         .append_header("Content-Length", body.len().to_string())
         .ok();
     header.append_header("Connection", "close").ok();
+    stamp_server_header(&mut header);
     let end = body.is_empty();
     session.write_response_header(Box::new(header), end).await?;
     if !end {
@@ -313,7 +315,7 @@ impl Orbweb {
         // socket) matches no rule, which is how nginx treats `allow`/`deny` against `unix:`.
         if ctx.client_ip.is_some_and(|ip| !acl.allows(ip)) {
             ctx.status = 403;
-            session.respond_error(403).await?;
+            respond_error(session, 403).await?;
             return Ok(GateOutcome::Answered);
         }
         Ok(GateOutcome::Passed)
@@ -363,7 +365,7 @@ impl ProxyHttp for Orbweb {
         };
         let Some(site) = site else {
             ctx.status = 404;
-            session.respond_error(404).await?;
+            respond_error(session, 404).await?;
             return Ok(true);
         };
         ctx.site = Some(site.clone());
@@ -426,7 +428,7 @@ impl ProxyHttp for Orbweb {
                                         "site `{}`: rewrite chain did not settle after {MAX_REWRITES} hops",
                                         site.name
                                     );
-                                    session.respond_error(500).await?;
+                                    respond_error(session, 500).await?;
                                     return Ok(true);
                                 }
                             }
@@ -450,7 +452,7 @@ impl ProxyHttp for Orbweb {
         }
         let Some(index) = matched else {
             ctx.status = 404;
-            session.respond_error(404).await?;
+            respond_error(session, 404).await?;
             return Ok(true);
         };
 
@@ -477,7 +479,7 @@ impl ProxyHttp for Orbweb {
             let declared = content_length(session);
             if cap > 0 && declared.is_some_and(|len| len > cap) {
                 ctx.status = 413;
-                session.respond_error(413).await?;
+                respond_error(session, 413).await?;
                 return Ok(true);
             }
         }
@@ -498,7 +500,7 @@ impl ProxyHttp for Orbweb {
             // location whose chain came back to where it started: nothing was ever going to
             // answer it. nginx answers 404 for a location without a content handler.
             ctx.status = 404;
-            session.respond_error(404).await?;
+            respond_error(session, 404).await?;
             return Ok(true);
         };
         match self.pools.get(name) {
@@ -510,7 +512,7 @@ impl ProxyHttp for Orbweb {
                     self.listen_id
                 );
                 ctx.status = 500;
-                session.respond_error(500).await?;
+                respond_error(session, 500).await?;
                 return Ok(true);
             }
         }
@@ -728,6 +730,8 @@ impl ProxyHttp for Orbweb {
             }
         }
         account_upstream_time(ctx);
+        // Before the location's edits, so they can still drop or replace it.
+        stamp_server_header(upstream_response);
 
         if let Some(location) = self.location(ctx) {
             // Written before the location's own header edits so `response_headers` can override or
@@ -924,8 +928,7 @@ impl ProxyHttp for Orbweb {
             },
         };
         if code > 0 {
-            session
-                .respond_error(code)
+            respond_error(session, code)
                 .await
                 .unwrap_or_else(|e| log::debug!("downstream gone before error response: {e}"));
         }
@@ -1286,6 +1289,9 @@ async fn respond_with(
     header
         .append_header("Content-Length", body.len().to_string())
         .ok();
+    // A refusal made before any location was chosen has no `clear`/`response_headers` to run, but
+    // it is still this proxy answering.
+    stamp_server_header(&mut header);
     if let Some(location) = location {
         apply_location_headers(&mut header, location);
     }
@@ -1299,11 +1305,44 @@ async fn respond_with(
     Ok(())
 }
 
+/// What every response says it came from.
+///
+/// Two defaults would otherwise leak through: a proxied response carries the backend's `Server`
+/// (`gunicorn/21.2`, whatever the origin chose), and pingora's own error pages -- the 404 for a
+/// path with no file, the 413 over `max_body_size`, the 502 of a dead backend -- say
+/// `Server: Pingora`, a name no configuration in this repository mentions.
+///
+/// Stamped before a location's `clear_response_headers` / `response_headers` run, on both the
+/// upstream path and the self-generated one, so both keep the last word: `clear: [server]` takes
+/// it off the response entirely, `response_headers: {server: ...}` replaces it.
+fn stamp_server_header(header: &mut ResponseHeader) {
+    header
+        .insert_header(header::SERVER, HeaderValue::from_static("orbweb"))
+        .ok();
+}
+
+/// pingora's error page for this status, with this proxy's identity on it.
+///
+/// [`Session::respond_error`] writes `gen_error_response` verbatim, and that header is built with
+/// pingora's name in it. Everything else about it is kept, including the connection close that
+/// `write_error_response` asks for and the skip when a response already went out.
+async fn respond_error(session: &mut Session, status: u16) -> Result<()> {
+    let mut header = gen_error_response(status);
+    stamp_server_header(&mut header);
+    session
+        .as_downstream_mut()
+        .write_error_response(header, Bytes::new())
+        .await
+}
+
 /// A location's `response_headers` and `clear_response_headers`, applied to a response orbweb
 /// generated itself. `response_filter` only ever sees an upstream response, so without this the
 /// same setting would silently do nothing on a `root`/`alias` or `return` location. The status
 /// filter is nginx's: `add_header` applies to these codes and to nothing else.
 fn apply_location_headers(header: &mut ResponseHeader, location: &Location) {
+    // Above the status filter, not inside it: nginx's `add_header` is for the successful codes,
+    // but the identity header belongs on the 403 and the 429 too.
+    stamp_server_header(header);
     if !matches!(
         header.status.as_u16(),
         200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308
@@ -1509,11 +1548,11 @@ async fn serve_static(
             Ok(301)
         }
         Decision::MethodNotAllowed => {
-            session.respond_error(405).await?;
+            respond_error(session, 405).await?;
             Ok(405)
         }
         Decision::NotFound => {
-            session.respond_error(404).await?;
+            respond_error(session, 404).await?;
             Ok(404)
         }
         Decision::Autoindex { dir } => {
@@ -1521,12 +1560,12 @@ async fn serve_static(
             let body = match staticfile::render_autoindex(&dir, &path) {
                 Ok(body) => body,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    session.respond_error(404).await?;
+                    respond_error(session, 404).await?;
                     return Ok(404);
                 }
                 // A directory the worker may stat but not read is forbidden, not broken.
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    session.respond_error(403).await?;
+                    respond_error(session, 403).await?;
                     return Ok(403);
                 }
                 Err(e) => {
@@ -1541,13 +1580,29 @@ async fn serve_static(
             header
                 .append_header("Content-Length", body.len().to_string())
                 .ok();
-            apply_location_headers(&mut header, location);
+            // A listing is generated here, so there is no sidecar to serve instead of it: this one
+            // is compressed on the way out or not at all.
+            let varies = location.gzip.is_some()
+                && staticfile::compressible("text/html; charset=utf-8", body.len() as u64);
+            if varies {
+                header.append_header(header::VARY, "accept-encoding").ok();
+            }
+            let mut compress = if varies && wants_gzip(location, session.req_header()) {
+                gzip_encoder(location, session.req_header())
+            } else {
+                None
+            };
             let end = body.is_empty() || session.req_header().method == http::method::Method::HEAD;
+            if let Some(encoder) = compress.as_mut() {
+                encoder.response_header_filter(&mut header, end);
+                if !header.headers.contains_key(header::CONTENT_ENCODING) {
+                    compress = None;
+                }
+            }
+            apply_location_headers(&mut header, location);
             session.write_response_header(Box::new(header), end).await?;
             if !end {
-                session
-                    .write_response_body(Some(Bytes::from(body)), true)
-                    .await?;
+                write_body(session, Some(Bytes::from(body)), true, &mut compress).await?;
             }
             Ok(200)
         }
@@ -1664,6 +1719,35 @@ async fn serve_multipart(
     Ok(206)
 }
 
+/// Whether this request is to be answered with compressed bytes: the location compresses, and the
+/// first coding the compressor recognises in `Accept-Encoding` is gzip. The same rule the cache key
+/// uses, so the variant a client gets is the one its key says it gets.
+fn wants_gzip(location: &Location, req: &RequestHeader) -> bool {
+    cache::encoding_class(&req.headers, location.gzip.is_some()) == Some("gzip")
+}
+
+/// One body chunk out, through the encoder when this response is being compressed.
+///
+/// The encoder answers `None` for a chunk it swallowed without producing bytes -- normal in the
+/// middle of a stream -- and on the last call for whatever the footer needs. The stream still has
+/// to be ended, so a final call that produced nothing writes an empty last chunk rather than
+/// nothing at all.
+async fn write_body(
+    session: &mut Session,
+    chunk: Option<Bytes>,
+    end: bool,
+    compress: &mut Option<ResponseCompressionCtx>,
+) -> Result<()> {
+    let Some(encoder) = compress.as_mut() else {
+        return session.write_response_body(chunk, end).await;
+    };
+    match encoder.response_body_filter(chunk.as_ref(), end) {
+        Some(bytes) => session.write_response_body(Some(bytes), end).await,
+        None if end => session.write_response_body(None, true).await,
+        None => Ok(()),
+    }
+}
+
 /// A file's metadata, the descriptor it came from, and the bytes that came with opening it.
 struct Opened {
     meta: FileMeta,
@@ -1718,25 +1802,47 @@ async fn serve_file(
     location: &Location,
     files: &StaticSite,
 ) -> Result<u16> {
+    // Which bytes answer this request: the file, or the precompressed one the operator shipped
+    // beside it. The sidecar is opened first, so a file that has one costs one open rather than
+    // two. Any failure on it -- missing, unreadable, not even a regular file -- falls through to
+    // the file the configuration actually names, and that one's errors are the ones worth
+    // reporting.
+    let gz_client = wants_gzip(location, session.req_header());
+    let sidecar = gz_client.then(|| staticfile::gz_sidecar(path));
+    let mut served = path;
+    let mut precompressed = false;
     // Open before anything goes downstream: a file the worker can stat but not read is a 403,
     // which a half-written 200 cannot say afterwards. The metadata then comes from the same
     // descriptor, so the size and validators describe the bytes actually being streamed.
-    let opened = match open_static(path) {
-        Ok(opened) => opened,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            session.respond_error(404).await?;
-            return Ok(404);
+    let opened = match sidecar.as_deref().map(open_static) {
+        Some(Ok(found)) => {
+            served = sidecar.as_deref().unwrap_or(path);
+            precompressed = true;
+            found
         }
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            session.respond_error(403).await?;
-            return Ok(403);
-        }
-        Err(e) => {
-            return Err(Error::new_str("static file open failed")
-                .more_context(format!("{}: {e}", path.display())));
-        }
+        _ => match open_static(path) {
+            Ok(opened) => opened,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                respond_error(session, 404).await?;
+                return Ok(404);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                respond_error(session, 403).await?;
+                return Ok(403);
+            }
+            Err(e) => {
+                return Err(Error::new_str("static file open failed")
+                    .more_context(format!("{}: {e}", path.display())));
+            }
+        },
     };
     let meta = opened.meta;
+    // The answer depends on `Accept-Encoding` whenever this location compresses and these are the
+    // kind of bytes it would compress. The header goes on the plain variant too: a cache that never
+    // saw it has no way to know the other one exists, and would happily hand compressed bytes to a
+    // client that never asked for them.
+    let varies = location.gzip.is_some()
+        && (precompressed || staticfile::compressible(staticfile::content_type(path), meta.len));
     let (mut header, outcome) = {
         let req = session.req_header();
         let info = RequestInfo {
@@ -1744,9 +1850,16 @@ async fn serve_file(
             method: req.method.as_str(),
             headers: &req.headers,
         };
-        // 排版从缓存里拿,校验符本身还是上面那次 fstat 的:文件真换了就重排。
-        let template = files.header_template(path, &meta);
-        let header = staticfile::response_header(path, &meta, &info, Some(&template));
+        // 排版从缓存里拿。校验符按真正发出去的那份字节算(可能是 sidecar 的 fstat),类型按被它
+        // 代表的那个名字说:客户端解开的是它要的那个文件。
+        let template = files.header_template_as(served, path, &meta);
+        let mut header = staticfile::response_header(path, &meta, &info, Some(&template));
+        if precompressed {
+            header.insert_header(header::CONTENT_ENCODING, "gzip").ok();
+        }
+        if varies {
+            header.append_header(header::VARY, "accept-encoding").ok();
+        }
         // A 304 carries no body, so the range does not matter.
         let outcome = if header.status == StatusCode::NOT_MODIFIED {
             RangeOutcome::Full
@@ -1778,6 +1891,7 @@ async fn serve_file(
                 .insert_header("Content-Range", format!("bytes */{}", meta.len))
                 .ok();
             header.insert_header("Content-Length", "0").ok();
+            stamp_server_header(&mut header);
             session
                 .write_response_header(Box::new(header), true)
                 .await?;
@@ -1808,6 +1922,25 @@ async fn serve_file(
     let length = meta.len.min(end.saturating_sub(start).saturating_add(1));
     let status = header.status.as_u16();
     let head = session.req_header().method == http::method::Method::HEAD;
+    // No sidecar to hand over, so compress on the way out with the encoder the proxy path already
+    // runs: the header changes are then the same ones (chunked, weakened `ETag`, `Vary`), and the
+    // bytes a client gets are the same bytes either way. It declines a `HEAD` (nothing to
+    // compress) and a client that cannot take gzip. A range stays a range over the plain bytes --
+    // what the client decodes is the range it asked for.
+    let mut compress = if precompressed || !varies || !gz_client {
+        None
+    } else {
+        gzip_encoder(location, session.req_header())
+    };
+    if let Some(encoder) = compress.as_mut() {
+        encoder.response_header_filter(&mut header, length == 0);
+        // Marking the header is how the encoder says it took the job. When it did not -- a slice too
+        // short for its own floor, a type it will not touch -- the bytes go out as they are, rather
+        // than being fed to something that swallows them and answers nothing.
+        if !header.headers.contains_key(header::CONTENT_ENCODING) {
+            compress = None;
+        }
+    }
     apply_location_headers(&mut header, location);
     session
         .write_response_header(Box::new(header), head || length == 0)
@@ -1824,9 +1957,13 @@ async fn serve_file(
     let mut from_head = 0usize;
     if from < head.len() {
         let take = (head.len() - from).min(length as usize);
-        session
-            .write_response_body(Some(head.slice(from..from + take)), length == take as u64)
-            .await?;
+        write_body(
+            session,
+            Some(head.slice(from..from + take)),
+            length == take as u64,
+            &mut compress,
+        )
+        .await?;
         from_head = take;
     }
     let mut left = length - from_head as u64;
@@ -1855,9 +1992,7 @@ async fn serve_file(
         // `read < want` means the file was truncated while it was being sent: end the
         // response now rather than waiting for bytes that will not come.
         let done = left == 0 || read < want;
-        session
-            .write_response_body(Some(Bytes::from(buf)), done)
-            .await?;
+        write_body(session, Some(Bytes::from(buf)), done, &mut compress).await?;
         if done {
             break;
         }

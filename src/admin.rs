@@ -373,6 +373,18 @@ fn router(state: Arc<AdminState>) -> Router {
         .merge(gated)
         .merge(page)
         .with_state(state)
+        // Outside everything else, so an unmatched path's 404 carries it too: which program is
+        // answering is the one thing a caller should never have to guess per endpoint.
+        .layer(axum::middleware::from_fn(stamp_server))
+}
+
+/// `Server: orbweb` on every answer from the management port, as on every answer from the proxy.
+async fn stamp_server(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert(header::SERVER, HeaderValue::from_static("orbweb"));
+    response
 }
 
 /// Everything the page is served with. `unsafe-inline` for styles is vite's doing — it inlines the

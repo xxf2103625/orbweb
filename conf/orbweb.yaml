@@ -156,10 +156,13 @@ sites:
     #     upstream: app-a
     #     limits: {rate: 20, burst: 40}
 
-    # `gzip` compresses a proxied response on the way out; the mapping form sets the level
-    # (`gzip: {level: 9}`, 1..=9, default 6). It pairs with `cache:` -- what the first reader gets
-    # is what gets stored, and the stored key carries which coding that was, so a client that asked
-    # for something else is never handed these bytes.
+    # `gzip` compresses a response on the way out -- a backend's, or a static file's. With
+    # `index.html.gz` beside `index.html` those bytes go out as they are and nothing is compressed
+    # at request time; the mapping form sets the level (`gzip: {level: 9}`, 1..=9, default 6).
+    # It pairs with `cache:` -- what the first reader gets is what gets stored, and the stored key
+    # carries which coding that was, so a client that asked for something else is never handed
+    # these bytes. Static responses carry `Vary: Accept-Encoding` on both variants, compressed or
+    # not, whether or not they are cached.
     #   - path: /
     #     upstream: app-a
     #     cache: true

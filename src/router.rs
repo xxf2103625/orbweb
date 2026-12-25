@@ -395,13 +395,17 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
     } else {
         inherited.name.to_string().into_boxed_str()
     };
-    // Compression happens on the way back from a backend, so a level written on a location that
-    // answers by itself has nothing to compress -- the same rule the cache policy below follows.
+    // Compression happens on the bytes going out: what came back from a backend, or what came out
+    // of a file (see `serve_file` -- a sidecar when the operator shipped one, the file itself
+    // otherwise). A `return` location has neither: its body is a string written in the
+    // configuration, so a level on it has nothing to compress -- the same rule the cache policy
+    // below follows.
+    let compresses = lc.upstream.is_some() || lc.root.is_some() || lc.alias.is_some();
     let gzip = lc
         .gzip
         .as_ref()
         .and_then(|g| g.level())
-        .filter(|_| lc.upstream.is_some());
+        .filter(|_| compresses);
     // A compressing location keys on the coding the client will get, which is what makes the
     // `Vary: Accept-Encoding` the compressor writes onto every compressible answer -- to itself,
     // whether or not this client could take it -- a field the key covers rather than a reason to
