@@ -599,6 +599,29 @@ cn.request('GET', '/data.txt', headers={'Host': 'gz.test', 'Accept-Encoding': 'g
 b = cn.getresponse(); body = b.read()
 print(a.status, b.status, len(body))
 " 2>/dev/null)" "200 200 24"
+# 一条连接服务多少个请求:`server.keepalive_requests` 在这里配成 4,所以第 4 个响应带
+# `Connection: close`,第 5 个得换一条连接。pingora 那边的计数是「还能复用几次」(复用时才减一),
+# src/main.rs 把它差一成「服务几个请求」才等于 nginx 的 `keepalive_requests` —— 这条钉住那个差一。
+want "a connection serves exactly keepalive_requests and then closes" \
+  "$(python3 -c "
+import http.client as c
+port = ${BASE#http://127.0.0.1:}
+cn = c.HTTPConnection('127.0.0.1', port, timeout=5)
+seen = []
+for _ in range(6):
+    try:
+        cn.request('GET', '/', headers={'Host': 'static.test'})
+        r = cn.getresponse(); r.read()
+    except Exception:
+        break
+    seen.append(r.getheader('connection'))
+    if cn.sock is None or cn.sock.fileno() == -1:
+        break
+cn2 = c.HTTPConnection('127.0.0.1', port, timeout=5)
+cn2.request('GET', '/', headers={'Host': 'static.test'})
+after = cn2.getresponse().status
+print(','.join(seen), len(seen), after)
+" 2>/dev/null)" "keep-alive,keep-alive,keep-alive,close 4 200"
 # 替身得是普通文件:目录能 open 成功,读到一半才说不,那时长度已经发出去了。这两种替身都不该用,
 # 但响应仍然是压过的 —— 要验的是「发出去的是配置里那个文件的字节与校验符」,不是「没有编码」。
 want "a sidecar that is a directory is not used" \

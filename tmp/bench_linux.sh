@@ -82,6 +82,18 @@ http {
     server_name bench-upstream;
     root $RUN/www;
   }
+  # Upstream connection reuse, so the proxy cells compare reuse against reuse. Without this block
+  # nginx opens a new upstream connection for every request -- caching them is this module's
+  # keepalive directive, and there is no default -- while pingora's proxy reuses by default, so the
+  # two proxy cells were measuring orbweb reusing against nginx reconnecting. proxy_http_version 1.1
+  # and an empty Connection are what the reuse needs on the request side. (No backticks in here for
+  # the reason two blocks down spells out: this heredoc is unquoted, and the first draft of this
+  # comment had them, so bash ran "keepalive" and "Connection" as commands.)
+  upstream bench {
+    server $UPSTREAM;
+    keepalive 64;
+    keepalive_requests 1000;
+  }
   server {
     listen $NGINX_STATIC;
     server_name bench-static;
@@ -90,7 +102,11 @@ http {
   server {
     listen $NGINX_PROXY;
     server_name bench-proxy;
-    location / { proxy_pass http://$UPSTREAM; }
+    location / {
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_pass http://bench;
+    }
   }
   # The same static file, with the access log this time: the http-level "access_log off" above is
   # what the plain cells run under, and this block is what the logged cell runs under. (No backticks
@@ -113,7 +129,9 @@ http {
       # variable aborts the script under set -u -- and a backtick would run a command instead of
       # commenting. Both traps are why this note is here.
       add_header X-Cache \$upstream_cache_status;
-      proxy_pass http://$UPSTREAM;
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_pass http://bench;
     }
   }
 }

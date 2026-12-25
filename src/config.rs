@@ -42,6 +42,13 @@ pub struct ServerConfig {
     pub grace_period: Option<Duration>,
     pub max_retries: usize,
     pub upstream_keepalive_pool_size: usize,
+    /// Close a downstream keepalive connection after this many requests on it, sending
+    /// `Connection: close` on the last one -- the same count as nginx's `keepalive_requests`. The
+    /// point is not the connection but what it holds: a downstream connection keeps its read buffer
+    /// (64 KiB) and its task for as long as it lives, and nothing here times an idle one out, so a
+    /// connection the client never closes is memory that is never returned. `0` means no limit, which
+    /// is what pingora does by default; the default here is nginx's 1000.
+    pub keepalive_requests: u32,
     /// Poll this often for a change to the configuration files, and reload when one appears.
     /// Off (the default) unless set: `orbweb reload` and `SIGHUP` always work, and a service
     /// manager that owns the files should say when it changed them rather than be watched.
@@ -71,6 +78,7 @@ impl Default for ServerConfig {
             grace_period: Some(Duration::from_secs(15)),
             max_retries: 3,
             upstream_keepalive_pool_size: 128,
+            keepalive_requests: 1000,
             watch_config: None,
             access_log: AccessLog::default(),
             cache: CacheConfig::default(),

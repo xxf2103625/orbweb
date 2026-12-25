@@ -674,6 +674,8 @@ P1 收尾时记下的两条:管理口的重活挪上 blocking pool 之后,同样
 | proxy | 新建 | 48 479 | 38 894 | 1.271 | −20% |
 | proxy | keepalive | 52 122 | 49 896 | 1.002 | −4% |
 
+6.16 更正:proxy 两格的 nginx 侧当时没开上游连接复用(不写 `upstream {}` + `keepalive` 就是每请求重连),orbweb 侧默认复用,所以那两格量的是「orbweb 复用」对「nginx 重连」。补上复用之后 nginx proxy keepalive 52 122 → 140 821、proxy 新建 48 479 → 41 628,另六格不动,见 6.16。
+
 改脚本之前那一遍(注释被反引号吃掉几个词,生成的配置里指令本身没缺)读出的东西与这一遍一致,所以下面两条按两跑的范围记。
 
 读出来的两件事:
@@ -766,6 +768,51 @@ P2 清单里那条「ACME 不处理 `429`/`Retry-After`」查了 `instant-acme` 
 - **小热文件的字节缓存**:省掉 `read` 与那次分配,约 3–4 µs/请求(静态那一格的 15%),nginx 的 `open_file_cache` 是同类。这条在 orbweb 手里,但要处理失效(mtime 与大小变化)和内存上限,而 `cache:` 那层已经证明「命中几乎不要钱」—— 等静态命中成了主流量再做。
 
 验证:没有代码改动。`tmp/x_cost.sh` 的五个 CASE 各跑一遍全出数(上表就是那批输出),`STRACE=1` 在这台缺 `CAP_SYS_PTRACE` 的容器上走的是「挂不上就明说」那条分支;脚本与 `docs/06`、`docs/11` 的更正随这批入库。
+
+### 6.16 下游 keepalive:先给连接封顶,顺手记下 nginx 与 pingora 的源码对照
+
+问题是「nginx 与本项目在 keepalive 处理方式上的区别,从源码说」。读完 nginx 1.31.6 与 pingora 0.9.1 之后落了两件小事,其余记在这里。
+
+**落地一:`server.keepalive_requests`,默认 1000**
+
+pingora 那边的字段是 `HttpServerOptions.keepalive_request_limit`,它自己的文档写着 "Unlike nginx, the default behavior here is no limit"(`apps/mod.rs:77-85`),而 orbweb 从没设过 `HttpServerOptions` —— 一条下游连接只能等客户端关。而空闲连接不是免费的:它带着 `DEFAULT_L4_READ_BUFFER_SIZE` 64 KiB 读缓冲 + 1460 B 写缓冲(`protocols/l4/stream.rs:363,370`),复用循环把整个 `Stream` 连缓冲一起交给下一个请求(`services/listening.rs:190-199`),而 nginx 在 `ngx_http_set_keepalive` 里把读缓冲 `ngx_pfree` 掉了(`src/http/ngx_http_request.c:3468-3480`,注释写的就是空闲连接的内存足迹)。
+
+接法:`src/main.rs` 里 `service.app_logic_mut()` 拿到 `HttpProxy`,写它那个公开字段 `server_options`(`http_proxy_service` 走 `HttpProxy::new`,里面是 `server_options: None`;新版的 `ProxyOptions` 在 0.9.1 还没有)。`HttpServerOptions` 是 `#[non_exhaustive]`,只能从 `default()` 填字段。
+
+计数差一:pingora 数的是「还能复用几次」,减一发生在把连接交给下一个请求时(`HttpPersistentSettings::apply_to_session`,`apps/mod.rs:152-`),所以那边给 N 会服务 N+1 个请求。配置数的是「服务几个请求」,与 nginx 的 `keepalive_requests` 同义,代码里差一成 `N-1`。一条连接上连发数到 `Connection: close` 实测:配 2 → 恰好 2 个请求;配 1 → 恰好 1;不配 → 恰好 1000。`tmp/m2_check.sh` 加了一条钉住它(m2 的 fixture 里配 4,断言 `keep-alive,keep-alive,keep-alive,close 4 200` —— 第 4 个响应关连接,第 5 个换连接后照样 200)。这个键是 `--upgrade` 级(建服务时读一次),已进 `reload.rs` 的 server 指纹;那个元组撞到 `Debug` 的 12 元上限,把两个 keepalive 键并成了一个元素。
+
+**落地二:基准里给 nginx 补上游复用**
+
+`tmp/bench_linux.sh` 生成的配置之前是 `proxy_pass http://127.0.0.1:PORT`,没有 `upstream {}` 块。nginx 的上游连接缓存是 `ngx_http_upstream_keepalive_module` 的 `keepalive` 指令(`src/http/modules/…:93`),不写就每请求新建回源连接;pingora 默认按 `peer.reuse_hash()` 复用(`connectors/http/v1.rs:45-64`,池子大小就是 `upstream_keepalive_pool_size`)。所以 6.11 的 proxy 两格量的是「orbweb 复用回源」对「nginx 每请求重连」。补上 `upstream bench { server …; keepalive 64; keepalive_requests 1000; }` + `proxy_http_version 1.1` + 空 `Connection` 之后重跑(同一容器、同一 fixture、`ab -n 20000 -c 50`、三取中位):
+
+| 格 | 连接 | nginx 之前 | nginx 补复用 | orbweb | orbweb 相对 |
+| --- | --- | --- | --- | --- | --- |
+| proxy | 新建 | 48 479 | 41 628 | 38 192 | −8%(之前 −20%) |
+| proxy | keepalive | 52 122 | 140 821 | 48 808 | −65%(之前 −4%) |
+| cache | 新建 | 2 832 | 3 060 | 38 710 | ×12.6 |
+| cache | keepalive | 3 600 | 3 612 | 48 164 | ×13.3 |
+
+静态与 logged 四格与 6.11 同向(nginx 169.1k / 197.7k,orbweb 95.7k / 85.4k;nginx 的 logged 格本来就自相矛盾,6.11 记过),改动只落在反代两格。cache 两格 nginx 还是 3k 那个量级(16 ms/请求),与上游复用无关 —— 它是磁盘上的缓存文件那一类,6.11 已经这么记。
+
+要改口的话就一句:**反代 keepalive 那一格之前说「−4%,基本打平」不成立**。补上 nginx 本来就有的上游复用之后是 −65%,上游复用是 nginx 的 `keepalive` 指令给的,不能算我们少花的钱。新建连接那格反而从 −20% 收窄到 −8%(nginx 补复用之后自己慢了 14%:回源不再每请求新建,但下游仍是每请求一条)。`docs/11` 基准那行已按这个更正。
+
+**keepalive 的 timeout 这一层我们动不了**
+
+- pingora 在 `apps/mod.rs:346` 给每个 session 写 `set_keepalive(Some(60))`(注释 "default 60s"),但每个请求解析时 `respect_keepalive()`(`protocols/http/v1/server.rs:798`)对 HTTP/1.1 走 `set_keepalive(Some(0))` = `KeepaliveStatus::Infinite`,因为 `Keep-Alive: timeout=` 的解析还是 TODO:`get_keepalive_values()` 直接返回 `(None, None)`(`:762`)。`Infinite` 分支读下一个请求头时**不加任何定时器**(`:225`,旁边就是 pingora 自己的 `FIXME: this should only apply to reads between requests`)。
+- `set_keepalive` 是私有函数(`:704`),公开的只有 `set_keepalive_reuses_remaining`;`HttpServerOptions` 里只有 h2 的 `h2_idle_timeout`。所以「空闲 75 秒自己断开并把缓冲交出去」在 orbweb 这层没有入口 —— 要往 pingora 提(加一个 h1 空闲超时,或者把 `Keep-Alive: timeout=` 解析补上)。
+- 能做的替代按代价排:①请求数封顶(已做);②`ProxyHttp::persist_connection_context` / `on_connection_reuse` 里带一个连接年龄,超过窗口就在下一个请求上发 `Connection: close` —— 这是 nginx `keepalive_time` 的语义,nginx 判它本来就是请求粒度(`ngx_http_core_module.c:1391-1400`),但掐不掉一直闲着的连接;③`TcpSocketOptions` 的 OS keepalive 探针只能掐死半开的对端,掐不死活着但闲着的。
+- nginx 那三个上限与收尾的默认值(`ngx_http_core_module.c:3980-3994`):`keepalive_timeout 75s`、`keepalive_requests 1000`、`keepalive_time 3600s`、`lingering_close on` / `lingering_time 30s` / `lingering_timeout 5s`;pingora 侧没有 lingering,`grep linger` 在 pingora-core 里是空的。
+
+**其余四条对照(只记,不动代码)**
+
+- **交接**:nginx `ngx_http_set_keepalive` 把请求对象当场 `ngx_http_free_request(r, 0)`,`c->data = hc` 只留一个连接结构,读 handler 换成 `ngx_http_keepalive_handler`(`ngx_http_request.c:3352`、`:3580`)—— 空闲期没有请求对象、没有任务、没有栈帧。pingora 是一条连接一个 tokio task(`services/listening.rs:232`),复用就是 `while let Some(event) = reuse_event`(`:190-199`)里每请求重建 `ServerSession`(`apps/mod.rs:341-366`),连接级状态走 `HttpPersistentSettings`。再往上一层:nginx 有 `c->idle = 1; ngx_reusable_connection(c, 1)`(`:3547`)把空闲连接让给别的 worker,pingora 在同一处留的是 `// TODO: … consider spawn() the next event on another thread`。
+- **每请求的容器**:nginx 一个 `ngx_create_pool(request_pool_size = 4096)` + `ngx_pcalloc(ngx_http_request_t)` + 两个 `ngx_list_init`(headers 20 槽、trailers 4)+ `ctx`/`variables` 数组,全在同一池里,请求缓冲来自连接本身(`r->header_in = hc->busy ? … : c->buffer`,`:571-640`)。pingora 每请求建 `Request`/`HeaderMap`,而且每个头额外存一份原始大小写 `CaseHeaderName(Bytes::copy_from_slice(buf))`(`pingora-http/src/case_header_name.rs:34`,写进两张 map 在 `lib.rs:880-895`)—— 6.15 那「每个请求头 243 ns 对 nginx 58 ns」就是这里。
+- **写侧**:nginx 头 + 体一条链交 `c->send_chain(c, r->out, limit)`(`ngx_http_write_filter_module.c:299`),Linux 上 `ngx_output_chain_to_iovec` 把内存部分拼成 iovec 一次 `writev`,头在文件前面就设 TCP_CORK 再 `sendfile` 送体(`ngx_linux_sendfile_chain.c:87-155`,注释明写 TCP_CORK 与 TCP_NODELAY 互斥);空闲交接时反过来 uncork 并 `ngx_tcp_nodelay`(`ngx_http_request.c:3532-3544`)。pingora 头一趟 `write_all`(`v1/server.rs:655`)、体一趟。两边都 `TCP_NODELAY`(`listeners/l4.rs:431-433` 对 nginx 的 `tcp_nodelay`),所以差别不是 Nagle,是少一次合并写。
+- **回源侧**:见上面落地二。
+
+口径提醒:读的是 nginx 1.31.6 的源码(host brew 那份),容器里实测跑的是 Debian 的 1.22.1。上面 `ngx_reusable_connection` 与 `keepalive_min_timeout` 是 1.25.5+ 才有;其余(空闲读缓冲释放、75s/1000/3600s 的默认、lingering、cork + sendfile、池分配)1.22 都有。
+
+验证:`cargo test` 201 全绿、`cargo clippy --all-targets` 0 warning、`tmp/m2_check.sh` 269 全绿(含新增那条封顶断言);封顶值 2 / 1 / 不配三档各起一个进程实测一条连接服务 2 / 1 / 1000 个请求;`tmp/bench_linux.sh` 重跑一遍(上表),静态与 logged 四格与 6.11 同向。`docs/03` 补了键与那条 unknown-field 报错(它顺带把之前漏写的 `auto_tls` 也补齐了),`docs/11` 加了「下游空闲连接不超时」一行并更正了基准那行。
 
 ## 7. 验证方案
 

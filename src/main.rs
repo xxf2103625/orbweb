@@ -44,6 +44,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
+use pingora::apps::HttpServerOptions;
 use pingora::listeners::tls::TlsSettings;
 use pingora::prelude::{Opt, Server, background_service};
 use pingora::proxy::http_proxy_service;
@@ -406,6 +407,22 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             logs.clone(),
         );
         let mut service = http_proxy_service(&server.configuration, app);
+        // The request cap is per service, and pingora leaves it unset: without this a downstream
+        // connection is only ever closed by the client, and the memory it holds between requests goes
+        // with it. `0` in the configuration asks for pingora's own no-limit behaviour.
+        let app = service
+            .app_logic_mut()
+            .expect("the proxy service was just built and still holds its app");
+        // `HttpServerOptions` is `#[non_exhaustive]`, so it is filled in from its default.
+        let mut options = HttpServerOptions::default();
+        // pingora counts reuses still allowed and decrements when the connection is handed to the
+        // next request, so a limit of N there serves N + 1 requests; `tmp/m2_check.sh` pins that. The
+        // configuration counts requests, like nginx's `keepalive_requests`, hence the one apart.
+        options.keepalive_request_limit = match cfg.server.keepalive_requests {
+            0 => None,
+            requests => Some(requests.saturating_sub(1)),
+        };
+        app.server_options = Some(options);
         match &listen.tls {
             None => service.add_tcp(&listen.addr),
             Some(tls) => match tls_listener(
