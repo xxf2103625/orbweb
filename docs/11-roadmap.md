@@ -63,7 +63,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | scheme 条件只有整站那一格 | 站点级 `redirect_https: true`:明文连接先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`,一个站点挂两个 listener 就够(以前必须拆成明文/TLS 两套、`server_names` 写两遍、`auto_tls` 只能挂明文那半)。按路径挑跳转仍要拆站点,见 [04-features.md](04-features.md) |
 | 一个名字验证不了,整张 order 作废 | `auto_tls` 站点里放一个没有 A 记录(或还指着旧机器)的名字,同单里其他名字也签不下来,见 [08-tls-acme.md](08-tls-acme.md) |
 | 结构性变更必须换进程 | 线程数、listener 地址/增删、TLS 材料、upstream 拓扑、`server.cache` 由 `reload.rs::structural_parts` 判定,`reload` 会整次拒绝并点名是哪几项,要 `orbweb run --upgrade` |
-| 静态压缩只有 gzip 与 `.gz` 两种形态 | `root`/`alias` 的响应旁边有 `.gz` 就直发那份字节,没有就当场压;`.gz` 新旧由运维负责(orbweb 不比对明文与它的时间),当场压的那份每次重新压 —— 静态响应不进缓存;开了 `gzip` 的 location 上,每个能收 gzip 的请求都先试一次 `.gz` 的 open,没配替身的文件因此多一次失败的 open(负 dentry,不是磁盘 IO) |
+| 静态压缩只有 gzip 与 `.gz` 两种形态 | `root`/`alias` 的响应旁边有 `.gz` 就直发那份字节,没有就当场压;`.gz` 新旧由运维负责(orbweb 不比对明文与它的时间),当场压的那份每次重新压 —— 静态响应不进缓存;`.gz` 必须是普通文件,软链接不用(它指向哪儿没被证明过在根里),多段区间碰上 `.gz` 整个发 200;开了 `gzip` 的 location 上,每个能收 gzip 的请求都先 `lstat` 一次 `.gz`,没配替身的文件因此多一次失败的 `lstat` |
 | 缓存只在内存,整存整取 | 响应要等最后一个字节才写入存储,第一个读者承担一次完整回源;没有磁盘后端,重启即空;淘汰是插入前扫一遍找最冷条目,预算打满时才成热点 |
 | `Vary` 要人先声明 | location 用 `cache.vary` 点名的头才进缓存键;源站点名了没声明的头或 `Vary: *` 就不存。`Accept-Encoding` 是唯一的例外:开了 `gzip` 的 location 自动带这一维(见 [04-features.md](04-features.md) 的响应压缩),其余头仍要人声明 |
 | purge 只会问 URL 与前缀 | `POST /cache/purge` 认三种目标:一个 URL、一个前缀、一个站点名(按路由表把 host 归给站点)。没有「按内容标签清」或 dry-run,也没有通配路径 —— `/img/*.png` 这种要写成前缀加客户端过滤 |

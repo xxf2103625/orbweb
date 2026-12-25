@@ -80,6 +80,11 @@ class Handler(BaseHTTPRequestHandler):
             if args.get("reqcc"):
                 # Echo what the client asked for, so a test can see the proxy forward it.
                 self.send_header("X-Request-CC", self.headers.get("Cache-Control", "-"))
+            if args.get("ce"):
+                # A backend that negotiates codings itself, and codes the body whatever the client
+                # happened to ask for: a cache keyed too coarsely for encodings hands these bytes to
+                # the next reader, whoever that was.
+                self.send_header("Content-Encoding", args["ce"])
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

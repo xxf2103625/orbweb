@@ -258,6 +258,11 @@ printf 'the bytes a shipped .gz stands for, repeated aaaaaaaaaaaaaaaaaaaaaaaaaa\
 gzip -9 -c tmp/web/side.txt > tmp/web/side.txt.gz
 # 短到不值得压:2 字节,gzip 的头与尾比省下来的还多
 printf 'xy\n' > tmp/web/tiny.txt
+# 替身的两种「不是普通文件」:目录(能 open,读时才失败)与软链接(根外的目标没人证明过)
+mkdir -p tmp/web/dirdesc.txt.gz
+printf 'the configured file, not a directory pretending to be a gzip\n' > tmp/web/dirdesc.txt
+ln -sf /etc/hosts tmp/web/linkdesc.txt.gz
+printf 'the configured file, because the .gz points outside the root\n' > tmp/web/linkdesc.txt
 printf 'x\n' > tmp/web/unreadable.txt
 chmod 000 tmp/web/unreadable.txt
 rm -f tmp/access.log tmp/error.log tmp/site-access.log
@@ -576,6 +581,29 @@ cn.request('GET', '/data.txt', headers={'Host': 'gz.test', 'Accept-Encoding': 'g
 b = cn.getresponse(); body = b.read()
 print(a.status, b.status, len(body))
 " 2>/dev/null)" "200 200 24"
+# 替身得是普通文件:目录能 open 成功,读到一半才说不,那时长度已经发出去了。这两种替身都不该用,
+# 但响应仍然是压过的 —— 要验的是「发出去的是配置里那个文件的字节与校验符」,不是「没有编码」。
+want "a sidecar that is a directory is not used" \
+  "$(curl -sS -m 10 --compressed -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/dirdesc.txt")" \
+  "$(cat tmp/web/dirdesc.txt)"
+want "a sidecar that is a symlink is not used either" \
+  "$(curl -sS -m 10 --compressed -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/linkdesc.txt")" \
+  "$(cat tmp/web/linkdesc.txt)"
+# 校验符也是那个文件自己的:目录的 size-mtime 一旦进校验符,替身就用上了
+plain_tag=$(curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' "$BASE/dirdesc.txt" | tr -d '\r' | sed -n 's/^ETag: //Ip')
+# gzhdrs 把整个响应折成小写,所以期望值也写小写
+want "and its validator, weakened by the coding" \
+  "$(gzhdrs /dirdesc.txt gzip | sed -n 's/^etag: //p')" "w/$plain_tag"
+# 多段区间:一份 gzip 流拆不成信封(信封是明文,拆开来的每段都解不开),那就整个发出去
+want "a multi-range request for a precompressed file gets the whole file" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1,4-5' "$BASE/side.txt")" \
+  "200 $(wc -c < tmp/web/side.txt.gz | tr -d ' ')"
+mrange=$(curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-3,10-13' "$BASE/big.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]')
+has "a streamed multi-range response is still an envelope" "$mrange" 'content-type: multipart/byteranges'
+hasnt "and the envelope claims no coding" "$mrange" 'content-encoding:'
+has "a compressed listing says so on HEAD as well as on GET" \
+  "$(curl -sSI -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/listing/" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" 'content-encoding: gzip'
+rm -f tmp/web/dirdesc.txt tmp/web/linkdesc.txt tmp/web/linkdesc.txt.gz && rmdir tmp/web/dirdesc.txt.gz
 has "a direct request for the .gz keeps its own type" "$(gzhdrs /side.txt.gz)" 'content-type: application/gzip'
 hasnt "and is not compressed a second time" "$(gzhdrs /side.txt.gz gzip)" 'content-encoding:'
 # 当场压的那条:区间照旧是明文的区间,压的是那一段

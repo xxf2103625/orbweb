@@ -492,13 +492,14 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 ## 响应压缩
 
-`locations[].gzip` 打开后,回源的响应在发给客户端之前被 gzip。压缩发生在**写缓存之前**,所以存进去的就是第一个读者拿到的那份字节:第二个 gzip 客户端拿到已经压好的 body,不会再压一遍,也不会把压缩体塞给没要压缩的客户端 —— 缓存键里多了一个 `accept-encoding` 维度。
+`locations[].gzip` 打开后,回源的响应在发给客户端之前被 gzip。压缩发生在**写缓存之前**,所以存进去的就是第一个读者拿到的那份字节:第二个 gzip 客户端拿到已经压好的 body,不会再压一遍,也不会把压缩体塞给没要压缩的客户端 -- 缓存键里多了一个 `accept-encoding` 维度,而且**按编码分档**:`gzip`、`br`、`zstd`、`dcb`、`dcz`、不编码各占一档。分档不能粗成「gzip / 不是 gzip」两档,因为体不只是 orbweb 选的:后端自己也会协商编码,`Accept-Encoding: zstd, br, gzip` 拿到的 zstd 体要是和一个连编码都没提的客户端共用一条,后者就收到一身解不开的东西。
 
 - 压不压由压缩器自己的规则定:Content-Type 得是文本类(`text/*`、`application/*`、`font/*`、`image/svg+xml`、`binary/octet-stream`,名字里带 `zip` 的不压)、body 至少 20 字节、并且客户端 `Accept-Encoding` 里**第一个**压缩器认识的编码是 gzip。`q` 值不被理会(压缩器不看,orbweb 算键时也不看),所以 `br, gzip` 这种请求从只压 gzip 的 orbweb 拿到的就是不压的体,而且它有自己的条目。`deflate`、`identity` 是压缩器不认识的名字,会被跳过,`deflate, gzip` 就是要 gzip。
 - 压过的响应去掉 `Content-Length` 与 `Accept-Ranges`、加 `Transfer-Encoding: chunked`,强 `ETag` 削弱成 `W/"..."`(RFC 9110 §8.8.1,nginx 同样做法),`Vary: Accept-Encoding` 由压缩器加上。
 - 因此开了 `gzip` 的 location 认得 `Accept-Encoding` 这个 `Vary` 字段:键里本来就有这一维。否则压缩器给每份可压响应都加上这个 `Vary`,会让压缩 location 一份响应都存不下。
-- `HEAD` 不压(没有 body 可压),`204`/`304` 同理;后端已经压过的响应原样透传。
+- 后端已经压过的响应原样透传(客户端要的就是那层编码时不再动它)。回源的 `HEAD` 不压:那份响应头是后端自己写的,它说的是什么体就是什么体。`204`/`304` 没有 body,压缩器自己就不接(它的门槛要看 `Content-Length` 与 `Content-Type`,两者都没有)。
 - 静态文件(`root`/`alias`)吃同一条 `gzip:`,形态有两种。旁边有 `.gz` 就直接发那一份字节:`index.html.gz` 代表 `index.html`,校验符、`Content-Length`、`Range` 全按 `.gz` 自己算(区间是 `.gz` 的字节区间,总数也是它的大小),`Content-Type` 说的却是解开来的那个文件,另加 `Content-Encoding: gzip` —— 这条路不压也不缓冲,构建产物里带上 `.gz` 就够了。`.gz` 是运维自己生成的,orbweb 不比对它和明文谁新:明文换了而 `.gz` 没重生成,发出去的还是旧的。
+- `.gz` 得是个**普通文件**才用:目录(能打开,读到一半才说不,那时长度已经发出去了)、软链接(根目录的包含性是对配置文件点名的那个文件证明的,链接指向哪儿这里没证明过)、设备文件都当作没有,回配置文件本身。一段以上的区间(`Range: bytes=0-1,4-5`)碰上 `.gz` 也整个发出去(200):gzip 流拆成 multipart 之后每段都解不开,而信封本身是明文。
 - 没有 `.gz` 就当场压:同一个压缩器,所以头的变化与回源那条一模一样(chunked、强 `ETag` 削弱成 `W/"..."`、`Vary`),`Range` 仍是明文的区间,压的是那一段。压缩器自己嫌短的片段(那条 20 字节的线在两边是同一条)原样发出去,不为压而压。
 - `Vary: Accept-Encoding` 在每一份响应上,包括没压的那一份:缓存看不见这个头,就会把压过的字节发给没要的人。
 - `autoindex` 生成的目录列表也压。`return` 的正文不压:那是配置里写的几十字节,压它省不出什么,写在它上面是 warning 并在建表时丢掉。
