@@ -12,7 +12,7 @@
 # WebSocket library is involved, so a passing check is a frame that crossed orbweb intact.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-BIN=target/debug/orbweb
+BIN="${BIN:-target/debug/orbweb}"
 CFG=tmp/ws.yaml
 LOG=/Users/xxf/work/orbweb/tmp/ws-access.log
 BASE=http://127.0.0.1:18600
@@ -66,7 +66,7 @@ cleanup() {
   [ -n "${WS:-}" ] && kill "$WS" 2>/dev/null
   wait 2>/dev/null
   # The marker the reload check flips, back to where the fixture keeps it.
-  sed -i '' 's/x-ws-marker: two/x-ws-marker: one/' $CFG
+  sed 's/x-ws-marker: two/x-ws-marker: one/' $CFG > $CFG.tmp && mv $CFG.tmp $CFG
 }
 trap cleanup EXIT
 
@@ -152,7 +152,7 @@ want "and accepted once the first one closes" "$(ws_status wsconc.test)" "101"
 # --- a tunnel across a hot reload ----------------------------------------------
 ws hold ws.test --hold 4 > tmp/ws-across.json 2>&1 & ACROSS=$!
 sleep 1.2
-sed -i '' 's/x-ws-marker: one/x-ws-marker: two/' $CFG
+sed 's/x-ws-marker: one/x-ws-marker: two/' $CFG > $CFG.tmp && mv $CFG.tmp $CFG
 [ "$($BIN reload -c $CFG >/dev/null 2>&1; echo $?)" = 0 ] && ok "a site change reloads while a tunnel is open" || bad "a site change reloads while a tunnel is open" "non-zero exit"
 sleep 1.5
 has "new requests carry the new configuration" "$(curl -sS -m 5 -D - -o /dev/null -H 'Host: ws.test' "$BASE/live" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]')" 'x-ws-marker: two'

@@ -26,7 +26,7 @@ use pingora::proxy::{FailToProxy, ProxyHttp, Session};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 use crate::acme::Challenges;
-use crate::cache::{self, Codings, MemoryCache};
+use crate::cache::{self, Codings, Store};
 use crate::config::{AccessLog, ReturnRule};
 use crate::limits::{Limiters, Permit, limit_key};
 use crate::live;
@@ -88,7 +88,7 @@ pub struct Orbweb {
     /// Access log for requests that never reached a site (unknown `Host`, no location).
     default_log: AccessLog,
     /// Response store, `None` when `server.cache.max_bytes` is `0`.
-    cache: Option<&'static MemoryCache>,
+    cache: Option<&'static dyn Store>,
     /// Published HTTP-01 answers, `None` when `server.auto_tls` is off -- in which case the path
     /// `/.well-known/acme-challenge/*` belongs to the site and is proxied like any other.
     challenges: Option<Arc<Challenges>>,
@@ -113,7 +113,7 @@ impl Orbweb {
         pools: Arc<Pools>,
         limits: Arc<Limiters>,
         default_log: AccessLog,
-        cache: Option<&'static MemoryCache>,
+        cache: Option<&'static dyn Store>,
         challenges: Option<Arc<Challenges>>,
         logs: Arc<logging::LogFiles>,
         keepalive_time: Duration,
@@ -864,9 +864,15 @@ impl ProxyHttp for Orbweb {
         // instead of being built in one expression.)
         let mut options = CacheOptionOverrides::default();
         options.wait_timeout = Some(Duration::from_secs(1));
-        session
-            .cache
-            .enable(store, None, None, Some(crate::cache::lock()), Some(options));
+        session.cache.enable(
+            // The pingora half of the store: `Store` is orbweb's own trait, and `enable` wants the
+            // `Storage` object it was written against.
+            store as &(dyn pingora::cache::Storage + Sync),
+            None,
+            None,
+            Some(crate::cache::lock()),
+            Some(options),
+        );
         Ok(())
     }
 

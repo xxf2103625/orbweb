@@ -405,7 +405,7 @@ struct Shared {
     pools: Arc<Pools>,
     limits: Arc<Limiters>,
     logs: Arc<logging::LogFiles>,
-    cache: Option<&'static cache::MemoryCache>,
+    cache: Option<&'static dyn cache::Store>,
     certs: Arc<CertStore>,
     /// Only `Some` when `server.auto_tls` is configured: the map a CA's validation request is
     /// answered from, read by every listener because nothing in the configuration says which of
@@ -423,8 +423,9 @@ impl Shared {
         // One set of open access-log handles for the process, handed to whoever writes to or rotates
         // them: every listener's proxy, the reloader (logrotate) and the maintenance service (flush).
         let logs = Arc::new(logging::LogFiles::new());
-        // One store for the whole process, sized by `server.cache`. Like the other `server:` settings
-        // it is read once: `structural_parts` refuses a reload that changes the budget.
+        // One store for the whole process, sized by `server.cache`, on the medium that key names:
+        // memory, or the files under `server.cache.dir`. Like the other `server:` settings it is read
+        // once: `structural_parts` refuses a reload that changes either.
         let cache = match (
             byte_size("server.cache", "max_bytes", &cfg.server.cache.max_bytes),
             byte_size(
@@ -433,9 +434,12 @@ impl Shared {
                 &cfg.server.cache.max_object_size,
             ),
         ) {
-            (Ok(max_bytes), Ok(max_object)) => {
-                cache::global(max_bytes as usize, max_object as usize)
-            }
+            (Ok(max_bytes), Ok(max_object)) => cache::global(
+                max_bytes as usize,
+                max_object as usize,
+                &cfg.server.cache.dir,
+            )
+            .map_err(|e| vec![e])?,
             // `validate` rejects bad sizes before any service is built, so this arm only keeps the
             // process alive on a configuration that was already reported.
             _ => cache::handle(),

@@ -3,7 +3,7 @@
 # static files, access log. Run from the project root: ./tmp/m2_check.py
 set -u
 cd "$(dirname "$0")/.." || exit 1
-BIN=target/debug/orbweb
+BIN="${BIN:-target/debug/orbweb}"
 CFG=tmp/m2.yaml
 BASE=http://127.0.0.1:18080
 pass=0
@@ -1140,7 +1140,7 @@ awk '/"site":"hang"/ {split($0, a, "\"upstream_ms\":"); split(a[2], b, ","); if 
 # files must be reopened even when that reload turns out to be refused.
 before=$(wc -l < tmp/access.log 2>/dev/null | tr -d ' ')
 mv tmp/access.log tmp/access.log.moved
-sed -i '' 's/^  threads: 2$/  threads: 3/' $CFG
+sed 's/^  threads: 2$/  threads: 3/' $CFG > $CFG.tmp && mv $CFG.tmp $CFG
 $BIN reload -c $CFG >/dev/null 2>&1
 sleep 1
 grep -Eq 'server.*changed; apply with' tmp/run.log \
@@ -1151,7 +1151,7 @@ after=$(wc -l < tmp/access.log 2>/dev/null | tr -d ' ')
 [ "${after:-0}" -ge 1 ] \
   && ok "a refused reload still reopens the moved log file" || bad "a refused reload still reopens the moved log file" "new file has ${after:-0} lines"
 want "the moved file kept the lines written before it" "$(wc -l < tmp/access.log.moved | tr -d ' ')" "$before"
-sed -i '' 's/^  threads: 3$/  threads: 2/' $CFG
+sed 's/^  threads: 3$/  threads: 2/' $CFG > $CFG.tmp && mv $CFG.tmp $CFG
 
 # --- real_ip_from ------------------------------------------------------------
 # Every request in this suite arrives from 127.0.0.1, which is exactly what a listener behind a

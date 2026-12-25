@@ -8,7 +8,7 @@
 # while `/healthz` stays up.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-BIN=target/debug/orbweb
+BIN="${BIN:-target/debug/orbweb}"
 DIR=tmp/metrics-run
 CFG=$DIR/orbweb.yaml
 BASE=http://127.0.0.1:18091

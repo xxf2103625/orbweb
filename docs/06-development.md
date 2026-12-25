@@ -13,12 +13,12 @@ cd web && pnpm install           # 前端依赖(只有 `web/` 需要 node)
 cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
 cd web && pnpm test              # 前端单元(vitest,117 项)
 cd web && pnpm lint              # oxlint
-./tmp/m2_check.sh                # 端到端:190 项 curl 断言,约 40 秒
-./tmp/cache_check.sh             # 响应缓存:111 项断言,约 30 秒
-./tmp/watch_check.sh             # 配置 watcher:25 项断言,约 45 秒
-./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点启停、页面挂在自己的站点后面:257 项断言,约 60 秒
+./tmp/m2_check.sh                # 端到端:309 项 curl 断言,约 40 秒
+./tmp/cache_check.sh             # 响应缓存:170 项断言,约 70 秒
+./tmp/watch_check.sh             # 配置 watcher:27 项断言(Linux 与 macOS 各 27),约 45 秒
+./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点启停、页面挂在自己的站点后面:274 项断言,约 60 秒
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
-./tmp/ws_check.sh                # WebSocket 隧道:43 项断言,约 40 秒
+./tmp/ws_check.sh                # WebSocket 隧道:44 项断言,约 40 秒
 ./tmp/h2_check.sh                # 后端 HTTP/2:回源这一跳的 ALPN 与透传,20 项断言,约 20 秒
 ./tmp/acme_check.sh              # ACME 首次签发、续期与两个实例共用状态目录,要 pebble + challtestsrv:66 项断言,约 130 秒
 ./tmp/dns01_check.sh             # ACME DNS-01 与通配符(hook 写 TXT),要 pebble + challtestsrv:32 项断言,约 30 秒
@@ -31,6 +31,10 @@ cd web && pnpm lint              # oxlint
 #   docker exec owlinux bash -c 'cd /src && cargo build --locked'          # 基准用 --release
 #   docker exec owlinux bash -c 'mkdir -p /work/tmp && cp /src/tmp/*.sh /src/tmp/echo.py /work/tmp/ && \
 #     cd /work && BIN=/target-linux/debug/orbweb RUN=/work/upgrade ./tmp/upgrade_check.sh'
+#   每个 tmp/*_check.sh 都认 BIN=(默认 target/debug/orbweb),所以整套端到端都能在容器里对着
+#   Linux 的二进制跑(容器的端口与宿主隔离,可以和宿主上的回归同时跑):
+#   docker exec owlinux bash -c 'tar -C /src -cf - tmp | tar -C /work -xf - ; cd /work && \
+#     BIN=/target-linux/release/orbweb bash tmp/cache_check.sh'
 ./tmp/upgrade_check.sh           # 零停机升级:23 项断言,约 45 秒(要 Linux)
 ./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存:静态、开着访问日志的静态、命中缓存的反代、反代,四格 × 两种连接方式,约 2 分钟(要 Linux + nginx + ab)
 ./tmp/x_alloc.sh                 # 分配计数(要先给 mimalloc 开 debug feature,见下表)
@@ -51,9 +55,9 @@ cd web && pnpm lint              # oxlint
 | 层 | 位置 | 覆盖什么 |
 | --- | --- | --- |
 | 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,117 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性、日志流的 SSE 帧解析与断线续传 |
-| 单元 | 各 `src/*.rs` 的 `mod tests`(188 项) | 纯函数语义:路径解码与包含性、条件请求(含 412 前置条件)与 Range(含多区间)、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断) |
+| 单元 | 各 `src/*.rs` 的 `mod tests`(224 项,Linux 上 225) | 纯函数语义:路径解码与包含性、条件请求(含 412 前置条件)与 Range(含多区间)、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断) |
 | 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
-| 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限、淘汰与按 URL/前缀/站点清理;缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
+| 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限、淘汰与按 URL/前缀/站点清理;另起一个 `server.cache.dir` 的进程,断言 body 落成文件、重启读回(含 gzip 变体)、被读不懂的文件当场丢掉。缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
 | 端到端 | `tmp/watch_check.sh` | 起真进程 + `watch_config: 1s`(27 项,Linux 与 macOS 各 27:断言的是各自平台该发生的事),断言 fragment 改动无信号生效、坏文件被拒一次且不重复刷、修好后继续应用;再起一个 `watch_config: 20s` 的进程量一次编辑多久生效(Linux 断言它等不到周期就被目录事件叫醒,macOS 断言它确实只能等周期,并且日志里不声称自己在盯目录);另有五轮「被 API 拒掉的写入」,断言那笔写入的还原不会被 watcher 当成「没人做的一次改动」再应用一遍(版本、审计、回滚槽都不该为一次空改动花掉) |
 | 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API(另有 `allow: []` 与 `unix:` 两个小实例),断言鉴权、`ETag`/`If-Match`(含「磁盘上有一次没应用的编辑」那道闸)、先验后写、API 与 `SIGHUP` 共用一条应用路径、回滚、审计行、状态视图、行级视图与启停(`GET /sites` 的 `live`/`file`、`PUT /sites/{name}/enabled` 的只改一行与 `unchanged`、`POST /check/site` 拼回运行配置校验(含「校验不落盘」:fragment 的字节与 mtime 都不动)、`GET /whoami` 的角色与地址)、条目级写入(只改那一个条目,注释与邻居不动;换行写的 flow 序列也认;站点定义在 `tmp/m3-live.d/10-site.yaml` 这个 fragment 里时也走一遍,含被拒编辑的还原、以及 fragment 写入与 `SIGHUP` 并发六轮)、写入穿过符号链接且不洗掉 `0600`、`ui: false` 的实例上页面路由不存在而 API 照答、兜底站点被关掉时 `check` 的 warn;配置写在 `tmp/m3-live.yaml` 与 `tmp/m3-live.d/`(每次从 `tmp/m3.yaml` 与 `tmp/m3.d/` 复制,API 只改副本) |
 | 端到端 | `tmp/ws_check.sh` | 起真进程 + 一个自己写的 RFC 6455 echo 后端(`tmp/ws_echo.py`)与裸 socket 客户端(`tmp/ws_client.py`),断言 101 握手与它转发的头、切换之后双向字节(小帧、66000 字节这种一帧装不下的、分片的、ping/pong、close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 的位置不缓存 101、热加载不断已有隧道、`read_timeout` 会掐掉空闲隧道、TLS 上 h1 隧道而 h2 不隧道。帧的编解码自己写,所以「过了代理」是真的过了代理 |

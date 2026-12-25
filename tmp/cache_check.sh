@@ -3,7 +3,7 @@
 # revalidation, the object-size cap and LRU eviction. Run from the project root.
 set -u
 cd "$(dirname "$0")/.." || exit 1
-BIN=target/debug/orbweb
+BIN="${BIN:-target/debug/orbweb}"
 CFG=tmp/cache.yaml
 BASE=http://127.0.0.1:18180
 pass=0
@@ -13,6 +13,11 @@ ok()   { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
 bad()  { fails+=("$1"); printf 'FAIL %s\n       got: %s\n' "$1" "$2"; }
 want() { [ "$2" = "$3" ] && ok "$1" || bad "$1" "want $3, got $2"; }
 has()  { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "no '$3' in: $2";; esac; }
+
+edit() { # edit FILE EXPR -- in-place editing, which `sed -i` spells differently on BSD and GNU
+  local file=$1 expr=$2
+  sed "$expr" "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+}
 
 hdrs() { # hdrs PATH [HEADER]... -> response headers, folded to lower case
   local args=(-sS -m 10 -D - -o /tmp/orb_cache_body -H 'Host: cache.test')
@@ -33,6 +38,7 @@ get() { # get PATH [HEADER]... -> leave the body in /tmp/orb_cache_body
 cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
   [ -n "${E1:-}" ] && kill "$E1" 2>/dev/null
+  [ -n "${DISKORB:-}" ] && kill "$DISKORB" 2>/dev/null
   wait 2>/dev/null
 }
 trap cleanup EXIT
@@ -538,14 +544,159 @@ has 'check warns that gzip on a self-answering location compresses nothing' \
 has 'and it names every coding that is pointless there' \
   "$($BIN check -c tmp/cache_warn1.yaml 2>&1)" '`gzip`, `brotli` compress the bytes'
 
+# --- the disk backend: bodies in files, a restart starts warm ---------------
+# `server.cache.dir` moves the bodies out of the process, which is the only way a cache outlives a
+# restart. Everything below is about that: the files exist, a new process reads them, and nothing
+# that was written has to be thrown away on the way back in.
+DISK=tmp/cache_disk_dir
+DCFG=tmp/cache_disk.yaml
+DBASE=http://127.0.0.1:18192
+DADMIN=http://127.0.0.1:18193
+DURL='/hit?cc=max-age=600&disk=1'
+# The same URL asked for with `Accept-Encoding: gzip`: the stored variant is then the compressed
+# bytes, streamed rather than measured (`transfer-encoding: chunked`, no `Content-Length`), which is
+# the other half of what a rebuild has to decide -- a body with no promised length is trusted, not
+# thrown away. `slot` gives this test a key of its own, as everywhere else in this script.
+CURL2='/hit?cc=max-age=600&slot=gzdisk'
+dstate() { # dstate PATH -> X-Cache from the disk-backed process
+  local args=(-sS -m 10 -D - -o /tmp/orb_cache_body -H 'Host: cache.test')
+  local h
+  for h in "${@:2}"; do args+=(-H "$h"); done
+  curl "${args[@]}" "$DBASE$1" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^x-cache: //p' | tr '[:lower:]' '[:upper:]'
+}
+dfiles() { find "$DISK" -type f -not -path "$DISK/tmp/*" 2>/dev/null | wc -l | tr -d ' '; }
+denc() { # denc PATH HEADER... -> the response's content-encoding, or empty
+  local args=(-sS -m 10 -D - -o /dev/null -H 'Host: cache.test')
+  local h
+  for h in "${@:2}"; do args+=(-H "$h"); done
+  curl "${args[@]}" "$DBASE$1" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^content-encoding: //p'
+}
+dstart() { # dstart LOGFILE -> start the disk-backed process and wait for it
+  $BIN run -c $DCFG > "$1" 2>&1 & DISKORB=$!
+  for _ in $(seq 40); do
+    curl -sS -m 1 -H 'Host: cache.test' "$DBASE/local" >/dev/null 2>&1 && break
+    sleep 0.25
+  done
+}
+cat > $DCFG <<'YAML'
+server:
+  threads: 1
+  daemon: false
+  pid_file: /tmp/orbweb_cache_disk.pid
+  upgrade_sock: /tmp/orbweb_cache_disk.sock
+  error_log: /Users/xxf/work/orbweb/tmp/cache_disk_error.log
+  cache:
+    max_bytes: 1m
+    max_object_size: 64k
+    dir: tmp/cache_disk_dir
+  admin:
+    listen: 127.0.0.1:18193
+    token: cachetoken
+listen:
+  - id: web
+    addr: "127.0.0.1:18192"
+upstreams:
+  echo:
+    servers: ["127.0.0.1:19101"]
+sites:
+  - name: cache
+    server_names: [cache.test, twin.test]
+    listen: [web]
+    locations:
+      - path: /local
+        return: {status: 200, body: "local\n"}
+      # `gzip` alongside `cache`, because the two interact on disk as much as in memory: what the
+      # compressor hands the first reader is what the file has to hold, and what a rebuild has to
+      # believe about its length.
+      - path: /
+        upstream: echo
+        cache: true
+        gzip: true
+YAML
+[ "$($BIN check -c $DCFG >/dev/null 2>&1; echo $?)" = 0 ] && ok "check accepts a disk-backed cache" || bad "check accepts a disk-backed cache" "non-zero exit"
+has "and says nothing about a directory it will create" "$($BIN check -c $DCFG 2>&1)" 'is valid'
+
+rm -rf "$DISK"
+dstart tmp/cache_disk_run.log
+want "the disk-backed process stores a first response" "$(dstate "$DURL")" "MISS"
+n1=$(fetches)
+want "and hits on the second request" "$(dstate "$DURL")" "HIT"
+[ "$(dfiles)" -ge 1 ] && ok "the body is a file under \`dir\`" || bad "the body is a file under \`dir\`" "$(dfiles) files in $DISK"
+[ "$(find "$DISK/tmp" -type f 2>/dev/null | wc -l | tr -d ' ')" = 0 ] \
+  && ok "the temporary file was renamed away, not left behind" || bad "the temporary file was renamed away, not left behind" "$(find "$DISK/tmp" -type f | wc -l)"
+
+want "a gzipped variant is stored too" "$(dstate "$CURL2" 'Accept-Encoding: gzip')" "MISS"
+want "gzip is what came back" "$(denc "$CURL2" 'Accept-Encoding: gzip')" "gzip"
+want "and the variant hits" "$(dstate "$CURL2" 'Accept-Encoding: gzip')" "HIT"
+
+# Restart: the point of the whole exercise.
+kill "$DISKORB" 2>/dev/null; wait "$DISKORB" 2>/dev/null
+dstart tmp/cache_disk_restart.log
+want "a restart serves the body from disk" "$(dstate "$DURL")" "HIT"
+[ "$(fetches)" = "$n1" ] && ok "the restarted hit never reached the origin" || bad "the restarted hit never reached the origin" "fetches went $n1 -> $(fetches)"
+has "the restart says how many entries it read back" "$(cat tmp/cache_disk_restart.log)" 'cache: 2 stored responses'
+want "the gzipped variant comes back gzipped" "$(dstate "$CURL2" 'Accept-Encoding: gzip')" "HIT"
+want "and it is still the compressed bytes" "$(denc "$CURL2" 'Accept-Encoding: gzip')" "gzip"
+[ "$(grep -c 'dropping cached' tmp/cache_disk_restart.log)" = 0 ] \
+  && ok "nothing written by the first process was refused" || bad "nothing written by the first process was refused" "$(grep 'dropping cached' tmp/cache_disk_restart.log | head -2)"
+
+# A purge of the rebuilt store takes the file with it, not only the index entry.
+before=$(dfiles)
+curl -sS -m 5 -X POST -H "Authorization: Bearer cachetoken" -H 'Content-Type: application/json' \
+     -d "{\"url\":\"http://cache.test$DURL\"}" $DADMIN/cache/purge >/dev/null
+[ "$(dfiles)" = "$((before - 1))" ] && ok "a purge deletes the file" || bad "a purge deletes the file" "$before -> $(dfiles) files"
+want "and the next request refetches" "$(dstate "$DURL")" "MISS"
+kill "$DISKORB" 2>/dev/null; wait "$DISKORB" 2>/dev/null
+
+# The two ways this key is configured wrong, both said before the process starts.
+cat > tmp/cache_bad12.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+server: {cache: {dir: tmp/cache_check.sh}}
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+YAML
+out=$($BIN check -c tmp/cache_bad12.yaml 2>&1)
+[ "$?" != 0 ] && has "check rejects a dir that is a file" "$out" 'is not a directory' || bad "check rejects a dir that is a file" "exit 0: $out"
+
+cat > tmp/cache_bad13.yaml <<'YAML'
+listen: [{id: web, addr: "127.0.0.1:18199"}]
+server: {cache: {max_bytes: 0, max_object_size: 0, dir: tmp/cache_disk_dir}}
+upstreams: {echo: {servers: ["127.0.0.1:19101"]}}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        upstream: echo
+YAML
+out=$($BIN check -c tmp/cache_bad13.yaml 2>&1)
+[ "$?" = 0 ] && has "check warns that a dir beside max_bytes 0 stores nothing" "$out" 'names a directory but `max_bytes` is 0' \
+  || bad "check warns that a dir beside max_bytes 0 stores nothing" "exit $?: $out"
+rm -f tmp/cache_bad12.yaml tmp/cache_bad13.yaml
+
 # --- the budget is a start-up setting ---------------------------------------
 # Changing it must be refused by name, not silently applied to a live store.
-sed -i '' 's/^    max_bytes: 48k$/    max_bytes: 64k/' $CFG
+edit $CFG 's/^    max_bytes: 48k$/    max_bytes: 64k/'
 $BIN reload -c $CFG >/dev/null 2>&1
 sleep 1
 grep -Eq 'server.*changed; apply with' tmp/cache_run.log \
   && ok "a changed cache budget is refused by name" || bad "a changed cache budget is refused by name" "$(grep -c changed tmp/cache_run.log)"
-sed -i '' 's/^    max_bytes: 64k$/    max_bytes: 48k/' $CFG
+edit $CFG 's/^    max_bytes: 64k$/    max_bytes: 48k/'
+# The medium is a start-up setting for the same reason: the store that is already open cannot be
+# moved from memory to a directory, or the other way round, under a live process.
+edit $CFG 's/^    max_bytes: 48k$/    max_bytes: 48k\n    dir: tmp\/cache_disk_dir/'
+$BIN reload -c $CFG >/dev/null 2>&1
+sleep 1
+grep -Eq 'server.*changed; apply with' tmp/cache_run.log \
+  && ok "a changed cache medium is refused by name" || bad "a changed cache medium is refused by name" "$(grep -c changed tmp/cache_run.log)"
+edit $CFG '/^    dir: tmp\/cache_disk_dir$/d'
 
 printf '\n%d passed, %d failed\n' "$pass" "${#fails[@]}"
 [ "${#fails[@]}" -eq 0 ] || printf ' - %s\n' "${fails[@]}"

@@ -496,7 +496,9 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 命中响应由 pingora 生成:插入 `Age`,响应版本按存储时的 h1.1 处理,缺 `Content-Length` 时补 `Transfer-Encoding: chunked`。`response_headers` / `clear_response_headers` 对命中响应同样生效(`response_filter` 在命中路径上也会跑)。
 
-未实现:磁盘后端(重启即空)。主动失效有:`POST /cache/purge` 按完整 URL、前缀、站点名,或 `{"all":true}` 清掉这台进程存的全部,见 [07-admin-api.md](07-admin-api.md)。
+存储有两个后端。`server.cache.dir` 没配就整份在内存里,重启即空;配了则 body 落成该目录下的文件(键、meta、URL 文本仍在内存的索引里,所以命中判定不多花一次系统调用),重启读回来 —— 启动日志里那条 `cache: N stored responses (B of M bytes) read from <dir>` 说的就是读回了几条。落成文件的写入是「临时文件写完再改名」,所以读者要么看到完整的 body、要么什么都看不到;不做 fsync,掉电可能丢最后写入的几条。读回时解析不了的文件、以及存储的 `Content-Length` 与文件里 body 长度不符的文件,当场删掉(启动日志末尾的 `N unreadable files dropped`)。
+
+主动失效有:`POST /cache/purge` 按完整 URL、前缀、站点名,或 `{"all":true}` 清掉这台进程存的全部,见 [07-admin-api.md](07-admin-api.md)。
 
 ## 响应压缩
 
@@ -666,7 +668,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 静态替身的 `.br` / `.zstd` 形态 | 已实现 | 替身名跟着编码走:`.gz` / `.br` / `.zst`,找哪一种由这个客户端会拿到的编码定,见「响应压缩」 |
 | 多区间 `Range` | 已实现 | `206` + `multipart/byteranges`,见「静态文件」 |
 | `If-Match` / `If-Unmodified-Since` | 已实现 | 前置条件失败回 412,排在 304 判定之前,见「静态文件」 |
-| 缓存磁盘后端 | 未排期 | 重启即空。立即失效已可用:`POST /cache/purge` |
+| 缓存磁盘后端 | 已实现 | `server.cache.dir`:body 落成文件,重启读回;`max_bytes` 变成磁盘预算。见响应缓存一节 |
 | `stale-if-error` | 已实现 | 上游报错时按窗口发过期体,`X-Cache: STALE`;上游的 `Cache-Control` 优先,location 的 `cache.stale_if_error` 兜底,`must-revalidate`/`proxy-revalidate`/`s-maxage` 关掉它。见响应缓存一节 |
 | `Vary` 变体键 | 已实现 | location 用 `cache.vary` 声明它按哪些请求头分档:声明齐了才存带 `Vary` 的响应,键里带上这些头的取值,同一 URL 的各变体互不覆盖;`Vary: *` 与没覆盖到的字段仍不存。见响应缓存一节 |
 | 按站点配证书路径 | 已实现 | `sites[].tls: {cert, key}` 把一个站点自己的证按 `server_names` 装进 SNI 仓库,热加载跟着换、撤掉就收回;`listen.tls.cert/key` 退回它该有的角色(这个地址的默认那一份)。已有证书也可以按 `server.auto_tls.dir` 的目录形态预置,区别是续期归谁,见 [08-tls-acme.md](08-tls-acme.md) |
