@@ -706,8 +706,15 @@ impl ProxyHttp for Orbweb {
         ctx: &mut Self::CTX,
     ) -> Result<()> {
         // 1xx headers arrive as their own response header: they say nothing about backend
-        // health, they are not the response, and rewrites must not land on them.
+        // health, they are not the response, and rewrites must not land on them. `101` is the one
+        // that is the response -- pingora treats the upgrade as final and the tunnel carries
+        // nothing else to the client -- so the backend's name would otherwise survive the whole
+        // session on the only header the client ever sees. The location's own rewrites still skip
+        // it: they are edits to a response, and this is a handshake.
         if upstream_response.status.is_informational() {
+            if upstream_response.status.as_u16() == 101 {
+                stamp_server_header(upstream_response);
+            }
             return Ok(());
         }
         if let Some(group) = ctx.group.as_ref() {

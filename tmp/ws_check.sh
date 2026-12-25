@@ -89,6 +89,8 @@ FIRST=$(ws handshake ws.test)
 want "the handshake is a 101" "$(jget "$FIRST" status)" "101"
 want "the 101 switches the protocol" "$(jget "$FIRST" upgrade)" "websocket"
 want "the accept hash is the one RFC 6455 asks for" "$(jget "$FIRST" accept_ok)" "true"
+# 隧道上客户端只看得到这一份头:后端在上面写了 `ws-backend/1.0`,代理必须换成自己的
+want "the 101 says who proxied it, not who the backend is" "$(jget "$FIRST" server)" "orbweb"
 # The backend reports the handshake as it arrived: a proxy that drops `Upgrade`, rewrites
 # `Connection` or forgets to append its own forwarding header shows up here.
 want "the backend was told it is an upgrade" "$(jget "$FIRST" backend.upgrade)" "websocket"
