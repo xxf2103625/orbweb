@@ -814,6 +814,25 @@ pingora 那边的字段是 `HttpServerOptions.keepalive_request_limit`,它自己
 
 验证:`cargo test` 201 全绿、`cargo clippy --all-targets` 0 warning、`tmp/m2_check.sh` 269 全绿(含新增那条封顶断言);封顶值 2 / 1 / 不配三档各起一个进程实测一条连接服务 2 / 1 / 1000 个请求;`tmp/bench_linux.sh` 重跑一遍(上表),静态与 logged 四格与 6.11 同向。`docs/03` 补了键与那条 unknown-field 报错(它顺带把之前漏写的 `auto_tls` 也补齐了),`docs/11` 加了「下游空闲连接不超时」一行并更正了基准那行。
 
+### 6.17 一条空闲连接的读缓冲:64 KiB → 16 KiB(已执行)
+
+6.16 记下「一条下游连接活着就带着 64 KiB 读缓冲」,这一条是能动的:pingora 的 `ListenerConfig::l4_buffer(L4BufferSettings)` 与 `Service::add_listener` 都是公开的(`listeners/mod.rs:274`、`services/listening.rs:140`),orbweb 之前走 `add_tcp`/`add_tls_with_settings`,没经过它。新键 `listen[].connection_read_buffer`(字节数,`--upgrade` 级,已进 listener 的结构指纹),默认值 `DEFAULT_CONNECTION_READ_BUFFER = 16 KiB`。
+
+量法(一次性脚本 `/work/measure_buf.sh`,不入库):两个进程各一张口 —— 释放下来的内存留在 mimalloc 的缓存里,同一个进程里量第二次读到的是高水位而不是分配。`threads: 2`、静态站、`/proc/<pid>/status` 的 VmRSS 差 ÷ 2000 条**只 connect 一个字节都不发**的连接(pingora 在 accept 之后的 `UninitializedStream::handshake` 里就调 `set_buffer`,所以一条字节都没到的连接也已经把缓冲拿走了 —— 这正是它和 nginx 的区别所在)。吞吐是同一份 fixture 上 `ab -n 20000 -c 50 -k` 两轮。
+
+| 读缓冲 | KiB/条空闲连接 | 2000 条的增量 | `ab` 两轮 RPS |
+| --- | --- | --- | --- |
+| 64 KiB(pingora 默认,改前) | 91.3 | 182 MiB | 75 243 / 81 998 |
+| **16 KiB(现在的默认)** | 43.2 | 86 MiB | 74 829 / 81 213 |
+| 4 KiB | 29.9 | 58 MiB | 71 793 / 81 826 |
+
+- **91.3 比 64 大**:一条连接不止读缓冲,还有 1460 B 写缓冲、`Stream` 本身、tokio 任务与 pingora 的连接簿记。所以这一格读的是「一条空闲连接总共值多少」,不是缓冲区本身的大小。
+- **16 KiB 正好是一个 TLS 记录**(pingora 对自己默认的注释:SSL 层按 16 KiB 记录读,所以 L4 缓冲越大越省系统调用)—— 选它当默认,TLS 口不受这个选择影响,明文口每条空闲连接少要 48 KiB。nginx 那边的对照是 `client_header_buffer_size 1k` + `large_client_header_buffers 4×8k`,16 KiB 仍然宽。
+- **4 KiB 再省 13 KiB/条,但没到白送的程度**:两轮里一轮 −4.6%、一轮持平。这台盒子单轮噪声有多大,看同一份 16k 配置另一次跑出的 58 228 / 63 354 就知道 —— 所以默认停在 16 KiB 这一档,更小的留给显式配置。
+- **上传那一头也量了**:10 MiB 请求体、20 请求、4 并发、回源到 `tmp/echo.py`,三档在 160–323 rps 之间乱跳 —— Python 后端是瓶颈,这个样本量分不出差别。要说的是它**没有**证明「无代价」,只证明差别不在能看见的量级上。
+
+验证:`cargo fmt --check` 干净、`clippy --all-targets` 0 lint、`cargo test` 201、`tmp/m2_check.sh` 274(+5:小于 1 KiB 被拒并点名实际值、TLS 口写 8k 只 warn 且照样接受、1 KiB 读缓冲那张口上 6 KiB 的请求头答 200 且正文字节与文件一致)。改默认之后重跑内存量法:默认那一格 91.3 → **43.2 KiB/条**,与显式写 `16k` 的那一格一致 —— 默认值真的走到了那条代码路径。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
