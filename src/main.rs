@@ -567,6 +567,7 @@ fn build_listeners(
     for listen in &cfg.listen {
         let table = Arc::new(ReloadableTable::new(
             listen.id.clone(),
+            listen.addr.clone(),
             SiteTable::build(cfg, &listen.id)?,
             listen.tls.is_some(),
         ));
