@@ -1,6 +1,6 @@
 # Web 配置页面(M5,已实现)
 
-本文范围:管理页面的形态、表单与 YAML 的关系、实时视图的数据来源、认证与角色、静态资源打包。
+本文范围:管理页面的形态、表单与 YAML 的关系、实时视图的数据来源、认证、静态资源打包。
 它依赖的 Admin API 见 [07-admin-api.md](07-admin-api.md);证书那一页背后的机制在 [08-tls-acme.md](08-tls-acme.md)。
 
 ## 形态
@@ -16,13 +16,13 @@ GET  /logs/stream      → SSE(日志页的数据源)
 
 三条边界:
 
-- **`server.admin.ui: false`** 时 `/ui*` 路由根本不注册,那台机器只有 API。它不是安全开关:页面本身不含配置,谁能在网络上摸到这个端口谁就能读页面,真正拦事的是每个 API 调用都要凭据。
+- **`server.admin.ui: false`** 时 `/ui*` 路由根本不注册,那台机器只有 API。它不是安全开关:页面本身不含配置,摸到这个端口的人都能读到登录屏;真正拦事的是每个 API 调用都要密码,以及**没有效会话时页面只有那一屏登录页**(菜单与其余路由都不渲染,直接敲 `/ui/sites` 也进不去)。
 - **`cargo build --no-default-features`** 编出的二进制不带资源(`ui` 是默认 feature)。这时候 `/ui/` 回答一句人话说明这个二进制里没有页面,而不是一个空目录假装是页面;`check` 也会警告「`ui` 开着但这个二进制没有页面」。
 - **没有 `web/dist` 也能 `cargo build`**:`build.rs` 先把空目录建出来,`include_dir!` 展开时才看得到东西。CI 里只编后端不需要 node。
 
-页面挂在 admin listener 上,所以它跟着 `server.admin.allow` 与 `token` 走,默认只监听 `127.0.0.1:8088`。管理页面自己不需要证书也能用,因为默认就是明文回环。
+页面挂在 admin listener 上,所以它跟着 `server.admin.allow` 与 `password` 走,默认只监听 `127.0.0.1:8088`。管理页面自己不需要证书也能用,因为默认就是明文回环。
 
-要让它走 HTTPS,就写一个指回这个端口的站点 —— orbweb 代理自己和代理别人是同一条代码路径,没有什么「内置站点」的特殊形态:一个 TLS listener(证书走 `sites[].tls` 或 `auto_tls: true`),一个 `upstreams` 条目指向 `127.0.0.1:8088`,站点把所有路径转过去。`tmp/m3_check.sh` 最后一段就是这么跑的,过口的每一样都单独断言过:页面本体、带 `immutable` 的资源、h2、`POST /login` 发的两个 cookie、会话 + CSRF 的写请求(少了 CSRF 头照样 403)、Bearer token 的调用、日志实时流的第一帧在三秒内到(代理缓冲响应会让这条变红)。只有一件事要另外配:`server.admin.real_ip_from` 写上这个站点的地址,否则登录失败计数按代理记,十次输错口令全公司一起被锁一分钟 —— `/whoami` 的 `address` 显示的是谁,就是这个设置配对没配对。
+要让它走 HTTPS,就写一个指回这个端口的站点 —— orbweb 代理自己和代理别人是同一条代码路径,没有什么「内置站点」的特殊形态:一个 TLS listener(证书走 `sites[].tls` 或 `auto_tls: true`),一个 `upstreams` 条目指向 `127.0.0.1:8088`,站点把所有路径转过去。`tmp/m3_check.sh` 最后一段就是这么跑的,过口的每一样都单独断言过:页面本体、带 `immutable` 的资源、h2、`POST /login` 发的两个 cookie、会话 + CSRF 的写请求(少了 CSRF 头照样 403)、Bearer 密码的调用、日志实时流的第一帧在三秒内到(代理缓冲响应会让这条变红)。只有一件事要另外配:`server.admin.real_ip_from` 写上这个站点的地址,否则登录失败计数按代理记,十次输错口令全公司一起被锁一分钟 —— `/whoami` 的 `address` 显示的是谁,就是这个设置配对没配对。
 
 响应头:`index.html` 与资源都带 CSP(`script-src 'self'`,样式允许 `unsafe-inline` 因为 vite 把关键 CSS 内联进 HTML)、`X-Content-Type-Options: nosniff`;`/assets/` 下一年的 `immutable`,`index.html` 是 `no-store` —— 缓存错了就等于升级之后还在跑旧页面。
 
@@ -67,23 +67,23 @@ GET  /logs/stream      → SSE(日志页的数据源)
 
 手动摘除/恢复是**整组替换** `servers:`(`PUT /upstreams/{name}/servers`),写的是定义这个 upstream 的文件,所以摘掉的那台重启之后还是摘着 —— 它不是熔断器,`passive:` 才是自动的那一套。页面上这句话写在弹窗里。
 
-刷新用轮询,不用 WebSocket:健康状态变化本身以 `health_check.interval` 为尺度,推流不会更快,反而要多维护一路连接。`["status"]` 只有一个 query key,顶栏与概览/后端页共用一次往返;标签页切走停止轮询(`hooks/useHiddenTab.ts`)。还没开始读的查询(`enabled: false`,即还没填凭据)显示「还没开始读」而不是一段永远转不完的骨架屏。
+刷新用轮询,不用 WebSocket:健康状态变化本身以 `health_check.interval` 为尺度,推流不会更快,反而要多维护一路连接。`["status"]` 只有一个 query key,顶栏与概览/后端页共用一次往返;标签页切走停止轮询(`hooks/useHiddenTab.ts`)。还没开始读的查询(`enabled: false`,即还没登录)显示「还没开始读」而不是一段永远转不完的骨架屏。
 
 日志页是唯一的例外,它读 `GET /logs/stream`(SSE),因为「刚写了哪一行」这件事轮询答不好:要么每秒问一次(99% 的往返是空的),要么等得比 tail 久。三处决定写在 `hooks/useLogStream.ts`:
 
-- **不用 `EventSource`**:它不能带请求头,而凭据是 `Authorization: Bearer`。把 token 挪进 URL 也能跑,但那样它会出现在访问日志、代理日志和浏览器历史里。所以用 `fetch` 自己读流(`parseFrame`/`splitFrames` 有单测:帧解析最容易犯的错是悄悄吞掉一行)。
+- **不用 `EventSource`**:会话 cookie 它也会带,但重连节奏、`Last-Event-ID` 从第几行续、401 时把会话清掉这三件事它都不交出来。把密码挪进 URL 倒是能用别的写法跑,但那样它会出现在访问日志、代理日志和浏览器历史里。所以用 `fetch` 自己读流(`parseFrame`/`splitFrames` 有单测:帧解析最容易犯的错是悄悄吞掉一行)。
 - **切走标签页就断开,回来带 `Last-Event-ID` 续上**,而不是继续读一个没人看的流。后台那段时间只要还在环形缓冲里就一行不丢;真被挤掉了,后端发 `gap` 事件,页面说明丢了几行、去文件里看,而不是给一段少了几行却假装连续的列表。
 - **贴在底部才跟着新行走**:用户翻上去之后把滚动条还给他,新来的行数进「跳到最新(+N)」。
 
-## 认证与角色
+## 认证
 
-- 两条路进同一套凭据(语义见 [07-admin-api.md](07-admin-api.md) 的「会话与 CSRF」):**登录** —— 顶栏填 `server.admin` 里的一个 token,`POST /login` 换成本进程的会话 cookie,页面从此不留凭据(`orbweb_session` 是 `HttpOnly` 的,脚本读不到);**手填 token** —— 存 sessionStorage,每次带 `Authorization: Bearer`,给 curl 那种用法留的门,也是页面想绕过会话直接用一个指定凭据时的路。两个都在时以 header 为准(服务端同序)。
-- 打开页面先问一次 `GET /whoami`:`role` 决定写按钮给不给(viewer 收起写控件、顶栏挂「只读凭据」,不让人点一下才读到 403),`name` 就是审计里会出现的名字,`via` 说这次是 cookie 还是 header 说服的中间件 —— `session` 才有「退出登录」可点。`401` 就摆出登录框;`409`(服务端压根没配凭据)直接开始读,不先要一个不存在的 token。
+- 只有一条路:登录(语义见 [07-admin-api.md](07-admin-api.md) 的「会话与 CSRF」)。账号写死 `orbweb`,登录屏上只有一个密码框,`POST /login` 换成本进程的会话 cookie,页面从此不留凭据(`orbweb_session` 是 `HttpOnly` 的,脚本读不到,sessionStorage 里也没有第二个地方存着它)。`Authorization: Bearer <密码>` 服务端照样认,但那是 curl 与脚本的用法,页面自己不产生它。
+- 打开页面先问一次 `GET /whoami`,**它就是那道门**:认出来了才渲染菜单和当前这一页,认不出来整屏就是登录页 —— 所以「没权限时进不去别的页面」不是每页各判一次,而是 `router/BasicLayout.tsx` 一处的事。`via` 说这次是 cookie 还是 header 说服的中间件,`session` 才有「退出」可点。登录成功之后当前那个 URL 就是原本想去的那一页(直敲 `/ui/sites` 被拦下,输完密码就落在站点页)。
 - 写请求的 `X-CSRF-Token` 由 `api/http.ts` 的请求拦截统一补(值取自可读的 `orbweb_csrf` cookie),所以没有哪个组件需要知道 CSRF 存在;带 `Authorization` 的调用不补,那条路不受 CSRF 管辖。
-- 顶栏的「退出登录」走 `POST /logout`:关标签不等于登出 —— 别人在这台机器上还能拿那个 cookie 用到 24 小时到期,撤销才是明确的动作。
-- 会话只活在这个进程里:重启(含 `--upgrade`)之后页面会重新要一次 token。这是凭据不落盘的直接后果,不是 bug。
-- 两个角色:`viewer` 只能 `GET`/`HEAD`,`admin` 可写,判定在服务端。
-- 页面自己的账号(`state/ui/credentials.json` 里的 bcrypt 口令,复用 `access.rs` 的 htpasswd 校验路径)还没做:现在能登录的人 == 拿着 `server.admin` token 的人,审计里还是分不清「谁」。
+- 顶栏的「退出」走 `POST /logout`:关标签不等于登出 —— 别人在这台机器上还能拿那个 cookie 用到 24 小时到期,撤销才是明确的动作。
+- 会话只活在这个进程里:重启(含 `--upgrade`)之后页面会重新要一次密码。这是会话不落盘的直接后果,不是 bug —— 落盘的是密码本身(`admin-account.json`,见 [07-admin-api.md](07-admin-api.md))。
+- 没有角色这回事:能登录就等于能写,所以页面上没有「只读凭据」那一套收起写按钮的分支。
+- 只有一个账号,所以审计里分不清「谁」这件事不靠页面解决:共用这个密码的脚本要带 `X-Orbweb-Actor: alice`,那是唯一的办法(见 [07-admin-api.md](07-admin-api.md) 的审计一节)。
 
 ## 静态资源内嵌的取舍
 
@@ -114,8 +114,8 @@ cargo test                             # 含 ui.rs 对资源的解析测试
 - 站点编辑器里加一行注释再保存,`git diff` 只有那一行;同一条目里别人写的注释与紧凑写法原样保留。已验(注释与 `server_names: [docs.test]` 都在)。
 - 两个人同时打开同一站点,后保存者看到 412 说明与「重新拉取 / 明确覆盖」,谁的改动都不丢。已验。
 - 启停开关只改 `enabled:` 那一行;文件里本来就是这个值时页面说「没有产生新版本」。已验。
-- `role: viewer` 的 token:写按钮全部收起、开关不可点、顶栏标出「只读」。已验。
-- 未鉴权访问写接口回 401、`viewer` 回 403 —— 服务端行为,见 [07-admin-api.md](07-admin-api.md) 的验收。
+- 未登录:只有登录屏,菜单零项;直敲 `/ui/sites`、`/ui/config` 也一样;密码错 → 屏上原样显示服务端那句 `that is not the admin password`;登录成功落在被拦下的那个 URL;刷新仍在(会话 cookie);「退出」之后又只剩登录屏。已验(浏览器实走)。
+- 未鉴权访问任何接口(读也一样)回 401 —— 服务端行为,见 [07-admin-api.md](07-admin-api.md) 的验收。
 - 后端摘掉一台后在 `health_check.interval` 内变红并给出原因;冷却剩余时间显示出来。已验(主动检查失败那一类)。
 - 日志页:浏览器里看到「先给尾巴 → 新写的行自己出现 → 关掉跟随再打开,断线期间那几百行补回来并说明丢了 103 行 → 翻到顶部时新行不抢滚动条 → 清空之后只来新行」。已验。
 - 指标页:浏览器里看到「曲线随流量走 → 悬停读出那一刻的 QPS 与延迟 → 切到 5 分钟窗口 → 按站点筛 → 暂停之后曲线停住、再点接着走」。已验(本地实例打 127/s 流量,P50 1.00ms / P99 1.99ms / 4xx 12% / 命中率 100%,与 `/metrics` 文本对得上)。
