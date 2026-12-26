@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, App, Button, Form, Input, Modal, Select, Space, Typography } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router";
 import { checkConfig, getConfig, getSite, putConfig, etagOf } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
 import type { SiteRow } from "../api/types";
@@ -40,16 +39,18 @@ export default function CopySiteModal({
   site,
   existing,
   onClose,
+  onEdit,
 }: {
   open: boolean;
   site: SiteRow | null;
   /** 文件里已有的站点名,用来先拦一道重名(真正的重复由 `POST /check` 说) */
   existing: string[];
   onClose: () => void;
+  /** 「去编辑这一条」:列表页拿它打开表单弹窗(路由表里没有「整屏的站点编辑」那一屏了) */
+  onEdit: (name: string) => void;
 }) {
   const { notification } = App.useApp();
   const client = useQueryClient();
-  const navigate = useNavigate();
   // 「为什么改」:跟着这次写入走 `X-Orbweb-Note`,只进审计与日志
   const [note, setNote] = useState("");
   const status = useStatus();
@@ -145,7 +146,11 @@ export default function CopySiteModal({
             <Button
               size="small"
               type="primary"
-              onClick={() => navigate(`/site/${encodeURIComponent(copy.name)}`)}
+              onClick={() => {
+                // 点完这条通知就该让路:它还挂着的时候新开的弹窗像被压在下面
+                notification.destroy(`copy-site-${copy.name}`);
+                onEdit(copy.name);
+              }}
             >
               去编辑这一条
             </Button>

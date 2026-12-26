@@ -14,7 +14,6 @@ import {
 } from "antd";
 import { PlusOutlined, SearchOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router";
 import { deleteSite, etagOf, getCerts, getSites, setSiteEnabled } from "../api/orbweb";
 import { isConflict } from "../api/http";
 import type { Certificate, CertsStatus, SiteRow } from "../api/types";
@@ -27,6 +26,7 @@ import QueryState from "../components/QueryState";
 import NewSiteModal from "../components/NewSiteModal";
 import CopySiteModal from "../components/CopySiteModal";
 import SiteEditModal from "../components/SiteEditModal";
+import SiteFormModal from "../components/SiteFormModal";
 import NoteInput from "../components/NoteInput";
 import Hint from "../components/Hint";
 
@@ -74,8 +74,10 @@ export default function Sites() {
   const [keyword, setKeyword] = useState("");
   const [creating, setCreating] = useState(false);
   const [copying, setCopying] = useState<SiteRow | null>(null);
-  // 「编辑」开的那个弹窗改的就是这一条;「配置」进整屏那一屏,两者共用同一份编辑内核
-  const [editing, setEditing] = useState<SiteRow | null>(null);
+  // 两个入口改的是文件里的同一块:「编辑」是表单(Host、监听口、这一条 location 回什么),
+  // 「配置」是那几行 YAML。表单只认它表达得了的键,其余的留给 YAML 那个弹窗
+  const [formSite, setFormSite] = useState<string | null>(null);
+  const [yamlSite, setYamlSite] = useState<SiteRow | null>(null);
   // 正在写的那个站点名:开关得转圈,不然连点两次会发两个 PUT
   const [pending, setPending] = useState<string | null>(null);
 
@@ -245,7 +247,10 @@ export default function Sites() {
                 dataIndex: "name",
                 render: (_, site) => (
                   <Space size={4} wrap>
-                    <Link to={`/site/${encodeURIComponent(site.name)}`}>{site.name}</Link>
+                    {/* 名字就是「用表单改这一条」:手机上要划到行尾才够得着操作列,点名字是最近的手势 */}
+                    <Button type="link" size="small" style={{ padding: 0, height: "auto" }} onClick={() => setFormSite(site.name)}>
+                      {site.name}
+                    </Button>
                     {site.default_site ? <Tag>兜底</Tag> : null}
                     {site.live ? null : (
                       <Hint title="定义它的文件比运行中的配置新:这一条要么还没被应用,要么应用时会改变匹配">
@@ -371,16 +376,14 @@ export default function Sites() {
                 width: 190,
                 render: (_, site) => (
                   <Space size={0}>
-                    {/* 两个入口一件事:弹窗里改这一条不用离开列表,「配置」给整屏那一屏(要看整段
-                        上下文、或者要顺手启停时更舒展)。改的是同一份文件里的同一块。 */}
-                    <Button size="small" type="text" onClick={() => setEditing(site)}>
+                    {/* 两个入口改的是同一块,给的是两种改法:表单(只会填得出那四样东西,不会把 YAML
+                        敲错)与 YAML(表单没有的键、改名)。都开弹窗,都不用离开列表 */}
+                    <Button size="small" type="text" onClick={() => setFormSite(site.name)}>
                       编辑
                     </Button>
-                    <Link to={`/site/${encodeURIComponent(site.name)}`}>
-                      <Button size="small" type="text">
-                        配置
-                      </Button>
-                    </Link>
+                    <Button size="small" type="text" onClick={() => setYamlSite(site)}>
+                      配置
+                    </Button>
                     <Button size="small" type="text" onClick={() => setCopying(site)}>
                       复制
                     </Button>
@@ -425,13 +428,15 @@ export default function Sites() {
           />
         )}
       </QueryState>
-      <NewSiteModal open={creating} onClose={() => setCreating(false)} />
-      <SiteEditModal site={editing} onClose={() => setEditing(null)} />
+      <NewSiteModal open={creating} onClose={() => setCreating(false)} onEdit={(name) => setFormSite(name)} />
+      <SiteFormModal name={formSite} onClose={() => setFormSite(null)} />
+      <SiteEditModal site={yamlSite} onClose={() => setYamlSite(null)} />
       <CopySiteModal
         open={copying !== null}
         site={copying}
         existing={(query.data?.sites ?? []).map((site) => site.name)}
         onClose={() => setCopying(null)}
+        onEdit={(name) => setFormSite(name)}
       />
     </Card>
   );

@@ -25,11 +25,7 @@ export const ROUTE_META: Record<string, RouteMeta> = {
   "/metrics": { title: "指标" },
 };
 
-/** `/site/<名字>` 是动态段,站点名可以带点、横线,所以按前缀认 */
-const SITE_EDIT: RouteMeta = { title: "站点编辑", parent: "/sites" };
-
 export function metaFor(path: string): RouteMeta | null {
-  if (path.startsWith("/site/")) return SITE_EDIT;
   return ROUTE_META[path] ?? null;
 }
 
@@ -47,17 +43,13 @@ export interface Crumb {
 
 /**
  * 面包屑:站点 → 上级分组 → 当前页。路径没登记(404)返回 null,标题区整块不渲染。
- * 编辑某一页时把站点名放在最后一级的文字里,读者才知道自己改的是哪一个。
  */
-export function crumbsFor(path: string, siteName?: string): Crumb[] | null {
+export function crumbsFor(path: string): Crumb[] | null {
   const meta = metaFor(path);
   if (!meta) return null;
   const crumbs: Crumb[] = [];
   if (path !== HOME_PATH) crumbs.push({ key: "home", title: titleOf(HOME_PATH), href: HOME_PATH });
   if (meta.parent) crumbs.push({ key: meta.parent, title: titleOf(meta.parent), href: meta.parent });
-  crumbs.push({
-    key: "current",
-    title: meta.parent && siteName ? `${meta.title}：${siteName}` : meta.title,
-  });
+  crumbs.push({ key: "current", title: meta.title });
   return crumbs;
 }

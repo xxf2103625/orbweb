@@ -229,20 +229,8 @@ export default function BasicLayout() {
     void probe();
   }, [probe]);
 
-  // /site/<名字> 的站点名进面包屑,不然「站点编辑」四个字看不出在改哪一个。这一行在两道门**之前**
-  // 跑,而 `decodeURIComponent("/site/%zz")` 抛 URIError —— 抛出去整屏就成了挂在根路由上的
-  // RouteError,那是门外的东西(未登录的人于是看得见错误页)。解不开就原样用。
-  const rawSite = pathname.startsWith("/site/") ? pathname.slice(6) : "";
-  let siteName: string | undefined;
-  if (rawSite) {
-    try {
-      siteName = decodeURIComponent(rawSite);
-    } catch {
-      siteName = rawSite;
-    }
-  }
-  const crumbs = crumbsFor(pathname, siteName);
-  const selected = pathname.startsWith("/site/") ? "/sites" : pathname;
+  const crumbs = crumbsFor(pathname);
+  const selected = pathname;
 
   const menu = (
     <Menu
