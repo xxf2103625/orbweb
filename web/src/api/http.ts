@@ -138,6 +138,15 @@ export const api = {
     return resp.data;
   },
 
+  /** 删一个条目(现在只有站点)。`If-Match` 与写一样必填:删的是别人也可能在改的东西 */
+  del: async <T>(url: string, etag: string | null, config?: ReqOpts): Promise<T> => {
+    const resp = await http.delete<T>(url, {
+      ...config,
+      headers: { ...(etag ? { "If-Match": etag } : undefined), ...config?.headers },
+    });
+    return resp.data;
+  },
+
   /** 读 YAML 原文。`Accept: text/yaml` 只是说明意图:orbweb 本来就按原文回 */
   getText: async (url: string, config?: ReqOpts): Promise<RawText> => {
     const resp = await http.get<string>(url, { ...config, responseType: "text", transformResponse: (d) => d });

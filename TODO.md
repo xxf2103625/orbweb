@@ -1208,11 +1208,55 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 | `pnpm test` / `tsc -b` / `lint` / `build` | **131 passed**(+7:`upstreamBlock` 两种写法、`toServers`、插入位置、`definedEntries`)/ 0 / 0 / 通过 |
 | 浏览器 | 新建后端 → 黄条 → 重启 → 进表 → 新建站点选它 → 路由命中,全程在页面上完成 |
 
+### 6.30 站点要能删除和复制(已执行)
+
+一个口径:页面要能建也要能拆 —— 复制 = 照抄一份改个名字,删除 = 剪掉那几行并且说清没有撤销。用户原话是「接着做4,站点要能删除和复制」。
+
+先量了两件事,它们把设计钉住:
+
+1. `sites:` 空了不是合法状态。`sites:` 后面什么都没有(或 `sites: []`)的配置文件,`orbweb check` 回 `orbweb: no \`sites\` defined`、exit 1。所以「最后一个站点删不掉」不是产品决定,是校验早就写好的事实。
+2. 分片里最后一个条目被剪掉之后,那个分片只剩一个空 `sites:`,合并配置照样解析(实测 `check` 通过)。所以删除不必往分片里补一个 `sites: []`。
+
+**后端**只有一个端点:`DELETE /sites/{name}`,挂在既有的 `/sites/{name}` 路由上。它做的事是 `edit::site_span` 定位 + `edit::splice(text, span, "")` + 既有的 `write_file` —— 归属判定(入口文件还是 fragment)、`If-Match`、先验后写、被拒时把原文放回、审计,全是现成的,没有新路径。
+
+**前端**是 `copySite.ts`(把 `GET /sites/{name}` 给的那几行改成副本:换 `name`、Host 填了才换、摘掉 `&anchor`、按目标文件里 `sites:` 的条目缩进平移,再走 `appendEntry`)+ `CopySiteModal` + 列表每行的「复制」「删除」。
+
+四个不那么显然的决定:
+
+- **删除走后端,复制走前端。**「哪几行属于这个条目」是 `edit.rs` 的既有能力(注释、单行 flow、跨行 flow、锚点、`- ` 单独一行都认),前端重做一遍一定漏;而复制的产物是一个**新条目**,插在段尾就行 —— 那条路(读整份文件 → 插一块 → `check` → `PUT /config`)新建站点与新建后端已经各走一轮,`appendEntry` 就是为它抽出来的。
+- **副本是原文的复印件,不是重新生成。**`GET /sites/{name}` 给的就是文件里那几行,照抄只换名字才守得住「别人写的注释不洗掉」那条;重新生成会把 `cache:` 里夹着的那条注释丢掉,而那正是复制存在的理由(十几行的条目没人愿意手抄)。
+- **Host 留空 = 沿用,不是删掉。**删掉 `server_names` 是「变成兜底站点」(校验会要它写 `default_site: true`),那是编辑页里 deliberate 的事,不该是清空一个输入框的副作用。
+- **最后一个站点删不掉写在确认框里,而不是把按钮禁掉。**禁用的按钮只说明「点不动」,确认框里那句「这是文件里最后一个站点:orbweb 至少要有一个站点,所以这一条删不掉」说明的是为什么。
+
+两个自己踩到的坑,都只有端到端才看得见:
+
+- `copyInto` 第一版只返回块、没调 `appendEntry`,于是提交上去的「整份文件」就是一个站点块,`check` 回 `tmp/ui-preview.yaml: invalid type: sequence, expected struct FileConfig at line 1 column 3`。它的单测当时钉的是**错的实现**(跟着实现一起错),是页面上点出来的 —— 现在那条断言钉的是「原来的站点还在 + 副本在段尾 + 与 `appendEntry` 同一条位置算法」。
+- 弹窗的 effect 依赖里放了 `existing`(列表页每次渲染现算的数组),而站点列表每 5 秒轮询一次,于是每 5 秒把用户正在填的表单洗一遍(实测:Host 填好,等一轮轮询就没了)。改成 `useRef` 读它、依赖只剩 `[open, 源站点名]`。
+
+实测(预览实例 `tmp/ui-preview.yaml`,页面上点出来的):
+
+| 情形 | 实测 |
+| --- | --- |
+| 复制 | 默认名 `preview-app-copy`;预览是那一条的原文(`cache:` 里那条中文注释、`response_headers:` 都在),改了 Host 之后 `server_names: ["app2.demo.local"]`;toast `已复制出站点「preview-app-copy」`;文件 diff 是**纯新增 13 行**;`curl -H 'Host: app2.demo.local' :18080/` → `{"backend": "app", …}`,原条目一个字不动 |
+| Host 没改 | 弹窗里黄字 `Host 和原站点一样` + `副本接不到流量:同一个监听口上,先定义的那条站点说话。要么现在改,要么建好之后去编辑页改。`;改了 Host 黄字自己消失 |
+| 删除 | 确认框 `删掉站点「preview-app-copy」?` + `定义它的那个文件里,这一条的几行会被删掉:tmp/ui-preview.yaml` + `没有撤销 —— 上一次能用的配置只在启动失败时才用。`;toast `已删掉站点「preview-app-copy」,改动在 tmp/ui-preview.yaml`;那个 Host 变 `404`;**文件与动手前逐字节相同**(`git diff` 空) |
+| 只剩一个站点 | 确认框多一句 `这是文件里最后一个站点:orbweb 至少要有一个站点,所以这一条删不掉`,「删掉」按钮 `disabled=true`(DOM 上验的;`observe()` 不报这个属性,别信它) |
+
+验证:
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo fmt` + `cargo clippy --all-targets -- -D warnings` | exit 0 |
+| `cargo test` | **238 passed / 0 failed**(没加单元:这个端点的全部行为都在「读文件—改—写回—应用」那条集成路径上,`edit::site_span`/`splice` 早就有单元覆盖) |
+| `tmp/m3_check.sh` | **336 passed / 0 failed**(+22:412/404/剪掉那几行/注释与隔壁流式条目都留着/fragment 里的那条从 fragment 里剪/剪空的分片照样解析/最后一个删不掉且文件、版本、运行中的路由都不动) |
+| `pnpm test` / `tsc -b` / `lint` / `build` | **149 passed**(+18:块式与单行流式、跨行写的 `server_names:`、`&anchor` 要摘、引号风格跟着原文、缩进平移两个方向、`copyInto` 给的是整份文件)/ 0 / 0 / 通过 |
+| 浏览器 | 复制 → 命中 → 删除 → 404 → 文件回到原样,全程在页面上完成;顺带抓出上面那两个坑 |
+
 ## 7. 验证方案
 
-- [x] 前端:`cd web && pnpm test` 131 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
-- [x] 单元:`cargo test` 161 项(管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 142 项 + `tmp/m3_check.sh` 238 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
+- [x] 前端:`cd web && pnpm test` 149 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
+- [x] 单元:`cargo test` 238 项(Linux 上 239;管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 309 项 + `tmp/m3_check.sh` 336 项 + `tmp/cache_check.sh` 170 项 + `tmp/watch_check.sh` 27 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 后端 HTTP/2:`tmp/h2_check.sh` 20 项。一个 orbweb 回源到自己(一个站点当前端、另一个当后端),前端只听明文,所以后端日志里的 `HTTP/2.0` 只可能来自回源那一跳;`h2: true` 与 `h2: false` 各断言一次,证明这个字段接在 ALPN 上,另外断言请求头、`Host`、80 KB 请求体(五个 h2 帧)原样到达与后端 500 原样回来
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
