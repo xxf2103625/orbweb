@@ -25,6 +25,7 @@ import { bytes, duration, expiryTone, unixStamp } from "../format";
 import QueryState from "../components/QueryState";
 import NewSiteModal from "../components/NewSiteModal";
 import CopySiteModal from "../components/CopySiteModal";
+import SiteEditModal from "../components/SiteEditModal";
 import NoteInput from "../components/NoteInput";
 import Hint from "../components/Hint";
 
@@ -69,6 +70,8 @@ export default function Sites() {
   const [keyword, setKeyword] = useState("");
   const [creating, setCreating] = useState(false);
   const [copying, setCopying] = useState<SiteRow | null>(null);
+  // 「编辑」开的那个弹窗改的就是这一条;「配置」进整屏那一屏,两者共用同一份编辑内核
+  const [editing, setEditing] = useState<SiteRow | null>(null);
   // 正在写的那个站点名:开关得转圈,不然连点两次会发两个 PUT
   const [pending, setPending] = useState<string | null>(null);
 
@@ -354,19 +357,24 @@ export default function Sites() {
               },
               {
                 title: "",
-                width: 150,
+                width: 190,
                 render: (_, site) => (
                   <Space size={0}>
-                    {/* 站点列表来自 `GET /sites`,那是**文件里**写的东西:删到零个是过不了校验的,
-                        所以判断依据用它,而不是 `/status` 里在跑的那几张表 */}
+                    {/* 两个入口一件事:弹窗里改这一条不用离开列表,「配置」给整屏那一屏(要看整段
+                        上下文、或者要顺手启停时更舒展)。改的是同一份文件里的同一块。 */}
+                    <Button size="small" type="text" onClick={() => setEditing(site)}>
+                      编辑
+                    </Button>
                     <Link to={`/site/${encodeURIComponent(site.name)}`}>
                       <Button size="small" type="text">
-                        编辑
+                        配置
                       </Button>
                     </Link>
                     <Button size="small" type="text" onClick={() => setCopying(site)}>
                       复制
                     </Button>
+                    {/* 站点列表来自 `GET /sites`,那是**文件里**写的东西:删到零个是过不了校验的,
+                        所以判断依据用它,而不是 `/status` 里在跑的那几张表 */}
                     {/* 至少要留一个站点:`sites:` 空了校验直接说 `no \`sites\` defined`。与其让人
                         点一下吃一句 422,不如在确认框里就把「最后这一条删不掉」写在脸上 ——
                         禁用按钮是点不动,确认框里的那句才是能读懂的原因 */}
@@ -407,6 +415,7 @@ export default function Sites() {
         )}
       </QueryState>
       <NewSiteModal open={creating} onClose={() => setCreating(false)} />
+      <SiteEditModal site={editing} onClose={() => setEditing(null)} />
       <CopySiteModal
         open={copying !== null}
         site={copying}
