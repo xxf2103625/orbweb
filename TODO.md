@@ -1563,7 +1563,7 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 | `listen: unix:…`,不写 `password` | valid | — | — |
 | `allow: ["127.0.0.1/32"]` 时从 `192.0.2.77` 打 | — | `403 192.0.2.77 is not in \`server.admin.allow\`` | `127.0.0.1/32` |
 
-验证:`cargo test` **239/0**、`cargo clippy --all-targets -- -D warnings` 0、`tmp/m3_check.sh` 新增三项(公网口不写密码 → error、写了 → 0、回环口不写 → 0)全绿;`tmp/*.yaml` 那批 fixture 的 admin 块全是 `127.0.0.1:*` 或 `unix:`,一条都不受新规则影响(逐个查过)。见 docs/03 的 `password`/`allow` 两行、docs/05 那条 bullet、docs/07 样例、docs/09 开头、`conf/orbweb.yaml` 的样例注释(那份样例还留着 6.26 删掉的 `token:`/`tokens:`,一并换成 `password:`)。
+验证:`cargo test` **239/0**、`cargo clippy --all-targets -- -D warnings` 0、`tmp/m3_check.sh` **362 passed / 0 failed**(含新增三项:公网口不写密码 → error、写了 → 0、回环口不写 → 0)。**上一笔里那句「全绿」是错的**:第一次跑是 **359 passed / 3 failed**,三项红在 `admin_cfg: command not found` —— 那一段被插在这个 helper 的定义之前(第 91 行),挪到 `m3-uds-allow` 那一项之后才真的绿;`tmp/*.yaml` 那批 fixture 的 admin 块全是 `127.0.0.1:*` 或 `unix:`,一条都不受新规则影响(逐个查过)。见 docs/03 的 `password`/`allow` 两行、docs/05 那条 bullet、docs/07 样例、docs/09 开头、`conf/orbweb.yaml` 的样例注释(那份样例还留着 6.26 删掉的 `token:`/`tokens:`,一并换成 `password:`)。
 
 ### 6.41 访问日志的时间改成 `2026-12-26 22:24:07 +0800`(已执行)
 
@@ -1602,9 +1602,9 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 ```
 
 复查:`/status` `version 1`、`uptime 71`、`sites 8`、`fallback: None`;`/certs` 六张、`sni_unmatched 0`、`pending {}`;`/healthz` 200;`/ui/` 200 / 1310 B。
-
 **管理页从公网还进不来,原因不在这台机器。**`0.0.0.0:18080` 确实在听(部署机 本机 `/healthz`、`/status`、`/certs`、`/sites` 全 200),但 `nc -z 203.0.113.145 18080` 从外面不通,而**同一个 IP 的 80 与 443 通** —— `backrun.cn` 就解析到这个地址,所以它是真的公网入口,挡的是云安全组(机器上 `iptables -S INPUT` 是 `-P INPUT ACCEPT` 无规则)。放开 18080 之前用隧道:`ssh -L 18080:127.0.0.1:18080 部署机` 然后开 `http://127.0.0.1:18080/ui/`(实测隧道里页面 200 / 1310 B,带密码打 `/sites` 出数据)。待观察那条不变:`book.rust-doc.com` 约 12-28 进续期窗口。
 
+**22:47 补:安全组放开 18080,从公网验过。**`nc -z 203.0.113.145 18080` 通;`/healthz` 200、`/ui/` 200 / 1310 B、`/status` 不带密码 `401 missing or wrong bearer token`、错密码 `401`、带密码 `200`(`version 1`、`sites 8`、`fallback: None`);`POST /login` 从公网换到会话 cookie,`/whoami` 的 `address` 是 `171.40.212.14`(这台验证机的公网出口)—— 这就是 `allow: ["all"]` 放行公网对端的凭据,系统日志里对应两行 `admin: \`orbweb\` logged in from 171.40.212.14 (session for 86400s)`。浏览器(Chromium)从公网打开 `http://203.0.113.145:18080/ui/` 登录进概览:8 站点 / 2 监听口 / 三个后端 `1/1 可用` / 六张证最短 `剩 32d 7h`(`book.rust-doc.com`,续期窗口 30 天,约 12-28 真续)。80 与 443 没回归:`www.backrun.cn`、`backrun.cn` 都 200 / `http/2`。**代价写明白**:这个口现在对全网开着,而且是明文 HTTP —— 密码与页面上每一行配置都在网上裸走;要收窄就改 `allow`(它缺省已经是 `all`),或者照 docs/09 把它挂到一个 TLS 站点后面。
 
 ## 7. 验证方案
 
