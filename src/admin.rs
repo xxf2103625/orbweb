@@ -344,8 +344,6 @@ fn router(state: Arc<AdminState>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
         .route("/config", get(get_config).put(put_config))
-        .route("/config/history", get(history))
-        .route("/config/rollback", post(rollback))
         .route("/check", post(check))
         .route("/reload", post(reload))
         .route("/sites", get(list_sites))
@@ -1257,7 +1255,7 @@ where
 enum Write {
     /// Re-read the entry file and its fragments: `POST /reload`.
     Files,
-    /// Text to put in the entry file: `PUT /config`, `POST /config/rollback`.
+    /// Text to put in the entry file: `PUT /config`.
     Entry(String),
 }
 
@@ -1325,7 +1323,7 @@ async fn write_file(
         if path == entry {
             // A byte-identical write to the entry file is the same nothing a byte-identical write to
             // a fragment is. Without this question the entry-file answer to "I already wrote this"
-            // is a new version, a new audit line and a rollback slot -- and the `unchanged` field
+            // is a new version and a new audit line -- and the `unchanged` field
             // the page branches on means "the entry happens to live in a fragment".
             if let Some(note) = applier.already_holds(&text) {
                 return Ok(Written::Unchanged(note));
@@ -1413,6 +1411,11 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         "pid": std::process::id(),
         "uptime_secs": state.started.elapsed().as_secs(),
         "config": state.applier.path().display().to_string(),
+        // The snapshot this process fell back to, or null when the entry file is what is serving.
+        "fallback": state
+            .applier
+            .fallback()
+            .map(|dir| dir.display().to_string()),
         "sites": state.applier.live_site_count(),
         "listeners": sites,
         "upstreams": state.pools.status(),
@@ -1441,11 +1444,6 @@ async fn get_config(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
         text,
     )
         .into_response())
-}
-
-#[derive(Deserialize)]
-struct RollbackBody {
-    version: u64,
 }
 
 /// `POST /check` — validate a body as the entry file; nothing is written or swapped.
@@ -2353,40 +2351,6 @@ async fn reload(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     apply_config(&state, Write::Files, "POST /reload", &actor(&headers)).await
-}
-
-/// `GET /config/history` — the versions `POST /config/rollback` would accept.
-async fn history(State(state): State<Arc<AdminState>>) -> Response {
-    Json(json!({
-        "current": state.applier.version(),
-        "available": state.applier.history(),
-    }))
-    .into_response()
-}
-
-/// `POST /config/rollback` `{"version": 3}` — write a held configuration back and apply it.
-async fn rollback(
-    State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
-    Json(body): Json<RollbackBody>,
-) -> Result<Response, ApiError> {
-    let Some(text) = state.applier.historic_text(body.version) else {
-        return Err(ApiError::Status(
-            StatusCode::NOT_FOUND,
-            format!(
-                "version {} is not held in memory; available: {:?}",
-                body.version,
-                state.applier.history()
-            ),
-        ));
-    };
-    apply_config(
-        &state,
-        Write::Entry(text),
-        &format!("POST /config/rollback to {}", body.version),
-        &actor(&headers),
-    )
-    .await
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@
 | [04-features.md](04-features.md) | 功能语义:路由、负载均衡、健康检查、rewrite、静态文件、限速、认证、日志字段、错误码 |
 | [05-operations.md](05-operations.md) | 部署与运维:命令、daemon、热加载、升级、systemd/Docker、故障排查、调优 |
 | [06-development.md](06-development.md) | 开发:构建、测试、端到端检查、加一个配置字段/功能要走的路 |
-| [07-admin-api.md](07-admin-api.md) | Admin API:不重启改配置、乐观锁、审计与回滚、按 URL 清缓存(后端增删仍在路上) |
+| [07-admin-api.md](07-admin-api.md) | Admin API:不重启改配置、乐观锁、审计、坏配置回退、按 URL 清缓存 |
 | [08-tls-acme.md](08-tls-acme.md) | 证书:SNI 选证、ACME 自动签发与续期(M4) |
 | [09-web-ui.md](09-web-ui.md) | 内嵌管理页面(M5) |
 | [10-metrics.md](10-metrics.md) | 指标与健康端点、运行时日志级别(M5) |

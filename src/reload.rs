@@ -11,7 +11,6 @@
 //! their services are built at start-up. Backend membership, weights, timeouts and retry policy
 //! do not: [`crate::pool::Pools::apply`] moves them under the running pools.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -150,10 +149,11 @@ fn stat_key(paths: &[PathBuf]) -> Vec<(PathBuf, u64, i64)> {
         .collect()
 }
 
-/// The files a configuration came from: the entry file first, then the fragments it included.
-/// `cfg.path` is dropped because the Admin API parses its candidate text from a probe file next
-/// to the real one, and it is the real file the watcher has to watch.
-fn config_paths(cfg: &Config, entry: &Path) -> Vec<PathBuf> {
+/// The files a configuration came from: the entry file first, then the fragments it included. Also
+/// what the last-good snapshot copies and what the watcher compares. `cfg.path` is dropped because
+/// the Admin API parses its candidate text from a probe file next to the real one, and it is the
+/// real file the watcher has to watch.
+pub(crate) fn config_paths(cfg: &Config, entry: &Path) -> Vec<PathBuf> {
     let mut paths = vec![entry.to_path_buf()];
     paths.extend(cfg.files.iter().filter(|f| f.as_path() != entry).cloned());
     paths
@@ -244,7 +244,7 @@ pub struct Applied {
 pub enum Source<'a> {
     /// Whatever the entry file and its fragments hold now: `SIGHUP`, `POST /reload`, the watcher.
     File,
-    /// A configuration text that came in the request body: `PUT /config`, `POST /config/rollback`.
+    /// A configuration text that came in the request body: `PUT /config`.
     Text(&'a str),
     /// An Admin API edit of one of the configuration's own files (`PUT /sites/{name}`,
     /// `PUT /upstreams/{name}/servers`). The text goes through the file, but a person made the
@@ -276,8 +276,10 @@ pub struct Applier {
     key: Mutex<Vec<(String, String)>>,
     /// Bumped on every accepted change; the Admin API's `ETag`.
     version: AtomicU64,
-    /// `(version, entry-file text)` of the accepted changes still in memory, newest last.
-    history: Mutex<VecDeque<(u64, String)>>,
+    /// Set while the process is running on the last-good snapshot instead of the entry file, and
+    /// cleared by the first apply that succeeds afterwards. `/status` reports it so the page can say
+    /// "what you are looking at on disk is not what is serving".
+    fallback: Mutex<Option<PathBuf>>,
     /// Append-only log of accepted changes, for `server.admin.audit_log`.
     audit: Option<PathBuf>,
     /// The files the running configuration was built from, and what they looked like when it was
@@ -301,8 +303,104 @@ pub struct Applier {
     apply_lock: Mutex<()>,
 }
 
-/// How many past configurations to keep for `POST /config/rollback`.
-const HISTORY_LEN: usize = 8;
+/// The last-good snapshot's directory: next to the entry file, named after it. A directory rather
+/// than one file because a production configuration is split across files (`conf.d/…`), and restoring
+/// only the entry would fail again on the very fragment that broke.
+pub fn last_good_dir(entry: &Path) -> PathBuf {
+    let mut name = entry
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("orbweb.yaml"));
+    name.push(".last-good");
+    entry.with_file_name(name)
+}
+
+/// Where one configuration file's copy lives inside the snapshot. Files outside the entry file's own
+/// tree have no relative name to carry, so they are not snapshotted and are read from disk.
+fn snapshot_name(entry: &Path, file: &Path) -> Option<PathBuf> {
+    let rel = file.strip_prefix(entry.parent()?).ok()?.to_path_buf();
+    (!rel.as_os_str().is_empty()).then_some(rel)
+}
+
+/// Copy one file into the snapshot with the source's own mode: a configuration can carry the admin
+/// password, and a fresh copy made through `fs::write` comes out at `0666 & ~umask` -- world-readable
+/// under a normal umask.
+fn copy_snapshot(from: &Path, to: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt as _};
+
+    let text = std::fs::read_to_string(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let meta = std::fs::metadata(from).ok();
+    let mode = meta
+        .as_ref()
+        .map(|m| m.permissions().mode() & 0o7777)
+        .unwrap_or(0o600);
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    // `create_new` first so the mode is on the `open`, then the atomic write copies it forward.
+    if !to.exists() {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(to)
+        {
+            Ok(file) => {
+                drop(file);
+                if let Some(meta) = &meta {
+                    let _ = std::os::unix::fs::chown(to, Some(meta.uid()), Some(meta.gid()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", to.display())),
+        }
+    }
+    write_atomic(to, &text)
+}
+
+/// Snapshot every file the configuration that just applied was built from. Called only after the
+/// tables have swapped: a snapshot of something that failed to apply would become the thing the next
+/// bad start falls back to.
+pub fn write_last_good(entry: &Path, files: &[PathBuf]) -> Result<(), String> {
+    let dir = last_good_dir(entry);
+    let mut failure: Option<String> = None;
+    for file in files {
+        let Some(rel) = snapshot_name(entry, file) else {
+            continue;
+        };
+        if let Err(e) = copy_snapshot(file, &dir.join(rel)) {
+            // Keep going: half a snapshot is still better than none, and the load below reads
+            // whatever is missing straight from disk.
+            failure = Some(e);
+        }
+    }
+    // The entry copy is the one that has to be there for a fallback to be possible at all.
+    if !dir.join(entry.file_name().unwrap_or_default()).is_file() {
+        return Err(format!("{}: 入口文件的缓存没写出来", dir.display()));
+    }
+    match failure {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
+/// Start from the snapshot: read the entry file's *cached* bytes (and each included file's cached
+/// bytes where there is a copy), while every path in them still resolves against the real
+/// configuration directory. That is why this goes through `load_with` with a read override rather
+/// than by loading the snapshot as if it were the configuration -- loading it from its own directory
+/// would point relative certificates and static roots inside the snapshot.
+pub fn load_last_good(entry: &Path) -> Result<Config, Vec<String>> {
+    let dir = last_good_dir(entry);
+    let copy = dir.join(entry.file_name().unwrap_or_default());
+    if !copy.is_file() {
+        return Err(vec![format!("{}: 没有可用的上一次配置", dir.display())]);
+    }
+    let entry = entry.to_path_buf();
+    Config::load_with(&entry, &|file| match snapshot_name(&entry, file) {
+        Some(rel) if dir.join(&rel).is_file() => std::fs::read_to_string(dir.join(rel)),
+        _ => std::fs::read_to_string(file),
+    })
+}
 
 impl Applier {
     pub fn new(
@@ -314,9 +412,6 @@ impl Applier {
         cfg: &Config,
         audit: Option<PathBuf>,
     ) -> Arc<Self> {
-        // Seed the history with what is running now, so a rollback can always get back to the
-        // configuration the process started with.
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
         let watched = config_paths(cfg, &path);
         let key = stat_key(&watched);
         Arc::new(Applier {
@@ -327,7 +422,7 @@ impl Applier {
             certs,
             key: Mutex::new(structural_parts(cfg)),
             version: AtomicU64::new(1),
-            history: Mutex::new(VecDeque::from([(1u64, text)])),
+            fallback: Mutex::new(None),
             audit,
             watch: Mutex::new(WatchState {
                 paths: watched,
@@ -511,21 +606,20 @@ impl Applier {
             .map(|_| held_note(&self.path, &self.path))
     }
 
-    /// `(version, text)` for the configurations that can be rolled back to.
-    pub fn history(&self) -> Vec<u64> {
-        self.history
+    /// The snapshot this process is running from instead of the entry file, if any.
+    pub fn fallback(&self) -> Option<PathBuf> {
+        self.fallback
             .lock()
-            .map(|h| h.iter().map(|(v, _)| *v).collect())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
-    /// Text of a configuration in the history, if it is still held.
-    pub fn historic_text(&self, version: u64) -> Option<String> {
-        self.history.lock().ok().and_then(|h| {
-            h.iter()
-                .find(|(v, _)| *v == version)
-                .map(|(_, t)| t.clone())
-        })
+    /// Called by start-up when the entry file could not be loaded and the snapshot could.
+    pub fn note_fallback(&self, dir: PathBuf) {
+        *self
+            .fallback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir);
     }
 
     /// Validate a configuration text without applying anything.
@@ -606,8 +700,8 @@ impl Applier {
         // Write, apply, and -- when the apply refuses -- restore and re-baseline: one critical
         // section. The watcher polls without the lock, so a poll landing between the restore and the
         // re-baseline sees the restored file's fresh mtime, calls that a change, and applies text
-        // identical to what is already serving -- a version, an audit line and a rollback slot spent
-        // on nothing, and every client's `ETag` invalidated for it.
+        // identical to what is already serving -- a version and an audit line spent on nothing, and
+        // every client's `ETag` invalidated for it.
         let _one_at_a_time = self
             .apply_lock
             .lock()
@@ -632,8 +726,8 @@ impl Applier {
                 if restored {
                     // `rejected` re-baselined the watcher while the refused text was on disk; the
                     // file no longer holds it. Left alone, the next poll would see a change, apply
-                    // the rollback as a brand-new version, bump the `ETag` every client holds, and
-                    // fill the audit log and the rollback history with a change nobody made.
+                    // the restored text as a brand-new version, bump the `ETag` every client holds,
+                    // and fill the audit log with a change nobody made.
                     self.forgive_change();
                 }
                 Err(EditError::Refused { reject, restored })
@@ -791,12 +885,18 @@ impl Applier {
             .key
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_key;
-        if let Ok(mut history) = self.history.lock() {
-            history.push_back((version, text));
-            while history.len() > HISTORY_LEN {
-                history.pop_front();
-            }
+        // The snapshot of "this configuration applied" is the one thing a bad start afterwards can
+        // fall back to, so it is taken here -- after the swap, not before. A snapshot that fails to
+        // write does not undo an applied configuration; it only means the next bad start has less to
+        // fall back on, and the operator hears about it in the log.
+        let watched_now = config_paths(&cfg, &self.path);
+        if let Err(why) = write_last_good(&self.path, &watched_now) {
+            log::warn!("上一次能用的配置没写全({why})");
         }
+        *self
+            .fallback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         // The renewal plan follows the tables, so `auto_tls: true` on a new site starts issuing on
         // the next sweep instead of waiting for a restart.
         crate::acme::publish_plan(&cfg);

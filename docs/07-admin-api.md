@@ -1,12 +1,12 @@
 # Admin API(M3,已实现)
 
-本文覆盖:已实现的接口与语义、配置字段、与热加载代码的接合点、审计与回滚的实际形态,以及仍停在设计部分的证书视图。[TODO.md](../TODO.md) 第 3 节记录进度。
+本文覆盖:已实现的接口与语义、配置字段、与热加载代码的接合点、审计与「上一次能用的配置」的实际形态,以及仍停在设计部分的证书视图。[TODO.md](../TODO.md) 第 3 节记录进度。
 
 ## 目标
 
 - 不重启、不 `reload` 就能改站点并生效;存量连接不受影响。
 - 文件仍是唯一真源:API 写的是入口文件,不是「只改内存」。这样 `orbweb check -c` 与进程内状态永远一致,`--upgrade` 之后不会退回旧配置。
-- 每次应用留下版本、时间、操作者,能一条请求回到内存里还留着的任意历史版本。
+- 每次应用留下版本、时间、操作者;入口文件旁边只留**一份**上一次能正常启动的配置,入口文件坏到来不及启动时,进程拿它顶着继续服务,而不是躺着不动。
 - 两个人同时改配置时,后写的人不能静默覆盖先写的人。
 
 ## 开关与鉴权
@@ -79,7 +79,7 @@ server:
 | 方法 | 路径 | 请求 | 响应 |
 | --- | --- | --- | --- |
 | GET | `/healthz` | — | `200 ok`,不鉴权 |
-| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、`sites`(**去重后**的站点数)、`listeners`(每个 listener 的站点数 —— 一个站点点在两个口上这里就是两次,别拿来当站点总数)、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
+| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、`fallback`(正常是 `null`;非 `null` 时是那个缓存目录的路径,意思是**盘上那份入口文件起不来,现在跑的是上一次能正常启动的那份**)、`sites`(**去重后**的站点数)、`listeners`(每个 listener 的站点数 —— 一个站点点在两个口上这里就是两次,别拿来当站点总数)、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
 | GET | `/config` | — | `200` 入口文件原文,`ETag: "<version>"` |
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
 | PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;文件本来就是这段文字(不管条目定义在入口文件还是 fragment 里)→ 同一个 `200` 但 `"unchanged":true`、多带 `"note"`,版本不动、不写文件、不重应用 |
@@ -94,8 +94,6 @@ server:
 | POST | `/check` | 候选 YAML 全文 | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` |
 | PUT | `/config` | 候选 YAML 全文,`If-Match` 必填 | `200 {"ok":true,"version":N,"sites_before":…,"sites_after":…}` |
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
-| GET | `/config/history` | — | `200 {"current":N,"available":[…]}` |
-| POST | `/config/rollback` | `{"version":N}` | 把那一版内容当作一次新的应用 |
 | GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left","source"}]}`(`source` = `acme` / `config` / `listener`:谁供的这张证,也就决定谁会换掉它 —— `acme` 归续期扫描,`config` 归 reload,`listener` 要 `--upgrade`),开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued","awaiting_first_order","renewing"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
 | POST | `/certs/issue` | `{"site":"site-a"}`,可选 `"force":true` | `200` 那张证书的 names 与倒计时(与 `/certs` 里 `certificates` 的元素同形状);站点不存在 → `404`,没配 `server.auto_tls`(根本没有 CA 可下单)→ `422`,名字没解析到本机 listener → `422`,已经有一张证且没给 `force` → `409`,同一个名字正有一单在跑 → `409`,共用 `server.auto_tls.dir` 的另一个 orbweb 正拿着下单锁(等 15 秒仍未拿到)→ `409`,消息点名 `acme.lock` | **首次签发只能从这里下单**,续期由后台自动做,见 [08-tls-acme.md](08-tls-acme.md) |
 | GET | `/log/level` | — | `200 {"level":"info","targets":{"access":"warn"}}` —— `targets` 是当前生效的按 target 覆盖,来源可能是启动时的 `RUST_LOG`,也可能是之前某次 `PUT` 带过 `target` |
@@ -120,7 +118,7 @@ server:
 
 ## 写请求的语义:先验后写
 
-`PUT /config`、`POST /reload`、`POST /config/rollback` 走同一条路径,任何一步失败都不碰文件、不碰运行中的表:
+`PUT /config` 与 `POST /reload` 走同一条路径,任何一步失败都不碰文件、不碰运行中的表:
 
 1. 重开日志文件(先于一切,理由见 [05-operations.md](05-operations.md) 的轮转一节)。
 2. 候选文本写进入口文件旁边的探针文件,`Config::load` 它 —— include 是相对所在文件解析的,所以必须在同一个目录;报错里的探针文件名会换回真文件名,操作员看到的是自己编辑的那个路径。
@@ -135,9 +133,9 @@ server:
 
 | 码 | 条件 |
 | --- | --- |
-| 400 | JSON 请求体语法错(`/config/rollback` 与 `/upstreams/{name}/servers` 收 JSON,要带 `Content-Type: application/json`) |
+| 400 | JSON 请求体语法错(`/upstreams/{name}/servers` 这类接口收 JSON,要带 `Content-Type: application/json`) |
 | 401 | 没带密码、scheme 不是 `Bearer`、密码不符 |
-| 404 | `{"version":N}` 不在内存的历史里;`/sites/{name}`、`/upstreams/{name}/…` 在运行配置读的那些文件里找不到这个名字(正文把找过的文件列出来) |
+| 404 | `/sites/{name}`、`/upstreams/{name}/…` 在运行配置读的那些文件里找不到这个名字(正文把找过的文件列出来) |
 | 409 | 变更是结构性的,需要 `orbweb run --upgrade`;正文点名是哪一项 |
 | 412 | `If-Match` 缺失或与当前版本不符 |
 | 422 | 配置解析或校验有 error,`error` 字段是 `orbweb check` 同源的那几句话 |
@@ -207,11 +205,12 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 
 | 真实符号 | 位置 | 用法 |
 | --- | --- | --- |
-| `Applier::apply(Source, actor)` | `reload.rs` | 两条通道唯一的入口:`Source::File` 给 `SIGHUP`/`POST /reload`,`Source::Text` 给 `PUT`/回滚 |
+| `Applier::apply(Source, actor)` | `reload.rs` | 两条通道唯一的入口:`Source::File` 给 `SIGHUP`/`POST /reload`,`Source::Text` 给 `PUT /config` |
 | `Applier::check_text` | `reload.rs` | `POST /check` |
 | `Applier::files` / `apply_file_edit` | `reload.rs` | 条目级写入:找定义在哪个文件、写进去并应用,被拒则还原 |
 | `edit::site_span` / `servers_span` / `splice` | `edit.rs` | 只替换那一个条目的那几行 |
-| `Applier::version` / `history` / `historic_text` | `reload.rs` | `ETag`、`/config/history`、回滚 |
+| `Applier::version` | `reload.rs` | `ETag` 与 `If-Match` |
+| `last_good_dir` / `write_last_good` / `load_last_good` | `reload.rs` | 上一次能用的配置:缓存目录、每次成功应用后刷新、启动时读回来 |
 | `SiteTable::build_all(&cfg)` | `router.rs` | 按 `cfg.listen` 顺序编译全部表,`Applier` 与手里的表 zip,顺序是承重的 |
 | `structural_parts` / `changed_parts` | `reload.rs` | 409 判定与文案 |
 | `Pools::status()` | `pool.rs` | `/status` 的后端视图 |
@@ -223,7 +222,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 
 `ReloadService` 现在只剩「等 `SIGHUP`,调 `applier.apply(Source::File, "sighup")`」。把校验与换表抽成 `Applier` 而不是让 API 直接调 `ReloadableTable::replace`(它仍是私有的),是为了「文件是唯一真源」这条不变量只有一条实现路径:API 改配置与 `SIGHUP` 改配置接受同一套配置、拒绝同一套改动、留同一种日志,不存在「内存新、文件旧」的中间状态。开了 `server.watch_config` 也不会因此多跑一次:每次成功应用都会按新配置重取文件指纹,API 自己写的那次文件变化不算带外编辑。
 
-## 审计与回滚
+## 审计
 
 审计是一行一次的 JSONL(`server.admin.audit_log`),只在应用成功后追加:
 
@@ -233,9 +232,21 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 
 `from_file` 分的是「谁动的手」:`true` = 从磁盘上看到的(`SIGHUP`、`POST /reload`、watcher 轮询到的外部编辑),`false` = 有人通过 API 写的。`PUT /sites/{name}` 与 `PUT /upstreams/{name}/servers` 虽然也落到文件里,但它们是 API 写的,记 `false`。
 
-回滚用的历史配置存在内存里:最近 8 版 `(version, 入口文件全文)`,进程启动时把当时磁盘上的那份记为版本 1,所以「回到启动时的样子」总做得到。写盘而不是写内存这件事已经由第 5 步保证,回滚就是把历史文本再走一遍完整应用 —— 因此它同样受结构指纹约束,也同样推进版本。
+## 上一次能用的配置
 
-取舍说明:进程重启会丢掉内存里的历史(`available` 只剩 1),这是为了不在磁盘上多养一份配置副本。要把历史做成跨重启的,就把 `(version, text)` 落到 `state/audit/` 目录,`Applier` 启动时读回来 —— 数据结构已经按这个形状写了,只是暂时不落盘。
+没有版本列表,也没有「回到第 N 版」:盘上只留**一份**上一次能正常启动的配置,放在入口文件旁边的目录里 —— 入口文件是 `/etc/orbweb/orbweb.yaml` 时,缓存就是 `/etc/orbweb/orbweb.yaml.last-good/`,里面是入口文件那份副本加上它 include 的每个 fragment(按相对路径摆好,所以那份副本在自己的目录里也能被完整读出来)。副本的权限抄入口文件(配置里可能写着管理密码,新建的副本不能是 0644)。
+
+什么时候刷新:**每一次成功的启动**(入口文件读得出来时才刷;正在靠缓存顶着的进程不会拿坏文件去覆盖救命的缓存)与**每一次应用成功之后**(换表之后才写 —— 一次没应用成功的配置不该变成下次回退的目标)。`orbweb check` 不写它,校验配置不该在盘上多留东西。缓存写不出去只 warn 一句(`上一次能用的配置没写全(…)`),不撤销已经生效的配置。
+
+起不来时怎么办:`Config::load` 读入口文件失败(读不出、解析错、校验不过),而缓存里有,就用缓存启动 —— 走 `Config::load_with` 的读取替换:**读的是缓存的字节,解析路径的仍是真正的入口文件所在目录**,所以配置里写相对路径的证书、静态目录照样指对地方。此时:
+
+- console 打两行中文(`入口配置 … 起不来:…` / `改用上一次能正常启动的配置(缓存 …),先把 … 修好再 orbweb reload`),日志里一条 `error`;
+- `GET /status` 的 `fallback` 指向那个缓存目录,页面据此在概览与配置页挂警告条;
+- `GET /config` 返回的仍是**盘上那份坏文件** —— 要修的是它,不是缓存;`PUT` 写的也是它;
+- 修好之后 `orbweb reload`(或页面上的「应用磁盘上的改动」)一过,`fallback` 回到 `null`,缓存刷成新那份。
+- 缓存也没有(从没成功启动过,或目录被删了)就照旧:报错退出,退出码非 0,失败原因里多一行「没有可用的上一次配置」。
+
+取舍说明:只留一份、不做版本列表,是因为「回滚到第 N 版」这件事在文件仍是唯一真源的模型里本来就是改文件重放一遍(见上面第 5 步),而多版历史要在盘上养一份配置的 N 份副本、还要回答「回滚算不算一次新改动」;真正需要的是「别让一个错字把站点全关掉」。想留多版历史交给配置管理工具(git/salt 里那份入口文件就是历史)。
 
 ## 还没实现的部分
 
@@ -260,7 +271,8 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - `POST /check` 通过与否都不动文件、不动运行状态;坏站点被点名。
 - 结构性改动 → 409 且点名 `server`,文件保持原样,版本不动。
 - API 与 `SIGHUP` 共用一条路径:`POST /reload` 吃到一次带外编辑,`orbweb reload` 随后能撤掉它,两者都进审计。
-- 回滚到版本 1 后新站点消失、基线站点仍在,版本推进而不是回退;不存在的版本 404。
+- `GET /config/history` 与 `POST /config/rollback` 已经删掉,两个路径都是 `404`;缓存目录里那份副本与盘上正在服务的一致。
+- 入口文件改坏之后重启:console 说清为什么起不来、改用了哪份缓存,站点照样回得来(缓存里的相对 `root` 仍解析到配置目录),`/status` 的 `fallback` 指向缓存目录,`GET /config` 给的是那份坏文件;修好后 `POST /reload` 通过,`fallback` 回到 `null`,缓存刷成新那份。没有缓存时同样一份坏文件就是启动失败,原因里说明没有可用的上一次配置;`check` 不写缓存。
 - `GET /status` 里死掉的后端 `marked_down: true`,活着的 `false`。
 - 被拒绝的 `PUT` 不留半成品:文件里没有那段文本,代理照常服务。
 - 版本号对得上但磁盘上还有一次没应用的手工改动 → `412` 并说明原因,那次改动仍在文件里;`POST /reload` 之后同一笔写入就通了。
@@ -282,4 +294,4 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - 页面路由:`ui: false` 的实例上 `/ui/` 与它下面的任何路径都是 `404` 而 `/status` 仍 `200`,启动日志写「page off (server.admin.ui: false)」;`ui` 开着的实例上 `/ui/` 要么给 HTML(带 `script-src 'self'`),要么给一句「这个二进制没带页面」的 404 —— 取决于构建,两种都算对。
 - `check`:某个 listener 唯一的兜底站点被 `enabled: false` 关掉 → warn 并点名那些站点,退出码仍是 0;被关掉的是普通站点则不 warn。
 
-未验的:跨重启的配置历史(内存里 8 版,重启后 `available` 只剩 1)、unix socket 上按对端 uid 放行(功能未做)、重启之后旧 cookie 全部失效(会话在进程内存里,端到端跑的是同一个进程)。
+未验的:配置目录不可写时缓存写不出去(代码只 warn,端到端没跑过这个形状)、unix socket 上按对端 uid 放行(功能未做)、重启之后旧 cookie 全部失效(会话在进程内存里,端到端跑的是同一个进程)。

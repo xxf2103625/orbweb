@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | M1 | 静态配置多站点反向代理 | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 TODO.md 1.1 验证记录 |
 | M2 | nginx 基础功能补齐 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 TODO.md 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
-| M3 | 动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复、按 URL/前缀 purge 已过 `tmp/m3_check.sh`(238 项)与 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade`,见 [07-admin-api.md](07-admin-api.md) |
+| M3 | 动态配置 + Admin API | 不 reload 改站点/后端并生效,坏配置不至于让进程起不来 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、上一次能用的配置与坏文件回退、后端摘除/恢复、按 URL/前缀 purge 已过 `tmp/m3_check.sh`(238 项)与 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade`,见 [07-admin-api.md](07-admin-api.md) |
 | M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 40 项:首次签发要人点一下、续期自动、CA 挂掉后从磁盘恢复、整单作废时点名那个名字);**真实域名签发也已过**两次(生产 Let's Encrypt:一次 HTTP-01 穿过 Cloudflare,下单到装好 8 秒;一次 `backrun.cn` 直连,15 秒);自动续期只能等窗口打开(预置进来的那张到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口),见 TODO.md 6.3 与 [08-tls-acme.md](08-tls-acme.md) |
 | M5 | Web UI + 可观测性 | 浏览器完成建站 → 签发 → 看指标全流程 | **已完成**:页面挂在 admin 口的 `/ui/`(内嵌),浏览器走通「输密码登录换会话 cookie → 新建站点 → 校验 → 写回 → 立刻生效 → 登出」;`/metrics`、`/healthz`、`/readyz`、运行期日志级别已过 `tmp/metrics_check.sh`(55 项);日志实时流(SSE)与指标图也已在页面上(数据只有 `/metrics` 那份文本,曲线是页面差分的,不存时间序列),见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md) |
 
@@ -20,9 +20,9 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 
 | 节 | 内容 | 状态 | 设计文档 |
 | --- | --- | --- | --- |
-| 3 | 配置分层与内存快照、后端池运行时增删、路由表原子替换、配置 watcher、Admin API、审计与回滚、乐观锁 | 已完成:后端集合运行时换(`PUT /upstreams/{name}/servers`)、watcher 被文件系统叫醒(Linux 上 inotify 盯住配置目录,周期只兜底;非 Linux 仍是周期扫) | [07-admin-api.md](07-admin-api.md) |
+| 3 | 配置分层与内存快照、后端池运行时增删、路由表原子替换、配置 watcher、Admin API、审计与坏配置回退、乐观锁 | 已完成:后端集合运行时换(`PUT /upstreams/{name}/servers`)、watcher 被文件系统叫醒(Linux 上 inotify 盯住配置目录,周期只兜底;非 Linux 仍是周期扫) | [07-admin-api.md](07-admin-api.md) |
 | 4 | ACME 选型定案、账户管理、`auto_tls`、challenge 共存、证书仓库、热替换、续期与退避、SAN/通配符、异常兜底、OCSP | 大部分完成:HTTP-01 签发、账户持久化、challenge 先于站点规则、仓库与热替换、续期与退避、多 SAN 单证、失败兜底、`/certs` 诊断已落地;TLS-ALPN-01 已实现(`challenge: alpn01`)、OCSP stapling 决定不做(LE 已关停 OCSP,签出的证没有 OCSP URL);DNS-01 与通配符已实现(`server.auto_tls.challenge: dns01` + `dns_command` 钩子) | [08-tls-acme.md](08-tls-acme.md) |
-| 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证、UI 自身证书 | 页面全部落地:概览、站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(按 id 续传)、四张指标图;浏览器口令登录也已落地(会话 cookie + CSRF + 登录限速);UI 走 HTTPS 走「自己代理自己」那条路,过口的每一样都有断言,见 [09-web-ui.md](09-web-ui.md) | [09-web-ui.md](09-web-ui.md) |
+| 5 | 单页 UI、站点列表/编辑器、upstream 实时视图、证书页、日志页、指标页、认证、UI 自身证书 | 页面全部落地:概览、站点列表与编辑器、后端实时、证书、配置全文、日志实时流(按 id 续传)、四张指标图;浏览器口令登录也已落地(会话 cookie + CSRF + 登录限速);UI 走 HTTPS 走「自己代理自己」那条路,过口的每一样都有断言,见 [09-web-ui.md](09-web-ui.md) | [09-web-ui.md](09-web-ui.md) |
 | 6 | `/metrics`、`/healthz`、`/readyz`、运行时调日志级别、优雅停机核对 | 已完成 | [10-metrics.md](10-metrics.md) |
 
 第 2 节全部落地 —— 响应压缩(`locations[].gzip` / `brotli` / `zstd`,静态那侧按客户端会拿到的编码挑 `.gz` / `.br` / `.zst` 替身)后来推翻了「交给上游」那条选型,见下面「已拍板的选型」里改过的那一行。

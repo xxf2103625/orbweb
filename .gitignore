@@ -27,6 +27,7 @@ tmp/tls/
 !tmp/m3.d/
 !tmp/m3.d/10-site.yaml
 !tmp/upgrade_check.sh
+!tmp/fb_check.sh
 !tmp/bench_linux.sh
 !tmp/x_alloc.sh
 !tmp/x_cost.sh

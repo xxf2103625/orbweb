@@ -23,9 +23,9 @@
 | 响应缓存 | 已实现 | location 级 `cache`,`pingora-cache` + 自带内存存储(字节预算 + LRU);遵循上游 `Cache-Control`/`Expires` 与请求侧 `no-cache`,支持 `stale-while-revalidate`,`X-Cache` 头;`POST /cache/purge` 按 URL、前缀、站点或整个缓存清理 |
 | 配置热加载 | 已实现 | `SIGHUP` / `orbweb reload`,校验后原子换路由表;后端池原地更新(换后端、改权重/超时/重试不重启);可选 `server.watch_config` 轮询文件变更,带外编辑不用发信号 |
 | 零停机二进制升级 | 已实现(仅 Linux) | pingora 的 fd 继承,非 Linux 启动即说明原因 |
-| Admin API | 已实现 | 本机 HTTP 改配置:乐观锁 `ETag`/`If-Match`、`check`/`reload`/`status`、审计与回滚,见 [07-admin-api.md](07-admin-api.md) |
+| Admin API | 已实现 | 本机 HTTP 改配置:乐观锁 `ETag`/`If-Match`、`check`/`reload`/`status`、审计、坏配置回退,见 [07-admin-api.md](07-admin-api.md) |
 | ACME 自动签发与续期 | 已实现 | HTTP-01、TLS-ALPN-01(站点没有明文口时用 443 的握手)与 DNS-01(后者签 `*.example.com`,站点可以完全连不通);首次签发要人点一下(`POST /certs/issue`),续期自动;真实域名签发+续期待验,见 [08-tls-acme.md](08-tls-acme.md) |
-| Web 配置页面 | 已实现 | 内嵌单页挂在 admin 口的 `/ui/`:账号 `orbweb` 的密码登录换会话 cookie(带 CSRF 与登录限速)、站点列表与编辑器、后端实时、证书、配置全文与历史、日志实时流(SSE)、指标图(QPS/延迟分位/错误率/命中率),见 [09-web-ui.md](09-web-ui.md) |
+| Web 配置页面 | 已实现 | 内嵌单页挂在 admin 口的 `/ui/`:账号 `orbweb` 的密码登录换会话 cookie(带 CSRF 与登录限速)、站点列表与编辑器、后端实时、证书、配置全文、日志实时流(SSE)、指标图(QPS/延迟分位/错误率/命中率),见 [09-web-ui.md](09-web-ui.md) |
 | `/metrics` | 已实现 | Prometheus 文本 + `/healthz`、`/readyz`、运行期调日志级别,见 [10-metrics.md](10-metrics.md) |
 | 响应压缩 | 已实现 | location 级 `gzip` / `brotli` / `zstd`,逐块流式压缩(不整包缓冲),用哪一档由 orbweb 定而不是客户端写的顺序;回源的响应与静态文件都压,静态另有「旁边有 `.gz` 就直发」的零拷贝形态;与缓存配合:存的是压缩后的字节,键里带 `accept-encoding`,见 [04-features.md](04-features.md) 的响应压缩 |
 | HTTP/3 (QUIC) | 预留 | 首版 HTTP/1.1 + H2 + WebSocket |
