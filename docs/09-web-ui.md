@@ -26,6 +26,20 @@ GET  /logs/stream      → SSE(日志页的数据源)
 
 响应头:`index.html` 与资源都带 CSP(`script-src 'self'`,样式允许 `unsafe-inline` 因为 vite 把关键 CSS 内联进 HTML)、`X-Content-Type-Options: nosniff`;`/assets/` 下一年的 `immutable`,`index.html` 是 `no-store` —— 缓存错了就等于升级之后还在跑旧页面。
 
+### 壳在窄屏上
+
+窄屏不是把桌面版挤一挤。断点取 antd 的 `lg`(992px)与 `md`(768px),判定在 `hooks/useAtLeast.ts` —— `Grid.useBreakpoint` 首帧返回空对象,所以它回落到 `window.matchMedia`,否则第一帧会按宽屏渲染再跳一下:
+
+- **≥992**:左侧常驻 `Sider`(250px,可折叠到 74px,折叠时品牌只剩那个字母块)。按拖窗口宽度自动收起的那一档关掉了(`breakpoint={undefined}`):调 DevTools 时侧栏不该自己玩消失。
+- **<992**:整个导航离屏,收进顶栏汉堡后面的抽屉(250px,`destroyOnHidden`,换页或宽度回到宽屏就关)。抽屉的标题就是侧栏顶上那个品牌,靠 `aria-labelledby` 指过去 —— 读屏的人打开它得知道这是哪一块。
+- 顶栏 `position: sticky`,滚到页面底下也能切导航;面包屑与「运行 N/3 站点」在 <768 不再显示(窄屏那一行放不下,而且它们是装饰),「没连上」永远留着 —— 那是唯一会说「你现在看到的不是实时值」的地方。
+
+### 写之前问一句,写完给下一步
+
+页面上每一处落盘的点击都过一道确认,确认框里都留一行「为什么改」的输入(`components/NoteInput.tsx`):diff 预览、新建/复制站点、新建/编辑后端、启停开关、删除站点。这一行跟着写请求走 `X-Orbweb-Note` 头,服务端把它记进审计 JSONL 的 `note` 键与错误日志那一行的末尾 —— **配置里没有它**,`GET /config`、diff、`last-good` 快照都看不见它(口径见 [07-admin-api.md](07-admin-api.md) 的「审计」)。留空就整个头都不发,审计行里也就没有 `note` 键。开关那一支的文案点名**改的是哪个文件里的哪一行**并说「立刻生效,不用重启」,停用还补一句后果(「原来由它接的 Host 会落到别的站点上,没人认领就吃 404」);`checked` 由数据控制,不确认就不动 —— 摘错一个站点的人不该在 toast 里发现。
+
+新建与复制成功之后不再是三秒就消失的 toast,而是一条留在屏幕上的通知(`notification`,`duration: false`),写着这条站点现在缺什么,并把下一步做成按钮:**去编辑这一条**(挂 HTTPS 口却没证书时多一个**去签发证书**)。理由与 `components/ErrorList.tsx` 开头那条老规矩同一个:**toast 会自己消失,而要看的东西不该在你读完之前没了**。
+
 ## 页面范围
 
 | 页面 | 内容 | 依赖接口 | 状态 |
@@ -135,3 +149,7 @@ cargo test                             # 含 ui.rs 对资源的解析测试
 - 后端摘掉一台后在 `health_check.interval` 内变红并给出原因;冷却剩余时间显示出来。已验(主动检查失败那一类)。
 - 日志页:浏览器里看到「先给尾巴 → 新写的行自己出现 → 关掉跟随再打开,断线期间那几百行补回来并说明丢了 103 行 → 翻到顶部时新行不抢滚动条 → 清空之后只来新行」。已验。
 - 指标页:浏览器里看到「曲线随流量走 → 悬停读出那一刻的 QPS 与延迟 → 切到 5 分钟窗口 → 按站点筛 → 暂停之后曲线停住、再点接着走」。已验(本地实例打 127/s 流量,P50 1.00ms / P99 1.99ms / 4xx 12% / 命中率 100%,与 `/metrics` 文本对得上)。
+- 窄屏(390×844,`isMobile`/`hasTouch`):没有 `.ant-layout-sider`,抽屉没开时它**根本不在 DOM** 里;汉堡 `aria-expanded=false`;面包屑与「运行 N/3 站点」不显示,顶栏只剩账号标签;页面无横向溢出(内容宽 366)。点开抽屉:面板 250px、`role=dialog` 的 `aria-labelledby` 指着侧栏那个品牌、7 个菜单项、遮罩 `rgba(0,0,0,0.2)` 点一下就关、点「后端」换页的同时抽屉自己关掉、触屏没有留在原地的 tooltip。1440 宽:侧栏 250px,折叠后 74px 且品牌只剩「o」;860 宽:没有侧栏,但面包屑与标签还在。顶栏 computed `position: sticky`。已验(浏览器实走)。
+- 开关点下去先弹确认:文案是 `改的是定义它的那个文件里的 \`enabled:\` 那一行:tmp/ui-preview.yaml;立刻生效,不用重启。` 停用那一支多一句「原来由它接的 Host 会落到别的站点上,没人认领就吃 404」,启用那一支没有;确认之前 `aria-checked` 还是原值。点「先不动」→ 开关与文件都原样;点「停用」→ 文件里那一行变 `enabled: false`、toast `「demo-shop」已停用`;再点一次「启用」→ 文件回到 `enabled: true`,走完一圈 `git diff` 是空的。已验(浏览器实走,列表与编辑器两处同一个组件行为)。
+- 「为什么改」:站点编辑器里加一行注释 → 保存 → diff 上面那行填 `实测:浏览器里写一句为什么` → 确认写回 → 文件里**只多那一行注释**(`git diff` 就一行,配置里没有 `note:` 这个东西),而服务端那一行是 `admin PUT /sites/demo-shop: configuration 2 applied by \`orbweb\` note="实测:浏览器里写一句为什么"` —— 原句一个字没动,备注挂在末尾。`PUT /account` 那四个不进审计的写端点同样挂得上(`admin: account renamed from \`note-bot\` to \`orbweb\` over the Admin API note="把后台名字还回 orbweb"`)。curl 侧的口径由 `tmp/m3_check.sh` 钉住:中文按原样进审计行的 `note` 键、备注里的 `%0A` 变成空格所以一次变更仍只多一行、不带这个头时那一行里没有 `note` 键、250 字截到 200 字、被拒的写带着备注回 `422` 且日志行尾照样有备注。已验(浏览器实走 + 集成 354 项)。
+- 复制站点 → 换 Host → 校验并创建副本 → 屏幕上留着一条 `已复制出站点「preview-copy-test」`,正文 `Host 换过了,现在就能用它打到这个副本。`,点「去编辑这一条」直接落在 `/ui/site/preview-copy-test`;Host 不改时校验先挡下(`server name \`shop.demo.local\` is claimed by both …`),弹窗里那句警告也在。已验(浏览器实走)。

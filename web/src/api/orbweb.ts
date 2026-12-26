@@ -45,33 +45,47 @@ export const checkSite = (name: string, text: string) =>
  * 热应用不上,不带这个头就会被 `409` 挡在门外、文件一个字都不动。带上它,校验过就写文件,
  * 响应里 `applied: false` + `structural` 说清哪些东西要 `orbweb run --upgrade`。
  */
-export const putConfig = (text: string, etag: string | null, opts?: { stage?: boolean }) =>
-  api.putText<ApplyResult>("/config", text, etag, opts?.stage ? { headers: { "X-Orbweb-Stage": "1" } } : undefined);
+/**
+ * 「为什么改」.`X-Orbweb-Note`,值是 `encodeURIComponent` 过的文本(HTTP 头只能装 Latin-1,
+ * 而备注里必然有中文)。服务端把它贴在审计日志那一行的末尾 —— **只进日志**:配置里没有它,diff
+ * 与回滚都看不见它。空文本不发这个头,日志里于是也不出现 ` note=`。
+ */
+export const noteHeader = (note?: string): Record<string, string> | undefined => {
+  const text = note?.trim();
+  return text ? { "X-Orbweb-Note": encodeURIComponent(text) } : undefined;
+};
 
-export const putSite = (name: string, text: string, etag: string | null) =>
-  api.putText<ApplyResult>(`/sites/${seg(name)}`, text, etag);
+/** 把 `If-Match` 与可选的备注并成一个 headers(两个都不给就是 undefined) */
+const writeHeaders = (etag: string | null, note?: string) => {
+  const headers = { ...(etag ? { "If-Match": etag } : undefined), ...noteHeader(note) };
+  return Object.keys(headers).length ? headers : undefined;
+};
+
+export const putConfig = (
+  text: string,
+  etag: string | null,
+  opts?: { stage?: boolean; note?: string },
+) =>
+  api.putText<ApplyResult>("/config", text, etag, {
+    headers: { ...(opts?.stage ? { "X-Orbweb-Stage": "1" } : undefined), ...noteHeader(opts?.note) },
+  });
+
+export const putSite = (name: string, text: string, etag: string | null, note?: string) =>
+  api.putText<ApplyResult>(`/sites/${seg(name)}`, text, etag, { headers: noteHeader(note) });
 
 /**
  * 删掉一个站点:定义它的那个文件里,那一个条目的几行被剪掉,别的一个字不动。
  * 没有撤销 —— 进程只留「上一次能启动的配置」那一份快照,那是给启动失败回退用的,不是撤销。
  */
-export const deleteSite = (name: string, etag: string | null) =>
-  api.del<ApplyResult>(`/sites/${seg(name)}`, etag);
+export const deleteSite = (name: string, etag: string | null, note?: string) =>
+  api.del<ApplyResult>(`/sites/${seg(name)}`, etag, { headers: noteHeader(note) });
 
-export const setSiteEnabled = (name: string, enabled: boolean, etag: string | null) =>
-  api.put<ApplyResult>(
-    `/sites/${seg(name)}/enabled`,
-    { enabled },
-    { headers: etag ? { "If-Match": etag } : undefined },
-  );
+export const setSiteEnabled = (name: string, enabled: boolean, etag: string | null, note?: string) =>
+  api.put<ApplyResult>(`/sites/${seg(name)}/enabled`, { enabled }, { headers: writeHeaders(etag, note) });
 
 /** 后端摘除/恢复:整个集合替换,空数组会被拒(422) */
-export const putServers = (name: string, servers: ServerEntry[], etag: string | null) =>
-  api.put<ApplyResult>(
-    `/upstreams/${seg(name)}/servers`,
-    { servers },
-    { headers: etag ? { "If-Match": etag } : undefined },
-  );
+export const putServers = (name: string, servers: ServerEntry[], etag: string | null, note?: string) =>
+  api.put<ApplyResult>(`/upstreams/${seg(name)}/servers`, { servers }, { headers: writeHeaders(etag, note) });
 
 /** 把磁盘上已经改好但没应用的入口文件应用掉(`watch_config` 关着时编辑器的改动就停在那儿) */
 export const reload = () => api.post<ApplyResult>("/reload");

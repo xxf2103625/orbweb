@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, App, Form, Input, Modal, Select, Typography } from "antd";
+import { Alert, App, Button, Form, Input, Modal, Select, Space, Typography } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router";
 import { checkConfig, getConfig, getSite, putConfig, etagOf } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
 import type { SiteRow } from "../api/types";
 import { copyBlock, copyInto, reindent, sitesItemIndent } from "../copySite";
 import ErrorList from "./ErrorList";
+import NoteInput from "./NoteInput";
 import { useStatus } from "../hooks/useStatus";
 
 interface FormValues {
@@ -45,8 +47,11 @@ export default function CopySiteModal({
   existing: string[];
   onClose: () => void;
 }) {
-  const { message } = App.useApp();
+  const { notification } = App.useApp();
   const client = useQueryClient();
+  const navigate = useNavigate();
+  // 「为什么改」:跟着这次写入走 `X-Orbweb-Note`,只进审计与日志
+  const [note, setNote] = useState("");
   const status = useStatus();
   const [form] = Form.useForm<FormValues>();
   const [errors, setErrors] = useState<string[]>([]);
@@ -121,16 +126,37 @@ export default function CopySiteModal({
       await checkConfig(candidate);
       const result = await putConfig(candidate, config.etag ?? etagOf(status.data?.version ?? 0), {
         stage: true,
+        note,
       });
-      message.success(
-        result.applied === false
-          ? `已把副本「${copy.name}」写进文件;文件里还有等 \`orbweb run --upgrade\` 的改动,这条要一起等它生效`
-          : sameHosts
-            ? `已复制出站点「${copy.name}」;Host 还是原来那些,同一个监听口上先定义的说话,去编辑页改掉它才接得到流量`
-            : `已复制出站点「${copy.name}」`,
-      );
+      // 复制出来的副本几乎总要再改一改(Host、路径、后端),所以「下一步」做成按钮留在屏幕上,
+      // 而不是三秒就消失的 toast
+      const pendingUpgrade = result.applied === false;
+      notification.success({
+        message: `已复制出站点「${copy.name}」`,
+        description: (
+          <Space direction="vertical" size={8}>
+            <div>
+              {pendingUpgrade
+                ? "写进文件了;文件里还有等 `orbweb run --upgrade` 的改动,这条要一起等它生效。"
+                : sameHosts
+                  ? "Host 还是原来那些:同一个监听口上,先定义的那条站点说话,这个副本现在接不到流量。"
+                  : "Host 换过了,现在就能用它打到这个副本。"}
+            </div>
+            <Button
+              size="small"
+              type="primary"
+              onClick={() => navigate(`/site/${encodeURIComponent(copy.name)}`)}
+            >
+              去编辑这一条
+            </Button>
+          </Space>
+        ),
+        duration: false,
+        key: `copy-site-${copy.name}`,
+      });
       await client.invalidateQueries({ queryKey: ["sites"] });
       await client.invalidateQueries({ queryKey: ["status"] });
+      setNote("");
       onClose();
     } catch (error) {
       const list = errorsOf(error);
@@ -227,6 +253,9 @@ export default function CopySiteModal({
         </>
       ) : null}
       {previewError ? <Alert type="warning" showIcon title={previewError} /> : null}
+      <div style={{ marginTop: 8, maxWidth: 360 }}>
+        <NoteInput value={note} onChange={setNote} onEnter={() => void submit()} />
+      </div>
       {errors.length ? (
         <div style={{ marginTop: 8 }}>
           {isConflictText(errors) ? (

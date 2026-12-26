@@ -25,6 +25,7 @@ import { bytes, duration, expiryTone, unixStamp } from "../format";
 import QueryState from "../components/QueryState";
 import NewSiteModal from "../components/NewSiteModal";
 import CopySiteModal from "../components/CopySiteModal";
+import NoteInput from "../components/NoteInput";
 import Hint from "../components/Hint";
 
 /**
@@ -85,7 +86,14 @@ export default function Sites() {
     );
   }, [query.data, keyword]);
 
-  const toggle = async (site: SiteRow, enabled: boolean) => {
+  // 「为什么改」:确认框里那一行,跟着写请求走 `X-Orbweb-Note`,只进审计与日志。列表上只有一个
+  // 输入框,谁打开确认框就归谁 —— 所以每次打开都清空,免得上一行的备注悄悄跟着这一行发出去。
+  const [note, setNote] = useState("");
+  const openNote = (opened: boolean) => {
+    if (opened) setNote("");
+  };
+
+  const toggle = async (site: SiteRow, enabled: boolean, why?: string) => {
     // `If-Match` 得有当前版本号,而版本号只来自 `GET /status`。第一次轮询回来之前点开关,发出去
     // 的会是 `If-Match: "0"` —— 版本从 1 起,那就是一次注定的 412,不如直接不让人点。
     if (status.data === undefined) {
@@ -94,7 +102,7 @@ export default function Sites() {
     }
     setPending(site.name);
     try {
-      const result = await setSiteEnabled(site.name, enabled, etagOf(status.data.version));
+      const result = await setSiteEnabled(site.name, enabled, etagOf(status.data.version), why);
       if (result.unchanged) {
         // 文件里本来就是这个值:没有新版本,报「已启用」是骗人
         message.info(`「${site.name}」本来就是${enabled ? "启用" : "停用"}的,没有改动`);
@@ -120,14 +128,14 @@ export default function Sites() {
    * 失败回退用的。所以确认框由 `Popconfirm` 承担,并且把文件路径写在里面:删错了要手动写回去,
    * 得知道写回哪儿。
    */
-  const remove = async (site: SiteRow) => {
+  const remove = async (site: SiteRow, why?: string) => {
     if (status.data === undefined) {
       message.warning("还没读到运行中的配置状态,稍等一下再删");
       return;
     }
     setPending(site.name);
     try {
-      const result = await deleteSite(site.name, etagOf(status.data.version));
+      const result = await deleteSite(site.name, etagOf(status.data.version), why);
       message.success(`已删掉站点「${site.name}」,改动在 ${result.file ?? site.file}`);
       await query.refetch();
       await client.invalidateQueries({ queryKey: ["status"] });
@@ -315,14 +323,33 @@ export default function Sites() {
                 dataIndex: "enabled",
                 width: 72,
                 render: (_, site) => (
-                  <Switch
-                    size="small"
-                    checked={site.enabled}
-                    loading={pending === site.name}
-                    disabled={pending === site.name || status.data === undefined}
-                    onChange={(checked) => void toggle(site, checked)}
-                    aria-label={`启用 ${site.name}`}
-                  />
+                  // 开关写的是文件,不是运行状态:点一下就落盘。所以先确认,并且点名改的是哪个文件
+                  // —— 摘错了要写回去,得知道写回哪儿。开关是受控的,不确认就不动。
+                  <Popconfirm
+                    title={`${site.enabled ? "停用" : "启用"}站点「${site.name}」?`}
+                    description={
+                      <Space direction="vertical" size={6} style={{ maxWidth: 300 }}>
+                        <div>{`改的是定义它的那个文件里的 \`enabled:\` 那一行:${site.file};立刻生效,不用重启。`}</div>
+                        {site.enabled ? (
+                          <div>停用之后,原来由它接的 Host 会落到别的站点上,没人认领就吃 404。</div>
+                        ) : null}
+                        <NoteInput value={note} onChange={setNote} width={280} />
+                      </Space>
+                    }
+                    okText={site.enabled ? "停用" : "启用"}
+                    cancelText="先不动"
+                    okButtonProps={{ danger: site.enabled, loading: pending === site.name }}
+                    onOpenChange={openNote}
+                    onConfirm={() => void toggle(site, !site.enabled, note)}
+                  >
+                    <Switch
+                      size="small"
+                      checked={site.enabled}
+                      loading={pending === site.name}
+                      disabled={pending === site.name || status.data === undefined}
+                      aria-label={`启用 ${site.name}`}
+                    />
+                  </Popconfirm>
                 ),
               },
               {
@@ -357,12 +384,16 @@ export default function Sites() {
                               这是文件里最后一个站点:orbweb 至少要有一个站点,所以这一条删不掉。
                             </div>
                           ) : null}
+                          <div style={{ marginTop: 6 }}>
+                            <NoteInput value={note} onChange={setNote} width={280} />
+                          </div>
                         </>
                       }
                       okText="删掉"
                       cancelText="留着"
                       okButtonProps={{ danger: true, disabled: onlyOne, loading: pending === site.name }}
-                      onConfirm={() => void remove(site)}
+                      onOpenChange={openNote}
+                      onConfirm={() => void remove(site, note)}
                     >
                       <Button size="small" type="text" danger loading={pending === site.name}>
                         删除
