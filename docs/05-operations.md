@@ -207,7 +207,7 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 
 ### 密码从哪来,怎么换
 
-`server.admin.password` 写了就以它为准;没写,进程启动时生成一个 24 位密码,打到 console(`journalctl -u orbweb -b | grep 管理员` 找得到),并写进**入口配置所在目录**的 `admin-account.json`(0600,属主是服务账号)。启动行里也写了它是哪来的:`admin api on http://127.0.0.1:8088 (account orbweb, bearer password required, password generated, written to /etc/orbweb/admin-account.json; …)`。
+`server.admin.password` 写了就以它为准;没写,进程启动时生成一个 24 位密码,打到 console(`journalctl -u orbweb -b | grep 管理员` 找得到),并写进**入口配置所在目录**的 `admin-account.json`(0600;systemd 下 `User=` 换账号发生在建服务之前,所以属主就是服务账号)。启动行里也写了它是哪来的:`admin api on http://127.0.0.1:8088 (account orbweb, bearer password required, password generated, written to /etc/orbweb/admin-account.json; …)`。
 
 - **换密码 = 删掉那个文件再重启**(或 `--upgrade`)。不删就是同一个,`--upgrade` 不掉登录。
 - 换密码不影响已经登录的浏览器:会话是进程内的,新进程一启就全部作废,所有人重新输一次。
@@ -288,7 +288,7 @@ TimeoutStopSec=45s
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
 - `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、`admin-account.json`(没写 `password` 时启动要落它)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
-- **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin 密码,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。生成的那个 `admin-account.json` 是服务账号自己的 `0600`,不需要额外放行;但**目录**必须对它可写,否则每次重启都换一个密码(见 Admin API 的「密码从哪来」)。
+- **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin 密码,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。生成的那个 `admin-account.json` 是服务账号自己的 `0600`,不需要额外放行;但**目录**必须对它可写,否则每次重启都换一个密码(见 Admin API 的「密码从哪来」)。`daemon: true` + `server.user` 那条路另有一坑:换账号发生在 pingora 的 `daemonize()` 里,而账号文件是在那之前建的,于是文件属主是 root、服务账号读不动它,后果同样是每次重启换一个密码 —— systemd 下保持 `daemon: false`,降权交给 unit 的 `User=`(见「前台与 daemon」)。
 - **`ProtectHome=true` 会吃掉 `/home` 下的静态根**:静态 `root`/`alias` 指到 `/home/...` 时(把站点放在用户家目录是很常见的临时做法),`ProtectHome=true` 给服务看到的是空的 `/home`,那些站点**全部 404**。`check` 与启动现在会 warn `site … location #N: /home/… cannot be read (No such file or directory), every request here will 404; under systemd, ProtectHome=true shows the service an empty /home`(根是一个文件时换成 `is not a directory`),但仍然是 warn 不是 error —— 部署还没落文件是合法状态。用 `ProtectHome=read-only`(仓库 unit 已改)。
 - **`KillSignal=SIGQUIT` 时普通停机会留下两行 ERROR**(仓库 unit 默认 `SIGTERM`,不会有;显式 `systemctl kill -s QUIT` 才会有):SIGQUIT 同时也是 fd 交接信号,于是停机时进程会试着把监听 fd 发给「等它的新进程」,没人等就重试到上限:
 
