@@ -1096,6 +1096,42 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 - **subagent 改端到端脚本会漏 helper 里的裸端口 curl**:`acme_check.sh` 第一跑 62/4 红,四处全在 `issue_b()` 与 `serial_of()` 这两个用字面量端口(8089/8088)的函数里 —— 按行找 `curl.*8088` 找不到它们。补上 `-H "$AUTH"` 之后 66 全绿。以后批量加认证头,要连 helper 函数一起看。
 - **xg 上线前必须改配置**(实测:线上 `/etc/orbweb/orbweb.yaml:36` 是 `token: "6f8b…"`,48 位 hex;`/etc/orbweb` 是 `drwxrwxr-x root orbweb`,入口文件 `-rw-r----- orbweb orbweb`;unit 有 `User=orbweb`、`ProtectSystem=strict`、`ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run`)。`token:` 在这个二进制里是 `unknown field`,`ExecStartPre` 的 `check` 会直接挡住启动 —— 最省的改法是把键名换成 `password:`(值不动,48 位 ≥12 所以不 warn,现有脚本与页面都继续用同一个密码),或者删掉那一行让它生成,那样首次部署后要从 `journalctl -u orbweb -b | grep 管理员` 读密码。目录权限这边已经够了:组是 `orbweb` 且 `ReadWritePaths` 覆盖它,`admin-account.txt` 写得下去,不会每次重启换密码。
 
+### 6.27 配置历史换成一份「上一次能用的配置」,页面上不再有版本号(已执行)
+
+两个口径:`keep=one-snapshot`(盘上只留一份上一次能正常启动的配置,不做版本列表)、`ui=labels-off`(`v1`/`v2` 这些不再给用户看,`version` 只当 `ETag` 用)。用户原话是「删除管理后台的版本管理不需要v1、v2这些」+「删除所有历史,单需要上一次正确配置时的缓存,配置失败时启用上一次能正确启动的回退」。
+
+**删掉的**:`Applier::history`(`Mutex<VecDeque<(u64, String)>>`,内存里最近 8 版,重启就只剩启动那一版)、`historic_text`、`GET /config/history`、`POST /config/rollback`、页面上的「配置历史」卡与回滚按钮、顶栏的 `v{version}` 标签、编辑页/配置页标题上的 `vN`、所有成功提示里的「配置版本 vN」。**新增的**:`<入口文件>.last-good/` 目录 + `last_good_dir`/`write_last_good`/`load_last_good`(`reload.rs`)、启动回退(`main.rs::cmd_run`)、`/status` 的 `fallback`、页面上的回退横幅(`web/src/components/FallbackNotice.tsx`)。
+
+三个不那么显然的决定:
+
+- **缓存是一个目录而不是一份文件。**线上配置是 `/etc/orbweb/orbweb.yaml` + `conf.d/`,只存入口文件那份会下一次启动栽在同一个坏 fragment 上,等于没救。目录里按相对路径摆好入口文件与它 include 的每个文件,那份入口文件副本在自己的目录里也能被完整读出来。副本的 mode 抄入口文件(配置里可能写着管理密码,新建的副本不能是 0644),先 `create_new` 把 mode 开在 `open` 上再走 `write_atomic`。
+- **回退不「从缓存目录 load」,而是拿缓存的字节喂 `Config::load_with` 的读取替换。**配置里的相对路径按「写它的那个文件」所在目录解析(`config.rs:1323`、`1338`),直接去缓存目录里 load 会把相对证书与静态根指进缓存目录。替换读取之后 `Config.path` 仍是真正的入口文件,于是 `Applier` 的写目标、`GET /config`、watcher 盯的文件全都不用改,`tmp/fb_check.sh` 里那条「回退之后静态站点照样命中」就是在钉这一点。
+- **刷新的时机卡在「成功」上。**每一次成功的启动刷一次(正在靠缓存顶着的进程**不刷** —— 否则那份坏文件会把救命的缓存覆盖掉),每一次应用成功之后刷一次(换表之后才写,没应用成功的配置不该变成下次回退的目标)。`check` 不写它。写不出去只 warn(`上一次能用的配置没写全(…)`),不撤销已经生效的配置。
+
+界面顺带清掉的:`GET /status` 的 `listeners[].sites` 是按监听口算的,顶栏把它们相加,一个站点挂在明文 + TLS 两个口上就是两次 —— 3 个站点显示成「6 站点」;改成 `/status` 直接给去重的 `sites`。
+
+实测(console 与 API 原文,docs 里照这些抄):
+
+| 情形 | 实测 |
+| --- | --- |
+| 正常启动 | 缓存目录 `<入口>.last-good/` 出现,里面那份与盘上逐字节一致、mode 跟入口文件一致;`/status` 的 `fallback` 是 `null` |
+| 入口文件改坏之后重启 | `orbweb: 入口配置 <路径> 起不来:<第一条校验错误>` + `orbweb: 改用上一次能正常启动的配置(缓存 <目录>),先把 <路径> 修好再 orbweb reload`,日志里一条 `error`;站点照样命中;`/status` 的 `fallback` 指向缓存目录;`GET /config` 返回的是盘上那份坏文件 |
+| 修好之后 `POST /reload` | `200 {"ok":true,…}`,`fallback` 回到 `null`,缓存刷成新那份 |
+| 没有缓存时改坏 | 退出码 1,原因里多一行 `<目录>: 没有可用的上一次配置` |
+| 删掉的两个接口 | `GET /config/history` → `404` 空正文;`POST /config/rollback` → `404` |
+
+验证:
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo fmt` + `cargo clippy --all-targets -- -D warnings` | exit 0 |
+| `cargo test` | **236 passed / 0 failed** |
+| `tmp/m3_check.sh` | **299 passed / 0 failed**(删掉回滚那一段 9 条,换成快照 4 条;`GET /sites` 的名单多一个 `two` —— 再没有东西会撤掉一次已接受的写入) |
+| `tmp/fb_check.sh`(新增) | **19 passed / 0 failed** |
+| `pnpm test` / `tsc -b` / `lint` / `build` | **119 passed**(+2 是回退横幅)/ 0 / 0 / 通过 |
+
+一处记下的连带影响:`tmp/m3_check.sh` 里 `GET /sites` 的名单从 `frag,gone,one` 变成 `frag,gone,one,two` —— 从前那个 `two` 是被「回滚到版本 1」抹掉的,现在没有任何东西会撤掉一次已接受的写入,这正是这次改动的定义。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净

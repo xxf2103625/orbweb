@@ -118,7 +118,7 @@ server:
 - 看的是入口文件 **和它 include 到的每个 fragment**(改 `conf.d/` 里的文件同样生效),不看没被任何配置引用的文件。
 - 判定用 size + mtime,不读内容:轮询一直在跑,文件很少动,而真要重载时文件本来就要重读。文件消失也算变化(缺文件的指纹是真实文件取不到的值)。
 - 应用失败(文件写坏、结构改动)只报一次 `watched configuration change refused`,同一份文件不会每秒重报;它再变一次就重新判。失败期间旧配置继续服务。
-- 与 Admin API 同时开不冲突:API 写完文件会刷新指纹,watcher 不会紧接着再应用一次。被拒的那笔同理 —— 它把原文写回去并重新对齐指纹,而「写 → 应用 → 被拒就还原 → 对齐」是一个临界区,轮询挤在中间也看不到自相矛盾的中间态;否则 watcher 会把那次还原当成一次新改动应用掉:版本 +1、审计多一行、回滚槽多一格、每个客户端的 `ETag` 白换,而配置一个字没变。
+- 与 Admin API 同时开不冲突:API 写完文件会刷新指纹,watcher 不会紧接着再应用一次。被拒的那笔同理 —— 它把原文写回去并重新对齐指纹,而「写 → 应用 → 被拒就还原 → 对齐」是一个临界区,轮询挤在中间也看不到自相矛盾的中间态;否则 watcher 会把那次还原当成一次新改动应用掉:版本 +1、审计多一行、每个客户端的 `ETag` 白换,而配置一个字没变。
 - 默认关的原因:配置由 Ansible/consul-template 这类工具持有时,两个写入者会互相覆盖。要么用 watcher,要么让工具自己 `orbweb reload`。
 - 生效方式本身是 `--upgrade`(它喂 `ServerConf`,启动读一次)。
 
@@ -174,8 +174,7 @@ curl -s -H "$H" -H 'Content-Type: text/yaml' \
 curl -s -H "$H" -H 'If-Match: "3"' \
      --data-binary @candidate.yaml $A/config          # 版本不对就 412,不会覆盖别人
 curl -s -X POST -H "$H" $A/reload                     # 等价于 orbweb reload
-curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
-     -d '{"version":2}' $A/config/rollback            # 回到内存里还留着的某一版
+ls -l /etc/orbweb/orbweb.yaml.last-good/              # 上一次能正常启动的配置(入口文件坏到来不及启动时,进程用它顶着)
 curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
      -d '{"url":"https://one.test/img/logo.png"}' $A/cache/purge    # 发布后清掉一个 URL
 curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
@@ -340,6 +339,7 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | 413 | 请求体声明长度超过 `max_body_size`(站点级,location 级可覆盖,`0` 解除) | 只对有 `Content-Length` 的请求生效:chunked 请求是流式转发的,不量体截断。上传接口给对应 location 设 `max_body_size: 0` 或更大值。 |
 | `X-Cache: BYPASS` | 该 location 开了 `cache`,但这个请求不进缓存:带 `Authorization`;或请求本身不可缓存(例如非 GET/HEAD),POST 同理;或请求自己带了 `Cache-Control: no-cache` / `max-age=0`(浏览器刷新就是这种) | 正常行为 —— 带 `Authorization` 的请求一律不查也不写,免得把 A 用户的响应给 B;带 `no-cache` 的请求按 RFC 9111 必须回源确认。要缓存就换掉鉴权方式或把它放到不开 `cache` 的 location。 |
 | `X-Cache` 头根本没有 | 该 location 没开 `cache`,或是 `return`/静态响应 | 只有开了 `cache` 的 location 才发这个头。 |
+| 进程起来了,但跑的不是我刚改的那份配置(页面顶部有黄条,启动 console 里有「改用上一次能正常启动的配置」) | 入口文件坏到来不及启动(读不出、解析错、或校验不过),进程改用 `<入口文件>.last-good/` 里那一份顶着 | 站点没停机,但**盘上那份才是该修的**:照 console / error log 点名的错误修 `<入口文件>`,再 `orbweb reload`(或页面上的「应用磁盘上的改动」);`GET /status` 的 `fallback` 回到 `null` 就回到正常。没有这份缓存(从没成功启动过,或目录被删了)就没有这个现象 —— 那时是直接启动失败,原因里会写「没有可用的上一次配置」。见 [07-admin-api.md](07-admin-api.md) 的「上一次能用的配置」 |
 | `X-Cache: MISS` 一直不 HIT | 上游说了不可缓存(`no-store`/`private`/`max-age=0`,或带了 location 没用 `cache.vary` 声明过的 `Vary`),或 `Expires` 已过期/无法解析(RFC 9111 要求按「已过期」处理),或响应超过 `server.cache.max_object_size`,或预算 `server.cache.max_bytes` 已被 LRU 挤满 | 按 [TODO.md](../TODO.md) 的缓存断言逐项排:先看上游 `Cache-Control`/`Expires`,再看大小,再看 reload 日志里 `cache: N of M bytes held`。 |
 | `X-Cache: STALE` | 条目已过期但还在窗口里,于是直接回旧 body:上游慢(`stale-while-revalidate`,同时有一个请求在后台重新拉),或上游报错(`stale-if-error`,这一次没有后台刷新,客户端拿到的就是旧的) | 不是错误,是故意的降级。两个窗口的数值都是上游的 `Cache-Control` 优先、location 的 `stale_while_revalidate`/`stale_if_error` 兜底;`must-revalidate`/`proxy-revalidate`/`s-maxage` 会把它们关掉。上游挂了却拿到 502,就是这条 URL 不在 `stale-if-error` 窗口里(或进程刚重启过,而 `server.cache.dir` 没配 —— 纯内存的存储重启即空)。要立刻见到新内容就 `POST /cache/purge`(见上面 [Admin API](#admin-api))。 |
 | reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项走 `orbweb run --upgrade`。 |

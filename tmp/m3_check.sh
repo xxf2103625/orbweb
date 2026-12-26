@@ -350,16 +350,15 @@ sleep 1
 want "SIGHUP applied the removal" "$(req three.test / | code_of)" "404"
 has "SIGHUP is audited too" "$(cat tmp/m3-audit.log)" '"actor":"sighup"'
 
-# --- rollback ----------------------------------------------------------------
-want "history lists what was accepted" "$(api GET /config/history '' | field '.available|join(",")')" "1,2,3,4"
-want "history names the current version" "$(api GET /config/history '' | field .current)" "4"
-want "rolling back to 1 is accepted" "$(api POST /config/rollback '{"version": 1}' 'Content-Type: application/json' | code_of)" "200"
-want "the rolled-back site is gone" "$(req two.test / | code_of)" "404"
-has "the baseline site survives a rollback" "$(req one.test /)" '"backend": "a1"'
-want "rollback bumps the version instead of rewinding" "$(api GET /status '' | field .version)" "5"
-has "the file now holds the old text" "$(cat $CFG)" 'threads: 2'
-want "an unknown version is 404" "$(api POST /config/rollback '{"version": 99}' 'Content-Type: application/json' | code_of)" "404"
-want "a malformed body is 400" "$(api POST /config/rollback 'nonsense' 'Content-Type: application/json' | code_of)" "400"
+# --- the last-good snapshot --------------------------------------------------
+# There is no version list and no rollback any more: what survives an accepted change is one
+# snapshot of every file that configuration was built from, which is what a start that cannot read
+# the entry file falls back to.
+want "GET /config/history is gone" "$(api GET /config/history '' | code_of)" "404"
+want "POST /config/rollback is gone" "$(api POST /config/rollback '{"version": 1}' 'Content-Type: application/json' | code_of)" "404"
+want "the snapshot holds what is serving" \
+  "$(cmp -s $CFG "$CFG.last-good/$(basename "$CFG")" && echo same)" "same"
+want "a process serving the entry file reports no fallback" "$(api GET /status '' | field .fallback)" "null"
 
 # --- the status view sees a dead backend -------------------------------------
 req dead.test / >/dev/null
@@ -368,7 +367,7 @@ want "the dead backend is marked down" "$(api GET /status '' | field '[.upstream
 want "the live backends are not marked" "$(api GET /status '' | field '[.upstreams[]|select(.name=="app-a").backends[].marked_down]|@csv')" "false"
 
 # --- the api cannot leave a broken configuration behind ----------------------
-want "PUT /config rejects an unusable site" "$(api PUT /config "$(printf '%s\n  - name: broken\n    server_names: [broken.test]\n    listen: [web]\n    locations:\n      - path: /\n        upstream: nosuch\n' "$(cat $CFG)")" 'If-Match: "5"' | code_of)" "422"
+want "PUT /config rejects an unusable site" "$(api PUT /config "$(printf '%s\n  - name: broken\n    server_names: [broken.test]\n    listen: [web]\n    locations:\n      - path: /\n        upstream: nosuch\n' "$(cat $CFG)")" 'If-Match: "4"' | code_of)" "422"
 has "the proxy kept serving through the refusal" "$(req one.test /)" '"backend": "a1"'
 want "the refused text is not on disk" "$(grep -c 'broken.test' $CFG)" "0"
 
@@ -378,7 +377,7 @@ want "the refused text is not on disk" "$(grep -c 'broken.test' $CFG)" "0"
 # traffic without a restart, and without the listener noticing.
 has "the pool starts on the first backend" "$(req one.test /)" '"backend": "a1"'
 moved=$(sed 's|    servers: \["127.0.0.1:19101"\]|    servers: ["127.0.0.1:19102"]|' "$CFG")
-r=$(api PUT /config "$moved" 'If-Match: "5"')
+r=$(api PUT /config "$moved" 'If-Match: "4"')
 want "changing servers: is not a structural change" "$(printf '%s' "$r" | code_of)" "200"
 # The refresh runs on the runtime rather than inside the reload call, so give it a moment.
 sleep 0.3
@@ -392,7 +391,7 @@ algo=$(python3 -c "
 s = open('tmp/m3-live.yaml').read()
 print(s.replace('  app-a:', '  app-a:\n    algorithm: random', 1), end='')
 ")
-r=$(api PUT /config "$algo" 'If-Match: "6"')
+r=$(api PUT /config "$algo" 'If-Match: "5"')
 want "changing the algorithm is still structural" "$(printf '%s' "$r" | code_of)" "409"
 has "and it names the pool" "$(printf '%s' "$r" | body_of)" 'upstream `app-a`'
 probe=$(python3 -c "
@@ -400,14 +399,14 @@ s = open('tmp/m3-live.yaml').read()
 print(s.replace('  app-a:', '  app-a:\n    health_check:\n      path: /', 1), end='')
 ")
 want "adding a health check is structural too" \
-  "$(api PUT /config "$probe" 'If-Match: "6"' | code_of)" "409"
+  "$(api PUT /config "$probe" 'If-Match: "5"' | code_of)" "409"
 # The byte cache is allocated with the services, so its budget is a restart key too.
 fcache=$(python3 -c "
 s = open('tmp/m3-live.yaml').read()
 print(s.replace('  threads: 2', '  threads: 2\n  file_cache: 1m', 1), end='')
 ")
 want "adding server.file_cache is structural" \
-  "$(api PUT /config "$fcache" 'If-Match: "6"' | code_of)" "409"
+  "$(api PUT /config "$fcache" 'If-Match: "5"' | code_of)" "409"
 has "the refused pool is untouched" "$(req one.test /)" '"backend": "a2"'
 
 # --- one site, read and written on its own -----------------------------------
@@ -460,8 +459,10 @@ has "and the file's own comments survived" "$(grep -c '# Nothing listens here' $
 # `GET /status` counts sites per listener and knows nothing about files. The page needs the row
 # level: which entries the files define, whether each is actually routed, and which file a write to
 # it would edit.
+# `two` is in the list because nothing undoes an accepted write any more: the version it was
+# written at is still the version now, and the only thing kept from it is the snapshot.
 want "GET /sites lists every entry the files define" \
-  "$(api GET /sites '' | field '[.sites[].name]|sort|join(",")')" "frag,gone,one"
+  "$(api GET /sites '' | field '[.sites[].name]|sort|join(",")')" "frag,gone,one,two"
 want "and names the fragment as the file for the site that lives there" \
   "$(api GET /sites '' | field '.sites[]|select(.name=="frag").file')" "tmp/m3-live.d/10-site.yaml"
 want "with the pools each site routes to" \

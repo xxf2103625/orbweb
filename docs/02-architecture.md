@@ -11,7 +11,7 @@
 | `Maintenance` | 一个 | `main.rs` | 每秒把缓冲的访问日志落盘、每分钟回收十分钟没动过的限速桶 |
 | `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,把入口文件交给 `Applier`:换路由表 + 原地更新后端池 |
 | `ConfigWatcher` | 零或一个 | `reload.rs` | 配了 `server.watch_config` 才有:按周期比对该配置来源文件的 size+mtime,变了交给同一个 `Applier`;Linux 上目录的 `inotify` 事件(`fswatch.rs`)会提前触发同一次比对 |
-| `AdminService` | 零或一个 | `admin.rs` | 配了 `server.admin` 才有的控制 API:读写配置、状态视图、回滚 |
+| `AdminService` | 零或一个 | `admin.rs` | 配了 `server.admin` 才有的控制 API:读写配置、状态视图、日志级别、清缓存 |
 
 `listen` 与 `http_proxy_service` 一一对应,站点靠 `listen: [id]` 绑到某个 listener;**每个 listener 有自己独立的路由表**(`SiteTable::build(&cfg, &listen.id)` 只收该 listener 的站点),所以 listener A 的站点不可能从 listener B 命中。
 
@@ -111,7 +111,7 @@ flowchart LR
 | `staticfile.rs` | `root`/`alias` 决策、条件请求、Range、autoindex | pingora session、写响应 |
 | `cache.rs` | 响应缓存:`Storage` 实现、字节预算与 LRU 淘汰、`Cache-Control` 准入判定、`X-Cache` 取值 | 请求阶段判断、写响应(都在 `proxy.rs`) |
 | `filecache.rs` | 静态路径的小文件字节缓存:整份字节连 metadata 存 1 秒、字节预算与整表重开 | 读写都在 `proxy.rs` 的静态路径上,它自己不认识 HTTP |
-| `reload.rs` | `Applier`:校验→换表、结构指纹、版本与历史、`SIGHUP`、`ConfigWatcher` 轮询 | 新配置字段的语义 |
+| `reload.rs` | `Applier`:校验→换表、结构指纹、版本、上一次能用的配置快照、`SIGHUP`、`ConfigWatcher` 轮询 | 新配置字段的语义 |
 | `admin.rs` | 控制 API 的路由、密码比对、`ETag`/`If-Match`、审计行 | 自己实现一遍校验或换表 |
 | `proxy.rs` | `ProxyHttp`:准入 → 路由 → rewrite → 静态/上游 → 日志、错误映射 | 配置解析 |
 

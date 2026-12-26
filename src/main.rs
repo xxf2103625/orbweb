@@ -219,9 +219,36 @@ fn cmd_reload(path: &Path) -> ExitCode {
 /// missing. Nothing here decides policy -- every step validates something and refuses to start the
 /// process rather than serve a configuration it cannot honour.
 fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
-    let cfg = match Config::load(path) {
-        Ok(cfg) => Arc::new(cfg),
-        Err(errors) => return fail(errors),
+    // A typo in the entry file used to be enough to leave the proxy down until somebody fixed it.
+    // When a configuration that this program started with successfully is snapshotted next to the
+    // entry file (`<entry>.last-good/`, refreshed on every apply that succeeded), start from that
+    // instead: serving yesterday's configuration beats serving nothing, and the console, the log and
+    // `/status` all say that the file on disk is not what is running.
+    let (cfg, fell_back) = match Config::load(path) {
+        Ok(cfg) => (Arc::new(cfg), None),
+        Err(errors) => match reload::load_last_good(path) {
+            Ok(good) => {
+                let dir = reload::last_good_dir(path);
+                println!(
+                    "orbweb: 入口配置 {} 起不来:{}",
+                    path.display(),
+                    errors.join("; ")
+                );
+                println!(
+                    "orbweb: 改用上一次能正常启动的配置(缓存 {}),先把 {} 修好再 `orbweb reload`",
+                    dir.display(),
+                    path.display()
+                );
+                log::error!(
+                    "entry {}: {}; starting from the last good configuration in {}",
+                    path.display(),
+                    errors.join("; "),
+                    dir.display()
+                );
+                (Arc::new(good), Some(dir))
+            }
+            Err(missing) => return fail(errors.into_iter().chain(missing).collect()),
+        },
     };
 
     // The new process fetches the listening sockets from the old one over the upgrade socket,
@@ -286,6 +313,18 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             .as_ref()
             .and_then(|admin| admin.audit_log.clone()),
     );
+    match fell_back {
+        // Running on the snapshot: the entry file is the broken one, so it must not overwrite the
+        // copy that is saving this process' life.
+        Some(dir) => applier.note_fallback(dir),
+        // `apply` only ever runs for a *change*, so the configuration the process started with has
+        // to be snapshotted here -- it is the thing a bad start afterwards falls back to.
+        None => {
+            if let Err(why) = reload::write_last_good(path, &reload::config_paths(&cfg, path)) {
+                log::warn!("上一次能用的配置没写全({why})");
+            }
+        }
+    }
     add_background_services(&mut server, &cfg, applier, &mut shared);
 
     server.run_forever();
