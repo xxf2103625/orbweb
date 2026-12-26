@@ -1606,6 +1606,28 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 
 **22:47 补:安全组放开 18080,从公网验过。**`nc -z 203.0.113.145 18080` 通;`/healthz` 200、`/ui/` 200 / 1310 B、`/status` 不带密码 `401 missing or wrong bearer token`、错密码 `401`、带密码 `200`(`version 1`、`sites 8`、`fallback: None`);`POST /login` 从公网换到会话 cookie,`/whoami` 的 `address` 是 `171.40.212.14`(这台验证机的公网出口)—— 这就是 `allow: ["all"]` 放行公网对端的凭据,系统日志里对应两行 `admin: \`orbweb\` logged in from 171.40.212.14 (session for 86400s)`。浏览器(Chromium)从公网打开 `http://203.0.113.145:18080/ui/` 登录进概览:8 站点 / 2 监听口 / 三个后端 `1/1 可用` / 六张证最短 `剩 32d 7h`(`book.rust-doc.com`,续期窗口 30 天,约 12-28 真续)。80 与 443 没回归:`www.backrun.cn`、`backrun.cn` 都 200 / `http/2`。**代价写明白**:这个口现在对全网开着,而且是明文 HTTP —— 密码与页面上每一行配置都在网上裸走;要收窄就改 `allow`(它缺省已经是 `all`),或者照 docs/09 把它挂到一个 TLS 站点后面。
 
+
+### 6.43 管理口的根路径 307 到 `/ui/`(已执行)
+
+用户从公网打开 `http://203.0.113.145:18080/` 拿到 404,问「是不是前端资源没有配置」。不是:资源在 `/ui/` 下好好的(`/ui/` 200 / 1310 B,`/ui/assets/index-CWJdRxb1.js` 引得到),只是**根路径从来没注册过路由**。
+
+为什么不干脆把页面挂在 `/` —— 三处硬编码在 `/ui` 上:`web/vite.config.ts:30` 的 `base: "/ui/"`(所以产物 `web/dist/index.html` 里引的就是 `/ui/assets/…`)、`web/src/router/index.tsx:59` 的 `basename: "/ui"`、以及同一个 admin 路由器的根上挂着 **25 条** API 路由(`/status`、`/sites`、`/logs`、`/login`、`/healthz`…)。挂在根上要同时换 base(等于第二种构建口径)、换 basename、再在根上加一个 catch-all;那个 catch-all 必须排在 25 条 API 之后,以后每加一条 API 都得记得这个顺序,漏一条的后果是 `GET /statu` 这种拼错的路径返回 **200 + 一坨 HTML** 而不是 JSON 404。一条路由换掉这三件事。
+
+- `src/admin.rs:489`:`.route("/", get(|| async { Redirect::temporary("/ui/") }))`,写在 `page` 那个 `if state.ui` 分支里 —— `ui: false` 时它也不注册,根路径仍是 404,因为没有页面可送。
+- **307 而不是 301**:`ui: false` 只是配置里的一行,缓存死的永久跳转会把浏览器一直送到一个已经不存在的页面。
+- `/ui`(不带斜杠)本来就 200,`/ui/{*path}` 接得住,不需要跳。
+
+验证:`cargo test` 239/0、clippy 0、`tmp/m3_check.sh` **362 passed / 0 failed**(新增 `the bare root points at the page`:有页面时断言 307 + `location: /ui/`,`ui: false` 那一段仍断言 404)。本机 `curl -D -` 原文:
+
+```text
+HTTP/1.1 307 Temporary Redirect
+location: /ui/
+server: orbweb
+```
+
+部署:22:56-22:57 上部署机(产物 sha256 前缀 `e63ad34197f5c770`,构建 3m46s),交接期间探针 **147 次、0 次不寻常**,`MainPID` = pid 文件 = **3176459**,80/443/18080 同一个 pid,`pgrep` 只剩一个。公网实测:`/` → `307` + `location: /ui/`,`curl -L` 最终 `200 / 1310 B` 落在 `/ui/`;`/ui/` 200、`/healthz` 200、`/status` 无密码 401 / 带密码 200;`www.backrun.cn`、`backrun.cn` 都 200。浏览器直接敲 `http://203.0.113.145:18080/` 落在登录屏(进程刚重启,内存里的会话没了,正是该有的样子)。
+
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净

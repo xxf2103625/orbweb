@@ -22,7 +22,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use ipnet::IpNet;
@@ -480,6 +480,13 @@ fn router(state: Arc<AdminState>) -> Router {
     // for `/ui/` and the API is all there is.
     let page = if state.ui {
         Router::new()
+            // Someone reaching a management port types the host and nothing else. The page lives
+            // under `/ui/`, so the bare root points there instead of answering 404 at the one URL a
+            // person is most likely to try first. 307 rather than 301: `ui: false` is one config line
+            // away, and a cached permanent redirect would keep sending browsers to a page that is
+            // gone. `ui: false` registers nothing here, so the root stays a 404 -- there is no page
+            // to send anyone to.
+            .route("/", get(|| async { Redirect::temporary("/ui/") }))
             .route("/ui", get(ui_shell))
             .route("/ui/", get(ui_shell))
             .route("/ui/{*path}", get(ui_asset))

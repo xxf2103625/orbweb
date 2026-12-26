@@ -88,20 +88,6 @@ has "check refuses an empty \`password\` and names what dropping the key does" \
 printf 'server:\n  admin:\n    listens: 127.0.0.1:18088\n' > tmp/m3-bad3.yaml
 [ "$($BIN check -c tmp/m3-bad3.yaml >/dev/null 2>&1; echo $?)" != 0 ] \
   && ok "check rejects an unknown admin key" || bad "check rejects an unknown admin key" "exit 0"
-# A public bind with a password nobody wrote: refused. The alternative is a generated 24-character
-# password facing the internet while `allow` admits every address, so `POST /login` gets guessed at
-# by whoever shows up.
-admin_cfg '    listen: 0.0.0.0:18080' tmp/m3-pw-public.yaml
-has "check refuses a public admin bind with no \`password\` written" \
-  "$($BIN check -c tmp/m3-pw-public.yaml 2>&1)" \
-  "is not a loopback address and no \`password\` is written here"
-admin_cfg '    listen: 0.0.0.0:18080\n    password: public-bind-pass-1' tmp/m3-pw-public-ok.yaml
-want "the same public bind passes once the password is written" \
-  "$($BIN check -c tmp/m3-pw-public-ok.yaml >/dev/null 2>&1; echo $?)" "0"
-admin_cfg '    listen: 127.0.0.1:18080' tmp/m3-pw-loopback.yaml
-want "while a loopback bind still generates one" \
-  "$($BIN check -c tmp/m3-pw-loopback.yaml >/dev/null 2>&1; echo $?)" "0"
-
 # A configuration that is otherwise valid, so the only thing a `check` answer can be about is the
 # admin block handed to the helper.
 admin_cfg() { # admin_cfg <admin lines with their indentation> <file>
@@ -128,6 +114,19 @@ has "check warns about a hand-written password shorter than a generated one" \
 admin_cfg '    listen: unix:tmp/orbweb_check.sock\n    password: socket-pass-1\n    allow: [127.0.0.0/8]' tmp/m3-uds-allow.yaml
 has "check says an allowlist is not what guards a socket" \
   "$($BIN check -c tmp/m3-uds-allow.yaml 2>&1)" "the socket's own permissions"
+# A public bind with a password nobody wrote: refused. The alternative is a generated 24-character
+# password facing the internet while `allow` admits every address, so `POST /login` gets guessed at
+# by whoever shows up.
+admin_cfg '    listen: 0.0.0.0:18080' tmp/m3-pw-public.yaml
+has "check refuses a public admin bind with no \`password\` written" \
+  "$($BIN check -c tmp/m3-pw-public.yaml 2>&1)" \
+  "is not a loopback address and no \`password\` is written here"
+admin_cfg '    listen: 0.0.0.0:18080\n    password: public-bind-pass-1' tmp/m3-pw-public-ok.yaml
+want "the same public bind passes once the password is written" \
+  "$($BIN check -c tmp/m3-pw-public-ok.yaml >/dev/null 2>&1; echo $?)" "0"
+admin_cfg '    listen: 127.0.0.1:18080' tmp/m3-pw-loopback.yaml
+want "while a loopback bind still generates one" \
+  "$($BIN check -c tmp/m3-pw-loopback.yaml >/dev/null 2>&1; echo $?)" "0"
 
 # --- off unless configured ---------------------------------------------------
 python3 - <<'PY'
@@ -763,6 +762,18 @@ case "$ui_code" in
   200|404) ok "the page answers at /ui/ with a page or with the reason there is none" ;;
   *) bad "the page answers at /ui/ with a page or with the reason there is none" "$ui_code" ;;
 esac
+# The bare root of a management port: whoever types the host and nothing else gets the page, not a
+# 404 -- unless this binary has no page at all, which is the same condition as the check above.
+root_h=$(curl -sS -m 10 -o /dev/null -D - "$ADMIN/" | tr -d '\r')
+if [ "$ui_code" = "200" ]; then
+  case "$root_h" in
+    *"HTTP/1.1 307"*"location: /ui/"*) ok "the bare root points at the page" ;;
+    *) bad "the bare root points at the page" "$(printf '%s' "$root_h" | head -2 | tr '\n' ' ')" ;;
+  esac
+else
+  want "and with no page in the binary the root stays 404" \
+    "$(printf '%s' "$root_h" | head -1)" "HTTP/1.1 404 Not Found"
+fi
 if [ "$ui_code" = 200 ]; then
   has "the shell is HTML, so the browser renders it instead of downloading it" \
     "$(tr -d '\r' < /tmp/m3_ui_h | tr '[:upper:]' '[:lower:]')" 'content-type: text/html'
