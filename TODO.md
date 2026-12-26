@@ -1479,6 +1479,17 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 验证:`pnpm exec tsc -b` 0、`pnpm lint` 干净、`pnpm test` **187/0**、`pnpm build` + `cargo build` 通过(浏览器实走上表)。
 
 
+### 6.38 日志页那一档不叫「错误日志」(已执行)
+
+用户口径:「日志里的错误日志标签错误,改成系统日志」。
+
+**改了什么。** `pages/Logs.tsx` 三处面向用户的文案:分段器那一档 `错误日志` → `系统日志`;站点筛选那句提示(「系统日志不分站点,所以选站点时只筛访问行」);断线丢行那句(「系统日志看 stderr(或 daemon 模式下的 `server.error_log`)」)。还有一处是检查时发现的同一句话:卡片底下那句计数 `(此刻:访问 0 行、错误 22 行)` → `系统 22 行`。
+
+**为什么这个名字对。** 这一档背后是 `logger.rs` 收下并 `publish` 进环形缓冲的**全部**日志 —— `INFO`、`WARN`、`ERROR` 与慢请求的 `slow` 行都在里面(前台就是 stderr),`docs/07` 的日志接口一节写着 `slow` 行归 `error`。叫「错误日志」会让人以为只有出事才有内容,于是出事时才去看。**接口里的键名不动**:`GET /logs?kind=error` 与流的事件名 `error` 是契约(`tmp/logs_check.sh` 36 项按它验),改文案不改编法;`docs/07` 的端点表与 `docs/09` 的页面范围表各补一句「页面上这一档叫系统日志」。
+
+实测(浏览器实走):分段器三段文案是 `访问日志 / 系统日志 / 两者`;点「系统日志」之后流里照旧出行(样本是 `[… INFO orbweb::pool] upstream \`echo\`: 1 backend(s)…`、`[… WARN pingora_load_balancing] Backend … becomes unhealthy`),站点筛选那一格按口径禁用;底下一句是 `orbweb 在内存里为每种日志留最近 500 行(此刻:访问 0 行、系统 22 行)。这条流从那里开始,更早的在日志文件里。` 前端 `tsc -b` 0、`pnpm lint` 干净、`pnpm test` 205/0、`pnpm build` + `cargo build` 通过。
+
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净
