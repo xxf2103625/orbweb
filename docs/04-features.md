@@ -408,6 +408,70 @@ locations:
 
 合并发生在 `check`/编译期(`router::build_location`),请求路径上只有「这条 location 的门禁」一处可读,不存在「到底算谁的」两种解释。典型形状:整站要证词、`/metrics` 换一份只读口令、`/api` 用更狠的 `rate`。
 
+## 抗流量攻击:默认值、实测边界与方案
+
+四类攻击的判定,数字都是本地预览实例上实测的(nginx 侧的对照值取自官方 `CHANGES` 与模块文档):
+
+| 攻击 | 实测 | 判定 |
+| --- | --- | --- |
+| 慢请求头(slowloris) | 每 2 秒挤一个**合法**字节、60 秒不写完请求头:连接一直开着,服务端零反应 | **缺**,没有请求头读超时 |
+| 空闲连接不放手 | 一个完整请求之后空闲 100 秒,服务端不关 | **缺**(见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」) |
+| 超大请求头(h1) | 700 KiB 单头通过;2 MiB 连接被断;头数量 253 个通过、**254 个 → `400` + `Connection: close`** | **有**,但是别人的常量 |
+| 超大请求头(h2) | 40 KiB 单头 → 200;3000 个小头(78 KiB)→ **`431`**;100 KiB 单头 → **整条连接 GOAWAY** | **有**(解码后 64 KiB,HPACK 放大被挡住) |
+| 超大请求体 | `max_body_size: 1m` 时 2 MiB 带 `Content-Length` → **`413`**;同一份走 chunked → **200** | **半**,只量声明的长度 |
+| 流量放大 | 404 = 151 B 响应头 + **0 B body**(请求 36 B);8 MiB 请求体流式转发,内存不涨 | 放大倍数低 |
+| HTTP/2 Rapid Reset | 4 条连接打出 **775,000 条流 / 6 秒(12.9 万流每秒)**:RSS 40,048 → 40,928 KiB,四条连接全被切 | **已防住** |
+
+切断那一枪在日志里(不是 orbweb 打的,是 h2 crate 的默认限额):
+
+```text
+WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams reached limit (20)
+```
+
+### 默认就有的防御
+
+| 参数 | 默认 | 可配 | 对应 nginx |
+| --- | --- | --- | --- |
+| h1 头数量 | 253 个客户端头(不含 `Host`),超出 `400` | 否(pingora `MAX_HEADERS = 256`) | `max_headers 1000`(**1.29.8 才有**) |
+| h1 头大小 | 1 MiB − 1(`MAX_HEADER_SIZE`) | 否 | `large_client_header_buffers 4 8k` |
+| h2 头(解码后) | 64 KiB(`default_h2_options`) | 否(orbweb 传 `h2_options: None`) | 同量级 |
+| h2 并发流 | 100 | 否 | `http2_max_concurrent_streams 128` |
+| h2 待接流被 RST 上限 | 20 条,超出断连 | 否 | 1.25.3 的每迭代新流上限 + 拒绝计数 |
+| h2 畸形流预算 | 32 条/连接,有效流不重置计数 | 否 | 1.15.6 的控制帧上限 |
+| `keepalive_requests` | 1000 | 是 | 同名同义 |
+| `keepalive_time` | 1h | 是 | 同名同义 |
+| `max_body_size` | `None` = 不限 | 是(站点 / location) | `client_max_body_size 1m` |
+| `limits.rate` / `limits.concurrent` | `None` = 完全不限速(**已定:保持**) | 是(站点 / location) | `limit_req` / `limit_conn` 默认也是关 |
+| `real_ip_from` | 未配 = 谁都不信 | 是 | 默认下限速桶无法被 `X-Forwarded-For` 伪造绕过 |
+| `connection_read_buffer` | 16 KiB/连接 | 是 | 实测每条空闲连接 43.2 KiB(64 KiB 时 91.3 KiB) |
+| 后端 `connect/read/write_timeout` | 3s / 30s / 30s | 是 | `proxy_*_timeout` |
+| 主动健康检查 | 未配 = 没有(warn) | 是 | `health_check` |
+
+**客户端侧一个超时都没有**:`src/config.rs` 里的 `connect_timeout`/`read_timeout`/`write_timeout` 全是后端侧的键,请求头读、请求体读、下游写、空闲 keepalive 四类都没有对应项。
+
+### 方案,按「谁改得动」分三档
+
+**能在 orbweb 这层做,性能代价近乎零:**
+
+1. **按年龄收掉挂着的连接 —— 已落地,`server.keepalive_time`(默认 1h)**。判的是连接年龄不是空闲时长,年龄直接取自 L4 digest 的 `established_ts`(`accept()` 那一刻写下,复用连接时带进每一个请求),所以**不需要记账也不需要定时器**;超龄就 `set_keepalive(None)`,`Connection: close` 由 pingora 自己插。旁边的 `keepalive_requests`(默认 1000)是同一思路的另一半:nginx 的 `keepalive_timeout 75s` 是靠每条连接一个定时器事件换来的,我们用「下一个请求上收尾」换掉了它。剩下真正做不到的只有「空闲 N 秒自己断开并把缓冲交出去」—— 那要往 pingora 提一个 h1 空闲超时(见 [11-roadmap.md](11-roadmap.md))。
+2. **流式字节累计上限**(治 chunked 无限体)。在 `request_body_filter` 里给每请求累加一个 `u64`,超过阈值就断流。成本是**每个 body chunk 一次加法**:1 GiB/s 的 body 按 16 KiB 一块是 6.5 万块/秒,约 0.3 ms/s CPU,量不出来。同一处顺手能加「距上次进展的时间」看门狗(每块一次 `Instant::now()`,同一量级),把慢速 body 一起覆盖 —— 但**请求头阶段够不到**,那段读发生在 pingora 里,任何 `ProxyHttp` 回调都还没被调用。
+3. **把 h2 的限额接出来**。`HttpServerOptions.h2_options` 是公开字段,现在传 `None`。加一个 `listen[].h2_settings`(并发流、解码后头上限、RST 限额)只在握手期写一次 SETTINGS,请求路径零成本。h1 那两个常量(1 MiB、256)是 `pub(super)`,orbweb 改不动。
+
+**要等 pingora(或给它提改动):** 请求头读超时、下游写超时、h1 的空闲超时、h1 的头大小与头数量。这不是「我们懒得写」:请求头那段读发生在任何 `ProxyHttp` 回调之前,h1 的 `set_keepalive` 是私有函数,`MAX_HEADER_SIZE`/`MAX_HEADERS` 是 `pub(super)` —— 四处都在 `pingora-core` 里且没留钩子。
+
+**已定:默认不限速。** `limits` 未配就是没有 per-IP 速率与并发限制,不给它塞一个默认值。三条理由:①它是行为变化而不是补漏 —— 默认值会误伤合法的重客户端(打包机、健康检查打点、爬虫白名单),而误伤的表现是 503,比被攻击更难查;②nginx 的 `limit_req`/`limit_conn` 默认也是关,写配置的人预期如此;③实现早就在(`src/limits.rs`,64 分片、一次短锁),要限按站点或 location 显式配一句就够,不需要一个全局默认。所以「默认配置下没有任何 per-IP 防御」是**选择**,不是漏 —— 上线对外站点时按站点配。
+
+**为什么「上限」比「超时」更值**:慢客户端真正消耗的是内存与 fd,不是 CPU。每条空闲连接 43.2 KiB,而一条正在慢慢发头的连接最坏能把解析缓冲涨到 1 MiB(pingora 的注释写明第一次大读放行、第二次读才拦)—— 1 万条这样的连接就是 GB 级。所以把 1 MiB 变成可配、把连接数封顶,比加四个定时器更直接:超时是拿时间换资源,上限是直接把资源圈住。
+
+### 哪些 nginx 的洞与我们无关
+
+- **HTTP/3 与 QUIC 那一整批**(CVE-2024-24989/24990、2024-31079/32760/34161/35200、CVE-2026-42530/90439/141135/121810,以及 CVE-2026-95101「未知帧被当成请求体,绕过 `client_max_body_size`」、CVE-2026-40460「连接迁移的地址验证」)——没有 QUIC(`grep -c quinn Cargo.lock` = 0)。将来上 H3 时,`quic_retry` 那类地址验证要默认开,别照 nginx 的 `quic_retry off` 抄。
+- **模块特有的**(mp4、rewrite、map、charset、slice、SSI、dav、mail、stream `ssl_preread`、PROXY protocol v2)——没有这些模块。
+- **resolver 那一串**(CVE-2021-23017 off-by-one、CVE-2026-123634)——后端地址不走 nginx 那套 resolver;将来做「按域名动态解析上游」时,DNS 报文边界与 CNAME 链上限要自己兜。
+- **TLS 会话复用跨 vhost**(CVE-2014-3616、CVE-2025-23419)——一个 listener 一套 SSL context,路由在 HTTP 层按 SNI 做,复用会话不改变路由,所以结构上不适用;将来若做 per-site TLS 设置要重看这一格。
+- **0-RTT / early data**(CVE-2026-132779 CPU 耗尽)——没开 early data。
+- **已防住的解析类**:畸形 `Range`(`-1-`、`0-99999999999999999999`、`5-3`、`-99999999999999`、多区间)五种实测全安全(200/206,无溢出无泄露,对照 CVE-2017-7529);`Content-Length` 与 `Transfer-Encoding` 同时出现时转发**丢掉 `Content-Length`**,后端只看到 `Transfer-Encoding`(实测),CL.TE 走私面因此收窄;但 `Transfer-Encoding: chunked, chunked` 与重复的 `Transfer-Encoding: chunked` 仍照收(实测 200),后端若按不同规则解读仍可能不一致。日志注入与目录穿越分别由「压平换行 + 按字符截断」和静态路径的 percent-encode/`..` 处理挡住。
+
 ## 客户端地址:对端与 `X-Forwarded-For`
 
 默认一切按**套接字对端**判定 —— 客户端在 `X-Forwarded-For` 里写什么都不算数,这正是直接暴露的 listener 想要的。

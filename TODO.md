@@ -1687,6 +1687,32 @@ server: orbweb
 
 部署:00:27-00:28 上部署机,产物 sha256 前缀 `6a9cd4f623e01076`(构建 4m06s),备份 `orbweb.prev-20261227-0027`。这一版把 6.46 的配置页修复一起带上去(线上页面 bundle 与本机 `dist` 同为 `orbweb-B63xrWKi.js`)。探针这次**把管理口也放进去**:`80` 131 次全 `301`、`443` 119 次全 `200`、`18080` 130 次 `200` + **1 次 `000`** —— 日志里 `admin: 0.0.0.0:18080 is still held (Address already in use)`,新进程在旧进程松手前 bind 不上管理口,等到了为止;也就是说交接期间管理口有一个约 200ms 的空窗,业务口没有。归位三核对通过:`MainPID` = pid 文件 = **3184305**,80/443/18080 同一个 pid,只剩这一个进程。公网复验:`/status` 报出 `web tls:false h2:false` / `web-tls tls:true h2:true`,三个后端组 `tls:false h2:false`,`/` → 301 → `https://www.backrun.cn/`。
 
+### 6.48 流量攻击面核查:实测四类攻击 + 对照 nginx 历史漏洞(已执行)
+
+用户要的是「慢请求 / 超大头 / 超大体 / 放大这四类能不能防、有没有默认参数、对照 nginx 还缺什么」。结论写进 [04-features.md](docs/04-features.md) 的「抗流量攻击:默认值、实测边界与方案」,[11-roadmap.md](docs/11-roadmap.md) 的已知限制补了四行。
+
+**实测(本地预览实例,`tmp/ui-preview.yaml`)**:
+
+| 项 | 数字 |
+| --- | --- |
+| h1 头数量 | 253 个客户端头通过,254 个 → `400` + `Connection: close`(pingora `MAX_HEADERS = 256`) |
+| h1 头大小 | 700 KiB 通过,2 MiB 连接被断(`MAX_HEADER_SIZE = 1048575`,只拦第二次读) |
+| h2 头 | 40 KiB 单头 200;3000 个小头(78 KiB)→ `431`;100 KiB 单头 → 整条连接 GOAWAY(解码后 64 KiB) |
+| 请求体 | `max_body_size: 1m` 时 2 MiB 带 `Content-Length` → `413`(空 body);同一份 chunked → 200;默认 `None` = 不限,8 MiB 直过且内存不涨 |
+| 慢请求头 | 每 2 秒挤一个合法字节,60 秒不写完:连接还开着,服务端零反应 |
+| 空闲连接 | 一个完整请求之后空闲 100 秒不关(6.15/6.17 那轮已经记过,这次是复验) |
+| Rapid Reset | 4 条连接打出 775,000 条流 / 6 秒(12.9 万流每秒),RSS 40,048 → 40,928 KiB,四条连接全被 `h2::proto::streams::recv: remotely-reset pending-accept streams reached limit (20)` 切断 |
+| 放大 | 404 = 151 B 响应头 + 0 B body(请求 36 B) |
+| 解析边界 | 五种畸形 `Range`(`-1-`、`0-99999999999999999999`、`5-3`、`-99999999999999`、多区间)全安全;`Content-Length` + `Transfer-Encoding` 同时出现时转发丢掉 `Content-Length`(后端只看到 TE),但 `chunked, chunked` 与重复 `chunked` 照收 |
+
+**三条前提被原文纠正**(子代理逐条读了 nginx.org 的 CHANGES 与 CVE 原文):nginx 的 HTTP/2 是**自研实现**,不是 nghttp2;**CVE-2019-2063 是 Android libxaac 的洞**,与 nginx 无关;**CVE-2020-12440 已被 MITRE REJECT**。2019 那批的别名也与我原来记的不同:9511 Data Dribble、9512 Ping Flood、9513 Resource Loop、9514 Reset Flood、9515 Settings Flood、9516 0-Length Headers Leak、9517 Internal Data Buffering、9518 Empty Frame Flooding,nginx 只认领 9511/9513/9516。另一条有用的对照:**头数量上限 nginx 到 1.29.8(2026-04)才有**(`max_headers 1000`),我们卡在 253,是比它紧的一侧。
+
+**方案分三档**(性能代价写在文档里):①已在层的:按年龄收连接**已经做了**(`server.keepalive_time`,年龄取自 L4 digest 的 `established_ts`,不记账不起定时器),还缺的是 chunked 的流式累计上限(`request_body_filter` 里每块一次 `u64` 加法,1 GiB/s 约 0.3 ms/s CPU)与把 h2 限额接出来(`h2_options` 是公开字段,握手期写一次 SETTINGS);②要往 pingora 提的:请求头读超时、下游写超时、h1 空闲超时、h1 的头大小与数量(四处都没留钩子);③拍板项见下。核心判断写进文档了:**慢客户端吃的是内存和 fd 不是 CPU,所以「上限」比「超时」更值** —— 一条慢慢发头的连接最坏能把解析缓冲撑到 1 MiB,1 万条就是 GB 级,而四个定时器换来的只是把时间拉长。
+
+**已定:`limits` 保持默认不限制**,不给它塞默认值(理由三条写进 04 与待决策表:行为变化会误伤合法重客户端且表现是 503、nginx 的 `limit_req`/`limit_conn` 默认也关、要限按站点显式配一句就够)。
+
+没测的:后端畸形响应(nginx 历史上 CVE-2012-1180 / CVE-2013-2070 都在这一格),要补就是拿一个会乱写的后端对 `tmp/m3_check.sh` 加一段。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净
@@ -1713,6 +1739,7 @@ server: orbweb
 | 前端形态 | 独立 SPA 部署 / 静态资源内嵌二进制 | 内嵌(`include_dir`),单文件部署 |
 | 配置格式 | YAML / TOML | YAML(延续既有 `conf.yaml` 习惯,注释友好) |
 | 缓存后端 | 仅内存 / 内存+磁盘 | 首版内存(带字节预算 + LRU),磁盘列为后续 |
+| 默认限速 | 关(现状)/ 默认 `rate: 50/s, burst: 100, key: client_ip` | **已定:关**。`limits` 未配就是没有 per-IP 防御,这是选择不是漏:默认值会误伤合法重客户端(打包机、健康检查打点),而误伤的表现是 503,比被攻击更难查;nginx 的 `limit_req`/`limit_conn` 默认也关。对外站点按站点显式配,见 6.48 |
 | OCSP stapling | 做 / 不做 | **已定:不做**。Let's Encrypt 2025-08-06 关掉了 OCSP 服务,2025-05-07 起签发的证书里连 OCSP URL 都不写了 —— 本机那张 `backrun.cn` 的 AIA 只剩 `CA Issuers - URI:http://ye2.i.lencr.org/`,没有 OCSP URL,叶子也没有 CRL DP。没有可取的答案,也就没有可 stapling 的东西;Web PKI 的撤销信息现在由客户端取 CRL,不是服务端握手层的事 |
 
 ## 里程碑
