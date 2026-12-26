@@ -128,10 +128,9 @@ mod tests {
         );
         // The console is the only place it appears now, so the line has to carry it whole.
         assert!(
-            resolved
-                .lines
-                .iter()
-                .any(|line| line.contains(&resolved.password) && line.contains("随机的")),
+            resolved.lines.iter().any(
+                |line| line.contains(&resolved.password) && line.contains("只活到这个进程重启")
+            ),
             "{:?}",
             resolved.lines
         );
