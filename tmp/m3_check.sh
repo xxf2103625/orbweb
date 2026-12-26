@@ -867,6 +867,63 @@ want "the 0600 mode of a token-bearing config survives the write" \
 rm -f "$CFG"
 mv tmp/m3-live-target.yaml "$CFG"
 
+# --- DELETE /sites/{name}: the entry's lines go and nothing else does ---------
+# The page's 删除 button. The interesting part is not that the entry disappears -- it is that
+# everything the operator wrote around it stays, and that a refused delete leaves both the file and
+# the running routes exactly as they were.
+#
+# This runs before the `X-Orbweb-Stage` section below on purpose: a staged write leaves the file
+# leading the process structurally, and from then on every apply is refused until `--upgrade` --
+# which is what that section is about, and would make every delete here a 409.
+ver=$(api GET /status '' | field .version)
+want "  a stale If-Match is refused" "$(api DELETE /sites/two '' "If-Match: \"99\"" | code_of)" "412"
+want "  an unknown site is 404" \
+  "$(api DELETE /sites/nosuch '' 'If-Match: *' | code_of)" "404"
+has "  and the message names the files it searched" \
+  "$(api DELETE /sites/nosuch '' 'If-Match: *' | body_of)" 'no site named `nosuch`'
+r=$(api DELETE /sites/two '' "If-Match: \"$ver\"")
+want "  deleting a site applies" "$(printf '%s' "$r" | code_of)" "200"
+want "  and spends one version" "$(printf '%s' "$r" | field .version)" "$((ver + 1))"
+want "  the router stopped serving it" "$(req two.test / | code_of)" "404"
+want "  the file no longer defines it" "$(grep -c 'two.test' $CFG)" "0"
+want "  GET /sites agrees" "$(api GET /sites '' | field '[.sites[].name]|index("two")')" "null"
+has "  the neighbour's own entry is untouched" "$(api GET /sites/one | body_of)" 'name: one'
+has "  and the file's own comments survived" "$(grep -c '# Nothing listens here' $CFG)" "1"
+
+# A site defined in a fragment is cut out of that fragment. The flow-style entry below it sits on
+# the other side of a comment line, which is the shape a naive "delete until the indent drops"
+# would eat.
+ver=$(api GET /status '' | field .version)
+want "  deleting a fragment site works" "$(api DELETE /sites/frag '' "If-Match: \"$ver\"" | code_of)" "200"
+want "  the entry file was not touched" "$(grep -c 'name: frag' $CFG)" "0"
+want "  the fragment lost it" "$(grep -c 'name: frag' tmp/m3-live.d/10-site.yaml)" "0"
+want "  and the site stopped answering" "$(req frag.test / | code_of)" "404"
+has "  the flow-style entry next to it survived" "$(api GET /sites/flowy | body_of)" 'name: flowy'
+has "  and so did the comment between them" \
+  "$(grep -c '# waiting for a reload' tmp/m3-live.d/10-site.yaml)" "1"
+want "  the emptied fragment still parses" \
+  "$($BIN check -c $CFG >/dev/null 2>&1; echo $?)" "0"
+
+# orbweb serves no site at all is not a state worth writing: `sites:` empty fails validation with
+# `no \`sites\` defined`, so the last entry cannot be deleted -- and the refusal has to leave the
+# file, the version and the running routes untouched. `one` is the one kept, because the section
+# below asks that site to still be serving.
+left=$(api GET /sites '' | field '[.sites[].name]|join(" ")')
+for n in $left; do
+  [ "$n" = one ] && continue
+  api DELETE /sites/$n '' 'If-Match: *' >/dev/null
+done
+ver=$(api GET /status '' | field .version)
+routes=$(api GET /status '' | field '[.listeners[].sites]|add')
+r=$(api DELETE /sites/one '' 'If-Match: *')
+want "  the last site cannot be deleted" "$(printf '%s' "$r" | code_of)" "422"
+has "  and the refusal says why" "$(printf '%s' "$r" | body_of)" 'no `sites` defined'
+want "  GET /sites still lists it" \
+  "$(api GET /sites '' | field '[.sites[].name]|index("one")')" "0"
+want "  no version was spent" "$(api GET /status '' | field .version)" "$ver"
+want "  and the running routes are untouched" \
+  "$(api GET /status '' | field '[.listeners[].sites]|add')" "$routes"
+
 # --- X-Orbweb-Stage: what needs --upgrade is written, not refused -------------
 # A new `upstreams:` entry is a new service (a pool plus its health probe), so no reload can bring
 # it up -- and if the write were refused too, a page could never create a backend at all, because
