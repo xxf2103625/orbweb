@@ -12,7 +12,7 @@
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -35,7 +35,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::account::{self, ACCOUNT};
+use crate::account;
 use crate::acme::{Acme, IssueError};
 use crate::config::{AdminConfig, Config, ServerEntry};
 use crate::edit;
@@ -77,6 +77,15 @@ struct AdminState {
     /// start-up. Empty only when the machine had no randomness, and that refuses every request rather
     /// than answering unauthenticated.
     password: String,
+    /// The account this process answers to, live: `orbweb` unless the first line of
+    /// `admin-account.txt` names another, and changeable at runtime through `PUT /account`. A name is
+    /// a label -- the password is the whole credential -- so renaming takes effect on the next request
+    /// instead of needing a restart; the file is rewritten so the next start agrees with this one.
+    account: RwLock<String>,
+    /// `<config dir>/admin-account.txt`, where a rename is persisted. Written even when
+    /// `server.admin.password` supplies the password, where line 2 records what is live rather than
+    /// supplying it -- the configuration still wins on the next start.
+    account_file: PathBuf,
     /// Which half of the design supplied it -- the configuration, the file next to it, or this
     /// process -- which is what the start-up line names, because "there is no password in the
     /// configuration" is a thing operators forget they set up.
@@ -97,6 +106,21 @@ struct AdminState {
     /// itself needs a file, a mode, and a rotation plan.
     sessions: Arc<Sessions>,
     started: Instant,
+}
+
+impl AdminState {
+    /// The account name right now. A poisoned lock still holds the name somebody set, so take it back
+    /// rather than fall through to the default and mislabel a running process.
+    fn account_name(&self) -> String {
+        self.account
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_account_name(&self, name: &str) {
+        *self.account.write().unwrap_or_else(|e| e.into_inner()) = name.to_string();
+    }
 }
 
 /// The service pingora supervises.
@@ -156,6 +180,8 @@ impl AdminService {
                 certs,
                 acme,
                 limits,
+                account: RwLock::new(account.account),
+                account_file: dir.join(account::FILE_NAME),
                 password: account.password,
                 password_from: account.origin,
                 allow,
@@ -173,7 +199,10 @@ impl AdminService {
     /// said why.
     fn account_note(&self) -> String {
         if self.state.password.is_empty() {
-            return format!("account {ACCOUNT} has no password, every request is refused");
+            return format!(
+                "account {} has no password, every request is refused",
+                self.state.account_name()
+            );
         }
         let from = match &self.state.password_from {
             account::Origin::Config => "from server.admin.password".to_string(),
@@ -183,7 +212,10 @@ impl AdminService {
                 format!("generated, not written down ({reason})")
             }
         };
-        format!("account {ACCOUNT}, bearer password required, password {from}")
+        format!(
+            "account {}, bearer password required, password {from}",
+            self.state.account_name()
+        )
     }
 
     /// The page half of the start-up line. `ui: true` in a binary built without assets is a switch
@@ -321,6 +353,7 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/sites/{name}/enabled", put(put_site_enabled))
         .route("/check/site", post(check_site))
         .route("/whoami", get(whoami))
+        .route("/account", put(put_account))
         .route("/upstreams/{name}/servers", put(put_servers))
         .route("/cache/purge", post(purge_cache))
         .route("/certs", get(list_certs))
@@ -966,14 +999,14 @@ fn who_calls(state: &AdminState, req: &Request) -> Result<Caller, ApiError> {
             return Err(ApiError::Unauthorized);
         }
         return Ok(Caller {
-            name: ACCOUNT.to_string(),
+            name: state.account_name(),
             via: "password",
             csrf: None,
         });
     }
     match cookie_value(req, SESSION_COOKIE).and_then(|id| state.sessions.resolve(&id)) {
         Some(session) => Ok(Caller {
-            name: session.cred,
+            name: state.account_name(),
             via: "session",
             csrf: Some(session.csrf),
         }),
@@ -1071,8 +1104,8 @@ fn secret_matches(given: &str, want: &str) -> bool {
 
 #[derive(Deserialize)]
 struct LoginBody {
-    /// The admin account's password, verbatim. There is no username field: the account is
-    /// [`ACCOUNT`], and this is the half that changes per box.
+    /// The admin account's password, verbatim. There is no username field: there is one account per
+    /// process, named by its `admin-account.txt`, and the password is the half that changes per box.
     password: String,
 }
 
@@ -1125,7 +1158,7 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
         return err(StatusCode::UNAUTHORIZED, "that is not the admin password");
     }
     state.sessions.success(address);
-    let Some(issued) = state.sessions.issue(ACCOUNT) else {
+    let Some(issued) = state.sessions.issue() else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "no randomness for a session id",
@@ -1142,7 +1175,8 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
         "{CSRF_COOKIE}={}; Path=/; SameSite=Lax; Max-Age={max_age}",
         issued.csrf
     );
-    log::info!("admin: `{ACCOUNT}` logged in from {address} (session for {max_age}s)");
+    let name = state.account_name();
+    log::info!("admin: `{name}` logged in from {address} (session for {max_age}s)");
     (
         StatusCode::OK,
         // `AppendHeaders`, not a plain tuple: two cookies share one header name, and the tuple form
@@ -1153,7 +1187,7 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
         ]),
         Json(json!({
             "ok": true,
-            "name": ACCOUNT,
+            "name": name,
             "via": "session",
             // Also in the body: the page can read the cookie too, but this way it does not have to
             // parse `document.cookie` to send the header on its first write.
@@ -1379,6 +1413,7 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         "pid": std::process::id(),
         "uptime_secs": state.started.elapsed().as_secs(),
         "config": state.applier.path().display().to_string(),
+        "sites": state.applier.live_site_count(),
         "listeners": sites,
         "upstreams": state.pools.status(),
         "cache": cache,
@@ -2011,6 +2046,63 @@ async fn put_log_level(Json(body): Json<LogLevelBody>) -> Response {
         None => log::error!("log level set to {level} over the Admin API"),
     }
     Json(crate::logger::report()).into_response()
+}
+
+#[derive(Deserialize)]
+struct AccountBody {
+    name: String,
+}
+
+/// `PUT /account` `{"name": "deploy-bot"}` -- rename the one account. The password is the credential
+/// and the name is only what everything calls it (the start-up line, `/whoami`, the audit rows, the
+/// page), so this is a label change that takes effect on the next request rather than a restart; the
+/// file next to the configuration is rewritten so the next start agrees with this one. A directory
+/// that will not take the file does not refuse the rename -- the answer says `persisted: false`, and
+/// the name comes back on restart, the same deal a generated password makes at start-up.
+async fn put_account(State(state): State<Arc<AdminState>>, req: Request) -> Response {
+    // Read the body by hand like `/login` does, so a wrong shape gets this API's `{"error": …}` shape
+    // instead of the extractor's plain-text rejection.
+    let bytes = match axum::body::to_bytes(req.into_body(), 8 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "the request body could not be read",
+            );
+        }
+    };
+    let Ok(body) = serde_json::from_slice::<AccountBody>(&bytes) else {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected `{\"name\":\"<the account name>\"}`",
+        );
+    };
+    let name = body.name.trim();
+    if !account::valid_account(name) {
+        return err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "`name` has to be 1-64 characters of `A-Za-z0-9._+-@`, no spaces",
+        );
+    }
+    let previous = state.account_name();
+    let mut body = json!({
+        "ok": true,
+        "name": name,
+        "previous": previous,
+        "file": state.account_file.display().to_string(),
+    });
+    match account::store(&state.account_file, name, &state.password) {
+        Ok(()) => body["persisted"] = json!(true),
+        Err(why) => {
+            // Applied anyway: a management port whose directory is read-only is a nuisance, and a
+            // name that works until the restart is worth more than a refusal that changes nothing.
+            body["persisted"] = json!(false);
+            body["reason"] = json!(why);
+        }
+    }
+    state.set_account_name(name);
+    log::info!("admin: account renamed from `{previous}` to `{name}` over the Admin API");
+    Json(body).into_response()
 }
 
 #[derive(Deserialize)]

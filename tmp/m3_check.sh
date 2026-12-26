@@ -138,23 +138,23 @@ rm -rf "$ACCT"; mkdir -p "$ACCT"
 printf "server:\n  pid_file: /tmp/orbweb_m3_acct.pid\n  upgrade_sock: /tmp/orbweb_m3_acct.sock\n  admin:\n    listen: 127.0.0.1:18096\nlisten:\n  - id: web\n    addr: 127.0.0.1:18095\n$SITE" > "$ACCT/orbweb.yaml"
 $BIN check -c "$ACCT/orbweb.yaml" >/dev/null 2>&1
 want "\`check\` does not write the account file" \
-  "$([ -e "$ACCT/admin-account.json" ] && echo yes || echo no)" "no"
+  "$([ -e "$ACCT/admin-account.txt" ] && echo yes || echo no)" "no"
 $BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run1.log" 2>&1 & AC=$!
-for _ in $(seq 1 40); do [ -e "$ACCT/admin-account.json" ] && break; sleep 0.25; done
+for _ in $(seq 1 40); do [ -e "$ACCT/admin-account.txt" ] && break; sleep 0.25; done
 want "the first start writes the account file" \
-  "$([ -e "$ACCT/admin-account.json" ] && echo yes || echo no)" "yes"
-want "at mode 600" "$(stat -f %Lp "$ACCT/admin-account.json")" "600"
-want "for the one account" "$(jq -r .account "$ACCT/admin-account.json")" "orbweb"
-gen=$(jq -r .password "$ACCT/admin-account.json")
-want "24 characters long" "${#gen}" "24"
+  "$([ -e "$ACCT/admin-account.txt" ] && echo yes || echo no)" "yes"
+want "at mode 600" "$(stat -f %Lp "$ACCT/admin-account.txt")" "600"
+want "line 1 names the account" "$(sed -n 1p "$ACCT/admin-account.txt")" "orbweb"
+gen=$(sed -n 2p "$ACCT/admin-account.txt")
+want "line 2 is the password, 24 characters" "${#gen}" "24"
 want "and out of the alphabet without the shapes people confuse" \
   "$(printf '%s' "$gen" | tr -d '23456789abcdefghjkmnpqrstuvwxyAB' | wc -c | tr -d ' ')" "0"
 has "the console names the account and shows the password" "$(cat "$ACCT/run1.log")" \
   "管理员账号 orbweb,密码 $gen(随机的,24 位)"
 has "and says where it was written and how to rotate it" "$(cat "$ACCT/run1.log")" \
-  "已写入 $ACCT/admin-account.json(权限 600);删掉这个文件再重启就是换一个新密码"
+  "已写入 $ACCT/admin-account.txt(权限 600);删掉这个文件再重启就是换一个新密码"
 has "the start-up line names the file the password came from" "$(cat "$ACCT/run1.log")" \
-  "account orbweb, bearer password required, password generated, written to $ACCT/admin-account.json"
+  "account orbweb, bearer password required, password generated, written to $ACCT/admin-account.txt"
 want "the generated password authenticates a bearer request" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $gen" http://127.0.0.1:18096/status 2>/dev/null)" "200"
 want "and logs a browser in" \
@@ -163,28 +163,73 @@ kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
 $BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run2.log" 2>&1 & AC=$!
 for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healthz 2>/dev/null && break; sleep 0.25; done
 has "a second start keeps the same password and says so" "$(cat "$ACCT/run2.log")" \
-  "管理员账号 orbweb,密码沿用 $ACCT/admin-account.json"
+  "管理员账号 orbweb,密码沿用 $ACCT/admin-account.txt"
 want "  and it still authenticates" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $gen" http://127.0.0.1:18096/status 2>/dev/null)" "200"
 kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
-rm -f "$ACCT/admin-account.json"
+rm -f "$ACCT/admin-account.txt"
 $BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run3.log" 2>&1 & AC=$!
-for _ in $(seq 1 40); do [ -e "$ACCT/admin-account.json" ] && break; sleep 0.25; done
-rot=$(jq -r .password "$ACCT/admin-account.json")
+for _ in $(seq 1 40); do [ -e "$ACCT/admin-account.txt" ] && break; sleep 0.25; done
+rot=$(sed -n 2p "$ACCT/admin-account.txt")
 want "deleting the file and restarting mints a different password" \
   "$([ "$rot" != "$gen" ] && echo yes || echo no)" "yes"
 want "and the old one is refused" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $gen" http://127.0.0.1:18096/status 2>/dev/null)" "401"
 # A file that cannot be read must not stop the process: it mints a new password, says what the read
-# said, and overwrites the file.
-printf 'not json at all\n' > "$ACCT/admin-account.json"
+# said, and overwrites the file. A first line that cannot be an account name is the interesting shape
+# -- that is what a hand-edited file does.
+printf '# orbweb account\nhunter2\n' > "$ACCT/admin-account.txt"
 kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
 $BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run4.log" 2>&1 & AC=$!
 for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healthz 2>/dev/null && break; sleep 0.25; done
-has "a file that is not readable JSON is replaced, not fatal" "$(cat "$ACCT/run4.log")" \
-  "读不出来"
+has "a first line that is not an account name is replaced, not fatal" "$(cat "$ACCT/run4.log")" \
+  "读不出来(第一行不是账号"
 want "  and the password it wrote works" \
-  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(jq -r .password "$ACCT/admin-account.json")" http://127.0.0.1:18096/status 2>/dev/null)" "200"
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(sed -n 2p "$ACCT/admin-account.txt")" http://127.0.0.1:18096/status 2>/dev/null)" "200"
+kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
+# Line 1 is the account's name, not a label: editing it renames the account, and the name has to come
+# back out of the start-up line, `/whoami`, and the login response -- otherwise the file would be
+# decoration and the operator's rename would be silently ignored.
+pw=$(sed -n 2p "$ACCT/admin-account.txt")
+printf 'deploy-bot\n%s\n' "$pw" > "$ACCT/admin-account.txt"
+$BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run6.log" 2>&1 & AC=$!
+for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healthz 2>/dev/null && break; sleep 0.25; done
+has "the console calls the account by the name the file gives it" "$(cat "$ACCT/run6.log")" \
+  "管理员账号 deploy-bot,密码沿用 $ACCT/admin-account.txt"
+has "  and so does the start-up line" "$(cat "$ACCT/run6.log")" \
+  "account deploy-bot, bearer password required, password read from $ACCT/admin-account.txt"
+want "  and so does \`/whoami\` over a bearer password" \
+  "$(curl -sS -m 5 -H "Authorization: Bearer $pw" http://127.0.0.1:18096/whoami 2>/dev/null | jq -r .name)" "deploy-bot"
+want "  and so does \`POST /login\`, which takes no name of its own" \
+  "$(curl -sS -m 5 -X POST -H 'Content-Type: application/json' -d "{\"password\":\"$pw\"}" http://127.0.0.1:18096/login 2>/dev/null | jq -r .name)" "deploy-bot"
+has "  and the login is logged under that name" "$(cat "$ACCT/run6.log")" \
+  "admin: \`deploy-bot\` logged in from 127.0.0.1"
+kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
+# Renaming from the page (`PUT /account`) is the same edit, done while the process runs: the name is a
+# label, so it takes effect on the next request, and it has to land in the file or the next start
+# silently disagrees with every bookmark and audit row the operator just made.
+printf 'deploy-bot\n%s\n' "$pw" > "$ACCT/admin-account.txt"
+$BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run7.log" 2>&1 & AC=$!
+for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healthz 2>/dev/null && break; sleep 0.25; done
+want "\`PUT /account\` answers 200 and says it persisted" \
+  "$(curl -sS -m 5 -X PUT -H "Authorization: Bearer $pw" -H 'Content-Type: application/json' -d '{"name":"ops.admin"}' http://127.0.0.1:18096/account 2>/dev/null | jq -r '[.ok,.persisted]|@csv')" "true,true"
+want "  and the very next \`/whoami\` answers to the new name" \
+  "$(curl -sS -m 5 -H "Authorization: Bearer $pw" http://127.0.0.1:18096/whoami 2>/dev/null | jq -r .name)" "ops.admin"
+want "  and the file's first line follows, so the restart agrees" \
+  "$(sed -n 1p "$ACCT/admin-account.txt")" "ops.admin"
+want "  a name that is not shaped like one is refused" \
+  "$(curl -sS -m 5 -X PUT -H "Authorization: Bearer $pw" -H 'Content-Type: application/json' -d '{"name":"two words"}' -o /dev/null -w '%{http_code}' http://127.0.0.1:18096/account 2>/dev/null)" "422"
+has "  with the shape it wanted named" \
+  "$(curl -sS -m 5 -X PUT -H "Authorization: Bearer $pw" -H 'Content-Type: application/json' -d '{"account":"x"}' http://127.0.0.1:18096/account 2>/dev/null | jq -r .error)" 'expected `{"name":"<the account name>"}`'
+has "  and the rename is in the log" "$(cat "$ACCT/run7.log")" \
+  "admin: account renamed from \`deploy-bot\` to \`ops.admin\` over the Admin API"
+kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
+$BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run8.log" 2>&1 & AC=$!
+for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healthz 2>/dev/null && break; sleep 0.25; done
+has "a restart keeps the name chosen over the API" "$(cat "$ACCT/run8.log")" \
+  "account ops.admin, bearer password required, password read from $ACCT/admin-account.txt"
+want "  and the password the file holds still authenticates" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $pw" http://127.0.0.1:18096/status 2>/dev/null)" "200"
 kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
 # A written password is the answer by itself: nothing is read, and nothing is written.
 rm -rf "$ACCT"; mkdir -p "$ACCT"
@@ -194,11 +239,26 @@ for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healt
 has "a written password says where it came from" "$(cat "$ACCT/run5.log")" \
   "管理员账号 orbweb,密码来自配置 server.admin.password(不写文件)"
 want "  and no account file appears" \
-  "$([ -e "$ACCT/admin-account.json" ] && echo yes || echo no)" "no"
+  "$([ -e "$ACCT/admin-account.txt" ] && echo yes || echo no)" "no"
 want "  and it is the password that answers" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer pinned-by-hand-12' http://127.0.0.1:18096/status 2>/dev/null)" "200"
 kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
 rm -rf "$ACCT"
+
+# One site on two listeners is one site. `listeners[].sites` is per listener by design, and the page's
+# header adds those up -- which is how "3 站点" turned into "6 站点" once every site had plain and TLS
+# on. `/status` answers both numbers so the page cannot get it wrong by arithmetic.
+rm -rf tmp/m3-twolist; mkdir -p tmp/m3-twolist
+printf "server:\n  pid_file: /tmp/orbweb_m3_two.pid\n  upgrade_sock: /tmp/orbweb_m3_two.sock\n  admin:\n    listen: 127.0.0.1:18096\n    password: two-listener-pass-1\nlisten:\n  - id: web\n    addr: 127.0.0.1:18095\n  - id: web2\n    addr: 127.0.0.1:18093\nsites:\n  - name: s\n    server_names: [s.test]\n    listen: [web, web2]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: \"x\\n\"\n" > tmp/m3-twolist/orbweb.yaml
+$BIN run -c tmp/m3-twolist/orbweb.yaml > tmp/m3-twolist/run.log 2>&1 & AC=$!
+for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healthz 2>/dev/null && break; sleep 0.25; done
+two=$(curl -sS -m 5 -H "Authorization: Bearer two-listener-pass-1" http://127.0.0.1:18096/status 2>/dev/null)
+want "one site on two listeners is counted twice per listener" \
+  "$(echo "$two" | jq '[.listeners[].sites]|add')" "2"
+want "  and once in \`sites\`, which is what the page shows" \
+  "$(echo "$two" | jq -r .sites)" "1"
+kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
+rm -rf tmp/m3-twolist
 
 # --- start with the admin api ------------------------------------------------
 $BIN run -c $CFG > tmp/m3-run.log 2>&1 & ORB=$!
@@ -681,7 +741,8 @@ has "and the audit line records the account" \
 # --- rotating the admin password over the API ---------------------------------
 # The address, the password and the audit path are read once when the admin service is built: the
 # write has to be refused and name what needs a new process, not answered with a 200 that leaves the
-# old password in place. (Rotating it for real is `docs/05`: delete `admin-account.json` and restart.)
+# old password in place. (Rotating it for real is `docs/05`: delete `admin-account.txt` and restart;
+# renaming the account is editing that file's first line.)
 ver=$(api GET /status '' | field .version)
 rotated=$(api GET /config '' | body_of | sed 's/password: m3-super-secret-pass/password: rotated-by-hand/')
 want "PUT /config with a new admin password is refused" \

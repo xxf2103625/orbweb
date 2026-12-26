@@ -77,11 +77,11 @@ GET  /logs/stream      → SSE(日志页的数据源)
 
 ## 认证
 
-- 只有一条路:登录(语义见 [07-admin-api.md](07-admin-api.md) 的「会话与 CSRF」)。账号写死 `orbweb`,登录屏上只有一个密码框,`POST /login` 换成本进程的会话 cookie,页面从此不留凭据(`orbweb_session` 是 `HttpOnly` 的,脚本读不到,sessionStorage 里也没有第二个地方存着它)。`Authorization: Bearer <密码>` 服务端照样认,但那是 curl 与脚本的用法,页面自己不产生它。
+- 只有一条路:登录(语义见 [07-admin-api.md](07-admin-api.md) 的「会话与 CSRF」)。账号名由服务端定(默认 `orbweb`,改 `admin-account.txt` 第一行就是换一个,见 [07-admin-api.md](07-admin-api.md)),登录屏上只有一个密码框、没有账号框(登录不要账号名),登录后顶栏显示的就是 `/whoami` 报的那个名字,**点它就能改账号名**(`PUT /account`,下一个请求就是新名字,同时写回 `admin-account.txt` 第一行;写不进去时屏上原样说「重启就回到旧名字」),`POST /login` 换成本进程的会话 cookie,页面从此不留凭据(`orbweb_session` 是 `HttpOnly` 的,脚本读不到,sessionStorage 里也没有第二个地方存着它)。`Authorization: Bearer <密码>` 服务端照样认,但那是 curl 与脚本的用法,页面自己不产生它。
 - 打开页面先问一次 `GET /whoami`,**它就是那道门**:认出来了才渲染菜单和当前这一页,认不出来整屏就是登录页 —— 所以「没权限时进不去别的页面」不是每页各判一次,而是 `router/BasicLayout.tsx` 一处的事。`via` 说这次是 cookie 还是 header 说服的中间件,`session` 才有「退出」可点。登录成功之后当前那个 URL 就是原本想去的那一页(直敲 `/ui/sites` 被拦下,输完密码就落在站点页)。
 - 写请求的 `X-CSRF-Token` 由 `api/http.ts` 的请求拦截统一补(值取自可读的 `orbweb_csrf` cookie),所以没有哪个组件需要知道 CSRF 存在;带 `Authorization` 的调用不补,那条路不受 CSRF 管辖。
 - 顶栏的「退出」走 `POST /logout`:关标签不等于登出 —— 别人在这台机器上还能拿那个 cookie 用到 24 小时到期,撤销才是明确的动作。
-- 会话只活在这个进程里:重启(含 `--upgrade`)之后页面会重新要一次密码。这是会话不落盘的直接后果,不是 bug —— 落盘的是密码本身(`admin-account.json`,见 [07-admin-api.md](07-admin-api.md))。
+- 会话只活在这个进程里:重启(含 `--upgrade`)之后页面会重新要一次密码。这是会话不落盘的直接后果,不是 bug —— 落盘的是密码本身(`admin-account.txt`,见 [07-admin-api.md](07-admin-api.md))。
 - 没有角色这回事:能登录就等于能写,所以页面上没有「只读凭据」那一套收起写按钮的分支。
 - 只有一个账号,所以审计里分不清「谁」这件事不靠页面解决:共用这个密码的脚本要带 `X-Orbweb-Actor: alice`,那是唯一的办法(见 [07-admin-api.md](07-admin-api.md) 的审计一节)。
 

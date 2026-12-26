@@ -18,7 +18,7 @@ server:
   admin:
     listen: 127.0.0.1:8088        # 数字 IP:port(与 listen.addr 同形),或 unix:/var/run/orbweb-admin.sock
     # password 省略 = 启动时随机生成一个 24 位密码,打到 console,并写进「这个配置文件所在目录」的
-    # admin-account.json(0600)。写在这里就以它为准,那个文件既不读也不写。
+    # admin-account.txt(0600,两行:第一行账号、第二行密码)。写在这里就以它为准,那个文件整个不读也不写。
     password: "s3cret-enough"
     allow: ["127.0.0.1/32", "::1/128"]   # 来源白名单;省略 = 只允许本机回环。注意加引号:裸 `::1/128` 在 YAML 里是隐式键
     audit_log: /var/log/orbweb/audit.jsonl   # 省略则不记审计
@@ -33,15 +33,16 @@ server:
 
 | 情形 | 密码 | console 里那一行(逐字) |
 | --- | --- | --- |
-| 配置里写了 `password` | 就是它,`admin-account.json` 既不读也不写 | `orbweb: 管理员账号 orbweb,密码来自配置 server.admin.password(不写文件)` |
-| 没写,目录里有 `admin-account.json` | 文件里那一个 | `orbweb: 管理员账号 orbweb,密码沿用 <路径>` + `orbweb: 删掉这个文件再重启就是换一个新密码` |
-| 没写,也没有那个文件 | 新生成的 24 位(32 字母表,不含 `0`/`o`/`1`/`l`/`i`,120 bit),写进 `<入口配置所在目录>/admin-account.json`(0600,先写 `.admin-account.json.<pid>.tmp` 再 rename,写完 `sync_all`,目录也补一次) | `orbweb: 管理员账号 orbweb,密码 <密码>(随机的,24 位)` + `orbweb: 已写入 <路径>(权限 600);删掉这个文件再重启就是换一个新密码` |
-| 文件在,但读不出(不是能读的 JSON) | 换一个新的并覆盖写回,启动照常 | `<路径> 读不出来(不是能读的 JSON:… ),这次换了一个新密码并覆盖写回`;写也写不回去时换成 `<路径> 读不出来(… ),新密码也没能写回去`,后面紧跟下一行那句 |
+| 配置里写了 `password` | 就是它,`admin-account.txt` 整个跳过(账号名也就回到 `orbweb`) | `orbweb: 管理员账号 orbweb,密码来自配置 server.admin.password(不写文件)` |
+| 没写,目录里有 `admin-account.txt` | 第二行那一个;账号名用第一行 | `orbweb: 管理员账号 <第一行那个名字>,密码沿用 <路径>` + `orbweb: 删掉这个文件再重启就是换一个新密码` |
+| 没写,也没有那个文件 | 新生成的 24 位(32 字母表,不含 `0`/`o`/`1`/`l`/`i`,120 bit),写进 `<入口配置所在目录>/admin-account.txt`(0600,先写 `.admin-account.txt.<pid>.tmp` 再 rename,写完 `sync_all`,目录也补一次)。内容就两行纯文本,`cat` 就能看:第一行 `orbweb`,第二行密码 | `orbweb: 管理员账号 orbweb,密码 <密码>(随机的,24 位)` + `orbweb: 已写入 <路径>(权限 600);删掉这个文件再重启就是换一个新密码` |
+| 第一行是个格式对的别的名字(比如 `deploy-bot`) | 第二行那一个,**账号就改叫这个名字**:启动行、`/whoami` 的 `name`、`POST /login` 的 `name`、登录日志与审计全跟着改。登录本身不输账号名,密码就是全部凭据 | `orbweb: 管理员账号 deploy-bot,密码沿用 <路径>`;启动行 `account deploy-bot, bearer password required, password read from <路径>`;登录日志 `admin: \`deploy-bot\` logged in from <地址> (session for <N>s)` |
+| 第一行不像账号(空、带空格、非 ASCII、超过 64)或第二行没有密码、或者整份不是文本 | 换一个新的并覆盖写回,账号名回到 `orbweb`,启动照常 | `<路径> 读不出来(第一行不是账号(要 1-64 个 \`A-Za-z0-9._+-@\`)、第二行没有密码、或不是文本),这次换了一个新密码并覆盖写回`;写也写不回去时换成 `<路径> 读不出来(… ),新密码也没能写回去`,后面紧跟下一行那句 |
 | 目录写不进去(`ProtectSystem=strict`、目录属主是 root 而进程降权跑) | 本次进程有效,不让启动失败;盘上不留文件 | `orbweb: 管理员账号 orbweb,密码 <密码>(随机的,24 位)` + `orbweb: 密码写不进 <路径>(写临时文件失败:Permission denied (os error 13));它只在这次进程里有效`,启动行那半句是 `password generated, not written down (写临时文件失败:…)` |
 
 `orbweb check` 不生成也不写这个文件 —— 校验配置不该在盘上留东西。启动行里凭据那半句会说是哪来的:`admin api on http://127.0.0.1:8088 (account orbweb, bearer password required, password from server.admin.password; sources: …; page at /ui/)`,生成的那种是 `password generated, written to <路径>`,复用是 `password read from <路径>`。
 
-`server.admin` 是结构性键(见 [03-config-reference.md](03-config-reference.md)),所以这个文件一个进程只写一次:**换密码 = 删掉 `admin-account.json` 再重启**(`--upgrade` 也算重启,但删掉文件再 `--upgrade` 才会换;不删就是同一个)。
+`server.admin` 是结构性键(见 [03-config-reference.md](03-config-reference.md)),所以这个文件一个进程只写一次:**换密码 = 删掉 `admin-account.txt` 再重启**(`--upgrade` 也算重启,但删掉文件再 `--upgrade` 才会换;不删就是同一个)。**改账号名**有三条路,落点都是那个文件的第一行:页面上点顶栏那个绿色名字(`PUT /account`)、直接 `PUT /account`、或者改文件第一行再重启。前两条**不用重启**:名字只是称呼,登录只认密码,所以下一个请求就是新名字,同时把文件第一行改掉。格式要像账号(1-64 个 `A-Za-z0-9._+-@`);不像就整份按「读不出」处理,换密码并说清是哪一行不对。配置里写了 `password` 时改名也会写出那个文件,第二行是**记录**当前生效的密码(下次启动仍以配置为准)。
 
 `listen` 与某个 `listen.addr` 撞口、`allow` 里一项不像地址、`password` 写成空串(`server.admin: \`password\` is empty; drop the key to have a random one generated at start-up`),都在 `check` 阶段拒绝;`password` 短于 12 字符只警告(`server.admin: \`password\` is only 8 characters; a generated one is 24`)。监听失败只记 `error`,不把代理带下水。
 
@@ -64,7 +65,7 @@ server:
 - 带着 cookie 的写请求(`GET`/`HEAD` 之外)必须有 `X-CSRF-Token`,值等于 `orbweb_csrf`;缺了或不对 → `403`,回答点名那个头。带 `Authorization` 的请求不吃这条:头不会被跨站请求自动带上,这道闸本来就不适用。
 - cookie 不认识或已过期 → 与「没带密码」同一个 `401`,页面那一套反应(清掉本地状态、只留登录屏)覆盖两种情况。
 - 会话表上限 1024 条(大约一个开着的标签一条),超了先请最早到期的那条让位,所以一个脚本登录一万次也撑不爆它。
-- 会话只活在这个进程里:重启(包括 `--upgrade` 的 exec)之后所有 cookie 失效,页面会重新要一次密码。这是不做落盘的代价,也是不用回答「那把签名密钥存在哪、谁有权读、怎么轮换」的代价 —— 密码本身是落盘的(`admin-account.json`),会话不是。
+- 会话只活在这个进程里:重启(包括 `--upgrade` 的 exec)之后所有 cookie 失效,页面会重新要一次密码。这是不做落盘的代价,也是不用回答「那把签名密钥存在哪、谁有权读、怎么轮换」的代价 —— 密码本身是落盘的(`admin-account.txt`),会话不是。
 
 `/login` 自己两件事先于比对:
 
@@ -78,7 +79,7 @@ server:
 | 方法 | 路径 | 请求 | 响应 |
 | --- | --- | --- | --- |
 | GET | `/healthz` | — | `200 ok`,不鉴权 |
-| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、每个 listener 的站点数、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
+| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、`sites`(**去重后**的站点数)、`listeners`(每个 listener 的站点数 —— 一个站点点在两个口上这里就是两次,别拿来当站点总数)、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
 | GET | `/config` | — | `200` 入口文件原文,`ETag: "<version>"` |
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
 | PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;文件本来就是这段文字(不管条目定义在入口文件还是 fragment 里)→ 同一个 `200` 但 `"unchanged":true`、多带 `"note"`,版本不动、不写文件、不重应用 |
@@ -86,7 +87,8 @@ server:
 | GET | `/sites` | — | `200 {"sites":[{"name","server_names","listen","default_site","enabled","live","locations","upstreams","auto_tls","max_body_size","file"}]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件 |
 | PUT | `/sites/{name}/enabled` | `{"enabled":true}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"enabled":true,"file":…}`;文件里本来就是这个值 → 同一个 `200` 但 `"unchanged":true`、版本不动 | 只把那一行的 `enabled:` 键指过去,注释与其余字段原样(`edit::set_enabled`);写成单行 flow 的条目(`- {name: …}`)没有那一行可改 → `422` |
 | POST | `/check/site` | `{"name":"…","text":"<一个站点的 YAML>"}` | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` | 把这块拼回**运行中的那份配置**再校验(站点定义在 fragment 里时,候选是在内存里替换那个文件的内容去走整份配置的,**盘上什么都不写**——文件的字节与 mtime 都不动),所以 `upstream:` 指不存在的后端、`listen:` 写了没有的监听口都会被抓住;正文里的 `name` 与路径不一致 → `422` |
-| GET | `/whoami` | — | `200 {"name","address","via"}`,`name` 就是账号 `orbweb`,`via` 是 `password`/`session` —— 这次是 header 还是 cookie 说服的中间件;`unix:` 监听没有来源地址,`address` 是 `null` | 页面据此决定顶栏挂不挂「退出」,以及整个门:没有效会话时只有登录屏。它答的是鉴权中间件已经做出的判断,不是对密码的猜测 |
+| GET | `/whoami` | — | `200 {"name","address","via"}`,`name` 是这一进程的账号名(默认 `orbweb`,`admin-account.txt` 第一行改的就是它),`via` 是 `password`/`session` —— 这次是 header 还是 cookie 说服的中间件;`unix:` 监听没有来源地址,`address` 是 `null` | 页面据此决定顶栏挂不挂「退出」,以及整个门:没有效会话时只有登录屏。它答的是鉴权中间件已经做出的判断,不是对密码的猜测 |
+| PUT | `/account` | `{"name":"…"}`(≤8 KiB) | `200 {"ok":true,"name","previous","file","persisted":true}`;名字不像账号 → `422`(`\`name\` has to be 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`);正文不是那个形状 → `422`(`expected \`{"name":"<the account name>"}\``) | 改账号名:下一个请求就是新名字,不用重启(登录只认密码,名字是启动行、`/whoami`、审计与页面对这个后台的称呼)。同时把 `admin-account.txt` 第一行改掉;目录写不进去时 `persisted:false` 带 `reason`,名字只活到这个进程 |
 | POST | `/login` | `{"password":"…"}`(≤8 KiB) | `200 {"ok":true,"name":"orbweb","via":"session","csrf","expires_in":86400}` + 两个 `Set-Cookie`;body 不是那个形状 → `422`(`expected \`{"password":"<the admin password>"}\``);密码不对 → `401`(`that is not the admin password`,并计入这个地址的失败数);进程手上没密码 → `503`;一分钟内失败满 10 次 → `429` 带 `Retry-After` | 见「会话与 CSRF」 |
 | POST | `/logout` | — | `200 {"ok":true,"revoked":true\|false}`,两个 cookie 都被清掉(`Max-Age=0`) | `revoked:false` 只是「这次带来的 cookie 本来就不认识」(过期,或进程换过),对正要关标签的浏览器不必争论 |
 | POST | `/check` | 候选 YAML 全文 | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` |
@@ -124,7 +126,7 @@ server:
 2. 候选文本写进入口文件旁边的探针文件,`Config::load` 它 —— include 是相对所在文件解析的,所以必须在同一个目录;报错里的探针文件名会换回真文件名,操作员看到的是自己编辑的那个路径。
 3. 结构指纹比对(见下),不同 → `409`。
 4. 为每个 listener 编译新 `SiteTable`,任一失败 → `422`。
-5. 原子写入口文件:同目录临时文件 + `rename`,`fsync` 之后才换名(崩溃后文件里不会是半个版本);入口文件是符号链接就**穿过链接写目标**(Salt/nix 把入口链到它管的树上,换名会把链接甩断,配置管理器继续写目标而 orbweb 读自己那份);写目标时保留原来的 mode 与 owner(带 admin 密码的配置常是 `0600`,换名会把权限洗成 0644),取不到原属性就用 `0600` 而不是 umask 默认的 0644。缺尾换行则补一个。`admin-account.json` 走的是同一套(按进程命名的临时文件 + `open` 上带 mode + `sync_all` + rename + 目录补一次),只是没有原属性可抄,固定 `0600`。
+5. 原子写入口文件:同目录临时文件 + `rename`,`fsync` 之后才换名(崩溃后文件里不会是半个版本);入口文件是符号链接就**穿过链接写目标**(Salt/nix 把入口链到它管的树上,换名会把链接甩断,配置管理器继续写目标而 orbweb 读自己那份);写目标时保留原来的 mode 与 owner(带 admin 密码的配置常是 `0600`,换名会把权限洗成 0644),取不到原属性就用 `0600` 而不是 umask 默认的 0644。缺尾换行则补一个。`admin-account.txt` 走的是同一套(按进程命名的临时文件 + `open` 上带 mode + `sync_all` + rename + 目录补一次),只是没有原属性可抄,固定 `0600`。
 6. 换表、推进版本、记审计。
 
 `POST /check` 只跑 2 和 4,不写不换 —— Web UI 的「预览」用的就是它。
@@ -250,7 +252,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 已验的(`tmp/m3_check.sh`,289 项断言):
 
 - 没有 `server.admin` 就没有端口;配了它就一定有密码可查(写的或生成的),没有「不配凭据就匿名可读」这一档。
-- 没写 `password` 时:第一次启动在同目录写出 `admin-account.json`(0600),console 里有那两行中文;第二次启动沿用并说明;删掉文件再启动就是另一个密码;文件内容不是能读的 JSON 就换一个新的并覆盖写回,启动照常;`check` 不写它。`tmp/m3_check.sh` 逐条断言。
+- 没写 `password` 时:第一次启动在同目录写出 `admin-account.txt`(0600,两行:账号、密码),console 里有那两行中文;第二次启动沿用并说明;删掉文件再启动就是另一个密码;第一行不像账号或第二行没有密码就换一个新的并覆盖写回并说清哪一行不对;第一行改成别的名字,启动行、`/whoami`、`POST /login`、登录日志都跟着叫那个名;`check` 不写它。`tmp/m3_check.sh` 逐条断言。
 - 没带密码 / 密码不对 / 少了 `Bearer ` 前缀都 401;`/healthz` 不要密码。
 - `POST /login` 换到两个 cookie:session 那条 `HttpOnly`、CSRF 那条读得到,两条都 `SameSite=Lax`;cookie 能读、`/whoami` 报 `via:session`;写请求少了 `X-CSRF-Token` → `403` 且点名该头,补上就 `200`;错的 CSRF 值等同没带;`/logout` 之后同一个 cookie 变 `401`;带 `Authorization` 的调用全程不受影响(它也不吃 CSRF)。
 - 一分钟内第 11 次失败登录 `429`,`Retry-After` 在 1–60 之间,窗口没走完之前**对的**密码也等着;`allow: []` 时 `/login` 与其余 API 一样 `403`,而 `/healthz` 照旧 `200`。

@@ -467,6 +467,19 @@ impl Applier {
             .collect()
     }
 
+    /// How many *distinct* sites are live. A site served on two listeners is one site: [`Self::sites`]
+    /// counts per listener (which is what the per-listener table wants), so anything that says
+    /// "N 站点" has to use this, or a site on two ports is counted twice.
+    pub fn live_site_count(&self) -> usize {
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for table in self.tables.iter() {
+            for site in table.load().sites() {
+                names.insert(site.name.to_string());
+            }
+        }
+        names.len()
+    }
+
     /// The entry file as it is on disk right now.
     pub fn file_text(&self) -> Result<String, String> {
         std::fs::read_to_string(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))
