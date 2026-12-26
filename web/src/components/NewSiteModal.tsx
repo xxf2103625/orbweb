@@ -81,12 +81,18 @@ export default function NewSiteModal({ open, onClose }: { open: boolean; onClose
       const config = await getConfig();
       const candidate = appendSite(config.text, site);
       await checkConfig(candidate);
-      await putConfig(candidate, config.etag ?? etagOf(status.data?.version ?? 0));
+      // 带 stage:文件里可能正躺着一个等 `--upgrade` 的新后端(后端页建的),那时"应用"必然被拒,
+      // 不带这个头就变成「你建不了站点,因为别人建了个后端没重启」。写进去是对的,生效一起等重启。
+      const result = await putConfig(candidate, config.etag ?? etagOf(status.data?.version ?? 0), {
+        stage: true,
+      });
       // 挂了 TLS 口却没证可握,是「建完了但 https 打不开」最常见的样子,所以当场说清还差一步
       message.success(
-        hasTlsListener(listeners, site.listen)
-          ? `已新建站点「${site.name}」,挂在 HTTPS 监听口上;这个 Host 的证书还要在证书页点一次「签发」`
-          : `已新建站点「${site.name}」`,
+        result.applied === false
+          ? `已把站点「${site.name}」写进文件;文件里还有等 \`orbweb run --upgrade\` 的改动,这条要一起等它生效`
+          : hasTlsListener(listeners, site.listen)
+            ? `已新建站点「${site.name}」,挂在 HTTPS 监听口上;这个 Host 的证书还要在证书页点一次「签发」`
+            : `已新建站点「${site.name}」`,
       );
       await client.invalidateQueries({ queryKey: ["sites"] });
       await client.invalidateQueries({ queryKey: ["status"] });
@@ -179,7 +185,7 @@ export default function NewSiteModal({ open, onClose }: { open: boolean; onClose
           <Form.Item
             name="upstream"
             label="后端"
-            extra="下拉是空的?那要先在入口文件里加 `upstreams:` —— 新增后端是结构性改动,得 `orbweb run --upgrade`。"
+            extra="下拉是空的?去「后端」页点「新建后端」—— 一个后端是一个独立服务,新写的要 `orbweb run --upgrade` 之后才会出现在这里。"
           >
             <Select
               allowClear

@@ -40,8 +40,13 @@ export const checkSite = (name: string, text: string) =>
   api.post<{ ok: true }>("/check/site", { name, text }, { silent: true });
 
 // ---- 写 ----
-export const putConfig = (text: string, etag: string | null) =>
-  api.putText<ApplyResult>("/config", text, etag);
+/**
+ * 写整份入口文件。`stage` 是给「新建后端」那种改动用的:新增一个 `upstreams:` 条目要一个新服务,
+ * 热应用不上,不带这个头就会被 `409` 挡在门外、文件一个字都不动。带上它,校验过就写文件,
+ * 响应里 `applied: false` + `structural` 说清哪些东西要 `orbweb run --upgrade`。
+ */
+export const putConfig = (text: string, etag: string | null, opts?: { stage?: boolean }) =>
+  api.putText<ApplyResult>("/config", text, etag, opts?.stage ? { headers: { "X-Orbweb-Stage": "1" } } : undefined);
 
 export const putSite = (name: string, text: string, etag: string | null) =>
   api.putText<ApplyResult>(`/sites/${seg(name)}`, text, etag);

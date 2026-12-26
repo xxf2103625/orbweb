@@ -1165,9 +1165,52 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 | `pnpm test` / `tsc -b` / `lint` / `build` | **124 passed**(+5:静态目录块、后端与目录同时给、前缀写进 `path`、`normalizePath`、`hasTlsListener`)/ 0 / 0 / 通过 |
 | 浏览器 | 两笔创建都在页面上完成,列表立刻出现(`demo-static` 的后端列显示「只回静态/return」),站点数 5(去重)、监听口 `web(5)、web-tls(4)` |
 
+### 6.29 后端页能新建 upstream(写入要跨过结构性那一关)(已执行)
+
+一个口径:`write-then-restart`(新建后端 = 写进文件 + 明说等重启;不假装热应用得到)。用户原话是「接着做3,后端页要能新建upstream」。
+
+先量了一件事,它决定了整件事的形状:往文件里加一个 `upstreams:` 条目,`POST /check` 是 `200 {"ok":true}`,而 `PUT /config` 是
+
+```
+409 {"error":"upstream `probe` (added) changed; apply with `orbweb run --upgrade` (a reload applies sites, backend membership and per-upstream options)"}
+```
+
+**并且文件一个字没动**(实测 `grep -c probe tmp/ui-preview.yaml` = 0)。一个后端是一个独立服务(池 + 它自己的健康检查,`BG backends:<name>`),热加载建不出它;而 409 的语义是「先验后写,任何一步失败都不碰文件」。两条都对,合起来却把页面钉死:页面永远建不出后端。所以缺的不是一个新接口,是**「结构性改动也允许写进去」这个选项**。
+
+**后端**:`Applier::apply_or_stage(text, actor)` —— `apply_locked` 多一个 `stage` 参数,结构指纹不一致时不再 `Err(Structural)`,而是走 `staged_write`:原子写文件、把 watcher 的基准挪到新内容、版本 +1、审计一行,回 `Applied::staged`(就是 `changed_parts` 那些名字)。`PUT /config` 认 `X-Orbweb-Stage: 1` 走这条路,响应多 `applied:false`、`restart_required:true`、`structural:[…]`;不带这个头的调用方看到的还是原来的 409。`GET /sites` 多一个 `pending_upstreams`(文件里的 `upstreams` 键减去有池的名字)。
+
+**前端**:`appendEntry.ts`(从 `newSite.ts` 里抽出来的「按缩进找块尾」+「段里有哪些名字」,站点与后端共用)、`newUpstream.ts`(`upstreamBlock` / `appendUpstream` / `toServers`)、后端页的「新建后端」弹窗(名字 + 服务器表 + 实时预览 + 带 stage 的写入)与表底下那条黄条。
+
+四个不那么显然的决定:
+
+- **不新增 `POST /upstreams`。**`PUT /config` 的「读整份文件 → 插一块 → `check` → 带 `If-Match` 写回」已经是新建站点走的那条路,再加一个接口就是两套鉴权、两套 ETag、两套审计;缺的只是允许结构性改动落盘,那是一个选项不是一个资源。
+- **`ETag` 从此是「那份文件」的代数,不是「已应用」的代数。**暂存写入让版本 +1:文件的字节确实动了,标签不动就等于让客户端拿旧标签匹配到新内容。`precondition` 里那句「版本只在有东西被应用时才动」的注释跟着改了。
+- **watcher 的基准必须跟着文件挪。**不挪,这次写入在 `If-Match` 眼里就是「盘上有一处没应用的改动」,之后**每一个**写请求都吃 412,直到有人重启 —— 实测过:第一版没挪,`m3` 那条「暂存之后照常写得进去」直接红了。挪了之后仍然有的是 409(指纹记的是已应用那份,等待期内谁都应用不上),但那是点名 `upstream \`probe\` (added)` 的 409,不是「你的 ETag 过期了」。这也是页面的两个「新建」都带 stage 头、配置页的保存不带的理由。
+- **`last-good` 不刷新,`pending_upstreams` 挂在 `/sites` 而不是 `/status`。**前者:没被应用过的配置不能成为下次启动回退的目标。后者:`list_sites` 本来就把入口文件整份解析一遍(站点的 `live:false` 就是它报的),而 `/status` 是顶栏每 5 秒轮询的那个,不该为它多解析一次文件。
+
+实测(预览实例 `tmp/ui-preview.yaml`,页面上点出来的):
+
+| 情形 | 实测 |
+| --- | --- |
+| 新建后端 | 预览 `"probe-api":` + `servers: ["127.0.0.1:18090"]`;toast `已把后端「probe-api」写进 tmp/ui-preview.yaml;它要 \`orbweb run --upgrade\` 才接流量`;黄条 `文件里还写了 1 个没生效的后端:probe-api`;`/status.upstreams` 仍是 `["down","echo"]`,`/sites.pending_upstreams` = `["probe-api"]`,文件里多了那两行 |
+| 等待期内的写入 | 不带头的 `PUT /config` → `409` 且点名 `upstream \`probe\` (added)`(不是 412);带 `X-Orbweb-Stage: 1` → `200` + `applied:false`,注释照常落进文件 |
+| 重启之后 | 新进程日志 `upstream \`probe-api\`: 1 backend(s)… health check passive only` + `Starting service: BG backends:probe-api`;表里 `3 个 upstream`、`probe-api 1/1 可用`、黄条消失、`pending_upstreams` = `[]` |
+| 建完之后接着建站点 | 后端下拉出现 `down \| echo \| probe-api`;选 `probe-api` 建 `demo-probe` → toast 是原样的 `已新建站点「demo-probe」`(没有「等重启」那句,因为这次真的应用了);`curl -H 'Host: probe.demo.local' :18080/` → `{"backend": "app", …}`,`/sites` 里 `live: true` |
+| macOS 上的 `--upgrade` | 直接失败并说明:`--upgrade hands listening sockets to the new process, which pingora supports on Linux only`(`main.rs:257`),所以本机用普通重启等效验证 |
+
+验证:
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo fmt` + `cargo clippy --all-targets -- -D warnings` | exit 0 |
+| `cargo test` | **238 passed / 0 failed**(+2:暂存写入留下文件、点名等重启的那项、版本走、`config_changed()` 不报幻影、`last-good` 不刷新;以及「能应用就照应用」) |
+| `tmp/m3_check.sh` | **314 passed / 0 failed**(+14:上面那张表里的 API 侧事实,含「不带这个头还是 409」与「暂存之后照常写得进去」) |
+| `pnpm test` / `tsc -b` / `lint` / `build` | **131 passed**(+7:`upstreamBlock` 两种写法、`toServers`、插入位置、`definedEntries`)/ 0 / 0 / 通过 |
+| 浏览器 | 新建后端 → 黄条 → 重启 → 进表 → 新建站点选它 → 路由命中,全程在页面上完成 |
+
 ## 7. 验证方案
 
-- [x] 前端:`cd web && pnpm test` 124 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
+- [x] 前端:`cd web && pnpm test` 131 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
 - [x] 单元:`cargo test` 161 项(管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
 - [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 142 项 + `tmp/m3_check.sh` 238 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
