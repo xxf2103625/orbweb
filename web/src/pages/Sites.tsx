@@ -12,7 +12,6 @@ import {
   Tag,
   Typography,
 } from "antd";
-import type { TableProps } from "antd";
 import { PlusOutlined, SearchOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
@@ -157,11 +156,29 @@ export default function Sites() {
     }
   };
 
+  // 卡片头那一行是 `title` 让位、`extra` 不让的 flex:手机上「3 个站点」会被 200 宽的过滤框挤成
+  // 「3 个站」,所以窄屏把过滤与新建挪到正文顶上,标题整行归它
+  const toolbar = (
+    <Space wrap>
+      <Input
+        size="small"
+        allowClear
+        style={{ width: wide ? 200 : "min(200px, 60vw)" }}
+        prefix={<SearchOutlined />}
+        placeholder="按名字、Host、后端过滤"
+        value={keyword}
+        onChange={(event) => setKeyword(event.target.value)}
+      />
+      <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => setCreating(true)}>
+        新建站点
+      </Button>
+    </Space>
+  );
   return (
     <Card
       size="small"
       title={
-        <Space>
+        <Space wrap>
           <span>{`${rows.length} 个站点`}</span>
           {query.data?.sites.some((site) => !site.live) ? (
             <Hint title="文件里有、运行中的配置里没有:去「配置」页应用磁盘上的改动">
@@ -170,23 +187,9 @@ export default function Sites() {
           ) : null}
         </Space>
       }
-      extra={
-        <Space>
-          <Input
-            size="small"
-            allowClear
-            style={{ width: 200 }}
-            prefix={<SearchOutlined />}
-            placeholder="按名字、Host、后端过滤"
-            value={keyword}
-            onChange={(event) => setKeyword(event.target.value)}
-          />
-          <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => setCreating(true)}>
-            新建站点
-          </Button>
-        </Space>
-      }
+      extra={wide ? toolbar : null}
     >
+      {wide ? null : <div style={{ marginBottom: 12 }}>{toolbar}</div>}
       <QueryState query={status} loading={null}>
         {(data) => (
           <Descriptions
@@ -233,116 +236,102 @@ export default function Sites() {
             dataSource={rows}
             pagination={rows.length > 20 ? { pageSize: 20, showSizeChanger: false } : false}
             locale={{ emptyText: data.sites.length ? "没有匹配的站点" : "配置文件里还没有站点" }}
+            // 手机上九列塞不进 390:让表格自己在框里横着滑,页面宽度不动 —— 页面一旦被撑开,弹窗是
+            // 相对文档居中的,会被摆到屏幕外
+            scroll={{ x: "max-content" }}
             columns={[
               {
                 title: "站点",
                 dataIndex: "name",
                 render: (_, site) => (
-                  <Space direction="vertical" size={0}>
-                    <Space size={4} wrap>
-                      <Link to={`/site/${encodeURIComponent(site.name)}`}>{site.name}</Link>
-                      {site.default_site ? <Tag>兜底</Tag> : null}
-                      {site.live ? null : (
-                        <Hint title="定义它的文件比运行中的配置新:这一条要么还没被应用,要么应用时会改变匹配">
-                          <Tag color="gold">未生效</Tag>
-                        </Hint>
-                      )}
-                    </Space>
-                    {/* 窄屏收起来的那几列,值折到这一行:Host 是这一条最要紧的信息,后端与文件是出
-                        问题时第一个要看的两样 */}
-                    {wide ? null : (
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        {(site.server_names.join(" ") || "不限 Host") +
-                          " · " +
-                          (site.upstreams.length ? site.upstreams.join(" ") : "只回静态/return") +
-                          ` · ${site.locations} 条路由 · ${site.file.split("/").pop() ?? site.file}`}
-                      </Typography.Text>
+                  <Space size={4} wrap>
+                    <Link to={`/site/${encodeURIComponent(site.name)}`}>{site.name}</Link>
+                    {site.default_site ? <Tag>兜底</Tag> : null}
+                    {site.live ? null : (
+                      <Hint title="定义它的文件比运行中的配置新:这一条要么还没被应用,要么应用时会改变匹配">
+                        <Tag color="gold">未生效</Tag>
+                      </Hint>
                     )}
                   </Space>
                 ),
               },
-              // 宽屏才有的六列:整段一起收放,顺序与列宽都跟着上面的口径走
-              ...(wide
-                ? [
-                {
-                  title: "Host",
-                  dataIndex: "server_names",
-                  render: (_, site) => (
+              {
+                title: "Host",
+                dataIndex: "server_names",
+                render: (_, site) => (
+                  <Space size={2} wrap>
+                    {site.server_names.length === 0 ? (
+                      <Typography.Text type="secondary">(不限)</Typography.Text>
+                    ) : null}
+                    {site.server_names.map((name) => (
+                      <Tag key={name}>{name}</Tag>
+                    ))}
+                  </Space>
+                ),
+              },
+              {
+                title: "监听口",
+                dataIndex: "listen",
+                width: 110,
+                render: (_, site) => site.listen.join(" "),
+              },
+              {
+                title: "路由",
+                dataIndex: "locations",
+                width: 70,
+                render: (_, site) => `${site.locations} 条`,
+              },
+              {
+                title: "后端",
+                dataIndex: "upstreams",
+                render: (_, site) =>
+                  site.upstreams.length === 0 ? (
+                    <Typography.Text type="secondary">只回静态/return</Typography.Text>
+                  ) : (
                     <Space size={2} wrap>
-                      {site.server_names.length === 0 ? (
-                        <Typography.Text type="secondary">(不限)</Typography.Text>
-                      ) : null}
-                      {site.server_names.map((name) => (
+                      {site.upstreams.map((name) => (
                         <Tag key={name}>{name}</Tag>
                       ))}
                     </Space>
                   ),
-                },
-                {
-                  title: "监听口",
-                  dataIndex: "listen",
-                  width: 110,
-                  render: (_, site) => site.listen.join(" "),
-                },
-                {
-                  title: "路由",
-                  dataIndex: "locations",
-                  width: 70,
-                  render: (_, site) => `${site.locations} 条`,
-                },
-                {
-                  title: "后端",
-                  dataIndex: "upstreams",
-                  render: (_, site) =>
-                    site.upstreams.length === 0 ? (
-                      <Typography.Text type="secondary">只回静态/return</Typography.Text>
-                    ) : (
-                      <Space size={2} wrap>
-                        {site.upstreams.map((name) => (
-                          <Tag key={name}>{name}</Tag>
-                        ))}
-                      </Space>
-                    ),
-                },
-                {
-                  title: "证书",
-                  dataIndex: "auto_tls",
-                  width: 96,
-                  render: (_, site) => {
-                    if (!site.auto_tls) return <Typography.Text type="secondary">—</Typography.Text>;
-                    const cert = certOf(certs.data, site);
-                    const planned = certs.data?.planned?.find((p) => p.site === site.name);
-                    if (!cert) {
-                      return (
-                        <Tag color={planned?.awaiting_first_order ? "gold" : "default"}>
-                          {planned?.awaiting_first_order ? "待下单" : "还没签"}
-                        </Tag>
-                      );
-                    }
-                    const tone = expiryTone(cert.seconds_left);
+              },
+              {
+                title: "证书",
+                dataIndex: "auto_tls",
+                width: 96,
+                render: (_, site) => {
+                  if (!site.auto_tls) return <Typography.Text type="secondary">—</Typography.Text>;
+                  const cert = certOf(certs.data, site);
+                  const planned = certs.data?.planned?.find((p) => p.site === site.name);
+                  if (!cert) {
                     return (
-                      <Hint title={`${cert.name} · ${unixStamp(cert.not_after)} 到期,到期前自动续期`}>
-                        <Typography.Text
-                          type={tone === "success" ? undefined : tone === "error" ? "danger" : "warning"}
-                        >
-                          {Math.floor(cert.seconds_left / 86_400)} 天
-                        </Typography.Text>
-                      </Hint>
+                      <Tag color={planned?.awaiting_first_order ? "gold" : "default"}>
+                        {planned?.awaiting_first_order ? "待下单" : "还没签"}
+                      </Tag>
                     );
-                  },
-                },
-                {
-                  title: "定义在",
-                  dataIndex: "file",
-                  ellipsis: true,
-                  render: (_, site) => (
-                    <Hint title={site.file}>
-                      <Typography.Text code>{site.file.split("/").pop() ?? site.file}</Typography.Text>
+                  }
+                  const tone = expiryTone(cert.seconds_left);
+                  return (
+                    <Hint title={`${cert.name} · ${unixStamp(cert.not_after)} 到期,到期前自动续期`}>
+                      <Typography.Text
+                        type={tone === "success" ? undefined : tone === "error" ? "danger" : "warning"}
+                      >
+                        {Math.floor(cert.seconds_left / 86_400)} 天
+                      </Typography.Text>
                     </Hint>
-                  ),
+                  );
                 },
-                ] as NonNullable<TableProps<SiteRow>["columns"]>
-                : []),
+              },
+              {
+                title: "定义在",
+                dataIndex: "file",
+                ellipsis: true,
+                render: (_, site) => (
+                  <Hint title={site.file}>
+                    <Typography.Text code>{site.file.split("/").pop() ?? site.file}</Typography.Text>
+                  </Hint>
+                ),
+              },
               {
                 title: "启用",
                 dataIndex: "enabled",
@@ -379,9 +368,9 @@ export default function Sites() {
               },
               {
                 title: "",
-                width: wide ? 190 : 150,
+                width: 190,
                 render: (_, site) => (
-                  <Space size={0} wrap>
+                  <Space size={0}>
                     {/* 两个入口一件事:弹窗里改这一条不用离开列表,「配置」给整屏那一屏(要看整段
                         上下文、或者要顺手启停时更舒展)。改的是同一份文件里的同一块。 */}
                     <Button size="small" type="text" onClick={() => setEditing(site)}>
