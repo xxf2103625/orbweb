@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { App, Button, Card, Space, Spin, Switch, Tag, Typography } from "antd";
+import { App, Button, Card, Popconfirm, Space, Spin, Switch, Tag, Typography } from "antd";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
 import { checkSite, getSites, getSite, putSite, setSiteEnabled } from "../api/orbweb";
@@ -10,6 +10,7 @@ import ErrorList from "../components/ErrorList";
 import YamlEditor, { type YamlEditorHandle } from "../components/YamlEditor";
 import { diffLines } from "../components/diff";
 import DiffPreview from "../components/DiffPreview";
+import NoteInput from "../components/NoteInput";
 
 /**
  * 站点编辑器:改的就是文件里的那几行。
@@ -39,6 +40,8 @@ export default function SiteEditor() {
   const [busy, setBusy] = useState<"check" | "save" | "toggle" | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
+  // 「为什么改」:跟着这次写入走 `X-Orbweb-Note`,只进审计与日志,配置里没有它
+  const [note, setNote] = useState("");
   const editor = useRef<YamlEditorHandle>(null);
 
   const original = query.data?.text ?? "";
@@ -73,10 +76,11 @@ export default function SiteEditor() {
       // 指望用户先点「校验」—— 正文随时会被改,只有此刻这次对得上要写出去的内容。
       await checkSite(name, text);
       setErrors([]);
-      const result = await putSite(name, text, force ? "*" : (query.data?.etag ?? null));
+      const result = await putSite(name, text, force ? "*" : (query.data?.etag ?? null), note);
       // 什么都没写 = 片段里本来就是这份内容,那就说出来,别报「已生效」
       if (result.unchanged) message.info(result.note ?? "文件里已经是这个内容,没有改动");
       else message.success(`已保存「${name}」`);
+      setNote("");
       setDiffOpen(false);
       setConflict(null);
       await query.refetch();
@@ -92,10 +96,10 @@ export default function SiteEditor() {
     }
   };
 
-  const toggle = async (enabled: boolean) => {
+  const toggle = async (enabled: boolean, why?: string) => {
     setBusy("toggle");
     try {
-      await setSiteEnabled(name, enabled, query.data?.etag ?? null);
+      await setSiteEnabled(name, enabled, query.data?.etag ?? null, why);
       message.success(`已${enabled ? "启用" : "停用"}「${name}」`);
       await query.refetch();
       await client.invalidateQueries({ queryKey: ["sites"] });
@@ -134,14 +138,35 @@ export default function SiteEditor() {
                 <Space size={8}>
                   <Space size={4}>
                     <Typography.Text type="secondary">启用</Typography.Text>
-                    <Switch
-                      size="small"
-                      checked={row?.enabled ?? true}
-                      disabled={busy !== null || !data.text.trim()}
-                      loading={busy === "toggle"}
-                      onChange={(checked) => void toggle(checked)}
-                      aria-label="启用这个站点"
-                    />
+                    {/* 开关写的是文件,不是运行状态:点一下就落盘,而「凌晨三点把它摘下来」这只手
+                        也可能点错。所以确认框点名改的是哪个文件、说清立刻生效,顺手给一行备注。
+                        开关是 `checked={…}` 受控的,不确认就不动。 */}
+                    <Popconfirm
+                      title={`${row?.enabled === false ? "启用" : "停用"}站点「${name}」?`}
+                      description={
+                        <Space direction="vertical" size={6} style={{ maxWidth: 300 }}>
+                          <div>
+                            {`改的是定义它的那个文件里的 \`enabled:\` 那一行:${data.file ?? "入口文件"};立刻生效,不用重启。`}
+                          </div>
+                          {row?.enabled === false ? null : (
+                            <div>停用之后,原来由它接的 Host 会落到别的站点上,没人认领就吃 404。</div>
+                          )}
+                          <NoteInput value={note} onChange={setNote} width={280} />
+                        </Space>
+                      }
+                      okText={row?.enabled === false ? "启用" : "停用"}
+                      cancelText="先不动"
+                      okButtonProps={{ danger: row?.enabled !== false, loading: busy === "toggle" }}
+                      onConfirm={() => void toggle(row?.enabled !== false, note)}
+                    >
+                      <Switch
+                        size="small"
+                        checked={row?.enabled ?? true}
+                        disabled={busy !== null || !data.text.trim()}
+                        loading={busy === "toggle"}
+                        aria-label="启用这个站点"
+                      />
+                    </Popconfirm>
                   </Space>
                   <Button
                     size="small"
@@ -194,6 +219,8 @@ export default function SiteEditor() {
                 removed={view.removed}
                 conflict={conflict}
                 busy={busy === "save"}
+                note={note}
+                onNote={setNote}
                 onCancel={() => setDiffOpen(false)}
                 onCheck={() => void runCheck()}
                 onConfirm={() => void save(false)}

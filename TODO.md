@@ -1300,11 +1300,56 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 | `cargo build` | 通过(后端代码没动;`cargo test` 与 `clippy` 因此没重跑) |
 | 浏览器 | 语义错、语法错、整份文件、放弃修改四种都在页面上走了一遍;顺带抓出上面那两个坑 |
 
+### 6.32 窄屏的壳、写之前的一句确认、写完的下一步、以及「为什么改」(已执行)
+
+一个口径:页面上的东西要少而有用。用户这一轮两件事 —— ①「管理页面的导航栏手机端隐藏,展示样式照 `/Users/xxf/work/rtemp` 改」;②「然后完成所有后续任务」,即我此前列的 #6 启停开关加确认、#5 建完/复制完给下一步、#7 写请求带备注进审计。
+
+**① 壳照 rtemp。** rtemp 是兄弟项目(Rust + antd 后台模版),它的窄屏做法是断点取 `lg`=992:宽屏常驻可折叠 `Sider`,以下整体离屏成抽屉 + 顶栏汉堡。orbweb 的 `styles/theme.ts` 注释里早就写着「窄屏那个离屏导航抽屉复用同一份」「BasicLayout 的 sticky 顶栏直接用它」—— 注释先于实现存在,这次是让注释成真。新增 `hooks/useAtLeast.ts`(照 rtemp 同名文件):`Grid.useBreakpoint` 首帧返回空对象,直接用它第一帧会按宽屏渲染再跳一下,所以回落到 `window.matchMedia`。`Sider` 自带的按宽度自动收起关掉了(`breakpoint={undefined}`):拖窗口调 DevTools 时侧栏不该自己玩消失。抽屉 `destroyOnHidden`(没开就不在 DOM 里),标题靠 `aria-labelledby` 指回侧栏那个品牌块。面包屑与「运行 N/3 站点」在 <768 不再显示,「没连上」永远留着 —— 那是唯一会说「你现在看到的不是实时值」的地方。
+
+**② #6 开关要确认。** 开关写的是**文件**不是运行状态(改 `enabled:` 那一行,立刻生效),而「凌晨三点把站点摘下来」这只手也会点错。两处开关(列表与编辑器)包进 `Popconfirm`,Switch 的 `onChange` 去掉、`checked` 仍由数据控制 —— 不确认就不动,`onConfirm` 才发请求。文案点名改的是哪个文件、说「立刻生效,不用重启」,停用那一支补一句后果:「原来由它接的 Host 会落到别的站点上,没人认领就吃 404」。
+
+**③ #5 建完给下一步。** 建完不是终点:挂了 TLS 口却没证书是「建完了但 https 打不开」的头号来源,复制出来的副本几乎总要再改 Host。原来只有一句三秒就消失的 `message.success`,改成 `App.useApp()` 的 `notification`(`duration: false`,带着按钮不许自己消失)+「去编辑这一条」(HTTPS 那一支再加「去签发证书」)。项目里第一次用 notification,理由与 `ErrorList.tsx` 开头那条老规矩同一个:决定不放 toast。
+
+**④ #7 备注。** 头 `X-Orbweb-Note`,值是 `encodeURIComponent(文本)` —— 与既有 `X-Orbweb-Stage` 同形。**不走 body**:`PUT /config` 的 body 是 YAML 原文,塞不进一个字段。清洗(`note_text`):percent-decode → `\r`/`\n` 换成空格 → trim → 空即 `None` → 按**字符**截 200。落点两处:`Applier::record` 的审计 JSONL 多一个 `note` 键,以及 stderr 那一行**原句末尾**追加 ` note="…"`。为此 `Option<&str>` 沿 `apply` / `apply_or_stage` / `apply_file_edit` / `apply_watched` / `apply_inner` / `apply_locked` / `staged_write` / `record` 带下去,SIGHUP 与 watcher 传 `None`(信号没有可问的人)。前端每一处写入口都留了一行输入:diff 预览(站点编辑器与配置页共用一个组件)、新建站点、复制站点、新建后端、编辑后端、启停确认、删除确认。
+
+五个不那么显然的决定:
+
+- **备注必须进 JSONL,不只是日志行。** 我一开始把「审计」当成了 stderr 日志,派子代理去改日志尾巴,回来核对才发现本体是 `server.admin.audit_log` 那个 JSONL —— 而 docs/05 写着它是「磁盘上唯一的变更线索」,日志会轮转。原文一路带到 `record()` 才落盘;日志那一路保留,同一份文本两处都有。
+- **没有备注就整个键不出现**,不写空串:每行都挂 `"note":""` 的审计文件答不出「哪些变更带了理由」这句话。
+- **换行换成空格而不是删掉。** `a\nb` 与 `ab` 是两句不同的话;而换行必须消失 —— 一次变更伪造出第二行审计,是自由文本进日志唯一不可原谅的事。`%0A` 因此落盘成空格,断言直接数审计文件的行数。
+- **原句一个字不许动。** 已有的 grep 靠的就是那句 `admin PUT /sites/one: configuration 3 applied by \`orbweb\``,备注只能挂在末尾;m3 里那条断言把「加头之前那一行」与「加头之后那一行」规范化后逐字比对。
+- **不进审计的四个写端点也认这个头**(`POST /cache/purge`、`PUT /log/level`、`POST /certs/issue`、`PUT /account`):它们没有审计行可记,备注就只进错误日志。`POST /certs/issue` 原本一行日志都没有,给它补了成功/被拒两行 —— 不然「谁下的这一单、为什么下」无处可记。
+
+顺手修掉一处文档失真:审计的样例行原来写的是 `json!` 的**书写顺序**(`ts,actor,version,from_file`),而 serde_json 的 Map 是 `BTreeMap`,盘上是**字母序**;换成实测原文两条(不带 `note` 与带 `note` 各一行)。
+
+实测(预览实例 `tmp/ui-preview.yaml`,浏览器里点出来的;窄屏用 `page.setViewport` 390×844 + `isMobile`/`hasTouch`):
+
+| 情形 | 实测 |
+| --- | --- |
+| 窄屏 390×844 | 没有 `.ant-layout-sider`,抽屉没开时它不在 DOM 里;汉堡 `aria-expanded=false`;顶栏只剩账号标签,无面包屑无站点计数;无横向溢出(内容宽 366)。开抽屉:面板 250px、`role=dialog` 的 `aria-labelledby` 指着品牌、7 个菜单项、遮罩 `rgba(0,0,0,0.2)` 点一下就关、点「后端」换页同时抽屉自关、触屏没有留在原地的 tooltip |
+| 宽屏 1440 / 860 | 1440:侧栏 250px,折叠后 74px 且品牌只剩「o」;860:没有侧栏,但面包屑与计数还在;顶栏 computed `position: sticky` |
+| 开关确认 | 点开关 → 弹确认且 `aria-checked` 仍是原值;文案 `改的是定义它的那个文件里的 \`enabled:\` 那一行:tmp/ui-preview.yaml;立刻生效,不用重启。`,停用多那句 404、启用没有;点「先不动」→ 文件一个字不动;点「停用」→ 文件写入 `enabled: false`、toast `「demo-shop」已停用`;再启用 → 回到 `enabled: true`,一圈走完 `git diff` 空 |
+| 复制的下一步 | 换 Host → 校验并创建副本 → 屏幕上留着 `已复制出站点「preview-copy-test」` + 正文 `Host 换过了,现在就能用它打到这个副本。` + 按钮「去编辑这一条」→ 落在 `/ui/site/preview-copy-test`;Host 不改时校验先挡下 `server name \`shop.demo.local\` is claimed by both \`demo-shop\` and \`preview-copy-test\`` |
+| 备注(浏览器) | 编辑器加一行注释 → 保存 → diff 里填 `实测:浏览器里写一句为什么` → 确认写回 → `git diff` 只有那一行注释(配置里没有 `note:` 这回事),服务端日志 `admin PUT /sites/demo-shop: configuration 2 applied by \`orbweb\` note="实测:浏览器里写一句为什么"` |
+| 备注(不进审计那四个) | `curl -X PUT /account -H 'X-Orbweb-Note: 把后台名字还回 orbweb'` → `admin: account renamed from \`note-bot\` to \`orbweb\` over the Admin API note="把后台名字还回 orbweb"`,没有审计行(它本来也不推进版本) |
+| 备注(审计 JSONL) | `{"actor":"orbweb","from_file":false,"note":"替甲站点换发版","ts":"2026-12-26T10:20:59Z","version":7}`;不带这个头的写:`{"actor":"orbweb","from_file":false,"ts":"2026-12-26T10:21:02Z","version":42}` —— 没有 `note` 键 |
+
+验证:
+
+| 检查 | 结果 |
+| --- | --- |
+| `pnpm exec tsc -b` / `pnpm lint` / `pnpm build` | 0 / 干净 / 通过 |
+| `pnpm test` | **170 passed / 0 failed**(+4:`noteHeader` 没填就整个头不发、中文必须 percent-encode、trim 掉两端空白、粘进来的换行被编码成 `%0A` 而不是留在头里) |
+| `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` | 干净 / 0 |
+| `cargo test` | **239 passed / 0 failed**(+1:`note_text` 的解码、`%0A`/`\r\n` 压平、纯空白等于没带、按字符截 200、日志尾巴格式) |
+| `tmp/m3_check.sh` | **354 passed / 0 failed**(+16:中文备注进 `note` 键、`%0A` 变空格且审计只多一行、不带这个头就没有 `note` 键、250 字截到 200、被拒的写带备注回 422 且日志行尾有备注但不多审计行、原句逐字不动) |
+| 浏览器 | 窄屏抽屉、开关确认(含取消不写文件)、复制的下一步跳转、带备注写入 → 服务端 ` note="…"` 四件事都实走;顺带发现 `PUT /account` 的备注也挂得上 |
+
 ## 7. 验证方案
 
-- [x] 前端:`cd web && pnpm test` 166 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
-- [x] 单元:`cargo test` 238 项(Linux 上 239;管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 309 项 + `tmp/m3_check.sh` 338 项 + `tmp/cache_check.sh` 170 项 + `tmp/watch_check.sh` 27 项)
+- [x] 前端:`cd web && pnpm test` 170 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头),`pnpm lint` 与 `pnpm build` 干净
+- [x] 单元:`cargo test` 239 项(Linux 上 240;备注的 percent-decode 与压平换行与按字符截断;管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 309 项 + `tmp/m3_check.sh` 354 项 + `tmp/cache_check.sh` 170 项 + `tmp/watch_check.sh` 27 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 后端 HTTP/2:`tmp/h2_check.sh` 20 项。一个 orbweb 回源到自己(一个站点当前端、另一个当后端),前端只听明文,所以后端日志里的 `HTTP/2.0` 只可能来自回源那一跳;`h2: true` 与 `h2: false` 各断言一次,证明这个字段接在 ALPN 上,另外断言请求头、`Host`、80 KB 请求体(五个 h2 帧)原样到达与后端 500 原样回来
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1

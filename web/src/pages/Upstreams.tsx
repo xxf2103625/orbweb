@@ -14,6 +14,7 @@ import QueryState from "../components/QueryState";
 import HealthDot, { backendNote } from "../components/HealthDot";
 import Hint from "../components/Hint";
 import ErrorList from "../components/ErrorList";
+import NoteInput from "../components/NoteInput";
 import { duration } from "../format";
 
 /**
@@ -164,6 +165,8 @@ function NewUpstreamModal({
   const [form] = Form.useForm<{ name: string; servers: NewUpstreamServer[] }>();
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  // 「为什么改」:跟着这次写入走 `X-Orbweb-Note`,只进审计与日志
+  const [note, setNote] = useState("");
   const watched = Form.useWatch([], form) as { name?: string; servers?: NewUpstreamServer[] } | undefined;
 
   const preview = watched?.name
@@ -184,7 +187,7 @@ function NewUpstreamModal({
       }
       const candidate = appendUpstream(config.text, upstream);
       await checkConfig(candidate);
-      const result = await putConfig(candidate, config.etag ?? etagOf(version ?? 0), { stage: true });
+      const result = await putConfig(candidate, config.etag ?? etagOf(version ?? 0), { stage: true, note });
       message.success(
         result.applied === false
           ? `已把后端「${upstream.name}」写进 ${configPath};它要 \`orbweb run --upgrade\` 才接流量`
@@ -192,6 +195,7 @@ function NewUpstreamModal({
       );
       await client.invalidateQueries({ queryKey: ["status"] });
       await client.invalidateQueries({ queryKey: ["sites"] });
+      setNote("");
       form.resetFields();
       onClose();
     } catch (error) {
@@ -260,6 +264,9 @@ function NewUpstreamModal({
           </Form.List>
         </Form.Item>
       </Form>
+      <div style={{ marginBottom: 8, maxWidth: 360 }}>
+        <NoteInput value={note} onChange={setNote} onEnter={() => void submit()} />
+      </div>
       {preview ? (
         <>
           <Typography.Text type="secondary">将写入入口文件的这几行:</Typography.Text>
@@ -341,6 +348,8 @@ function EditServers({
   const [form] = Form.useForm<{ servers: ServerRow[] }>();
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  // 「为什么改」:跟着这次写入走 `X-Orbweb-Note`,只进审计与日志
+  const [note, setNote] = useState("");
 
   const open = row !== null;
   // 每次打开都从最新快照灌一遍:轮询可能已经把后端列表换掉了(别人刚摘了一台),
@@ -362,9 +371,10 @@ function EditServers({
     }
     setBusy(true);
     try {
-      await putServers(row.name, servers, etag);
+      await putServers(row.name, servers, etag, note);
       message.success(`「${row.name}」现在有 ${servers.length} 个后端`);
       await client.invalidateQueries({ queryKey: ["status"] });
+      setNote("");
       onClose();
     } catch (error) {
       const list = errorsOf(error);
@@ -419,6 +429,9 @@ function EditServers({
           )}
         </Form.List>
       </Form>
+      <div style={{ marginTop: 12, maxWidth: 360 }}>
+        <NoteInput value={note} onChange={setNote} onEnter={() => void submit()} />
+      </div>
       {errors.length ? (
         <div style={{ marginTop: 12 }}>
           <ErrorList errors={errors} title="没有写回" />

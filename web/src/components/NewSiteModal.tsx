@@ -1,10 +1,12 @@
 import { useState } from "react";
-import { Alert, App, Checkbox, Form, Input, Modal, Radio, Select, Typography } from "antd";
+import { Alert, App, Button, Checkbox, Form, Input, Modal, Radio, Select, Space, Typography } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router";
 import { checkConfig, etagOf, getConfig, putConfig } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
 import { appendSite, hasTlsListener, siteBlock, type NewSite } from "../newSite";
 import ErrorList from "./ErrorList";
+import NoteInput from "./NoteInput";
 import { useStatus } from "../hooks/useStatus";
 
 /** 这个站点拿什么回:转后端、回静态目录,还是先回 404(建完再去编辑页补) */
@@ -48,8 +50,11 @@ const toSite = (values: Partial<FormValues>): NewSite => ({
  * 站点编辑页的活,这里塞进去只会让一个「先建起来」的动作变成填表。
  */
 export default function NewSiteModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { message } = App.useApp();
+  const { notification } = App.useApp();
   const client = useQueryClient();
+  const navigate = useNavigate();
+  // 「为什么改」:跟着这次写入走 `X-Orbweb-Note`,只进审计与日志
+  const [note, setNote] = useState("");
   const status = useStatus();
   const [form] = Form.useForm<FormValues>();
   const [errors, setErrors] = useState<string[]>([]);
@@ -85,17 +90,47 @@ export default function NewSiteModal({ open, onClose }: { open: boolean; onClose
       // 不带这个头就变成「你建不了站点,因为别人建了个后端没重启」。写进去是对的,生效一起等重启。
       const result = await putConfig(candidate, config.etag ?? etagOf(status.data?.version ?? 0), {
         stage: true,
+        note,
       });
-      // 挂了 TLS 口却没证可握,是「建完了但 https 打不开」最常见的样子,所以当场说清还差一步
-      message.success(
-        result.applied === false
-          ? `已把站点「${site.name}」写进文件;文件里还有等 \`orbweb run --upgrade\` 的改动,这条要一起等它生效`
-          : hasTlsListener(listeners, site.listen)
-            ? `已新建站点「${site.name}」,挂在 HTTPS 监听口上;这个 Host 的证书还要在证书页点一次「签发」`
-            : `已新建站点「${site.name}」`,
-      );
+      // 建完不是终点:下一步要么是证书(挂了 TLS 口却没证可握,是「建完了但 https 打不开」最常见的
+      // 样子),要么是补 location/upstream。所以这一步做成按钮留在屏幕上 —— toast 三秒就没了,而
+      // 「还差一步」这件事不该在你读完之前就消失。
+      const pendingUpgrade = result.applied === false;
+      const needsCert = !pendingUpgrade && hasTlsListener(listeners, site.listen);
+      notification.success({
+        message: `已新建站点「${site.name}」`,
+        description: (
+          <Space direction="vertical" size={8}>
+            <div>
+              {pendingUpgrade
+                ? "写进文件了;文件里还有等 `orbweb run --upgrade` 的改动,这条要一起等它生效。"
+                : needsCert
+                  ? "挂在 HTTPS 监听口上,但这个 Host 还没有证书 —— 现在用 https 打它会握手失败。"
+                  : `在 ${site.listen.join("、") || "(没选监听口)"} 上,现在就能用。`}
+            </div>
+            <Space size={8}>
+              <Button
+                size="small"
+                type="primary"
+                onClick={() => navigate(`/site/${encodeURIComponent(site.name)}`)}
+              >
+                去编辑这一条
+              </Button>
+              {needsCert ? (
+                <Button size="small" onClick={() => navigate("/certs")}>
+                  去签发证书
+                </Button>
+              ) : null}
+            </Space>
+          </Space>
+        ),
+        // 不自己消失:它带着要点的按钮;读完点一下关掉,或者点按钮走掉
+        duration: false,
+        key: `new-site-${site.name}`,
+      });
       await client.invalidateQueries({ queryKey: ["sites"] });
       await client.invalidateQueries({ queryKey: ["status"] });
+      setNote("");
       form.resetFields();
       onClose();
     } catch (error) {
@@ -231,6 +266,9 @@ export default function NewSiteModal({ open, onClose }: { open: boolean; onClose
           </pre>
         </>
       ) : null}
+      <div style={{ marginBottom: 8, maxWidth: 360 }}>
+        <NoteInput value={note} onChange={setNote} onEnter={() => void submit()} />
+      </div>
       {errors.length ? (
         <div style={{ marginBottom: 8 }}>
           {isConflictText(errors) ? (

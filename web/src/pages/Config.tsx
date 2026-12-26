@@ -56,6 +56,8 @@ export default function ConfigPage() {
   const [busy, setBusy] = useState<"check" | "save" | "reload" | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
+  // 「为什么改」:跟着这次写入走 `X-Orbweb-Note`,只进审计与日志,配置里没有它
+  const [note, setNote] = useState("");
   const editor = useRef<YamlEditorHandle>(null);
 
   const original = query.data?.text ?? "";
@@ -94,7 +96,7 @@ export default function ConfigPage() {
       // 先校验再写:整份替换没有"只改这一行"的余地,过不了校验就该停在这里,而不是让后端 422
       await checkConfig(text);
       setErrors([]);
-      const result = await putConfig(text, force ? "*" : (query.data?.etag ?? null));
+      const result = await putConfig(text, force ? "*" : (query.data?.etag ?? null), { note });
       if (result.unchanged) {
         message.info(result.note ?? "文件里已经是这个内容,没有改动");
       } else {
@@ -102,6 +104,7 @@ export default function ConfigPage() {
           `已写回并应用:站点 ${result.sites_before?.length ?? "?"} → ${result.sites_after?.length ?? "?"}`,
         );
       }
+      setNote("");
       setShowDiff(false);
       setConflict(null);
       await query.refetch();
@@ -212,6 +215,8 @@ export default function ConfigPage() {
           <div style={{ marginTop: 12 }}>
             <DiffPreview
               rows={view.rows}
+              note={note}
+              onNote={setNote}
               added={view.added}
               removed={view.removed}
               conflict={conflict}

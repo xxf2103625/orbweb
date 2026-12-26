@@ -1,5 +1,6 @@
 import { Alert, Button, Card, Space, Typography, theme as antdTheme } from "antd";
 import type { DiffRow } from "./diff";
+import NoteInput from "./NoteInput";
 
 /**
  * 保存前的确认视图:改动清单 + 412 的出口。
@@ -15,6 +16,8 @@ export default function DiffPreview({
   conflict,
   busy,
   title = "将写回的改动",
+  note,
+  onNote,
   onCancel,
   onCheck,
   onConfirm,
@@ -27,6 +30,9 @@ export default function DiffPreview({
   conflict: string | null;
   busy: boolean;
   title?: string;
+  /** 「为什么改」:给了 `onNote` 就出现在 diff 上面,跟着这次写入一起走 `X-Orbweb-Note` */
+  note?: string;
+  onNote?: (note: string) => void;
   onCancel: () => void;
   /** 保存前再走一次 `POST /check`:编辑器里改完直接按保存时也有一次校验,这里是第二次机会 */
   onCheck: () => void;
@@ -55,6 +61,11 @@ export default function DiffPreview({
         </Space>
       }
     >
+      {onNote ? (
+        <div style={{ marginBottom: 8, maxWidth: 420 }}>
+          <NoteInput value={note ?? ""} onChange={onNote} onEnter={onConfirm} />
+        </div>
+      ) : null}
       {conflict ? (
         <Alert
           type="warning"

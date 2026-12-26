@@ -11,12 +11,12 @@ cargo clippy --all-targets -- -D warnings
 rustfmt --edition 2024 --check src/*.rs
 cd web && pnpm install           # 前端依赖(只有 `web/` 需要 node)
 cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
-cd web && pnpm test              # 前端单元(vitest,166 项)
+cd web && pnpm test              # 前端单元(vitest,170 项)
 cd web && pnpm lint              # oxlint
 ./tmp/m2_check.sh                # 端到端:309 项 curl 断言,约 40 秒
 ./tmp/cache_check.sh             # 响应缓存:170 项断言,约 70 秒
 ./tmp/watch_check.sh             # 配置 watcher:27 项断言(Linux 与 macOS 各 27),约 45 秒
-./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点增删改与启停、页面挂在自己的站点后面:336 项断言,约 3 分钟
+./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点增删改与启停、页面挂在自己的站点后面:354 项断言,约 3 分钟
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/ws_check.sh                # WebSocket 隧道:44 项断言,约 40 秒
 ./tmp/h2_check.sh                # 后端 HTTP/2:回源这一跳的 ALPN 与透传,20 项断言,约 20 秒
@@ -54,12 +54,12 @@ cd web && pnpm lint              # oxlint
 
 | 层 | 位置 | 覆盖什么 |
 | --- | --- | --- |
-| 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,166 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架(含静态目录 `root:`、路径前缀的规范化、TLS 监听口的判定)、新建后端的 `upstreams:` 块(带不带权重的两种写法)与它插进文件的位置、段里已有名字的识别、复制站点时那几行的改写(块式与单行流式、跨行写的 `server_names:`、`&anchor` 要摘、从 fragment 抄进入口文件时的缩进平移)、校验错误落到第几行(后端给的 `at line`、`while scanning` 那个数字优先、`location #K` 的序号是兜底、值要成词才命中、认不出来就什么都不指)、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性、日志流的 SSE 帧解析与断线续传 |
-| 单元 | 各 `src/*.rs` 的 `mod tests`(238 项,Linux 上 239) | 纯函数语义:路径解码与包含性、条件请求(含 412 前置条件)与 Range(含多区间)、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断);并发下的读-改-写(「这张证是我们签的」名单与两张验证答题表,32 个线程各写一个键,一个都不许丢 —— 去掉锁这三条都会红) |
+| 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,170 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架(含静态目录 `root:`、路径前缀的规范化、TLS 监听口的判定)、新建后端的 `upstreams:` 块(带不带权重的两种写法)与它插进文件的位置、段里已有名字的识别、复制站点时那几行的改写(块式与单行流式、跨行写的 `server_names:`、`&anchor` 要摘、从 fragment 抄进入口文件时的缩进平移)、校验错误落到第几行(后端给的 `at line`、`while scanning` 那个数字优先、`location #K` 的序号是兜底、值要成词才命中、认不出来就什么都不指)、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性、日志流的 SSE 帧解析与断线续传、写请求的 `X-Orbweb-Note`(`noteHeader`:没填就整个头不发、中文必须 percent-encode 否则请求根本发不出去、粘进来的换行被编码而不是留在头里) |
+| 单元 | 各 `src/*.rs` 的 `mod tests`(239 项,Linux 上 240) | 纯函数语义:路径解码与包含性、条件请求(含 412 前置条件)与 Range(含多区间)、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断);并发下的读-改-写(「这张证是我们签的」名单与两张验证答题表,32 个线程各写一个键,一个都不许丢 —— 去掉锁这三条都会红);备注的清洗(`note_text`:percent-decode 之后中文原样、`%0A` 与 `\r\n` 换成空格、纯空白等于没带、按**字符**截到 200 而不是按字节切坏多字节、日志尾巴 ` note="…"` 的格式与「没备注就没有这一段」) |
 | 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
 | 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限、淘汰与按 URL/前缀/站点清理;另起一个 `server.cache.dir` 的进程,断言 body 落成文件、重启读回(含 gzip 变体)、被读不懂的文件当场丢掉。缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
 | 端到端 | `tmp/watch_check.sh` | 起真进程 + `watch_config: 1s`(27 项,Linux 与 macOS 各 27:断言的是各自平台该发生的事),断言 fragment 改动无信号生效、坏文件被拒一次且不重复刷、修好后继续应用;再起一个 `watch_config: 20s` 的进程量一次编辑多久生效(Linux 断言它等不到周期就被目录事件叫醒,macOS 断言它确实只能等周期,并且日志里不声称自己在盯目录);另有五轮「被 API 拒掉的写入」,断言那笔写入的还原不会被 watcher 当成「没人做的一次改动」再应用一遍(版本与审计都不该为一次空改动花掉) |
-| 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API(另有 `allow: []` 与 `unix:` 两个小实例),断言鉴权、`ETag`/`If-Match`(含「磁盘上有一次没应用的编辑」那道闸)、先验后写、API 与 `SIGHUP` 共用一条应用路径、上一次能用的配置与坏文件回退(`/config/history`、`/config/rollback` 已删,两个路径断言 404)、审计行、状态视图、行级视图与启停(`GET /sites` 的 `live`/`file`、`PUT /sites/{name}/enabled` 的只改一行与 `unchanged`、`POST /check/site` 拼回运行配置校验(含「校验不落盘」:fragment 的字节与 mtime 都不动)、`GET /whoami` 的角色与地址)、条目级写入(只改那一个条目,注释与邻居不动;`DELETE /sites/{name}` 剪掉那一个条目的几行 —— 条目上面的注释与隔壁那条流式写法的站点都留着、定义在 fragment 里的从 fragment 里剪、剪空的分片照样解析、最后一个站点删不掉且文件/版本/运行中的路由都不动;换行写的 flow 序列也认;站点定义在 `tmp/m3-live.d/10-site.yaml` 这个 fragment 里时也走一遍,含被拒编辑的还原、以及 fragment 写入与 `SIGHUP` 并发六轮)、写入穿过符号链接且不洗掉 `0600`、`ui: false` 的实例上页面路由不存在而 API 照答、兜底站点被关掉时 `check` 的 warn;配置写在 `tmp/m3-live.yaml` 与 `tmp/m3-live.d/`(每次从 `tmp/m3.yaml` 与 `tmp/m3.d/` 复制,API 只改副本) |
+| 端到端 | `tmp/m3_check.sh` | 起真进程 + Admin API(另有 `allow: []` 与 `unix:` 两个小实例),断言鉴权、`ETag`/`If-Match`(含「磁盘上有一次没应用的编辑」那道闸)、先验后写、API 与 `SIGHUP` 共用一条应用路径、上一次能用的配置与坏文件回退(`/config/history`、`/config/rollback` 已删,两个路径断言 404)、审计行、状态视图、行级视图与启停(`GET /sites` 的 `live`/`file`、`PUT /sites/{name}/enabled` 的只改一行与 `unchanged`、`POST /check/site` 拼回运行配置校验(含「校验不落盘」:fragment 的字节与 mtime 都不动)、`GET /whoami` 的角色与地址)、条目级写入(只改那一个条目,注释与邻居不动;`DELETE /sites/{name}` 剪掉那一个条目的几行 —— 条目上面的注释与隔壁那条流式写法的站点都留着、定义在 fragment 里的从 fragment 里剪、剪空的分片照样解析、最后一个站点删不掉且文件/版本/运行中的路由都不动;换行写的 flow 序列也认;站点定义在 `tmp/m3-live.d/10-site.yaml` 这个 fragment 里时也走一遍,含被拒编辑的还原、以及 fragment 写入与 `SIGHUP` 并发六轮)、写入穿过符号链接且不洗掉 `0600`、`ui: false` 的实例上页面路由不存在而 API 照答、兜底站点被关掉时 `check` 的 warn;`X-Orbweb-Note` 的落点(中文备注按原样进审计行的 `note` 键、备注里的 `%0A` 变成空格所以一次变更仍只多一行 —— 断言的是审计文件的行数、不带这个头时那一行里没有 `note` 键、250 字截到 200 字、被拒的写带着备注回 `422` 且日志行尾照样有备注但不多审计行,而**原句一个字不许动** —— 已有的 grep 靠它);配置写在 `tmp/m3-live.yaml` 与 `tmp/m3-live.d/`(每次从 `tmp/m3.yaml` 与 `tmp/m3.d/` 复制,API 只改副本) |
 | 端到端 | `tmp/fb_check.sh` | 起真进程 + 一个静态站点(19 项),验「上一次能用的配置」这一份缓存:启动后缓存目录里那份与盘上的一致、权限抄入口文件;把入口文件改坏再启动 —— console 两行中文说清为什么起不来、改用了哪份缓存,站点照样命中(缓存里的相对 `root` 仍解析到配置目录,这是走 `Config::load_with` 读取替换而不是去缓存目录里 load 的原因)、`/status` 的 `fallback` 指向缓存目录、`GET /config` 给的是盘上那份坏文件;修好后 `POST /reload` 让 `fallback` 回到 `null` 并把缓存刷成新那份;删掉缓存再改坏 = 照旧启动失败并说明没有可用缓存;`check` 不写缓存 |
 | 端到端 | `tmp/ws_check.sh` | 起真进程 + 一个自己写的 RFC 6455 echo 后端(`tmp/ws_echo.py`)与裸 socket 客户端(`tmp/ws_client.py`),断言 101 握手与它转发的头、切换之后双向字节(小帧、66000 字节这种一帧装不下的、分片的、ping/pong、close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 的位置不缓存 101、热加载不断已有隧道、`read_timeout` 会掐掉空闲隧道、TLS 上 h1 隧道而 h2 不隧道。帧的编解码自己写,所以「过了代理」是真的过了代理 |
 | 端到端 | `tmp/h2_check.sh` | 起真进程,一个站点当前端、另一个站点当前端用 TLS 回源到自己:前端只听明文,所以后端日志里的 `HTTP/2.0` 只可能来自回源那一跳。断言 `upstreams.*.h2` 真的换了 ALPN(`h2: true` 后端记 `HTTP/2.0`,`h2: false` 记 `HTTP/1.1`)、监听口对要求 h2 的客户端给出 h2、头与 `Host` 与 80 KB 请求体(五个 h2 帧)原样到达、后端的 500 原样回来、以及 `h2: true` 配明文后端不会把能用的后端弄坏(ALPN 只在 TLS 上存在) |
