@@ -10,7 +10,7 @@
 | M2 | nginx 基础功能补齐 | nginx 常用指令集覆盖,热加载与零停机升级通过打流验证 | **已完成**(压缩按计划不做),见 TODO.md 2.1;热加载已打流验证,零停机升级只在 Linux 可验 |
 | M3 | 动态配置 + Admin API | 不 reload 改站点/后端并生效,变更可回滚 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、回滚、后端摘除/恢复、按 URL/前缀 purge 已过 `tmp/m3_check.sh`(238 项)与 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,要 `--upgrade`,见 [07-admin-api.md](07-admin-api.md) |
 | M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 40 项:首次签发要人点一下、续期自动、CA 挂掉后从磁盘恢复、整单作废时点名那个名字);**真实域名签发也已过**两次(生产 Let's Encrypt:一次 HTTP-01 穿过 Cloudflare,下单到装好 8 秒;一次 `backrun.cn` 直连,15 秒);自动续期只能等窗口打开(预置进来的那张到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口),见 TODO.md 6.3 与 [08-tls-acme.md](08-tls-acme.md) |
-| M5 | Web UI + 可观测性 | 浏览器完成建站 → 签发 → 看指标全流程 | **已完成**:页面挂在 admin 口的 `/ui/`(内嵌),浏览器走通「填 token 登录换会话 cookie → 新建站点 → 校验 → 写回 → 立刻生效 → 登出」与 `viewer` 只读;`/metrics`、`/healthz`、`/readyz`、运行期日志级别已过 `tmp/metrics_check.sh`(55 项);日志实时流(SSE)与指标图也已在页面上(数据只有 `/metrics` 那份文本,曲线是页面差分的,不存时间序列),见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md) |
+| M5 | Web UI + 可观测性 | 浏览器完成建站 → 签发 → 看指标全流程 | **已完成**:页面挂在 admin 口的 `/ui/`(内嵌),浏览器走通「输密码登录换会话 cookie → 新建站点 → 校验 → 写回 → 立刻生效 → 登出」;`/metrics`、`/healthz`、`/readyz`、运行期日志级别已过 `tmp/metrics_check.sh`(55 项);日志实时流(SSE)与指标图也已在页面上(数据只有 `/metrics` 那份文本,曲线是页面差分的,不存时间序列),见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md) |
 
 M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API 上。M4 与 M5 之间没有硬依赖,但 SNI 逐连接选证是证书页能看到东西的前提,所以顺序上 M4 先。
 

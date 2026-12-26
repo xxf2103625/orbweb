@@ -12,12 +12,15 @@ const ACCOUNT = "orbweb";
  * 没有有效会话时整个页面就是这一屏(门在 `router/BasicLayout.tsx`):菜单、面包屑、别的页面都不
  * 渲染,所以「没登录只能看登录页」不靠每个页面自己判断(docs/07-admin-api.md 的「认证」)。
  *
- * 只有一个密码框。密码是服务端启动时打印在 console 的那一条,也写在配置目录的
- * `admin-account.json` 里(0600);它只出现在 `POST /login` 这一次请求里,之后靠 HttpOnly 的会话
- * cookie,浏览器存储里不留凭据。
+ * 只有一个密码框。密码只出现在 `POST /login` 这一次请求里,之后靠 HttpOnly 的会话 cookie,浏览器
+ * 存储里不留凭据。这张卡片也是页面唯一解释「密码从哪来、怎么换」的地方,所以两种来源都要说到:
+ * 写了 `server.admin.password` 就以它为准(没有那个文件),没写才是生成一个并记在
+ * `admin-account.json` 里(0600)。
  */
 export default function LoginScreen() {
   const login = useSession((state) => state.login);
+  const probe = useSession((state) => state.probe);
+  const probeError = useSession((state) => state.probeError);
   const client = useQueryClient();
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -82,9 +85,25 @@ export default function LoginScreen() {
           登录
         </Button>
         {problem ? <Alert type="error" showIcon style={{ marginTop: 12 }} title={problem} /> : null}
+        {/* 问 `/whoami` 没问通(不是 401):会话可能还活着,别让人以为密码错了 */}
+        {probeError && !problem ? (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginTop: 12 }}
+            title={`问 \`/whoami\` 没问通:${probeError}`}
+            description="这不是密码不对。管理口此刻答不上来,或者这个地址不在 server.admin.allow 里。"
+            action={
+              <Button size="small" onClick={() => void probe()}>
+                再试一次
+              </Button>
+            }
+          />
+        ) : null}
         <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0, fontSize: 12 }}>
-          密码在服务端启动时打到 console,也写在配置目录的{" "}
-          <Typography.Text code>admin-account.json</Typography.Text> 里(0600)。删掉那个文件再重启就是换一个密码。
+          没写 <Typography.Text code>server.admin.password</Typography.Text> 时,密码在服务端启动时打到
+          console,也记在配置目录的 <Typography.Text code>admin-account.json</Typography.Text>{" "}
+          里(0600),删掉那个文件再重启就是换一个密码;写了就以配置为准,那个文件既不读也不写。
         </Typography.Paragraph>
       </Card>
     </div>

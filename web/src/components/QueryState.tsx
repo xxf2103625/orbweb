@@ -90,7 +90,7 @@ interface QueryStateProps<T> {
   query: QueryLike<T>;
   /** 首次加载的占位；默认一段骨架屏，页面原本用的是 Skeleton 就照传 */
   loading?: ReactNode;
-  /** `enabled: false`（通常是还没填 token）时显示什么；默认一句「先填 token」 */
+  /** `enabled: false`（通常是还没登录）时显示什么；默认一句「还没开始读」 */
   notStarted?: ReactNode;
   /**
    * 成功态的内容。给函数则直接拿到 `data`（`QueryState` 已保证它不是 `undefined`），
@@ -110,7 +110,7 @@ interface QueryStateProps<T> {
 export default function QueryState<T>({ query, loading, children, notStarted }: QueryStateProps<T>) {
   const noData = query.isPending || query.data === undefined;
   if (query.isError && noData) return <QueryError query={query} />;
-  // 没开始 ≠ 正在加载:骨架屏在这儿会一直转,而原因(没有可用凭据)只有顶栏那条提示说过一次
+  // 没开始 ≠ 正在加载:骨架屏在这儿会一直转,而原因(还没有效会话)只有登录屏说过一次
   if (noData && query.fetchStatus === "idle") {
     return (
       <>
@@ -119,7 +119,7 @@ export default function QueryState<T>({ query, loading, children, notStarted }: 
             type="info"
             showIcon
             title="还没开始读"
-            description="这一页要读配置,先在右上角填一个 server.admin 里的凭据。"
+            description="这一页要读配置,而它只在登录之后才发请求:先登录。"
           />
         )}
       </>

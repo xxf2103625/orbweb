@@ -91,8 +91,8 @@ function errorSentence(body: unknown, status?: number): string {
 }
 
 /**
- * 401 只清会话,不跳登录页:清掉之后顶栏的登录框会重新出现(见 router/BasicLayout)。会话过期、
- * 服务重启、手填的 token 打错,在这里都是同一件事 —— 服务端说了算。
+ * 401 只清会话,不跳登录页:清掉之后门会渲染整屏登录页(见 router/BasicLayout)。会话过期、服务
+ * 重启、密码换过了,在这里都是同一件事 —— 服务端说了算。
  */
 http.interceptors.response.use(
   (resp) => resp,

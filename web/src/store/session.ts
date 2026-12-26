@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { api, registerAuthHooks } from "../api/http";
+import { ApiError, api, registerAuthHooks } from "../api/http";
 import type { Whoami } from "../api/types";
 
 /**
@@ -15,6 +15,12 @@ interface Session {
   who: Whoami | null;
   /** 第一次 `/whoami` 问完了吗(成功失败都算):没问完之前既不给页面也不亮登录页 */
   probed: boolean;
+  /**
+   * 问 `/whoami` 失败的**非 401** 原因(连不上、403、5xx、正文不是那个形状)。
+   * 401 就是「没登录」,登录屏不必解释;其余那些要说出来 —— 会话可能还活着,那时候让人把 24 位
+   * 密码重输一遍是折磨人。
+   */
+  probeError: string | null;
   clear: () => void;
   /**
    * `POST /login`:用账号 `orbweb` 的密码换会话,然后问一次 `/whoami` 拿权威身份。
@@ -30,6 +36,7 @@ interface Session {
 export const useSession = create<Session>((set, get) => ({
   who: null,
   probed: false,
+  probeError: null,
   clear: () => set({ who: null }),
   login: async (password) => {
     await api.post("/login", { password }, { silent: true });
@@ -50,11 +57,18 @@ export const useSession = create<Session>((set, get) => ({
   probe: async () => {
     try {
       const who = await api.get<Whoami>("/whoami", { silent: true });
-      set({ who, probed: true });
+      set({ who, probed: true, probeError: null });
       return who;
-    } catch {
-      // 401 已经被拦截器清过会话;这里只把身份落成「没登录」,登录屏由门渲染
-      set({ who: null, probed: true });
+    } catch (e) {
+      // 401 已经被拦截器清过会话;这里只把身份落成「没登录」,登录屏由门渲染。其余的失败不是
+      // 「没登录」,那句话得留在屏上,并留一条再问一次的路(门只在挂载时问一次)。
+      const reason =
+        e instanceof ApiError && e.status !== 401
+          ? e.message
+          : e instanceof ApiError
+            ? null
+            : "网络异常,orbweb 没有应答";
+      set({ who: null, probed: true, probeError: reason });
       return null;
     }
   },
