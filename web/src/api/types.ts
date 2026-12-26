@@ -51,6 +51,8 @@ export interface UpstreamRow {
 export interface ListenerRow {
   listen: string;
   sites: number;
+  /** 这个口是不是 TLS 口(`listen[].tls`);新建站点靠它说「勾 https」是勾哪个口 */
+  tls: boolean;
 }
 
 export interface CacheStatus {

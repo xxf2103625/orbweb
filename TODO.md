@@ -1132,9 +1132,42 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 
 一处记下的连带影响:`tmp/m3_check.sh` 里 `GET /sites` 的名单从 `frag,gone,one` 变成 `frag,gone,one,two` —— 从前那个 `two` 是被「回滚到版本 1」抹掉的,现在没有任何东西会撤掉一次已接受的写入,这正是这次改动的定义。
 
+### 6.28 「新建站点」能选静态目录、路径前缀、勾 HTTPS(已执行)
+
+一个口径:`form=three-shape`(弹窗管「先建起来」这一件事 —— 挂哪些监听口、这条 location 的前缀、这一条拿什么回;`try_files`/`cache:`/`access:`/限速还是编辑页的活)。用户原话是「先按1改,新建弹窗能选静态目录、path前缀、勾https」。
+
+**后端只补了一个事实**:`/status.listeners[]` 多一个 `tls`。HTTPS 不能靠监听口的名字猜(`-tls`、`443` 都是写配置的人的口味),而页面上「同时挂 HTTPS」必须知道哪个口真的是 TLS 口。`ReloadableTable` 多带一个 `tls: bool`,`Applier::sites()` 换成 `listeners()`(返回 `(id, 站点数, tls)`;旧名字只有一个调用点,留着两个名字会撒谎)。这个字段不需要刷新:`listen[].tls` 在 `structural_parts` 里(按 listener 一条,含 `(&l.addr, &l.tls, &l.connection_read_buffer)`),开/关 TLS 是 `--upgrade`,新进程必然建新表。
+
+**前端**:`newSite.ts` 的 `NewSite` 多 `path?`/`root?`,多出 `normalizePath` 与 `hasTlsListener`;`siteBlock` 的分支变成 `upstream` → `upstream:` / `root` → `root:` / 都没有 → 原样的 `return: 404`。弹窗多三样:「这个站点回什么」三选一(转发给后端 / 静态目录 / 先回 404)、「路径前缀」(`Input` 的 `addonBefore` 把 `/` 摆在框外)、「同时挂 HTTPS」勾选框。预览与提交走同一个 `toSite()`,所以「看到的这几行」就是「写下去的这几行」。
+
+三个不那么显然的决定:
+
+- **「同时挂 HTTPS」是从 `listen` 算出来的,不是第三个独立状态。**勾 = 所有 TLS 口都在 `listen` 里;点它就把 TLS 口整批加进去或整批拿掉。这样勾选框与监听口多选框永远不会互相打脸(手动在下拉里选上 `web-tls`,勾自己就亮了)。这个实例没有 TLS 口时勾不上,旁边写清楚为什么:要先在入口文件里加一个 TLS 口。
+- **静态目录不写 `index:`。**`config.rs:836` 的默认就是 `["index.html","index.htm"]`,写出来只是噪音。但 `root` 与路径前缀的关系必须在框下说清:`root` 把整条路径接在目录后面(nginx 同义),前缀填了 `site` 就是找 `<目录>/site/…`,要前缀被去掉得把 `root:` 换成 `alias:`(`staticfile.rs:346`)—— 这一句不写,用户会以为静态目录 + `/site` 就是「把那个目录挂到 `/site`」。
+- **`path` 的规范化放在 `newSite.ts`。**`/api/` 与 `/api` 在 orbweb 里是一回事,预览与文件必须同一个形状;前导也收一下,因为框外已经摆着一个 `/`,手快的人会再敲一个。
+
+实测(预览实例 `tmp/ui-preview.yaml`,明文 18080 / TLS 18443,两笔都是页面上点出来的):
+
+| 情形 | 实测 |
+| --- | --- |
+| 静态目录 + 勾 HTTPS | 预览就是 `- name: "demo-static"` / `listen: [web-tls, web]` / `- path: /` / `root: "../conf/conf.d/htdocs"`,没有 `upstream`、没有 `index`;toast `已新建站点「demo-static」,挂在 HTTPS 监听口上;这个 Host 的证书还要在证书页点一次「签发」`;`curl -H 'Host: static.demo.local' :18080/index.html` → `200 text/html 139`,同 Host 走 `:18443` 也是 `200 … 139`,目录里没有的 `nope.txt` → `404` |
+| 后端 + 前缀 `api` | 预览 `- path: /api` + `upstream: "echo"`;`curl -H 'Host: api.demo.local' :18080/api/things` → `200`,`/` → `404`(这个站点确实没有 `/` 那条 location);toast 是原样的 `已新建站点「demo-api」`,没提证书 |
+| 下拉里的监听口 | `web`、`web-tls · HTTPS`(标出来的依据是 `/status` 的 `tls`,不是名字) |
+| 没有 TLS 口的实例 | 勾选框禁用,旁边是「这个实例没有配 TLS 监听口(入口文件里 `listen[].tls`),所以勾不了 https —— 要先加一个 TLS 口。」 |
+
+验证:
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo fmt` + `cargo clippy --all-targets -- -D warnings` | exit 0 |
+| `cargo test` | **236 passed / 0 failed** |
+| `tmp/m3_check.sh` | **300 passed / 0 failed**(+1:两个明文监听口都自报 `tls=false`) |
+| `pnpm test` / `tsc -b` / `lint` / `build` | **124 passed**(+5:静态目录块、后端与目录同时给、前缀写进 `path`、`normalizePath`、`hasTlsListener`)/ 0 / 0 / 通过 |
+| 浏览器 | 两笔创建都在页面上完成,列表立刻出现(`demo-static` 的后端列显示「只回静态/return」),站点数 5(去重)、监听口 `web(5)、web-tls(4)` |
+
 ## 7. 验证方案
 
-- [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
+- [x] 前端:`cd web && pnpm test` 124 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
 - [x] 单元:`cargo test` 161 项(管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
 - [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 142 项 + `tmp/m3_check.sh` 238 项 + `tmp/cache_check.sh` 77 项 + `tmp/watch_check.sh` 25 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道

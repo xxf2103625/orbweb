@@ -12,11 +12,29 @@ export interface NewSite {
   name: string;
   serverNames: string[];
   listen: string[];
-  /** 不给就是一个只回 404 的站点 */
+  /** 这条 location 的前缀,不给就是 `/`。`/api` 这种前缀要能填,否则「`/api` 转后端 + `/` 走静态」
+   *  这种两行的结构就得建完之后手写 */
+  path?: string;
+  /** 三选一:回源到这个后端 … */
   upstream?: string;
+  /** … 或从这个目录回静态文件(`index` 的默认值就是 `index.html`/`index.htm`,所以不用写)… */
+  root?: string;
+  /** 都不给就是一个只回 404 的站点 */
 }
 
 const quote = (value: string): string => `"${value.replaceAll('"', '\\"')}"`;
+
+/**
+ * 把用户填的前缀写成 YAML 里那个形状:必须有前导 `/`,末尾不留 `/`(`/` 本身除外)。
+ * `path: /api/` 与 `path: /api` 在 orbweb 里是一回事,写出来只有一种,免得预览与文件对不上。
+ */
+export function normalizePath(path?: string): string {
+  const trimmed = (path ?? "").trim();
+  if (trimmed === "" || trimmed === "/") return "/";
+  const withSlash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  // 前导也收一下:输入框把 `/` 摆在框外,手快的人还会再敲一个
+  return withSlash.replace(/^\/+/, "/").replace(/\/+$/, "") || "/";
+}
 
 /** 生成文件里的那几行(缩进照 `sites:` 下的既有条目:条目 2 空格、字段 4 空格) */
 export function siteBlock(site: NewSite): string {
@@ -25,14 +43,22 @@ export function siteBlock(site: NewSite): string {
     `    server_names: [${site.serverNames.map(quote).join(", ")}]`,
     `    listen: [${site.listen.join(", ")}]`,
     "    locations:",
-    "      - path: /",
+    `      - path: ${normalizePath(site.path)}`,
   ];
   if (site.upstream) {
     lines.push(`        upstream: ${quote(site.upstream)}`);
+  } else if (site.root) {
+    lines.push(`        root: ${quote(site.root)}`);
   } else {
     lines.push("        return:", "          status: 404", '          body: "no route for this path\\n"');
   }
   return `${lines.join("\n")}\n`;
+}
+
+/** 这个站点挂的监听口里有没有 TLS 口 —— 决定了「https 能不能用」这件事要不要提醒用户 */
+export function hasTlsListener(listeners: { listen: string; tls: boolean }[], listen: string[]): boolean {
+  const chosen = new Set(listen);
+  return listeners.some((row) => row.tls && chosen.has(row.listen));
 }
 
 /**
