@@ -175,8 +175,8 @@ function EditServers({
     }
     setBusy(true);
     try {
-      const result = await putServers(row.name, servers, etag);
-      message.success(`「${row.name}」现在有 ${servers.length} 个后端,配置版本 v${result.version}`);
+      await putServers(row.name, servers, etag);
+      message.success(`「${row.name}」现在有 ${servers.length} 个后端`);
       await client.invalidateQueries({ queryKey: ["status"] });
       onClose();
     } catch (error) {

@@ -5,7 +5,7 @@
 #   $BIN run -c tmp/ui-preview.yaml
 #
 # 页面 http://127.0.0.1:18088/ui/。这里故意不写 `server.admin.password`,所以密码是启动时生成的:
-# 打到 console 的那两行中文里有它,同目录的 `tmp/admin-account.json`(0600)里也有它。
+# 打到 console 的那两行中文里有它,同目录的 `tmp/admin-account.txt`(0600)里也有它。
 # 两个站点各有用处:preview.local 是静态目录(带 autoindex 与 gzip),
 # app.preview.local 走反代,其中 /down 指向没人监听的 upstream,好在「后端」那一页留下红的行。
 
@@ -88,3 +88,10 @@ sites:
           default_ttl: 30s
         response_headers:
           X-Served-By: orbweb
+  - name: "demo-shop"
+    enabled: true
+    server_names: ["shop.demo.local"]
+    listen: [web, web-tls]
+    locations:
+      - path: /
+        upstream: "echo"

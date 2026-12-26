@@ -20,7 +20,7 @@ export interface YamlEditorProps {
   invalid?: boolean;
   placeholder?: string;
   "aria-label"?: string;
-  /** 右上角:目标文件、版本号、只读说明 */
+  /** 右上角:目标文件、只读说明 */
   extra?: ReactNode;
 }
 

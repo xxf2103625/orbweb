@@ -72,7 +72,7 @@ export default function Sites() {
     // `If-Match` 得有当前版本号,而版本号只来自 `GET /status`。第一次轮询回来之前点开关,发出去
     // 的会是 `If-Match: "0"` —— 版本从 1 起,那就是一次注定的 412,不如直接不让人点。
     if (status.data === undefined) {
-      message.warning("还没读到当前配置版本,稍等一下再点");
+      message.warning("还没读到运行中的配置状态,稍等一下再点");
       return;
     }
     setPending(site.name);
@@ -82,7 +82,7 @@ export default function Sites() {
         // 文件里本来就是这个值:没有新版本,报「已启用」是骗人
         message.info(`「${site.name}」本来就是${enabled ? "启用" : "停用"}的,没有改动`);
       } else {
-        message.success(`「${site.name}」已${enabled ? "启用" : "停用"},配置版本 v${result.version}`);
+        message.success(`「${site.name}」已${enabled ? "启用" : "停用"}`);
       }
       await query.refetch();
       await client.invalidateQueries({ queryKey: ["status"] });
@@ -134,7 +134,6 @@ export default function Sites() {
             style={{ marginBottom: 12 }}
             column={{ xs: 1, sm: 2, xl: 4 }}
             items={[
-              { key: "version", label: "配置版本", children: `v${data.version}` },
               { key: "pid", label: "进程", children: data.pid },
               { key: "uptime", label: "运行", children: duration(data.uptime_secs) },
               {
