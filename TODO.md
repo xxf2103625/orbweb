@@ -985,6 +985,41 @@ body 一直跟着进程走:重启即空,`stale-while-revalidate` 与 `stale-if-e
 
 同一轮回归(macOS):`m2 309`、`m3 274`、`cache 170`、`metrics 55`、`logs 36`、`ws 44`、`h2 20`、`watch 27`、`acme 66`(flock)、`dns01 32`,全绿。
 
+### 6.25 部署到 xg:攒着的 25 个提交上真机 + 开 `server.file_cache`(已执行)
+
+12:52-13:00,`8088d10`(线上是 `adb1f6f`,中间 25 个提交:`file_cache`、`cache.dir` 磁盘后端、`keepalive_time`、inotify watcher、`.br`/`.zst` 替身、`fallback` 链、location 级 `redirect_https`、purge 整缓存、B1-B4 那批每请求开销、flake 那三条)。流程照 docs/05:`rsync` 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`,先 `cd web && pnpm build` —— `web/dist` 比 `web/src` 旧,直接拷会发旧 bundle)→ xg 上 `cargo build --release --locked` **3m51s** → **新二进制先对线上配置跑 `check`**:`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` → `install -m 0755` + `mv -f` → docs/05:230-242 的两段交接。产物 sha256 前缀 `705f964807709050`,26 263 736 字节。
+
+**这次同时改了配置**:`server.file_cache: 8m`(静态路径的小热文件字节缓存,6.18)。它是结构性键(`reload.rs:97` 把它和 `server.cache` 放同一格),所以必须跟 `--upgrade` 同一次动 —— 正好在交接之前把它写进 `/etc/orbweb/orbweb.yaml`,新进程一起来就带着它。**回滚是二进制与配置一起回**:线上那个旧二进制不认这个键,拿改过的配置跑它是
+
+```text
+orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected one of `threads`, …, `auto_tls` at line 23 column 3
+```
+
+两份备份:`/usr/local/bin/orbweb.prev-20261226`、`/root/orbweb.yaml.bak-20261226`。
+
+交接实测(整段期间每 200ms 打一对请求:`http://127.0.0.1/` 带 `Host: www.backrun.cn`,加 `https://www.backrun.cn/` 用 `--resolve` 钉本机):
+
+| 读数 | 结果 |
+| --- | --- |
+| 交接期间的请求 | **468 次,0 次不寻常**(2xx/3xx/4xx 都算寻常,`000` 连不上算不寻常);日志在 xg `/tmp/deploy-probe.log` |
+| 交接时间线 | 12:56:16 接棒进程起来、`SIGQUIT sent to pid 3108296` → 12:56:17 新配置生效、两个 listener 起来 → 12:56:36 旧进程 `SIGQUIT received, sending socks` / `listener sockets sent` → 12:56:41 旧进程 `Shutting down 0.0.0.0:443`/`:80`,同一秒新进程 `admin api on http://127.0.0.1:8088`。两个进程同时持有监听口 25 秒 |
+| `bind_waiting` | 第三次在真机出现,等的是还没排空的旧进程,4 秒后拿到端口 —— 与 6.8 同一条,不是失败 |
+| 归位核对 | `MainPID` = pid 文件 = **3143789**;80/443/8088 同一个 pid;`pgrep -a orbweb` 只剩这一个;drop-in 已删,unit 的 `ExecStart` 回原样 |
+
+交接之后:`/status` `version 1`、`cache {budget: 67108864, entries: 0}`;`/certs` 六张(`sni_unmatched 0`),`days_left` 32~88;`/sites` 8 个全启用;`/logs` 的行还是那套字段(`listener=… site=…` 在);公网六个域名全 200 / `http/2` / `content-encoding: gzip`,backrun 两张 `server: orbweb`,rust-doc.com 那四个 `server: cloudflare`(Cloudflare 在前面,与 6.3/6.8 一致);新进程日志里只剩两条已知 warn:`no certificate for rust-doc.com`(apex 没 A 记录的真话)与上面那句 `bind_waiting`。
+
+`tmp/upgrade_check.sh` 拿部署产物在 xg 上重跑:**23 项全绿**。中间我又踩了一遍 6.8 记过的那个坑:只拷脚本没拷 `tmp/echo.py`,十个走反代的断言全红在 `502`(`13 checks passed, 10 failed`),拷上就绿 —— 检查产物留在 `/root/orbweb-check/`。
+
+读数(口径写明,不与 6.8 的 59.7 MiB 对撞,那个是另一个 uptime):新进程 uptime 6 分钟时 `ps` 的 RSS **46.2 MiB / 18 线程**,同一刻 `systemctl show -p MemoryCurrent` = **33.8 MiB**。前者算共享的 text 页,后者是 cgroup 记的账,两个口径各是各的数。
+
+三个记下的事:
+
+- **`file_cache` 现在没有观测面**:没有启动日志行,`/metrics` 里也没有它的那一对(只有响应缓存的 `orbweb_cache_budget_bytes` / `orbweb_cache_bytes_held` / `orbweb_cache_responses_total`)。线上因此只能证明它开着(这个键只有新二进制认,进程起来了就是开着),证明不了命中。要看得见,得照 `server.cache` 那一对加 gauge。
+- **响应缓存在 xg 上是空转**:`server.cache.max_bytes: 64m` 配着,但 `conf.d/*.yaml` 里没有一个 location 写 `cache:` —— `entries: 0` 不是刚重启才空,是本来就没有东西进得去。开哪个 location 是行为变化(内容新旧由缓存说话),没点头不动。
+- **约 12-28 有一次真续期**:`book.rust-doc.com` 剩 32 天,窗口是到期前 30 天(`auto_tls: renewing 30d before expiry`)。这是新二进制上第一次真的自动续期,过两天看一眼 `/certs` 的 `days_left` 有没有回到 90 附近。待观察那条(自签证 2027-02-22 进窗口)不变。
+
+部署机上的完整记录:`/root/orbweb-xg-issues.md`。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
