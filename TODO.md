@@ -1479,6 +1479,42 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 验证:`pnpm exec tsc -b` 0、`pnpm lint` 干净、`pnpm test` **187/0**、`pnpm build` + `cargo build` 通过(浏览器实走上表)。
 
 
+### 6.37 「编辑」改成表单弹窗,整屏那一屏删掉(已执行)
+
+用户口径三句话:删掉 `/ui/site/*` 这条路由;把现在「编辑」的事件挪到「配置」按钮上;「编辑」改成弹窗,内容是表单,把这条站点绑到和新建站点类似的 form 上,而不是直接编辑配置文件。
+
+于是分工变成:**「编辑」= 表单弹窗(新),「配置」= 那几行 YAML 的弹窗(上一轮的「编辑」改名挪位),整屏那一屏和它的路由一起删**。
+
+**改了什么。**
+
+- `siteForm.ts`(新,315 行)+ `siteForm.test.ts`(新,18 项):表单值 ⇄ 条目文本的纯函数。`readSiteForm(block)` 读出 `server_names` / `listen` / 每条 location 的 `path` 与「回什么」;`applySiteForm(block, values)` 只重写**真的变了的行**。这与后端 `edit.rs` 是同一口径:按行区间替换,绝不"解析再序列化",否则注释与键顺序就没了。
+- `SiteFormModal.tsx`(新):字段照 `NewSiteModal`(Host `Select mode=tags`、监听口多选 + 「同时挂 HTTPS」、前缀 `addonBefore="/"`、回什么三选一),多出一格「改哪一条 location」;写回走条目级 `POST /check/site` → `PUT /sites/{name}` + `If-Match` + `X-Orbweb-Note`,确认那一步直接复用 `DiffPreview`,所以 diff、412 两条出路、备注与「配置」逐字相同。
+- `Sites.tsx`:「编辑」开表单弹窗,「配置」开 YAML 弹窗(标题改成「配置站点…」),站点名那一格也开表单(手机上划到行尾才够得着操作列);`NewSiteModal` / `CopySiteModal` 通知里的「去编辑这一条」从 `navigate("/site/…")` 改成 `onEdit(name)` 回调,由列表页开表单弹窗,点完把那条通知 `destroy` 掉。
+- 删:`pages/SiteEditor.tsx`(94 行)、路由 `site/:name`、`meta.ts` 的 `SITE_EDIT` 与 `metaFor` 的前缀分支、`BasicLayout.tsx` 里给面包屑解站点名那 12 行、`SiteEditorCore` 的 `extra`/`EditorState`/`rows`(唯一调用者是那个页面)。
+- 顺带:`NotFound.tsx` 那份手抄的地址清单改成从 `ROUTE_META` 现取(它还写着已删掉的 `/site/<名字>`,而 `/listeners`、`/logs`、`/metrics` 压根没列),按钮文案从「回站点列表」改成它真正去的「回概览」。
+
+**不那么显然的几个决定。**
+
+- **表单写回仍走 `PUT /sites/{name}`,不走 `PUT /config`**:前者按行区间替换,注释与键顺序留得住;后者是整份替换,表单不该碰整份。
+- **站点名只读**:`PUT /sites/{name}` 要求正文里的 `name` 与路径一致(不一致 422),所以改名只能去「配置」,表单里那格灰着并写明原因。
+- **多 location 一次只改一条**,并且明说:下拉把每条 `path:` 列出来,没选中的一个字不动。悄悄只改第一条是最坏的行为。
+- **两种条目表单用不了**,弹窗里点名而不是给个空表:单行 flow 写法(`- {name: …}`)没有行可替换(启停接口在同一处也是这么拒绝的);没有 `locations:` 的条目没有前缀可改。
+- `useWatch([])` 给的是**半份**对象(刚打开时字段还没落地),每个字段都得自己兜默认值 —— 少兜一个就在 `undefined.length` 上炸,这是本轮实测里唯一一个真崩溃。
+
+实测(浏览器实走,1440 与 390×844):
+
+| 动作 | 结果 |
+| --- | --- |
+| 改 Host(加 `www.demo.local`) | diff `+1 / −1`;`git diff` 只有 `server_names:` 那一行,条目上方的中文注释与 `listen:`/`index:`/`gzip:` 原样 |
+| `preview-app` 选第 2 条 location,回什么换成静态目录 | `upstream: echo` → `root: "../conf/conf.d/htdocs"`,紧跟的 `cache:`(含其中注释)与 `response_headers:` 原样,第 1 条 `/down` 没动 |
+| 写回前另一头 curl 写过一次(版本 1→2) | `有人在你读之后改过这份配置` + 后端原句 + `重新拉取(放弃我这份)` / `用我这份覆盖`;点前者后表单按文件重填 |
+| 新建站点 → 通知「去编辑这一条」 | 通知消失(可见数 1→0),开的是表单弹窗并按那一块填好;随后删掉该站点,行数回到 3 |
+| 直链 `/ui/site/demo-shop` | 404 那一屏,清单是从 `ROUTE_META` 现取的八条,按钮 `回概览` |
+| 390×844 | 弹窗 374 宽左右各留 8,页面宽度 390,`.ant-modal-wrap` 可视 844 / 内容 1377 / 要划 533,划到底 `关闭` 与 `没有改动` 完整可点 |
+
+验证:`cd web && pnpm exec tsc -b` 0、`pnpm lint` 干净、`pnpm test` **205/0**(基线 187 + 新增 18)、`pnpm build` + `cargo build` 通过;上表全部浏览器实走,`tmp/ui-preview.yaml` 测完 `git checkout` 还原。Rust 侧本轮没动。见 docs/09 的页面范围表(站点表单 / 站点配置两行)与验收。
+
+
 ### 6.38 日志页那一档不叫「错误日志」(已执行)
 
 用户口径:「日志里的错误日志标签错误,改成系统日志」。

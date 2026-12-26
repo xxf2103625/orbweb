@@ -49,7 +49,16 @@ const toSite = (values: Partial<FormValues>): NewSite => ({
  * 回(后端 / 静态目录 / 先回 404)。再往下的东西 —— `try_files`、`cache:`、`access:`、限速 —— 是
  * 站点编辑页的活,这里塞进去只会让一个「先建起来」的动作变成填表。
  */
-export default function NewSiteModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+export default function NewSiteModal({
+  open,
+  onClose,
+  onEdit,
+}: {
+  open: boolean;
+  onClose: () => void;
+  /** 「去编辑这一条」:列表页拿它打开表单弹窗(路由表里没有「整屏的站点编辑」那一屏了) */
+  onEdit: (name: string) => void;
+}) {
   const { notification } = App.useApp();
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -112,7 +121,11 @@ export default function NewSiteModal({ open, onClose }: { open: boolean; onClose
               <Button
                 size="small"
                 type="primary"
-                onClick={() => navigate(`/site/${encodeURIComponent(site.name)}`)}
+                onClick={() => {
+                  // 点完这条通知就该让路:它还挂着的时候新开的弹窗像被压在下面
+                  notification.destroy(`new-site-${site.name}`);
+                  onEdit(site.name);
+                }}
               >
                 去编辑这一条
               </Button>

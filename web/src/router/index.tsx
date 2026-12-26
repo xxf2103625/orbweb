@@ -14,7 +14,6 @@ import NotFound from "../pages/NotFound";
  */
 const Overview = lazy(() => import("../pages/Overview"));
 const Sites = lazy(() => import("../pages/Sites"));
-const SiteEditor = lazy(() => import("../pages/SiteEditor"));
 const Upstreams = lazy(() => import("../pages/Upstreams"));
 const Listeners = lazy(() => import("../pages/Listeners"));
 const Certs = lazy(() => import("../pages/Certs"));
@@ -45,8 +44,8 @@ export const router = createBrowserRouter(
       children: [
         { index: true, element: <Navigate to="/overview" replace /> },
         { path: "overview", element: page(<Overview />) },
+        // 改某一条站点没有整屏那一屏了:「编辑」是表单弹窗,「配置」是 YAML 弹窗,都在列表里开
         { path: "sites", element: page(<Sites />) },
-        { path: "site/:name", element: page(<SiteEditor />) },
         { path: "upstreams", element: page(<Upstreams />) },
         { path: "listeners", element: page(<Listeners />) },
         { path: "certs", element: page(<Certs />) },

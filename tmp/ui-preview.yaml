@@ -6,6 +6,14 @@
 #
 # 页面 http://127.0.0.1:18088/ui/。这里故意不写 `server.admin.password`,所以密码是启动时生成的:
 # 打到 console 的那两行中文里有它,同目录的 `tmp/admin-account.txt`(0600)里也有它。
+#
+# 要在浏览器里打这三个 Host,得先让名字解析到本机 —— `*.demo.local` 不在 DNS 里,直接敲会吃
+# DNS_PROBE_FINISHED_NXDOMAIN:
+#   echo '127.0.0.1 demo.local shop.demo.local app.demo.local' | sudo tee -a /etc/hosts
+# 而且**端口要写**:站点挂在 18080(明文)与 18443(TLS,自签,浏览器会问一次)上,不是 80/443:
+#   http://shop.demo.local:18080/    https://shop.demo.local:18443/
+# 不动 hosts 也行,换 Host 头就行:
+#   curl -s -H 'Host: shop.demo.local' http://127.0.0.1:18080/
 # 两个站点各有用处:preview.local 是静态目录(带 autoindex 与 gzip),
 # app.preview.local 走反代,其中 /down 指向没人监听的 upstream,好在「后端」那一页留下红的行。
 
