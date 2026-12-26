@@ -50,6 +50,21 @@ use crate::tls::CertStore;
 /// Who changed the configuration, from `X-Orbweb-Actor`; the audit log is near useless without it.
 const ACTOR_HEADER: &str = "x-orbweb-actor";
 
+/// `X-Orbweb-Stage: 1` on `PUT /config`: write the entry file even when the change cannot be
+/// applied without `--upgrade`, instead of answering `409` and touching nothing. The Web UI's
+/// 「新建后端」 is the caller that needs it -- a new `upstreams:` entry is a new service, so no
+/// reload can bring it up, and a page that gets `409` has no way to create one at all.
+const STAGE_HEADER: &str = "x-orbweb-stage";
+
+/// Whether this write asked to stage. Anything that is not `1`/`true` means no: the default
+/// contract (「写进去的就已经生效」) is what every other caller gets.
+fn wants_stage(headers: &HeaderMap) -> bool {
+    headers
+        .get(STAGE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| matches!(value.trim(), "1" | "true"))
+}
+
 /// The cookie `POST /login` sets: `HttpOnly`, so a script that got injected into the page cannot
 /// read out the value that *is* the credential.
 const SESSION_COOKIE: &str = "orbweb_session";
@@ -1223,13 +1238,31 @@ async fn logout(State(state): State<Arc<AdminState>>, req: Request) -> Response 
 
 /// `{"ok": true, "version": …}` for an accepted change, plus what it did.
 fn accepted(version: u64, sites_before: usize, sites_after: usize) -> Response {
-    Json(json!({
+    accepted_extra(version, sites_before, sites_after, &[])
+}
+
+/// The `{"ok": true, "version": …}` tail every accepted write answers with, plus whatever the
+/// handler needs to say about *this* kind of acceptance. Only the staged `PUT /config` uses the
+/// extras, so every other endpoint's contract stays exactly as documented.
+fn accepted_extra(
+    version: u64,
+    sites_before: usize,
+    sites_after: usize,
+    extra: &[(&str, serde_json::Value)],
+) -> Response {
+    let mut body = json!({
         "ok": true,
         "version": version,
         "sites_before": sites_before,
         "sites_after": sites_after,
-    }))
-    .into_response()
+    });
+    let map = body
+        .as_object_mut()
+        .expect("the literal above is an object");
+    for (key, value) in extra {
+        map.insert((*key).to_string(), value.clone());
+    }
+    Json(body).into_response()
 }
 
 /// Run one of the `Applier`'s synchronous operations on the blocking pool.
@@ -1466,7 +1499,44 @@ async fn put_config(
     if let Some(stale) = precondition(&state, &headers) {
         return Ok(stale);
     }
-    apply_config(&state, Write::Entry(body), "PUT /config", &actor(&headers)).await
+    if !wants_stage(&headers) {
+        return apply_config(&state, Write::Entry(body), "PUT /config", &actor(&headers)).await;
+    }
+    // Staged: the same validation, the same file, and a structural difference that is reported
+    // instead of fatal. A change that turns out to be applicable is applied by the same call, so
+    // the caller never has to know which one it sent.
+    let applier = state.applier.clone();
+    let actor_name = actor(&headers);
+    let who = actor_name.clone();
+    let outcome = blocking(move || applier.apply_or_stage(&body, &who)).await;
+    match &outcome {
+        Ok(applied) if applied.staged.is_empty() => log::info!(
+            "admin PUT /config: configuration {} applied by `{actor_name}`",
+            applied.version
+        ),
+        Ok(applied) => log::info!(
+            "admin PUT /config: 版本 {} 写进文件但没应用({}) by `{actor_name}`",
+            applied.version,
+            applied.staged.join("、")
+        ),
+        Err(error) => log::warn!("admin PUT /config refused: {}", error.message()),
+    }
+    let applied = outcome.map_err(ApiError::Reject)?;
+    let extra: Vec<(&str, serde_json::Value)> = if applied.staged.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            ("applied", json!(false)),
+            ("restart_required", json!(true)),
+            ("structural", json!(applied.staged)),
+        ]
+    };
+    Ok(accepted_extra(
+        applied.version,
+        applied.sites_before,
+        applied.sites_after,
+        &extra,
+    ))
 }
 
 /// The `If-Match` every write needs: `Some(response)` when the caller is holding a stale copy.
@@ -1482,7 +1552,8 @@ fn precondition(state: &Arc<AdminState>, headers: &HeaderMap) -> Option<Response
         // `*` means "I know the file may have moved, write it anyway".
         Some("*") => None,
         Some(value) if value.trim_matches('"') == current.to_string() => {
-            // The version only moves when something is applied. An edit made in an editor is on
+            // The version moves when the file's bytes move: on an apply, and on a staged write
+            // (`X-Orbweb-Stage`) that could not be applied. An edit made in an editor is on
             // the disk but not applied yet -- with `watch_config: 0`, the default, nothing applies
             // it -- so writing now would delete that edit and answer `200` while doing it. That is
             // the accident `If-Match` exists to prevent, so the check looks at the files as well
@@ -1809,7 +1880,23 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
             })
         })
         .collect::<Vec<_>>();
-    Ok(Json(json!({ "sites": sites })).into_response())
+    // Backends the files define but no pool is serving: a staged write (`X-Orbweb-Stage`) puts a
+    // new `upstreams:` entry in the file, and it needs `--upgrade` before anything can route to it.
+    // The 后端页 shows these as rows of their own -- a backend that was just created and then
+    // vanished from the list reads as a failed write, which is the opposite of what happened.
+    let live: Vec<String> = state
+        .pools
+        .status()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    let pending: Vec<&str> = cfg
+        .upstreams
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !live.iter().any(|live| live == name))
+        .collect();
+    Ok(Json(json!({ "sites": sites, "pending_upstreams": pending })).into_response())
 }
 
 /// The names one file's own YAML defines directly under a top-level section: `sites:` is a list that
