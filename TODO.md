@@ -409,6 +409,39 @@
   - 落盘核对:`$RUN/cache-disk/a0/a0c535f9d902b7a03c2965e190f5b5c6-cbf29ce484222325` —— 分片目录取键的前两字节,文件名带 tag 的哈希,与设计一致。
   - RSS 那两行仍不可比:`cachedisk` 进程只挂一个站点,`cache` 那行的进程同时服务静态/缓存/反代三格(脚本里这条注释也写了)。
 
+- 第七轮(2026-12-26 13:08-13:16,**第一次在真机**:xg,`Linux 6.8.0-138-generic`,4 核 Intel Xeon E5-2697 v4 @ 2.30GHz,nginx 1.24.0 (Ubuntu),`ab -n 20000 -c 50` 取三轮中位,百分位取 `hey -z 3s -c 50`(apt 装的 `hey`;`ab` 那张表把百分位整到毫秒,脚本自己就写了这句)。**`BIN=/usr/local/bin/orbweb` —— 量的就是线上在跑的那个二进制**,而且**线上真流量在场**。整轮 7m30s,load 峰值 2.23(4 核),22 行 `failed` 全 0;打流期间线上没有新增 ERROR/WARN、没有 5xx,`status_class="err"` 还是部署前那 1 条。
+
+  | server | job | connections | RPS (median of 3) | mean ms/req | P99 ms | hey P50/P95/P99 ms | RSS MiB | threads |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | nginx | static | one per request | 5922 | 8.901 | 31 | 6.6 22.5 37.1 | 17.8 | 3 |
+  | orbweb | static | one per request | 4903 | 10.198 | 43 | 6.7 18.3 30.1 | 41.8 | 12 |
+  | nginx | static | keepalive | 37 764 | 1.621 | 13 | 1.8 9.6 21.7 | 17.8 | 3 |
+  | orbweb | static | keepalive | 15 386 | 3.250 | 16 | 3.1 10.4 16.8 | 41.2 | 12 |
+  | orbweb | staticfc | one per request | 6472 | 6.659 | 17 | 6.6 17.6 25.8 | 29.0 | 7 |
+  | orbweb | staticfc | keepalive | 29 563 | 1.691 | 5 | 2.8 9.1 15 | 29.1 | 7 |
+  | orbweb | cachedisk | one per request | 2361 | 22.086 | 72 | 18.9 43 54.9 | 37.2 | 8 |
+  | orbweb | cachedisk | keepalive | 4113 | 12.116 | 41 | 8.7 24.9 39.4 | 36.1 | 8 |
+  | nginx | logged | one per request | 5078 | 9.507 | 40 | 8.5 26.6 39.4 | 18.4 | 3 |
+  | orbweb | logged | one per request | 4386 | 11.400 | 41 | 9.4 27.1 39.7 | 30.3 | 7 |
+  | nginx | logged | keepalive | 19 559 | 2.284 | 17 | 2.4 11.1 19.4 | 18.4 | 3 |
+  | orbweb | logged | keepalive | 13 164 | 3.798 | 16 | 3.4 12.7 22.4 | 30.2 | 7 |
+  | nginx | cache | one per request | 927 | 53.931 | 2003 | 1 7.9 5019.2 | 19.2 | 3 |
+  | orbweb | cache | one per request | 3420 | 13.700 | 41 | 17.1 48.6 81.6 | 47.9 | 12 |
+  | nginx | cache | keepalive | 1247 | 40.101 | 12 | 0.6 4.8 5016.5 | 19.3 | 3 |
+  | orbweb | cache | keepalive | 5938 | 6.680 | 23 | 8.2 19.9 30.2 | 45.7 | 12 |
+  | nginx | proxy | one per request | 4807 | 11.108 | 46 | 7 22.5 34 | 19.4 | 3 |
+  | orbweb | proxy | one per request | 3286 | 15.216 | 44 | 12.8 30.4 46.6 | 54.3 | 12 |
+  | nginx | proxy | keepalive | 11 546 | 5.818 | 34 | 5.7 24.6 37.1 | 19.4 | 3 |
+  | orbweb | proxy | keepalive | 6406 | 9.002 | 35 | 6.9 19.7 32.6 | 53.3 | 12 |
+
+  - **这一轮把「不低于 nginx」这条问倒了**:容器里反超的那几格换到 4 核真机全翻成落后 —— 静态 keepalive 37 764 对 15 386(**−59.3%**)、静态新建 5 922 对 4 903(−17.2%)、带日志 keepalive 19 559 对 13 164(−32.7%)、反代 keepalive 11 546 对 6 406(−44.5%)、带日志新建 −13.6%、反代新建 −31.6%。同一份二进制、同一套夹具,换台机子结论翻面:**容器那六轮只证明「没有回退」,不能当「不低于 nginx」的凭据**。
+  - **缓存两格还是赢,而且赢得更多**:keepalive 1247 对 5938(**4.76×**)、新建 927 对 3420(3.69×)。nginx 那两行是双峰 —— hey P50 只有 0.6 / 1 ms,P99 却是 5016 / 5019 ms,`proxy_cache_lock` 的味道:等锁的那批把尾巴拉到五秒。
+  - **「P99 更低」在真机上是半条**:hey 的 P99 静态 keepalive 16.8 对 21.7、静态新建 30.1 对 37.1、反代 keepalive 32.6 对 37.1 是 orbweb 低;带日志两格(22.4 对 19.4、39.7 对 39.4)与反代新建(46.6 对 34)是 nginx 低。ab 那一列会与 hey 翻向(静态 keepalive 13 对 16 是 nginx 低),因为它含建连排队又整毫秒 —— 脚本自己就以 hey 为准。
+  - **`cachedisk` 对 `cache`(同一台机、同一格、只换存储)**:新建 3420 → 2361(**−31.0%**)、keepalive 5938 → 4113(**−30.7%**)。容器里同一对比只有 −4.3%(那台机器页缓存全热,读那个文件基本不要钱)。**磁盘后端在真机的盘上贵一个数量级不止**,docs/04 那句「开不开看不出来」已按机器分开写。
+  - **`staticfc` 对 `static`**:新建 4903 → 6472(+32.0%)、keepalive 15 386 → 29 563(+92.1%)。**这是上界,不是净收益**:`staticfc` 那个进程只挂一个站点(7 线程 / 29.0 MiB),`static` 那行的进程同时服务静态/缓存/反代三格(12 线程 / 41.8 MiB),形状不同,容器轮里也是同一不对称。
+  - 内存这条仍不达成:nginx 17.8-19.4 MiB / 3 线程,orbweb 29.0-54.3 MiB / 7-12 线程。
+  - 两个坑,都是「在真机跑」带出来的:① 放在 `/root/bench` 下时 nginx 的 worker(`www-data`)进不去 0700 的 `/root`,静态夹具拿到 162 字节的 404,脚本开头那句字节数自检直接红(`bench_linux: 127.0.0.1:18380 served 162 bytes and 127.0.0.1:18381 served 4688`),换到 `/var/tmp/bench` 并 `chmod -R a+rX` 才对;② `rsync tmp/` 会卡在 `tmp/web/unreadable.txt`(那是个 000 模式的权限夹具),要么 `--exclude` 它。检查产物留在 xg `/var/tmp/bench/`(脚本、夹具、`run/*.ab` 原始输出、`bench.out`)。
+
 ### 6.3 真机部署验证:xg(顶替 nginx,已执行)
 
 环境:Ubuntu 24.04.4,4 核 / 7.8G,域名在 Cloudflare 后面;原来跑 nginx 1.24.0 + certbot,四个站点(两个纯静态、两个「SPA + 反代」,其中一个带 WebSocket 路径)。node 从发行版的 18.19.1 换到 NodeSource 22.24.0(`web/engines.node >=22.22.0` 在 18 上装都装不上),`pnpm install --frozen-lockfile && pnpm build` 出 `web/dist`,`cargo build --release` 7m26s。切换就是 `systemctl stop nginx` → `orbweb run --test` → `systemctl start orbweb`,配置逐条翻译自 `sites-enabled/{book,manju,rust_ws}`,certbot 的四张证拷成副本预置进 ACME 目录。
