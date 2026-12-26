@@ -19,7 +19,7 @@
 //! key of its own after validation) and builds the CSR here instead.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use openssl::hash::MessageDigest;
@@ -58,12 +58,21 @@ impl Answer {
 #[derive(Default)]
 pub struct Answers {
     inner: Arc<ArcSwap<BTreeMap<String, Arc<Answer>>>>,
+    /// `ArcSwap` makes a read cheap, not a read-modify-write atomic. Several names can be under
+    /// validation at once, and the loser of an unlocked publish stops answering `acme-tls/1` for its
+    /// name — the CA's handshake then reads a certificate that is not the answer, and the order is
+    /// voided. Same shape as `levels::write_lock` in `logger.rs`.
+    write_lock: Mutex<()>,
 }
 
 impl Answers {
     /// Make `name` answerable until it is retracted. An order that reuses a name replaces the
     /// answer, which is the right thing: the newer order is the one the CA is about to validate.
     pub fn publish(&self, name: &str, answer: Arc<Answer>) {
+        let _writing = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut map: BTreeMap<String, Arc<Answer>> = (**self.inner.load()).clone();
         map.insert(normalize_host(name).into_owned(), answer);
         self.inner.store(Arc::new(map));
@@ -71,6 +80,10 @@ impl Answers {
 
     pub fn retract(&self, name: &str) {
         let key = normalize_host(name);
+        let _writing = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut map: BTreeMap<String, Arc<Answer>> = (**self.inner.load()).clone();
         if map.remove(key.as_ref()).is_some() {
             self.inner.store(Arc::new(map));
@@ -174,6 +187,33 @@ impl OrderKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two names validating at once must both stay answerable, which is the same read-modify-write
+    /// as the HTTP-01 table and fails the same way when it is not guarded.
+    #[test]
+    fn publishing_names_at_once_loses_none() {
+        let key = OrderKey::generate().expect("a key");
+        let answer = key
+            .answer("first.test", "token-value.account-thumbprint")
+            .expect("the answer");
+        let answers = Answers::default();
+        let names: Vec<String> = (0..32).map(|i| format!("alpn-{i}.test")).collect();
+        std::thread::scope(|scope| {
+            for name in &names {
+                let answers = &answers;
+                let answer = Arc::clone(&answer);
+                let name = name.clone();
+                scope.spawn(move || answers.publish(&name, answer));
+            }
+        });
+        assert_eq!(answers.len(), names.len(), "every publish survived");
+        for name in &names {
+            assert!(
+                answers.lookup(name).is_some(),
+                "{name} was lost by a concurrent publish"
+            );
+        }
+    }
 
     /// The extension the whole challenge rests on: OID 1.3.6.1.5.2.3.4, critical, holding the
     /// digest of the key authorization -- and of *that* key authorization, not of the token alone.
