@@ -1546,6 +1546,7 @@ dependencies = [
  "mimalloc",
  "mime_guess",
  "openssl",
+ "percent-encoding",
  "pingora",
  "pingora-limits",
  "rcgen",

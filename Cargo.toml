@@ -30,6 +30,9 @@ ipnet = { version = "2", features = ["serde"] }
 libc = "0.2"
 mime_guess = "2"
 pingora-limits = "0.9"
+# `X-Orbweb-Note` arrives percent-encoded (`encodeURIComponent` on the page), so it has to be
+# percent-decoded before it goes near a log line.
+percent-encoding = "2"
 serde_json = "1"
 # `std` for `set_boxed_logger`; env_logger used to switch it on, and nothing else here needs it off.
 log = { version = "0.4", features = ["std"] }

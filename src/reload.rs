@@ -707,11 +707,14 @@ impl Applier {
     /// contain that site twice. So the file moves first and comes back if `apply` refuses it.
     /// The window in between is the one any out-of-band edit already has — the watcher may apply
     /// the new text a moment early, which is the same content either way.
+    ///
+    /// `note` is the caller's `X-Orbweb-Note`, for the audit row.
     pub fn apply_file_edit(
         &self,
         path: &Path,
         text: &str,
         actor: &str,
+        note: Option<&str>,
     ) -> Result<Applied, EditError> {
         // Write, apply, and -- when the apply refuses -- restore and re-baseline: one critical
         // section. The watcher polls without the lock, so a poll landing between the restore and the
@@ -733,7 +736,7 @@ impl Applier {
         if let Err(e) = write_atomic(path, text) {
             return Err(EditError::Io(e));
         }
-        match self.apply_locked(Source::ApiEdit, actor, false) {
+        match self.apply_locked(Source::ApiEdit, actor, false, note) {
             Ok(applied) => Ok(applied),
             Err(reject) => {
                 // Back to what was there: the running configuration never moved, so the file
@@ -767,8 +770,15 @@ impl Applier {
     }
 
     /// Apply a change. Nothing is touched until the new configuration is known to be good.
-    pub fn apply(&self, source: Source<'_>, actor: &str) -> Result<Applied, Reject> {
-        let outcome = self.apply_inner(source, actor, false);
+    ///
+    /// `note` is the `X-Orbweb-Note` of the request behind the change, kept for the audit row.
+    pub fn apply(
+        &self,
+        source: Source<'_>,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<Applied, Reject> {
+        let outcome = self.apply_inner(source, actor, false, note);
         self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
         outcome
     }
@@ -788,8 +798,13 @@ impl Applier {
     /// generation, not the applied one -- while the structural fingerprint, the site tables, the
     /// pools and the `last-good` snapshot do not: this configuration has not been applied, so it
     /// must not become the thing a bad start falls back to.
-    pub fn apply_or_stage(&self, text: &str, actor: &str) -> Result<Applied, Reject> {
-        let outcome = self.apply_inner(Source::Text(text), actor, true);
+    pub fn apply_or_stage(
+        &self,
+        text: &str,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<Applied, Reject> {
+        let outcome = self.apply_inner(Source::Text(text), actor, true, note);
         self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
         outcome
     }
@@ -801,7 +816,11 @@ impl Applier {
     /// taken the files as seen, so there is nothing left to apply -- and applying anyway spends a
     /// version, an audit line and a rollback slot on text identical to what is already serving,
     /// which is the phantom this watcher's own contract promises not to make.
-    pub fn apply_watched(&self, actor: &str) -> Result<Option<Applied>, Reject> {
+    pub fn apply_watched(
+        &self,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<Option<Applied>, Reject> {
         self.logs.reopen();
 
         let _one_at_a_time = self
@@ -812,12 +831,18 @@ impl Applier {
         if !self.config_changed() {
             return Ok(None);
         }
-        let outcome = self.apply_locked(Source::File, actor, false);
+        let outcome = self.apply_locked(Source::File, actor, false, note);
         self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
         outcome.map(Some)
     }
 
-    fn apply_inner(&self, source: Source<'_>, actor: &str, stage: bool) -> Result<Applied, Reject> {
+    fn apply_inner(
+        &self,
+        source: Source<'_>,
+        actor: &str,
+        stage: bool,
+        note: Option<&str>,
+    ) -> Result<Applied, Reject> {
         // Reopen the log files first, before anything can bail out: logrotate's `postrotate`
         // step only sends `orbweb reload`, and the moved-away file keeps the old fd until this
         // runs. A refused change or a broken configuration must not stop the rotation.
@@ -828,7 +853,7 @@ impl Applier {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        self.apply_locked(source, actor, stage)
+        self.apply_locked(source, actor, stage, note)
     }
 
     /// The apply itself. The caller holds `apply_lock`. `stage` is [`Applier::apply_or_stage`]'s
@@ -838,6 +863,7 @@ impl Applier {
         source: Source<'_>,
         actor: &str,
         stage: bool,
+        note: Option<&str>,
     ) -> Result<Applied, Reject> {
         let mut text = match source {
             // An `ApiEdit` already put its text in the file, so from here it is a file read like
@@ -862,7 +888,7 @@ impl Applier {
             if !stage {
                 return Err(self.rejected(Reject::Structural(changed), &source));
             }
-            return self.staged_write(&mut text, &cfg, &source, actor, changed);
+            return self.staged_write(&mut text, &cfg, &source, actor, changed, note);
         }
         let built = match SiteTable::build_all(&cfg) {
             Ok(built) => built,
@@ -977,7 +1003,7 @@ impl Applier {
         let paths = config_paths(&cfg, &self.path);
         let key = stat_key(&paths);
         self.set_watch_state(WatchState { paths, key });
-        self.record(actor, version, &source);
+        self.record(actor, version, &source, note);
         Ok(Applied {
             version,
             sites_before,
@@ -998,6 +1024,7 @@ impl Applier {
         source: &Source<'_>,
         actor: &str,
         changed: Vec<String>,
+        note: Option<&str>,
     ) -> Result<Applied, Reject> {
         if !text.ends_with('\n') {
             text.push('\n');
@@ -1009,7 +1036,7 @@ impl Applier {
         let key = stat_key(&paths);
         self.set_watch_state(WatchState { paths, key });
         let version = self.version.fetch_add(1, Ordering::AcqRel) + 1;
-        self.record(actor, version, source);
+        self.record(actor, version, source, note);
         let count = self.tables.iter().map(|t| t.site_count()).sum();
         log::info!(
             "配置写进 {}(版本 {version}),但 {} 要 `orbweb run --upgrade` 才生效",
@@ -1025,14 +1052,23 @@ impl Applier {
     }
 
     /// Append one line to `server.admin.audit_log`, when it is configured.
-    fn record(&self, actor: &str, version: u64, source: &Source<'_>) {
+    ///
+    /// `note` is the caller's own words about the change (`X-Orbweb-Note`), and the audit row is the
+    /// only durable place they exist: the note is never written into the configuration, so a diff of
+    /// the entry file and the last-good snapshot cannot show why a version happened. It is a key that
+    /// is either there or absent, never empty — a file whose every row ends `"note":""` teaches
+    /// nothing, and "which changes have a reason with them" stops being a question you can ask.
+    fn record(&self, actor: &str, version: u64, source: &Source<'_>, note: Option<&str>) {
         let Some(path) = &self.audit else { return };
-        let line = serde_json::json!({
+        let mut line = serde_json::json!({
             "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "actor": actor,
             "version": version,
             "from_file": matches!(source, Source::File),
         });
+        if let Some(text) = note {
+            line["note"] = serde_json::Value::String(text.to_string());
+        }
         let mut line = line.to_string();
         line.push('\n');
         if let Err(e) = append_line(path, &line) {
@@ -1160,7 +1196,9 @@ impl ReloadService {
     /// rule with the other two callers.
     pub async fn reload_once(&self) -> Result<Applied, Reject> {
         let applier = self.applier.clone();
-        crate::admin::blocking(move || applier.apply(Source::File, "sighup")).await
+        // A reload nobody sent a request for has no note to carry: `actor: "sighup"` already says
+        // who did it, and there is no "why" to ask a signal for.
+        crate::admin::blocking(move || applier.apply(Source::File, "sighup", None)).await
     }
 }
 
@@ -1284,7 +1322,8 @@ impl ConfigWatcher {
         // not, and this runtime also owns the interval timer that decides when the next check
         // happens.
         let applier = self.applier.clone();
-        match crate::admin::blocking(move || applier.apply_watched("watch")).await {
+        // Same for the watcher: the edit came from the disk, so nobody was asked for a reason.
+        match crate::admin::blocking(move || applier.apply_watched("watch", None)).await {
             // The change was ours after all: an API write that was refused put the old text back
             // while this check was on its way to the lock.
             Ok(None) => {}
@@ -1528,7 +1567,7 @@ sites:
             format!("{BASE}\nupstreams:\n  staged:\n    servers: [\"127.0.0.1:19999\"]\n");
 
         let applied = applier
-            .apply_or_stage(&with_backend, "tester")
+            .apply_or_stage(&with_backend, "tester", None)
             .expect("a change that only needs a restart is written, not refused");
         assert_eq!(
             applied.staged,
@@ -1551,7 +1590,7 @@ sites:
         // running configuration still serves the one site it had.
         assert!(
             matches!(
-                applier.apply(Source::File, "tester"),
+                applier.apply(Source::File, "tester", None),
                 Err(Reject::Structural(_))
             ),
             "a staged configuration must not become applicable by asking twice"
@@ -1579,7 +1618,7 @@ sites:
         std::fs::write(&path, BASE).expect("write");
         let applier = applier(&path);
         let applied = applier
-            .apply_or_stage(&body("staged-but-live"), "tester")
+            .apply_or_stage(&body("staged-but-live"), "tester", None)
             .expect("an applicable text is applied, staged or not");
         assert!(
             applied.staged.is_empty(),
@@ -1631,7 +1670,7 @@ sites:
             "    listen: 127.0.0.1:18088\n",
             "    listen: 127.0.0.1:18088\n    password: rotated-by-hand\n",
         );
-        match applier.apply(Source::Text(&rotated), "admin") {
+        match applier.apply(Source::Text(&rotated), "admin", None) {
             Err(Reject::Structural(changed)) => assert!(
                 changed.iter().any(|part| part == "server.admin"),
                 "{changed:?} should name server.admin"
@@ -1657,7 +1696,7 @@ sites:
         );
 
         applier
-            .apply(Source::Text(&body("written by the api")), "admin")
+            .apply(Source::Text(&body("written by the api")), "admin", None)
             .expect("the change applies");
         assert!(
             !applier.config_changed(),
@@ -1686,7 +1725,11 @@ sites:
 
         assert!(
             applier
-                .apply(Source::Text("server: {threads: not a number}\n"), "ui")
+                .apply(
+                    Source::Text("server: {threads: not a number}\n"),
+                    "ui",
+                    None
+                )
                 .is_err(),
             "a body the configuration refuses"
         );
@@ -1695,7 +1738,7 @@ sites:
             "must not be taken as having seen a file the write never read"
         );
         assert!(
-            applier.apply(Source::File, "watch").is_ok(),
+            applier.apply(Source::File, "watch", None).is_ok(),
             "and the edit is still there to be applied"
         );
     }
@@ -1713,7 +1756,7 @@ sites:
 
         applier.check_text(&body("checked, not applied"));
         applier
-            .apply(Source::Text(&body("applied")), "admin")
+            .apply(Source::Text(&body("applied")), "admin", None)
             .expect("applies");
 
         let files = applier.files();
@@ -1760,7 +1803,7 @@ sites:
         std::fs::write(&path, "server: {threads: not a number}\n").expect("write");
         assert!(applier.config_changed());
         assert!(
-            applier.apply(Source::File, "watch").is_err(),
+            applier.apply(Source::File, "watch", None).is_err(),
             "an unparsable file is refused"
         );
         assert!(!applier.config_changed(), "and not retried on every poll");
@@ -1768,7 +1811,7 @@ sites:
         std::fs::write(&path, body("fixed at last")).expect("write");
         assert!(applier.config_changed(), "the next edit is noticed again");
         assert!(
-            applier.apply(Source::File, "watch").is_ok(),
+            applier.apply(Source::File, "watch", None).is_ok(),
             "and applies once the file is good"
         );
     }
@@ -1922,7 +1965,7 @@ sites:
              an operator's edit goes missing"
         );
         assert!(
-            applier.apply(Source::File, "watch").is_ok(),
+            applier.apply(Source::File, "watch", None).is_ok(),
             "so the edit is still there to be applied"
         );
     }
