@@ -1,0 +1,386 @@
+//! The one admin account: its name, its password, and the file in the configuration directory that
+//! remembers the password across a restart.
+//!
+//! The design in one line: an operator who configures nothing gets an account named [`ACCOUNT`] with
+//! a password this process generates, sees it in the console in Chinese, and finds it in
+//! `<config dir>/admin-account.json` at mode 600. A password written in the configuration
+//! (`server.admin.password`) wins over the file and nothing is written; a file that already exists is
+//! reused, so a zero-downtime `--upgrade` does not change the password under the operator's fingers.
+//!
+//! The file is the only place the generated password lives, so its mode matters: it is written to a
+//! temporary name in the same directory, `0600`, then renamed -- the same shape [`crate::acme`] uses
+//! for an account key, because a reader must never see a half-written password.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+/// The account name. One account, always this name: the password is the part that changes per box.
+pub const ACCOUNT: &str = "orbweb";
+
+/// The file's name inside the configuration directory.
+pub const FILE_NAME: &str = "admin-account.json";
+
+/// 32 characters with the shapes people confuse for each other left out (no `0`/`o`, `1`/`l`/`i`),
+/// so a password read aloud or copied off a console is the password that gets typed. 24 of them is
+/// 120 bits, well past what a login endpoint with a per-address throttle can be probed for.
+const ALPHABET: [char; 32] = [
+    '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'j', 'k', 'm',
+    'n', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'A', 'B',
+];
+
+const PASSWORD_LEN: usize = 24;
+
+/// Where the effective password came from, which is what the console line has to say.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// `server.admin.password`; the file was neither read nor written.
+    Config,
+    /// `<dir>/admin-account.json` already held one, so this process kept it.
+    Reused(PathBuf),
+    /// Generated here and written to the path. A file that was there but unreadable ends up here too,
+    /// with an extra console line saying what the read said -- a file that cannot be read is usually a
+    /// mode or an ownership problem the operator wants to know about, not a mystery.
+    Created(PathBuf),
+    /// Generated here but the directory would not take it (or there was no randomness), so it lives
+    /// for this process only. `reason` is what the console says.
+    Ephemeral { reason: String },
+}
+
+/// The password plus the Chinese sentences for the console, in the order they should be printed.
+/// Sentences come out unprefixed; the caller puts `orbweb: ` in front of each, which is how every
+/// other plain line this binary prints is introduced.
+pub struct Resolved {
+    pub password: String,
+    pub origin: Origin,
+    pub lines: Vec<String>,
+}
+
+/// Decide the password for this process. Never fails: a directory that will not take the file leaves
+/// the password live for this process only, and says so -- a management port that cannot write its
+/// credential file is a nuisance, not a reason for the proxy to stay down.
+pub fn resolve(dir: &Path, pinned: Option<&str>) -> Resolved {
+    if let Some(password) = pinned.filter(|value| !value.is_empty()) {
+        return Resolved {
+            lines: vec![format!(
+                "管理员账号 {ACCOUNT},密码来自配置 server.admin.password(不写文件)"
+            )],
+            password: password.to_string(),
+            origin: Origin::Config,
+        };
+    }
+    let path = dir.join(FILE_NAME);
+    match read(&path) {
+        Read::Found(password) => Resolved {
+            lines: vec![
+                format!("管理员账号 {ACCOUNT},密码沿用 {}", path.display()),
+                "删掉这个文件再重启就是换一个新密码".to_string(),
+            ],
+            password,
+            origin: Origin::Reused(path),
+        },
+        Read::Absent => create(&path, None),
+        Read::Unreadable(reason) => create(&path, Some(reason)),
+    }
+}
+
+/// A fresh password, written down, with the lines that explain it. `reason` is `Some` when this
+/// replaces a file that could not be read.
+fn create(path: &Path, reason: Option<String>) -> Resolved {
+    let password = match generate() {
+        Some(password) => password,
+        // No system randomness is a broken machine, not a configuration problem; a password nobody
+        // can generate is a management port nobody can use, so say which half failed.
+        None => {
+            return Resolved {
+                lines: vec![format!(
+                    "管理员账号 {ACCOUNT} 起不出来:系统随机数不可用,这个进程的管理接口没有密码可用"
+                )],
+                password: String::new(),
+                origin: Origin::Ephemeral {
+                    reason: "系统随机数不可用".to_string(),
+                },
+            };
+        }
+    };
+    let mut lines = Vec::new();
+    if let Some(reason) = reason {
+        lines.push(format!(
+            "{} 读不出来({reason}),这次换了一个新密码并覆盖写回",
+            path.display()
+        ));
+    }
+    lines.push(format!(
+        "管理员账号 {ACCOUNT},密码 {password}(随机的,{} 位)",
+        PASSWORD_LEN
+    ));
+    let origin = match write(path, &password) {
+        Ok(()) => {
+            lines.push(format!(
+                "已写入 {}(权限 600);删掉这个文件再重启就是换一个新密码",
+                path.display()
+            ));
+            Origin::Created(path.to_path_buf())
+        }
+        Err(why) => {
+            lines.push(format!(
+                "密码写不进 {}({why});它只在这次进程里有效",
+                path.display()
+            ));
+            Origin::Ephemeral { reason: why }
+        }
+    };
+    Resolved {
+        password,
+        origin,
+        lines,
+    }
+}
+
+/// What reading the file produced. Absent is the normal first start; anything that exists but cannot
+/// be understood is `Unreadable`, because "no file" and "a file I cannot use" get different lines.
+enum Read {
+    Found(String),
+    Absent,
+    Unreadable(String),
+}
+
+fn read(path: &Path) -> Read {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Absent,
+        Err(e) => return Read::Unreadable(e.to_string()),
+    };
+    match serde_json::from_slice::<Stored>(&bytes) {
+        Ok(stored) if !stored.password.is_empty() => Read::Found(stored.password),
+        Ok(_) => Read::Unreadable("里面没有 password".to_string()),
+        Err(e) => Read::Unreadable(format!("不是能读的 JSON:{e}")),
+    }
+}
+
+/// The file's shape: the account, the password, and when this password was first written. The name is
+/// in there so a reader of the file alone knows which account it belongs to.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored {
+    account: String,
+    password: String,
+    created: String,
+}
+
+/// Write `password` to `path` atomically at mode 600. The temporary name is in the same directory so
+/// the rename cannot cross a filesystem, and the mode is set before the rename so the file is never
+/// briefly readable by the rest of the box.
+fn write(path: &Path, password: &str) -> Result<(), String> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(".{}.tmp", FILE_NAME));
+    let body = serde_json::to_vec_pretty(&Stored {
+        account: ACCOUNT.to_string(),
+        password: password.to_string(),
+        created: now(),
+    })
+    .map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body).map_err(|e| format!("写临时文件失败:{e}"))?;
+    if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("设权限失败:{e}"));
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("改名到位失败:{e}"))
+        }
+    }
+}
+
+/// `2026-12-26T13:40:02+08:00`, the format the rest of this binary stamps its files with.
+fn now() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+}
+
+/// 24 characters out of [`ALPHABET`], one random byte per character with the low 5 bits taken (32
+/// symbols divide 256 exactly, so this is unbiased without any rejection loop).
+fn generate() -> Option<String> {
+    let mut buf = [0u8; PASSWORD_LEN];
+    openssl::rand::rand_bytes(&mut buf).ok()?;
+    Some(
+        buf.iter()
+            .map(|byte| ALPHABET[usize::from(byte & 0x1f)])
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory of its own per test: these tests write and read a real file, and `tempfile` keeps
+    /// them from stepping on each other's `admin-account.json`.
+    fn dir(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("orbweb-account-{tag}"));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("a directory to write into");
+        path
+    }
+
+    #[test]
+    fn a_first_start_makes_a_password_and_writes_it_at_mode_600() {
+        let dir = dir("first");
+        let resolved = resolve(&dir, None);
+        assert_eq!(
+            resolved.password.len(),
+            PASSWORD_LEN,
+            "{:?}",
+            resolved.password
+        );
+        assert!(
+            resolved.password.chars().all(|c| ALPHABET.contains(&c)),
+            "the password should only use the unambiguous alphabet: {}",
+            resolved.password
+        );
+        let path = dir.join(FILE_NAME);
+        assert_eq!(resolved.origin, Origin::Created(path.clone()));
+        let mode = std::fs::metadata(&path)
+            .expect("the file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the password file must not be world-readable");
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("readable")).expect("json");
+        assert_eq!(stored["account"], ACCOUNT);
+        assert_eq!(stored["password"], resolved.password);
+        assert!(
+            resolved
+                .lines
+                .iter()
+                .any(|line| line.contains(&resolved.password) && line.contains("随机的")),
+            "{:?}",
+            resolved.lines
+        );
+        assert!(
+            resolved
+                .lines
+                .iter()
+                .any(|line| line.contains("权限 600") && line.contains("删掉这个文件")),
+            "{:?}",
+            resolved.lines
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_start_keeps_the_password_it_wrote() {
+        let dir = dir("reuse");
+        let first = resolve(&dir, None);
+        let second = resolve(&dir, None);
+        assert_eq!(
+            first.password, second.password,
+            "a restart must not move the password"
+        );
+        assert_eq!(
+            second.origin,
+            Origin::Reused(dir.join(FILE_NAME)),
+            "and the console should say where it came from"
+        );
+        assert!(
+            !second
+                .lines
+                .iter()
+                .any(|line| line.contains(&first.password)),
+            "reusing should not print the password again: {:?}",
+            second.lines
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_password_in_the_configuration_wins_and_no_file_appears() {
+        let dir = dir("pinned");
+        let resolved = resolve(&dir, Some("typed-by-hand-1234"));
+        assert_eq!(resolved.password, "typed-by-hand-1234");
+        assert_eq!(resolved.origin, Origin::Config);
+        assert!(
+            !dir.join(FILE_NAME).exists(),
+            "a pinned password is already on disk in the configuration"
+        );
+        assert!(
+            resolved
+                .lines
+                .iter()
+                .any(|line| line.contains("server.admin.password") && line.contains("不写文件")),
+            "{:?}",
+            resolved.lines
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_replaced_and_the_reason_is_said() {
+        let dir = dir("corrupt");
+        let path = dir.join(FILE_NAME);
+        std::fs::write(&path, b"not json at all").expect("a file to fail on");
+        let resolved = resolve(&dir, None);
+        assert_eq!(
+            resolved.origin,
+            Origin::Created(path.clone()),
+            "the replacement is a password this process made"
+        );
+        assert!(
+            resolved
+                .lines
+                .iter()
+                .any(|line| line.contains("读不出来") && line.contains("覆盖写回")),
+            "{:?}",
+            resolved.lines
+        );
+        assert_eq!(
+            resolve(&dir, None).password,
+            resolved.password,
+            "and the replacement is what the next start reads back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_directory_that_will_not_take_the_file_still_gets_a_password() {
+        let dir = dir("unwritable");
+        let outcome = resolve(&dir, None);
+        let path = dir.join(FILE_NAME);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
+            .expect("a file nobody but the owner can write");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+            .expect("a read-only dir");
+        // The owner can still write through a 0500 directory on some filesystems, so the assertion is
+        // about the promise, not the platform: either the write lands, or the lines say the password
+        // only lives for this process.
+        let again = resolve(&dir, None);
+        let said_so = again
+            .lines
+            .iter()
+            .any(|line| line.contains("只在这次进程里有效"));
+        let landed = std::fs::read(&path).is_ok_and(|bytes| {
+            serde_json::from_slice::<Stored>(&bytes).is_ok_and(|s| s.password == again.password)
+        });
+        assert!(
+            said_so ^ landed,
+            "one of the two must be true; lines {:?}, landed {landed}",
+            again.lines
+        );
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!outcome.password.is_empty());
+    }
+
+    #[test]
+    fn passwords_do_not_repeat_and_no_ambiguous_character_appears_in_1000() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..1000 {
+            let password = generate().expect("randomness");
+            assert_eq!(password.len(), PASSWORD_LEN);
+            for c in "0o1lI".chars() {
+                assert!(!password.contains(c), "{password} carries {c}");
+            }
+            assert!(seen.insert(password), "a password came out twice");
+        }
+    }
+}

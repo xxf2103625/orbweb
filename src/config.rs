@@ -234,15 +234,16 @@ pub struct AdminConfig {
     /// Numeric `IP:port` to bind, same form as a `listen` address, or `unix:/path` for a socket
     /// only this machine can reach.
     pub listen: String,
-    /// Shorthand for one credential with the `admin` role. When set, every request must carry
-    /// `Authorization: Bearer <token>`; with neither this nor `tokens` the API is unauthenticated,
-    /// which is only safe behind another proxy or on a socket nobody else can reach -- `check`
-    /// warns about it.
-    pub token: Option<String>,
-    /// Named credentials, each with a role. Use this instead of `token` when a monitor or a CI job
-    /// should be able to read the state without being able to rewrite it.
+    /// The password for the one admin account, [`crate::account::ACCOUNT`]. Every request must carry
+    /// it, as `Authorization: Bearer <password>` for a script or as the session cookie the page gets
+    /// from `POST /login`.
+    ///
+    /// Left out -- the default -- this process generates one at start-up, prints it in the console,
+    /// and keeps it in `<the directory this file lives in>/admin-account.json` at mode 600, so the
+    /// next start (and a `--upgrade`) reads the same one back. Deleting that file and restarting is
+    /// how a password is rotated. Writing one here wins over the file, and nothing is written.
     #[serde(default)]
-    pub tokens: Vec<AdminToken>,
+    pub password: Option<String>,
     /// Which source addresses may talk to the API: `127.0.0.0/8`, `10.0.3.7`, `all`. Unset means
     /// loopback only -- binding `0.0.0.0:8088` without saying who may connect is how a management
     /// port ends up on the public interface. Ignored on a unix socket, which has no source address
@@ -270,45 +271,11 @@ impl Default for AdminConfig {
     fn default() -> Self {
         AdminConfig {
             listen: "127.0.0.1:8088".into(),
-            token: None,
-            tokens: Vec::new(),
+            password: None,
             allow: None,
             real_ip_from: Vec::new(),
             audit_log: None,
             ui: true,
-        }
-    }
-}
-
-/// One `server.admin.tokens` entry.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct AdminToken {
-    /// The bearer secret. Compare is constant-time; the length is not secret.
-    pub token: String,
-    /// What its holder may do.
-    pub role: AdminRole,
-    /// Who the request came from in the audit log, when the caller brings no `X-Orbweb-Actor`.
-    /// Without a name every CI write is attributed to whoever holds the shared token.
-    pub name: Option<String>,
-}
-
-/// Whether a credential may change anything.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AdminRole {
-    /// Read and write.
-    #[default]
-    Admin,
-    /// `GET` only: a Prometheus scrape, a dashboard, a status check from CI.
-    Viewer,
-}
-
-impl AdminRole {
-    pub fn name(&self) -> &'static str {
-        match self {
-            AdminRole::Admin => "admin",
-            AdminRole::Viewer => "viewer",
         }
     }
 }
@@ -2469,35 +2436,24 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 }
             }
         }
-        if admin.token.as_deref().is_some_and(str::is_empty) {
-            errors
-                .push("server.admin: `token` is empty; drop the key to run unauthenticated".into());
-        }
-        for entry in &admin.tokens {
-            if entry.token.is_empty() {
-                errors.push("server.admin: a `tokens` entry has no `token`".into());
-            }
-            if entry.name.as_deref().is_some_and(str::is_empty) {
-                errors.push("server.admin: a `tokens` entry has an empty `name`".into());
-            }
-        }
-        // One secret with two roles would answer differently depending on which entry the loop
-        // happens to hit first, which is not a thing an operator can predict.
-        let secrets: Vec<&str> = admin
-            .token
-            .iter()
-            .map(String::as_str)
-            .chain(admin.tokens.iter().map(|t| t.token.as_str()))
-            .collect();
-        for (i, secret) in secrets.iter().enumerate() {
-            if secrets[..i].contains(secret) {
-                errors.push(
-                    "server.admin: the same `token` is configured twice, so its role would depend \
-                     on which entry is checked first"
-                        .into(),
-                );
-                break;
-            }
+        if admin.password.as_deref().is_some_and(str::is_empty) {
+            errors.push(
+                "server.admin: `password` is empty; drop the key to have a random one generated at \
+                 start-up"
+                    .into(),
+            );
+        } else if admin.password.as_deref().is_some_and(|p| p.len() < 12) {
+            // A hand-written password on a port that can rewrite the whole configuration is worth a
+            // nudge: the generated one is 24 characters, and nothing stops this being longer.
+            warnings.push(format!(
+                "server.admin: `password` is only {} characters; a generated one is 24",
+                admin
+                    .password
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+            ));
         }
         // The page is a build-time thing: a binary built `--no-default-features` has no assets to
         // serve, and `ui: true` there is a switch pointing at nothing.
@@ -2506,12 +2462,6 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             warnings.push(
                 "server.admin: `ui` is on, but this binary was built without the embedded page \
                  (cargo build --no-default-features); /ui/ will answer 404"
-                    .into(),
-            );
-        }
-        if admin.token.is_none() && admin.tokens.is_empty() {
-            warnings.push(
-                "server.admin: no `token`, anyone who can reach the port can change the configuration"
                     .into(),
             );
         }

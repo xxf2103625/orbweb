@@ -1335,11 +1335,11 @@ sites:
         assert!(changed_parts(&before, &before).is_empty());
     }
 
-    /// The admin address, token and audit path are read once when the service is built, so a write
-    /// that changes them has to be refused by name rather than answered with a `200` that leaves
-    /// the old token serving.
+    /// The admin address, password and audit path are read once when the service is built, so a write
+    /// that changes them has to be refused by name rather than answered with a `200` that leaves the
+    /// old password serving.
     #[test]
-    fn rotating_the_admin_token_is_refused_by_name() {
+    fn rotating_the_admin_password_is_refused_by_name() {
         let dir = Dir::new("admintoken");
         let path = dir.0.join("orbweb.yaml");
         let with_admin = BASE.replace(
@@ -1350,7 +1350,7 @@ sites:
         let applier = applier(&path);
         let rotated = with_admin.replace(
             "    listen: 127.0.0.1:18088\n",
-            "    listen: 127.0.0.1:18088\n    token: rotated\n",
+            "    listen: 127.0.0.1:18088\n    password: rotated-by-hand\n",
         );
         match applier.apply(Source::Text(&rotated), "admin") {
             Err(Reject::Structural(changed)) => assert!(
@@ -1359,7 +1359,7 @@ sites:
             ),
             Err(other) => panic!("expected a structural refusal, got {other:?}"),
             Ok(applied) => {
-                panic!("a token the running service cannot adopt applied anyway: {applied:?}")
+                panic!("a password the running service cannot adopt applied anyway: {applied:?}")
             }
         }
     }
