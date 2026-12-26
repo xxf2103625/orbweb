@@ -36,3 +36,4 @@ tmp/tls/
 !tmp/ws_client.py
 !tmp/h2_check.sh
 !tmp/h2.yaml
+!tmp/ui-preview.yaml

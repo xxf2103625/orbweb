@@ -1,0 +1,90 @@
+# 本地预览管理页面用的配置:tmp/ui-preview.yaml(tmp/ 下,不入库)。
+#
+#   BIN=target/debug/orbweb
+#   python3 tmp/echo.py 18090 app &
+#   $BIN run -c tmp/ui-preview.yaml
+#
+# 页面 http://127.0.0.1:18088/ui/,口令就是这个文件里 server.admin.token 那一行。
+# 两个站点各有用处:preview.local 是静态目录(带 autoindex 与 gzip),
+# app.preview.local 走反代,其中 /down 指向没人监听的 upstream,好在「后端」那一页留下红的行。
+
+server:
+  threads: 2
+  daemon: false
+  pid_file: /tmp/orbweb_preview.pid
+  upgrade_sock: /tmp/orbweb_preview.sock
+  error_log: /tmp/orbweb_preview_error.log
+  grace_period: 5s
+  access_log:
+    format: text
+    slow: 500ms
+    file: /tmp/orbweb_preview_access.log
+  # 小热文件的整份字节缓存(6.18 那一格),静态路径不再每请求 open+fstat+read。
+  file_cache: 4m
+  cache:
+    max_bytes: 16m
+    max_object_size: 1m
+  admin:
+    listen: 127.0.0.1:18088
+    token: preview-8f2c41
+    ui: true
+
+listen:
+  - id: web
+    addr: 127.0.0.1:18080
+  - id: web-tls
+    addr: 127.0.0.1:18443
+    tls:
+      # conf/certs/example.* 是仓库里那张一次性的自签证书(demo.local)。
+      cert: ../conf/certs/example.crt
+      key: ../conf/certs/example.key
+      h2: true
+
+upstreams:
+  echo:
+    servers: ["127.0.0.1:18090"]
+    health_check:
+      type: tcp
+      interval: 5s
+      fall: 2
+      rise: 1
+  # 没人监听:主动探测与被动标记都会把它判死,「后端」那一页就有了绿的与红的各一行。
+  down:
+    servers: ["127.0.0.1:18099"]
+    retries: 0
+    health_check:
+      type: tcp
+      interval: 5s
+      fall: 2
+      rise: 1
+    passive:
+      enabled: true
+      fall: 1
+      fail_timeout: 30s
+
+sites:
+  # 名字挑 demo.local / *.demo.local 是有讲究的:conf/certs/example.crt 那张自签证的 SAN 就是
+  # 这两个,所以 https 也握得上手(否则 SNI 按名字找不到证,TLS 直接失败)。
+  - name: preview-static
+    server_names: [demo.local]
+    listen: [web, web-tls]
+    locations:
+      - path: /
+        root: ../conf/conf.d/htdocs
+        index: [index.html]
+        autoindex: true
+        gzip: true
+
+  - name: preview-app
+    server_names: [app.demo.local]
+    listen: [web, web-tls]
+    locations:
+      - path: /down
+        upstream: down
+      - path: /
+        upstream: echo
+        cache:
+          # echo 后端不写 Cache-Control,所以要给一个假定的新鲜期,否则什么都不会存。
+          default_ttl: 30s
+        response_headers:
+          X-Served-By: orbweb
