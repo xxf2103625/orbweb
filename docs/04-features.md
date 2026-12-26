@@ -658,7 +658,11 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | --- | --- |
 | `access_log.file` 未配 | 每行以 `log::info!(target: "access")` 进错误日志 |
 | `access_log.file` 配了 | 每个路径一个常驻追加句柄,内存缓冲 64 KiB 后交给 OS;`Maintenance` 每秒 flush 一次全部脏文件,退出前最多再排空 15 秒 |
-| `access_log.slow` | 某请求 `total_ms >= slow` 时,**同一行**额外用 `log::warn!(target: "slow")` 再打一次到错误日志 |
+| `access_log.slow` | 某请求 `total_ms >= slow` 时,**同一行**额外用 `log::warn!(target: "slow")` 再打一次到错误日志;`101` 除外 —— 升级之后 `total_ms` 是连接的寿命,不是延迟 |
+
+`101` 为什么除外:WebSocket 握手成功就是 101,`rt` 量的是这条连接活了多久,不是这一笔请求有多慢(`ut=0.000`、`attempts=1` 的后端瞬间应答,配上 `rt=1.025` 是「客户端 1 秒后断了」)。阈值抓的是慢请求,不除外就成了「每个开得比阈值久的房间都告警一次」—— 一台真跑 WebSocket 的机器上实测 3 条 `slow` 全是 101、0 条是真慢请求,信噪比为零。指标那边早就把它单独归类了(`status_class="upgrade"`),这里跟上。同一把尺子还漏流式 200(`text/event-stream` 的 `rt` 也是寿命),但那个要先有「这次是流式」的信号,不像 101 一眼可判。
+
+`slow` 那一行在错误日志里**不带前缀时间戳**:访问行自己就以时间打头(JSON 格式则是第一个键 `time`),同一秒再写一遍只是多剥一层,所以那一行的前缀只剩 `[WARN  slow]`,时间由被复读的那一行自己带。别的目标照旧是 `[时间 等级 target]`。
 
 `slow` 与 `file` 无关:配了 `file` 时慢请求行既进文件也进错误日志,便于 `RUST_LOG=warn` 只盯慢请求。`kill -9` 最多丢掉那个文件缓冲区里没落盘的 ≤ 64 KiB;没有 `fsync`,内核崩溃会丢掉 OS 还没回写的内容。
 

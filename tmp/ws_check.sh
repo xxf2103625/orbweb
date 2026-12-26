@@ -148,6 +148,11 @@ sleep 1.2
 want "a second tunnel is refused while one is open" "$(ws_status wsconc.test)" "429"
 wait $HOLD 2>/dev/null
 want "and accepted once the first one closes" "$(ws_status wsconc.test)" "101"
+# A tunnel that outlived `access_log.slow` (300ms here, so every tunnel does) is not a slow request:
+# for an upgraded connection the access line's `rt` is how long the connection stayed up. The other
+# half -- a slow plain request still warns -- is `tmp/logs_check.sh`'s `GET /slow`.
+want "no upgraded connection is logged as slow" \
+  "$(grep 'WARN  slow' tmp/ws-run.log | grep -c '\"status\":101' | tr -d ' ')" "0"
 
 # --- a tunnel across a hot reload ----------------------------------------------
 ws hold ws.test --hold 4 > tmp/ws-across.json 2>&1 & ACROSS=$!

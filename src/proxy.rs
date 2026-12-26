@@ -1134,9 +1134,15 @@ impl ProxyHttp for Orbweb {
             err: err.as_deref(),
         };
         let line = logging::line(settings.format, &fields);
+        // A 101 is not a request that took long; it is a connection that stayed up. For an upgraded
+        // connection `total_ms` is the session's length, so a threshold meant to catch slow requests
+        // warns once per WebSocket that outlived it -- measured on a production box, 3 of 3 `slow`
+        // lines were 101s and 0 were slow requests, the signal was entirely gone. `metrics` already
+        // treats this status as its own class (`StatusClass::Upgrade`); the slow copy follows.
         let slow = settings
             .slow
-            .is_some_and(|slow| Duration::from_millis(total_ms as u64) >= slow);
+            .is_some_and(|slow| Duration::from_millis(total_ms as u64) >= slow)
+            && status != 101;
         // The slow copy goes out *after* the access line, which is the order the pair has always
         // had in the error log and in `GET /logs/stream` -- `docs/04-features.md` describes it as
         // the same line logged 再打一次, and an operator reading the file top down expects the

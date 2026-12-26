@@ -10,6 +10,9 @@ server:
     enabled: true
     file: 本机仓库目录/tmp/ws-access.log
     format: json
+    # Low enough that every tunnel in this fixture outlives it: a 101 must not become a `slow`
+    # warning for the length of the connection (tmp/ws_check.sh asserts that).
+    slow: 300ms
   admin:
     listen: 127.0.0.1:18688
     password: ws-check-pass

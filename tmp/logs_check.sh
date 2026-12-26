@@ -98,6 +98,12 @@ errs=$(api GET '/logs?kind=error&tail=50' | body_of)
 # and show up under that target's name.
 has "the slow line is in the error log, where it is written" "$errs" 'slow] '
 has "and it is the slow request's own line" "$errs" 'GET /slow'
+# 一个时间戳就够:访问行自己以时间打头,`slow` 那一行的前缀只剩等级与 target —— 同一秒用两种形状
+# 写两遍,读日志的人只是多剥一层。
+slowline=$(grep -o '"text":"\[WARN  slow\][^"]*' <<<"$errs" | head -1)
+has "the slow copy's prefix is level and target only" "$slowline" '[WARN  slow] [20'
+want "and the line carries exactly one timestamp" \
+  "$(grep -o '\[20' <<<"$slowline" | wc -l | tr -d ' ')" "1"
 has "orbweb's own start-up line is there too" "$errs" 'admin api on'
 
 both=$(api GET '/logs?kind=both&tail=50' | body_of)
