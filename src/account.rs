@@ -11,7 +11,6 @@
 //! temporary name in the same directory, `0600`, then renamed -- the same shape [`crate::acme`] uses
 //! for an account key, because a reader must never see a half-written password.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// The account name. One account, always this name: the password is the part that changes per box.
@@ -103,18 +102,21 @@ fn create(path: &Path, reason: Option<String>) -> Resolved {
         }
     };
     let mut lines = Vec::new();
-    if let Some(reason) = reason {
-        lines.push(format!(
-            "{} 读不出来({reason}),这次换了一个新密码并覆盖写回",
-            path.display()
-        ));
-    }
     lines.push(format!(
         "管理员账号 {ACCOUNT},密码 {password}(随机的,{} 位)",
         PASSWORD_LEN
     ));
+    // The two lines about the old file come after the write, because whether it could be replaced is
+    // what decides which of them is true: promising 覆盖写回 and then reporting 密码写不进 in the same
+    // console is a sentence the operator has to disown.
     let origin = match write(path, &password) {
         Ok(()) => {
+            if let Some(reason) = reason {
+                lines.push(format!(
+                    "{} 读不出来({reason}),这次换了一个新密码并覆盖写回",
+                    path.display()
+                ));
+            }
             lines.push(format!(
                 "已写入 {}(权限 600);删掉这个文件再重启就是换一个新密码",
                 path.display()
@@ -122,6 +124,12 @@ fn create(path: &Path, reason: Option<String>) -> Resolved {
             Origin::Created(path.to_path_buf())
         }
         Err(why) => {
+            if let Some(reason) = reason {
+                lines.push(format!(
+                    "{} 读不出来({reason}),新密码也没能写回去",
+                    path.display()
+                ));
+            }
             lines.push(format!(
                 "密码写不进 {}({why});它只在这次进程里有效",
                 path.display()
@@ -166,30 +174,54 @@ struct Stored {
     created: String,
 }
 
-/// Write `password` to `path` atomically at mode 600. The temporary name is in the same directory so
-/// the rename cannot cross a filesystem, and the mode is set before the rename so the file is never
-/// briefly readable by the rest of the box.
+/// Write `password` to `path` atomically at mode 600, the way [`crate::reload::write_atomic`] and
+/// [`crate::acme`] write their secrets: a name per process, the mode on the `open`, the bytes
+/// `sync_all`ed before the rename.
 fn write(path: &Path, password: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{}.tmp", FILE_NAME));
     let body = serde_json::to_vec_pretty(&Stored {
         account: ACCOUNT.to_string(),
         password: password.to_string(),
         created: now(),
     })
     .map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, body).map_err(|e| format!("写临时文件失败:{e}"))?;
-    if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)) {
+    // A name per process: `--upgrade` overlaps the old and the new one for seconds, and two of them
+    // sharing one temporary path means the loser's `rename` moves the winner's password into place
+    // under its own name -- it then serves a password that is not on disk, and reports a failure
+    // about a file that exists.
+    let tmp = dir.join(format!(".{}.{}.tmp", FILE_NAME, std::process::id()));
+    // `create_new` with the mode on the open, not `fs::write` then a chmod: that creates at
+    // 0666 & ~umask, so a fresh password is world-readable until the chmod lands -- and stays that
+    // way if the process dies in between. 0600 has no group or other bits, so no umask can widen it.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("写临时文件失败:{e}"))?;
+    if let Err(e) = file.write_all(&body).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("设权限失败:{e}"));
+        return Err(format!("写临时文件失败:{e}"));
     }
+    drop(file);
     match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {}
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            Err(format!("改名到位失败:{e}"))
+            return Err(format!("改名到位失败:{e}"));
         }
     }
+    // The directory entry too, best effort: without it the rename can reach the journal before the
+    // bytes do, and the file comes back empty after a power cut -- which the next start reads as a
+    // broken file and answers with a different password.
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    Ok(())
 }
 
 /// `2026-12-26T13:40:02+08:00`, the format the rest of this binary stamps its files with.
@@ -212,6 +244,8 @@ fn generate() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Only the tests poke at modes; `write` puts the mode on the `open` instead.
+    use std::os::unix::fs::PermissionsExt;
 
     /// A directory of its own per test: these tests write and read a real file, and `tempfile` keeps
     /// them from stepping on each other's `admin-account.json`.

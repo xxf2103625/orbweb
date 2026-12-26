@@ -2442,18 +2442,16 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                  start-up"
                     .into(),
             );
-        } else if admin.password.as_deref().is_some_and(|p| p.len() < 12) {
-            // A hand-written password on a port that can rewrite the whole configuration is worth a
-            // nudge: the generated one is 24 characters, and nothing stops this being longer.
-            warnings.push(format!(
-                "server.admin: `password` is only {} characters; a generated one is 24",
-                admin
-                    .password
-                    .as_deref()
-                    .unwrap_or_default()
-                    .chars()
-                    .count()
-            ));
+        } else if let Some(password) = admin.password.as_deref() {
+            // Counted in characters, both here and in the sentence: a hand-written password on a port
+            // that can rewrite the whole configuration is worth a nudge, and eight Chinese characters
+            // is eight characters even though it is 24 bytes. The generated one is 24.
+            let chars = password.chars().count();
+            if chars < 12 {
+                warnings.push(format!(
+                    "server.admin: `password` is only {chars} characters; a generated one is 24"
+                ));
+            }
         }
         // The page is a build-time thing: a binary built `--no-default-features` has no assets to
         // serve, and `ui: true` there is a switch pointing at nothing.

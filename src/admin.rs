@@ -327,7 +327,7 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/certs/issue", post(issue_cert))
         .route("/log/level", get(get_log_level).put(put_log_level))
         // Both read the lines the process still holds in memory; `/logs/stream` keeps sending them
-        // as they are written. A read, so a `viewer` token can watch a deploy.
+        // as they are written. A read, so whoever holds the password can watch a deploy.
         .route("/logs", get(logs))
         .route("/logs/stream", get(logs_stream))
         // A scrape is a monitor too, but one that reads which sites and backends exist, so it is
@@ -534,7 +534,7 @@ fn line_json(line: &live::Line) -> serde_json::Value {
     json!({"seq": line.seq, "kind": line.kind, "text": line.text})
 }
 
-/// The event's name is the kind (`access` / `error`), so a viewer that asked for `both` knows which
+/// The event's name is the kind (`access` / `error`), so a client that asked for `both` knows which
 /// log a line came from without guessing at the text — an access line is not always the
 /// IP-address-prefixed shape (`access_log.format: json` starts one with `{`).
 fn line_event(line: &live::Line) -> Event {
@@ -580,7 +580,7 @@ async fn logs(Query(query): Query<LogQuery>) -> Result<Response, ApiError> {
 /// `GET /logs/stream` — the same lines, pushed as server-sent events.
 ///
 /// Three things make it usable rather than merely live: it starts from the tail instead of from
-/// now, `Last-Event-ID` resumes from the sequence the client stopped at, and a viewer that falls
+/// now, `Last-Event-ID` resumes from the sequence the client stopped at, and a client that falls
 /// behind is told how many lines it missed instead of quietly reading a log with holes in it.
 /// The fan-out is lossy on purpose — nobody watching a log gets to slow one down.
 async fn logs_stream(
