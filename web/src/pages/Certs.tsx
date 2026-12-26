@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { getCerts, getSites, issueCert } from "../api/orbweb";
 import type { Certificate, CertsStatus, PendingCert, PlannedCert } from "../api/types";
-import { canWrite, useApiReady, useSession } from "../store/session";
+import { useApiReady } from "../store/session";
 import useHiddenTab from "../hooks/useHiddenTab";
 import QueryState from "../components/QueryState";
 import Hint from "../components/Hint";
@@ -36,9 +36,6 @@ export default function Certs() {
     refetchInterval: hidden ? false : 60_000,
     refetchIntervalInBackground: false,
   });
-  const { who } = useSession();
-  const writable = canWrite(who);
-
   // `POST /certs/issue` 要的是**站点名**,而 `certificates[].name` 是证书上的域名,所以得用
   // `server_names` 反查一次;查不到就是手工配的证书,不归 ACME 管。
   const siteOfHost = useMemo(() => {
@@ -61,14 +58,14 @@ export default function Certs() {
               description="这些连接拿到了监听口自己的那张证书。通常是站点加了、证书还没签,或者客户端用的 Host 不在任何站点的 server_names 里。"
             />
           ) : null}
-          <Issued rows={data.certificates} siteOfHost={siteOfHost} writable={writable} />
+          <Issued rows={data.certificates} siteOfHost={siteOfHost} />
           {/*
             `planned`/`pending` 是 `server.auto_tls` 开着才有的字段。缺字段与"开着但一个站点都没
             勾 `auto_tls`"是两件事:前者给一句说明,后者才是空表。渲染成空表会让人以为签发了但
             没生效。
           */}
           {data.planned ? (
-            <Planned rows={data.planned} writable={writable} />
+            <Planned rows={data.planned} />
           ) : (
             <Card size="small" title="计划中(server.auto_tls)">
               <Typography.Text type="secondary">
@@ -88,11 +85,9 @@ export default function Certs() {
 function Issued({
   rows,
   siteOfHost,
-  writable,
 }: {
   rows: Certificate[];
   siteOfHost: Map<string, string>;
-  writable: boolean;
 }) {
   const { message } = App.useApp();
   const client = useQueryClient();
@@ -178,7 +173,6 @@ function Issued({
             width: 96,
             render: (_, row) => {
               const site = siteOfHost.get(row.name.toLowerCase());
-              if (!writable) return null;
               if (row.source !== "acme") {
                 // 不是 ACME 签的就没有「重签」这回事:`config` 那张是站点指的文件,换文件之后 reload
                 // 就换证;`listener` 那张要 `--upgrade`。按钮放在这儿只会点出一个 404。
@@ -222,7 +216,7 @@ function Issued({
   );
 }
 
-function Planned({ rows, writable }: { rows: PlannedCert[]; writable: boolean }) {
+function Planned({ rows }: { rows: PlannedCert[] }) {
   const { message } = App.useApp();
   const client = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
@@ -290,7 +284,7 @@ function Planned({ rows, writable }: { rows: PlannedCert[]; writable: boolean })
             title: "",
             width: 120,
             render: (_, row) =>
-              writable && row.awaiting_first_order ? (
+              row.awaiting_first_order ? (
                 <Button
                   size="small"
                   type="primary"

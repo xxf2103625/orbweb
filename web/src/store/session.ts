@@ -3,69 +3,37 @@ import { api, registerAuthHooks } from "../api/http";
 import type { Whoami } from "../api/types";
 
 /**
- * 两条路都能用(docs/07-admin-api.md 的「认证」):
+ * 只有一条路(docs/07-admin-api.md 的「认证」):`POST /login` 拿账号 `orbweb` 的密码换本进程的
+ * 会话 cookie。cookie 是 HttpOnly 的,页面上的脚本读不到它,关掉标签或服务重启就没了 —— 浏览器里
+ * 不留凭据,浏览器存储里也就没有值得保护的东西。
  *
- * - **登录**:`POST /login` 拿 `server.admin` 里的一个 token 换本进程的会话 cookie。cookie 是
- *   HttpOnly 的,页面上的脚本读不到它,关掉标签或服务重启就没了 —— 浏览器里不留凭据。
- * - **手填 token**:存 sessionStorage 的 `orbweb.token`,每次请求带 `Authorization: Bearer`。
- *   给 curl 那种用法留的门,也是服务端没配 `server.admin.token` 时唯一的路。
- *
- * 存 sessionStorage 而不是 localStorage:管理端口上借来的凭据不该在自己关掉标签之后还留在这台机器上。
+ * `Authorization: Bearer <密码>` 服务端照样认,但那是 curl 与脚本的用法:页面不再提供「手填凭据」
+ * 的输入框,所以这里不存任何密码。
  */
-const TOKEN_KEY = "orbweb.token";
-
-const readStored = (): string | null => {
-  try {
-    return sessionStorage.getItem(TOKEN_KEY);
-  } catch {
-    // 隐私模式下 sessionStorage 本身会抛:那就当没存过,别白屏
-    return null;
-  }
-};
-
 interface Session {
-  token: string | null;
-  /** 这把 token 是谁、能不能写;还没问过或问失败了是 null */
+  /** 是哪个账号、怎么认出来的;还没问过或问失败了是 null,那意味着「没登录」 */
   who: Whoami | null;
-  setToken: (token: string) => void;
+  /** 第一次 `/whoami` 问完了吗(成功失败都算):没问完之前既不给页面也不亮登录页 */
+  probed: boolean;
   clear: () => void;
   /**
-   * `POST /login`:用 `server.admin` 里的一个 token 换会话。成功就把手填的 token 让位掉(否则
-   * 拦截器会一直带 `Authorization`,把会话盖住),然后问一次 `/whoami` 拿权威身份。
-   * 失败抛 `ApiError`,401 是「不是这里的 token」,429 的正文里有还要等多久。
+   * `POST /login`:用账号 `orbweb` 的密码换会话,然后问一次 `/whoami` 拿权威身份。
+   * 失败抛 `ApiError`,401 的正文是「that is not the admin password」,429 的正文里有还要等多久。
    */
-  login: (token: string) => Promise<Whoami | null>;
+  login: (password: string) => Promise<Whoami | null>;
   /** `POST /logout`:服务端忘掉这个会话,两个 cookie 一起过期 */
   logout: () => Promise<void>;
-  /** 问一次 /whoami。失败不抛,返回 null:没 token 的页面要先能渲染出来 */
+  /** 问一次 /whoami。失败不抛,返回 null:没登录的页面要先能渲染出登录屏 */
   probe: () => Promise<Whoami | null>;
-  /** 能不能开始问别的接口(见 `useApiReady`) */
-  ready: () => boolean;
 }
 
 export const useSession = create<Session>((set, get) => ({
-  token: readStored(),
   who: null,
-  setToken: (token) => {
-    const trimmed = token.trim();
-    try {
-      sessionStorage.setItem(TOKEN_KEY, trimmed);
-    } catch {
-      // 存不下也要能用:这一次会话里的 token 在内存里
-    }
-    set({ token: trimmed, who: null });
-  },
-  clear: () => {
-    try {
-      sessionStorage.removeItem(TOKEN_KEY);
-    } catch {
-      // 同上
-    }
-    set({ token: null, who: null });
-  },
-  login: async (token) => {
-    await api.post("/login", { token }, { silent: true });
-    // 会话在 cookie 里,`clear()` 顺手把这次会话的旧身份与手填 token 都清掉
+  probed: false,
+  clear: () => set({ who: null }),
+  login: async (password) => {
+    await api.post("/login", { password }, { silent: true });
+    // 会话在 cookie 里;先把手上的旧身份清掉,再让 `/whoami` 说这次是谁
     get().clear();
     return await get().probe();
   },
@@ -77,38 +45,29 @@ export const useSession = create<Session>((set, get) => ({
       get().clear();
     }
   },
-  ready: () => {
-    const { token, who } = get();
-    return Boolean(token) || who !== null;
-  },
-  // 没有 token 也要问一次:服务端可能根本没配凭据(`server.admin` 只有 listen),那时候匿名
-  // 就能读,页面不该先要一个不存在的 token。问出来的身份同时决定写按钮给不给。
+  // 打开页面先问一次:会话 cookie 可能还活着(刷新、重开标签),活着就不该再要一遍密码。
+  // 问出来的身份就是门的条件:有它才有页面,没它就是登录屏(见 router/BasicLayout.tsx)。
   probe: async () => {
     try {
       const who = await api.get<Whoami>("/whoami", { silent: true });
-      set({ who });
+      set({ who, probed: true });
       return who;
     } catch {
-      // 401 已经被拦截器清过 token;403/网络错这里只把身份清空,页面自己决定怎么显示
-      set({ who: null });
+      // 401 已经被拦截器清过会话;这里只把身份落成「没登录」,登录屏由门渲染
+      set({ who: null, probed: true });
       return null;
     }
   },
 }));
 
 /**
- * 这一页现在问得出东西吗?有 token,或者上一次 `/whoami` 匿名也过了(服务端没配凭据)。
+ * 这一页现在问得出东西吗?只有 `/whoami` 认出来了才问得出。
  *
- * 所有查询都以它为 `enabled`:不然第一次打开页面就是三个 401、三条一模一样的红条,而那时候
- * 用户连 token 都还没填 —— 失败不是信息,是噪音。填完 token 由顶栏 `invalidateQueries()` 放行。
+ * 所有查询都以它为 `enabled`:不然第一次打开页面就是三个 401、三条一模一样的红条,而那时候用户
+ * 连密码都还没输 —— 失败不是信息,是噪音。门读的是同一个条件,所以页面挂载时它必然已经是 true;
+ * 留着是给直接在测试里挂载的组件兜底的。
  */
-export const useApiReady = (): boolean => useSession((state) => Boolean(state.token) || state.who !== null);
+export const useApiReady = (): boolean => useSession((state) => state.who !== null);
 
-// http 拦截器要拿 token、要在 401 时清会话,但 store 不能反过来 import http(循环)
-registerAuthHooks({
-  getToken: () => useSession.getState().token,
-  onUnauthorized: () => useSession.getState().clear(),
-});
-
-/** 写控件能不能给这个凭据看:`role: viewer` 的 token 读得到、写不动 */
-export const canWrite = (who: Whoami | null): boolean => who?.role === "admin";
+// http 拦截器要在 401 时清会话,但 store 不能反过来 import http(循环)
+registerAuthHooks({ onUnauthorized: () => useSession.getState().clear() });

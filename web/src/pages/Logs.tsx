@@ -128,7 +128,7 @@ export default function Logs() {
     })[tone];
 
   const status = (() => {
-    if (!ready) return { color: "default", text: "未连接", note: "先填 token" };
+    if (!ready) return { color: "default", text: "未连接", note: "先登录" };
     if (hidden) return { color: "default", text: "后台暂停", note: "标签页切走了,回来自动续上" };
     switch (stream.state) {
       case "open":

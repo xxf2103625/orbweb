@@ -1,17 +1,5 @@
 import { useEffect, useState } from "react";
-import {
-  Alert,
-  App,
-  Breadcrumb,
-  Button,
-  Input,
-  Layout,
-  Menu,
-  Space,
-  Tag,
-  Typography,
-  type MenuProps,
-} from "antd";
+import { Breadcrumb, Button, Layout, Menu, Space, Spin, Tag, type MenuProps } from "antd";
 import {
   CloudServerOutlined,
   DashboardOutlined,
@@ -23,13 +11,13 @@ import {
 } from "@ant-design/icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useLocation, useNavigate } from "react-router";
-import { canWrite, useSession } from "../store/session";
-import { ApiError } from "../api/http";
+import { useSession } from "../store/session";
 import { useResolvedTheme } from "../store/theme";
 import useHiddenTab from "../hooks/useHiddenTab";
 import { useStatus } from "../hooks/useStatus";
 import { duration } from "../format";
-import { crumbsFor, HOME_PATH } from "./meta";
+import { crumbsFor } from "./meta";
+import LoginScreen from "../components/LoginScreen";
 import PageHeader from "../components/PageHeader";
 import ThemeToggle from "../components/ThemeToggle";
 import { headerBg, siderBg } from "../styles/theme";
@@ -51,96 +39,29 @@ const MENU: MenuProps["items"] = [
 ];
 
 /**
- * 顶栏的登录框与身份区(docs/07-admin-api.md 的「认证」)。默认走 `POST /login`:token 只在这一次
- * 请求里出现,之后靠 HttpOnly 的会话 cookie,浏览器存储里不留凭据。「用 token」是留给 curl 那套的
- * 门 —— 手填的凭据存 sessionStorage,每次请求带 `Authorization`,也是服务端没配凭据时唯一的路。
+ * 顶栏的退出:`POST /logout` 让服务端忘掉这个会话,两个 cookie 一起过期。登录不在这里 —— 没登录
+ * 的时候整个页面是 `components/LoginScreen`,这个按钮那时候根本不存在。
  */
-function AuthBar() {
-  const { who, login, logout, setToken, clear, probe } = useSession();
-  const { message } = App.useApp();
+function LogoutButton() {
+  const logout = useSession((state) => state.logout);
   const client = useQueryClient();
-  const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const [tokenMode, setTokenMode] = useState(false);
-
-  // 打开页面先问一次 `/whoami`:会话 cookie 可能还活着,sessionStorage 里可能有上次填的 token,
-  // 而服务端也可能压根没配凭据(匿名可读)。问出来的身份决定写按钮,也决定各页面的查询要不要开始
-  // 跑(见 store/session.ts 的 useApiReady)。
-  useEffect(() => {
-    void probe();
-  }, [probe]);
-
-  const submit = async () => {
-    const value = draft.trim();
-    if (!value) return;
-    setBusy(true);
-    try {
-      if (tokenMode) {
-        setToken(value);
-        // 401 由拦截器清掉并提示,这里只要问出身份就放行查询
-        if (!(await probe())) return;
-      } else {
-        await login(value);
-      }
-      setDraft("");
-      await client.invalidateQueries();
-    } catch (e) {
-      // 「不是这里的 token」「一分钟内错太多次,还要等 N 秒」这些句子来自服务端,原样给人看
-      message.error(e instanceof ApiError ? e.message : "登录失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const leave = async () => {
-    setBusy(true);
-    try {
-      await logout();
-      await client.invalidateQueries();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (who?.via === "session") {
-    return (
-      <Button size="small" loading={busy} onClick={() => void leave()}>
-        退出
-      </Button>
-    );
-  }
-  if (who?.via === "token") {
-    return (
-      <Button
-        size="small"
-        onClick={() => {
-          clear();
-          void client.invalidateQueries();
-        }}
-      >
-        清除 token
-      </Button>
-    );
-  }
   return (
-    <Space.Compact>
-      <Input
-        size="small"
-        style={{ width: 170 }}
-        type={tokenMode ? "text" : "password"}
-        placeholder={tokenMode ? "admin token" : "token,登录一次"}
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onPressEnter={() => void submit()}
-        aria-label="admin token"
-      />
-      <Button size="small" type="primary" loading={busy} onClick={() => void submit()}>
-        {tokenMode ? "用这个" : "登录"}
-      </Button>
-      <Button size="small" type="link" onClick={() => setTokenMode(!tokenMode)}>
-        {tokenMode ? "改成登录" : "用 token"}
-      </Button>
-    </Space.Compact>
+    <Button
+      size="small"
+      loading={busy}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          await logout();
+          await client.invalidateQueries();
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      退出
+    </Button>
   );
 }
 
@@ -149,15 +70,35 @@ export default function BasicLayout() {
   const mode = useResolvedTheme();
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const { who, token } = useSession();
+  const { who, probed, probe } = useSession();
   const status = useStatus(hidden);
   const [collapsed, setCollapsed] = useState(false);
+
+  // 打开页面先问一次 `/whoami`:会话 cookie 可能还活着(刷新、重开标签),活着就不该再要一遍密码。
+  // 问出来才有页面看,问不出来就是登录屏(下面两道门)。
+  useEffect(() => {
+    void probe();
+  }, [probe]);
 
   // /site/<名字> 的站点名进面包屑,不然「站点编辑」四个字看不出在改哪一个
   const siteName = pathname.startsWith("/site/") ? decodeURIComponent(pathname.slice(6)) : undefined;
   const crumbs = crumbsFor(pathname, siteName);
   const selected = pathname.startsWith("/site/") ? "/sites" : pathname;
-  const writable = canWrite(who);
+
+  // 第一次 `/whoami` 还没回来:哪一页都不给,免得菜单先亮一下又换成登录屏,也免得各页的查询在还
+  // 不知道有没有会话的时候就开始跑。
+  if (!probed) {
+    return (
+      <Layout style={{ minHeight: "100vh" }}>
+        <Content style={{ display: "grid", placeItems: "center" }}>
+          <Spin />
+        </Content>
+      </Layout>
+    );
+  }
+  // 没有效会话:只有登录页。菜单、面包屑、其它路由都不渲染,所以直接敲 /ui/sites 也进不去,
+  // 登录成功之后当前这个 URL 就是原本想去的那一页。
+  if (!who) return <LoginScreen />;
 
   return (
     <Layout style={{ minHeight: "100vh" }}>
@@ -205,43 +146,12 @@ export default function BasicLayout() {
             ) : (
               <Tag>没连上</Tag>
             )}
-            {who ? (
-              <Tag color={writable ? "green" : "gold"}>
-                {who.name}·{who.role === "admin" ? "可写" : "只读"}
-              </Tag>
-            ) : (
-              <Tag>未识别</Tag>
-            )}
-            <AuthBar />
+            <Tag color="green">{who.name}</Tag>
+            <LogoutButton />
             <ThemeToggle />
           </Space>
         </Header>
         <Content style={{ padding: 16 }}>
-          {!token && !who && (
-            <Alert
-              type="info"
-              showIcon
-              style={{ marginBottom: 16 }}
-              message="还没有登录"
-              description={
-                <>
-                  在上方填一个 <Typography.Text code>server.admin</Typography.Text> 里的 token
-                  登录一次;会话在本机进程里,重启服务就要重新登录。
-                  <Typography.Text code>{HOME_PATH}</Typography.Text> 之外的每个接口都要凭据;
-                  <Typography.Text code>role: viewer</Typography.Text> 的 token 只能读。
-                </>
-              }
-            />
-          )}
-          {who && !writable && (
-            <Alert
-              type="warning"
-              showIcon
-              style={{ marginBottom: 16 }}
-              message={`「${who.name}」是只读凭据`}
-              description="写请求会被拒(403),所以这里的写按钮都收起来了。要改配置得用 role: admin 的 token。"
-            />
-          )}
           <PageHeader />
           <Outlet />
         </Content>

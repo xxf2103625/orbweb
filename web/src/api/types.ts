@@ -1,20 +1,16 @@
 // 与 docs/07-admin-api.md 的接口表严格同步。orbweb 没有响应信封:成功就是那个对象本身,
 // 失败是「HTTP 状态码 + `{"error":"…"}`」,句子是写给人看的,前端原样显示,不改写。
 
-/** 凭据能做什么:`server.admin.tokens[].role`,`role` 省略就是 admin */
-export type AdminRole = "admin" | "viewer";
-
-/** GET /whoami —— 这个请求是谁、能不能写、怎么证明的 */
+/** GET /whoami —— 这个请求是哪个账号、怎么证明的 */
 export interface Whoami {
-  role: AdminRole;
-  /** 审计里出现的名字:`tokens[].name`,没起名是 `tokens#2` 这种位置名 */
+  /** 账号名:只有一个,`orbweb` */
   name: string;
   /**
    * 这次是怎么认出来的:`session` 是 `POST /login` 换来的 cookie(有会话可退),
-   * `token` 是手填的 `Authorization: Bearer`(没有会话可退,只能清掉),
-   * `anonymous` 是服务端压根没配凭据。
+   * `password` 是请求自己带的 `Authorization: Bearer <密码>`(curl 那种用法,没有会话可退)。
+   * 没有「匿名」这一档:没有密码可对的端口什么都不答。
    */
-  via: "session" | "token" | "anonymous";
+  via: "session" | "password";
   /** 来源地址;`listen: unix:/path` 时没有地址,为 null */
   address: string | null;
 }

@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 import { etagOf, getCerts, getSites, setSiteEnabled } from "../api/orbweb";
 import type { Certificate, CertsStatus, SiteRow } from "../api/types";
-import { canWrite, useApiReady, useSession } from "../store/session";
+import { useApiReady } from "../store/session";
 import { useStatus } from "../hooks/useStatus";
 import useHiddenTab from "../hooks/useHiddenTab";
 import { bytes, duration, expiryTone, unixStamp } from "../format";
@@ -51,8 +51,6 @@ export default function Sites() {
     refetchInterval: hidden ? false : 15_000,
     refetchIntervalInBackground: false,
   });
-  const { who } = useSession();
-  const writable = canWrite(who);
   const [keyword, setKeyword] = useState("");
   const [creating, setCreating] = useState(false);
   // 正在写的那个站点名:开关得转圈,不然连点两次会发两个 PUT
@@ -122,11 +120,9 @@ export default function Sites() {
             value={keyword}
             onChange={(event) => setKeyword(event.target.value)}
           />
-          {writable ? (
-            <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => setCreating(true)}>
-              新建站点
-            </Button>
-          ) : null}
+          <Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => setCreating(true)}>
+            新建站点
+          </Button>
         </Space>
       }
     >
@@ -279,7 +275,7 @@ export default function Sites() {
                     size="small"
                     checked={site.enabled}
                     loading={pending === site.name}
-                    disabled={!writable || pending === site.name || status.data === undefined}
+                    disabled={pending === site.name || status.data === undefined}
                     onChange={(checked) => void toggle(site, checked)}
                     aria-label={`启用 ${site.name}`}
                   />

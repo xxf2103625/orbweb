@@ -28,7 +28,7 @@ import {
   setLogLevel,
 } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
-import { canWrite, useApiReady, useSession } from "../store/session";
+import { useApiReady } from "../store/session";
 import { useStatus } from "../hooks/useStatus";
 import QueryState from "../components/QueryState";
 import ErrorList from "../components/ErrorList";
@@ -52,8 +52,6 @@ export default function ConfigPage() {
   const ready = useApiReady();
   const status = useStatus();
   const query = useQuery({ queryKey: ["config"], queryFn: getConfig, enabled: ready });
-  const { who } = useSession();
-  const writable = canWrite(who);
 
   const [draft, setDraft] = useState<string | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
@@ -159,7 +157,7 @@ export default function ConfigPage() {
               <Button
                 size="small"
                 type="primary"
-                disabled={!writable || !dirty || busy !== null}
+                disabled={!dirty || busy !== null}
                 onClick={() => {
                   setConflict(null);
                   setShowDiff(true);
@@ -182,15 +180,13 @@ export default function ConfigPage() {
               <YamlEditor
                 value={text}
                 onChange={setDraft}
-                onSubmit={writable && dirty ? () => void save(false) : undefined}
-                readOnly={!writable}
+                onSubmit={dirty ? () => void save(false) : undefined}
                 invalid={errors.length > 0}
                 rows={26}
                 aria-label="入口文件"
                 extra={
                   <>
                     <span>保存 = 整份替换 + 应用,过不了校验不会写</span>
-                    {!writable ? <Tag>只读凭据</Tag> : null}
                   </>
                 }
               />
@@ -238,7 +234,7 @@ export default function ConfigPage() {
                   okText="应用"
                   cancelText="取消"
                 >
-                  <Button size="small" loading={busy === "reload"} disabled={!writable || busy !== null}>
+                  <Button size="small" loading={busy === "reload"} disabled={busy !== null}>
                     应用磁盘上的改动
                   </Button>
                 </Popconfirm>
@@ -250,8 +246,8 @@ export default function ConfigPage() {
       <Col xs={24} xl={8}>
         <Space direction="vertical" size={12} style={{ width: "100%" }}>
           <History />
-          <LogLevel writable={writable} />
-          <Purge writable={writable} />
+          <LogLevel />
+          <Purge />
         </Space>
       </Col>
     </Row>
@@ -263,8 +259,6 @@ function History() {
   const { message } = App.useApp();
   const client = useQueryClient();
   const query = useQuery({ queryKey: ["history"], queryFn: getHistory, enabled: useApiReady() });
-  const { who } = useSession();
-  const writable = canWrite(who);
   const [busy, setBusy] = useState<number | null>(null);
 
   const back = async (version: number) => {
@@ -308,7 +302,7 @@ function History() {
                 title: "",
                 width: 72,
                 render: (_, row) =>
-                  writable && row.version !== data.current ? (
+                  row.version !== data.current ? (
                     <Popconfirm
                       title={`回到 v${row.version}?`}
                       description="不是把版本退回去,而是把那一版的内容当作一次新的改动再应用一次。"
@@ -333,7 +327,7 @@ function History() {
 const LEVELS = ["error", "warn", "info", "debug", "trace"];
 
 /** 日志级别:改的是运行中的过滤器,不写文件,所以不需要 `If-Match`,重启后回到配置里的值 */
-function LogLevel({ writable }: { writable: boolean }) {
+function LogLevel() {
   const { message } = App.useApp();
   const client = useQueryClient();
   const query = useQuery({ queryKey: ["log-level"], queryFn: getLogLevel, enabled: useApiReady() });
@@ -377,7 +371,7 @@ function LogLevel({ writable }: { writable: boolean }) {
                 placeholder="target(留空=全部)"
                 aria-label="target"
               />
-              <Button type="primary" loading={busy} disabled={!writable} onClick={() => void apply()}>
+              <Button type="primary" loading={busy} onClick={() => void apply()}>
                 应用
               </Button>
             </Space.Compact>
@@ -404,7 +398,7 @@ function LogLevel({ writable }: { writable: boolean }) {
 }
 
 /** 清响应缓存:改完静态资源不想等 TTL 到期 */
-function Purge({ writable }: { writable: boolean }) {
+function Purge() {
   const { message } = App.useApp();
   const client = useQueryClient();
   const [mode, setMode] = useState<"url" | "prefix" | "all">("url");
@@ -456,7 +450,7 @@ function Purge({ writable }: { writable: boolean }) {
           <Button
             type="primary"
             loading={busy}
-            disabled={!writable || (mode !== "all" && !value.trim())}
+            disabled={mode !== "all" && !value.trim()}
             onClick={() => void run()}
           >
             清理

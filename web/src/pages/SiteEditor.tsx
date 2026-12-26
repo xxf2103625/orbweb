@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
 import { checkSite, getSites, getSite, putSite, setSiteEnabled } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
-import { canWrite, useApiReady, useSession } from "../store/session";
+import { useApiReady } from "../store/session";
 import { useStatus } from "../hooks/useStatus";
 import QueryState from "../components/QueryState";
 import ErrorList from "../components/ErrorList";
@@ -29,8 +29,6 @@ export default function SiteEditor() {
   const { message } = App.useApp();
   const client = useQueryClient();
   const status = useStatus();
-  const { who } = useSession();
-  const writable = canWrite(who);
   const ready = useApiReady();
   const query = useQuery({ queryKey: ["site", name], queryFn: () => getSite(name), enabled: ready });
   // 开关显示的是**服务端那份**的启停状态(`GET /sites` 的行),不是从编辑器正文里正则出来的:
@@ -141,7 +139,7 @@ export default function SiteEditor() {
                     <Switch
                       size="small"
                       checked={row?.enabled ?? true}
-                      disabled={!writable || busy !== null || !data.text.trim()}
+                      disabled={busy !== null || !data.text.trim()}
                       loading={busy === "toggle"}
                       onChange={(checked) => void toggle(checked)}
                       aria-label="启用这个站点"
@@ -156,7 +154,7 @@ export default function SiteEditor() {
                   <Button
                     size="small"
                     type="primary"
-                    disabled={!writable || !dirty || busy !== null}
+                    disabled={!dirty || busy !== null}
                     onClick={() => {
                       setConflict(null);
                       setDiffOpen(true);
@@ -170,15 +168,13 @@ export default function SiteEditor() {
               <YamlEditor
                 value={text}
                 onChange={setDraft}
-                onSubmit={writable && dirty ? () => void save(false) : undefined}
-                readOnly={!writable}
+                onSubmit={dirty ? () => void save(false) : undefined}
                 invalid={errors.length > 0}
                 rows={22}
                 aria-label={`${name} 的 YAML`}
                 extra={
                   <>
                     <span>只改这一块;其余行原样写回</span>
-                    {!writable ? <Tag>只读凭据</Tag> : null}
                   </>
                 }
               />

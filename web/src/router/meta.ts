@@ -2,9 +2,9 @@
  * 页面的显示信息:标题 + 上级分组。侧栏菜单、面包屑、标题区(`components/PageHeader`)都读
  * 这一份,免得三处各写一遍对不上。
  *
- * 这里没有 rtemp 那份的 `requires`:orbweb 的角色跟着 **token** 走(`server.admin.tokens[].role`),
- * 不是跟着账号与路由走 —— 一把 `viewer` 的 token 五页都读得到,只是每页的写按钮按
- * `store/session.ts` 的 `canWrite` 收起。真正的判定在服务端(写请求 403)。
+ * 这里也没有 rtemp 那份的 `requires`:orbweb 只有一个账号,登录与否是唯一的大门
+ * (`router/BasicLayout.tsx` 读 `store/session.ts` 的 `who`),没有按页面分的权限。没登录时连菜单
+ * 都不渲染,所以每个路由要么整个看得到,要么整个进不去。
  */
 export interface RouteMeta {
   title: string;
