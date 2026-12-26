@@ -36,6 +36,23 @@
 # The numbers are only as good as the box: a container on a laptop, with the load generator inside
 # it too. What they are good for is a regression you can see, and a baseline to put next to the
 # claim in docs/11 that this thing is not slower than nginx.
+#
+# It also runs on a real box, which is the only way to answer "is it slower than nginx on a small
+# machine"; the container answers "did this change regress anything". Two things bite there:
+#
+#   - nginx workers run as `www-data`, so the fixture tree has to be traversable. Under `/root`
+#     (mode 700) nginx serves its 162-byte 404 and the byte-count check below aborts the run with
+#     `bench_linux: 127.0.0.1:18380 served 162 bytes and 127.0.0.1:18381 served 4688`. Run it under
+#     `/var/tmp` and `chmod -R a+rX` the tree. (`rsync tmp/` also stops on `tmp/web/unreadable.txt`,
+#     a 000-mode permission fixture: `--exclude` it.)
+#   - `apache2-utils` and `nginx` are required; `hey` is optional, and without it the percentile
+#     columns say `n/a` (`apt-get install -y apache2-utils hey`).
+#
+# On the deployment box, measuring the binary that is actually running, with real traffic still on
+# the box (4 cores, ~7 minutes, load average peaks around the core count):
+#
+#   BIN=/usr/local/bin/orbweb RUN=/var/tmp/bench/run ./tmp/bench_linux.sh
+#
 set -u
 cd "$(dirname "$0")/.." || exit 1
 BIN=${BIN:-target/release/orbweb}
