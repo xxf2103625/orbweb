@@ -1054,6 +1054,48 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 
 部署机上的完整记录:`/root/orbweb-xg-issues.md`。
 
+### 6.26 后台权限收成「只有一个账号 orbweb + 一个密码」(已执行)
+
+三个口径先拍板:`when=replace`(彻底取代 `token`/`tokens`/`role`,不留兼容路径)、`form=password-only`(登录只有一个密码框,账号写死)、`persist=reuse`(配置目录里已有文件就复用,`--upgrade` 不掉登录;删文件再重启才是换密码)。追加需求一句:**「没有权限时无法浏览其它页面」**。
+
+动机是那一套三样东西回答的是「谁在调 API」,可实际部署里只有一个操作者:页面要人手填 token、要区分只读/可写,审计里 `tokens#2` 没人看得懂,而 `no \`token\`` 那个匿名模式在真机上等于把改配置的口子敞开。
+
+**删掉的**:`server.admin.token`、`server.admin.tokens[]`、`AdminToken`/`AdminRole`、`anonymous` 模式(那句 warn 一起走)、前端 sessionStorage 手填凭据那条路、`canWrite`/`writable` 的只读分支、`/whoami` 的 `role` 字段、`viewer` 写请求那档 `403`。**新增的**:`src/account.rs`(386 行,含 6 个单测)。连带后果,已接受:任何配了 `server.admin` 的进程都有密码;`/login` 无密码可对时从 `409` 变 `503`(只有随机数取不到才走到)。
+
+`src/account.rs` 的取舍:24 字符、32 字母表(去掉 `0`/`o`/`1`/`l`/`i` 这些抄错的形状,念出来能敲对),120 bit,`openssl::rand::rand_bytes` 取低 5 位(32 整除 256,无偏,不需要拒绝循环);文件是 `<入口配置所在目录>/admin-account.json`,先写 `.admin-account.json.tmp` 再 rename(照 `src/acme.rs:1062`),`0600` 在 rename 之前设好。**目录写不进去不让启动失败**:密码本次进程有效并说明 —— 一个写不下凭据文件的管理口是麻烦,不是代理该停机的理由。`server.admin` 是结构性键(`src/reload.rs:108`),所以这文件一个进程只写一次。
+
+门只有一处:`web/src/router/BasicLayout.tsx` —— `!probed` → `<Spin/>`,`!who` → `<LoginScreen/>`,菜单、面包屑、`<Outlet/>` 都不渲染,所以深链接天然进不去,登录成功后当前 URL 就是原本要去的那一页。不是每个页面各判一次。
+
+实测(console 与 API 的原文,docs 里就是照这些抄的):
+
+| 情形 | 实测 |
+| --- | --- |
+| 首启(没写 `password`) | `orbweb: 管理员账号 orbweb,密码 <24 位>(随机的,24 位)` + `orbweb: 已写入 tmp/admin-account.json(权限 600);删掉这个文件再重启就是换一个新密码`;文件 `-rw-------`,内容 `{account, password, created}` |
+| 第二次启动 | `orbweb: 管理员账号 orbweb,密码沿用 tmp/admin-account.json` + `orbweb: 删掉这个文件再重启就是换一个新密码`(不再打印密码本身) |
+| 写死 `password` | `orbweb: 管理员账号 orbweb,密码来自配置 server.admin.password(不写文件)`,盘上不产生文件 |
+| 目录 0500 | `orbweb: 密码写不进 <路径>(写临时文件失败:Permission denied (os error 13));它只在这次进程里有效`,启动行 `password generated, not written down (写临时文件失败:…)`,盘上不留文件 |
+| 文件不是能读的 JSON | 换一个新的覆盖写回,启动照常,并说明读不出来 |
+| `check` | 空串 → error ``server.admin: `password` is empty; drop the key to have a random one generated at start-up``;8 字符 → warn ``server.admin: `password` is only 8 characters; a generated one is 24``;旧的 `token:` → ``unknown field `token`, expected one of `listen`, `password`, `allow`, `real_ip_from`, `audit_log`, `ui` ``;`check` 不写账号文件 |
+| API 形状 | 无凭据 `/status` 401;错密码 `/login` 401 `that is not the admin password`;`{"token":"x"}` 与空正文 422 ``expected `{"password":"<the admin password>"}` ``;对密码 200 `{"ok":true,"name":"orbweb","via":"session","csrf":…,"expires_in":86400}`;cookie `/whoami` → `via:"session"`,Bearer → `via:"password"`;带 cookie 无 CSRF 的 `POST /reload` → 403 原句 |
+
+浏览器实走(managed Chromium,截图 `/tmp/ui-loggedout.png`、`/tmp/ui-deeplink.png`、`/tmp/ui-wrongpw.png`、`/tmp/ui-logged-in.png`、`/tmp/ui-after-reload.png`、`/tmp/ui-logged-out.png`):登出时 `/ui/` 与直敲 `/ui/sites`、`/ui/config` 都只有登录卡、**菜单项为 0**;错密码 → 红条是服务端那句英文原话;对密码 → 完整外壳(侧栏七项 + 顶栏 `orbweb` 绿标),且落在被拦下的 `/ui/sites`;`/ui/metrics` 刷新仍登录;点「退出」回到登录卡、菜单再次为 0。
+
+验证(全在 macOS 开发机,口径与 6.25 的线上数不对撞):
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test` | **233 passed / 0 failed**(改造前 227,+6 来自 `account::tests`) |
+| `cargo fmt` + `cargo clippy --all-targets -- -D warnings` | exit 0 |
+| `pnpm test` / `tsc -b` / `lint`(oxlint,仓库没有 eslint)/ `build` | **117 passed** / 0 / 0 / 通过 |
+| `tmp/m3_check.sh` | **289 passed / 0 failed**(改造前 274;新增「the password nobody wrote」整段:隔离目录 18096/18095,`check` 不写文件、首启 0600/24 位/字母表、console 逐字、重启沿用、删文件换新且旧的 401、坏 JSON 自愈、写死不产生文件) |
+| `tmp/m2_check.sh` / `acme_check.sh` / `watch_check.sh` | **309** / **66** / **27**,全 0 失败 |
+| `cache` / `logs` / `metrics` / `ws` | **170** / **36** / **55** / **44**,全 0 失败 |
+
+两件记下的事:
+
+- **subagent 改端到端脚本会漏 helper 里的裸端口 curl**:`acme_check.sh` 第一跑 62/4 红,四处全在 `issue_b()` 与 `serial_of()` 这两个用字面量端口(8089/8088)的函数里 —— 按行找 `curl.*8088` 找不到它们。补上 `-H "$AUTH"` 之后 66 全绿。以后批量加认证头,要连 helper 函数一起看。
+- **xg 上线前必须改配置**(实测:线上 `/etc/orbweb/orbweb.yaml:36` 是 `token: "6f8b…"`,48 位 hex;`/etc/orbweb` 是 `drwxrwxr-x root orbweb`,入口文件 `-rw-r----- orbweb orbweb`;unit 有 `User=orbweb`、`ProtectSystem=strict`、`ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run`)。`token:` 在这个二进制里是 `unknown field`,`ExecStartPre` 的 `check` 会直接挡住启动 —— 最省的改法是把键名换成 `password:`(值不动,48 位 ≥12 所以不 warn,现有脚本与页面都继续用同一个密码),或者删掉那一行让它生成,那样首次部署后要从 `journalctl -u orbweb -b | grep 管理员` 读密码。目录权限这边已经够了:组是 `orbweb` 且 `ReadWritePaths` 覆盖它,`admin-account.json` 写得下去,不会每次重启换密码。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 117 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
