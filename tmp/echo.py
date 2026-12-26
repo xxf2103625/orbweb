@@ -36,7 +36,26 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def read_body(self):
+        """The request body, framed either way. A body left unread poisons the next request on a
+        reused connection -- that is how a chunked upload turns into a 501 two requests later --
+        so every route drains it, and the count of what was drained is what a test asserts on."""
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            out = b""
+            while True:
+                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    line = self.rfile.readline()
+                    while line not in (b"\r\n", b"\n", b""):  # trailers, then the blank line
+                        line = self.rfile.readline()
+                    break
+                out += self.rfile.read(size)
+                self.rfile.readline()  # the CRLF that closes each chunk
+            return out
+        return self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+
     def answer(self):
+        self.body_bytes = self.read_body()
         path = self.path
         query = path.split("?", 1)[1] if "?" in path else ""
         args = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
@@ -119,8 +138,10 @@ class Handler(BaseHTTPRequestHandler):
             if args.get("echo_body"):
                 # What a proxy hop did to the request body, which is the only way to see a tail
                 # that went missing: the bytes read are counted, not trusted.
-                n = int(self.headers.get("Content-Length", 0) or 0)
-                described["body"] = self.rfile.read(n).decode("utf-8", "replace")
+                described["body"] = self.body_bytes.decode("utf-8", "replace")
+            # Counted for every request, so a body limit that stops a stream can be told apart
+            # from one that eats or duplicates bytes on its way through.
+            described["body_bytes"] = len(self.body_bytes)
             body = json.dumps(described).encode() + b"\n"
         self.send_response(200)
         self.send_header("Content-Type", "application/json")

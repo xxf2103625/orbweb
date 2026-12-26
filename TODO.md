@@ -1713,6 +1713,32 @@ server: orbweb
 
 没测的:后端畸形响应(nginx 历史上 CVE-2012-1180 / CVE-2013-2070 都在这一格),要补就是拿一个会乱写的后端对 `tmp/m3_check.sh` 加一段。
 
+### 6.49 `max_body_size` 也管 chunked,顺带把自找的 413 请出错误日志(已执行)
+
+6.48 留下的那条缺口,拍板按 nginx 语义做:让 `max_body_size` 也管没声明长度的请求体,而不是新加一个键。
+
+**做法**:`request_filter` 里原来那段「只比 `Content-Length`」变成三分支 —— 声明了且超限就照旧立刻 413;声明了且没超限不计数(剩下的由分帧保证:h1 的分帧、h2 的 `content-length` 校验);**没声明长度**就把上限挂到 `Ctx.body_cap`,`request_body_filter` 每块累加一个 `u64`,越过就 `Error::new(HTTPStatus(413))` 并 `set_retry(false)`(换一台后端只会再收一遍同样的身体)。没配上限的位置 `body_cap` 是 0,函数第一行就返回,连加法都不做。不缓冲、不起定时器,`1 GiB/s` 的 body 按 16 KiB 一块是 6.5 万块/秒,约 0.3 ms/s CPU。
+
+**实测**(`tmp/m2_check.sh` 新增 13 条断言,322 通过 / 0 失败):
+
+| 形状 | 结果 |
+| --- | --- |
+| h1 chunked 2000 B,上限 1k | 413,`Server: orbweb`,访问日志 `"status":413` |
+| h1 chunked 500 B / 900 B | 200,后端报 `body_bytes: 900`(原样到,不少不重) |
+| h1 `max_body_size: 0` 解除上限的位置,chunked 2000 B | 200 |
+| h2 无 `content-length` 2000 B | 413 |
+| h2 无长度 900 B | 200,`body_bytes: 900` |
+| h2 声明 `content-length: 2000`(用文件,curl 才会写长度) | 413 |
+| h2 单条流上灌 8 MiB 无长度身体 | 该流 413;**同一条连接紧接着的 GET 照常 200,没有 GOAWAY,客户端无流错误** |
+
+h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度」就是不带 `content-length`,量的换成 DATA 帧,同一个计数器。断法也不同:h1 断在中间要关连接(半截身体还挂在读缓冲里),h2 是流级别的断,别的流不受牵连 —— 这是实测出来的,不是推的。
+
+**顺带**:这个 413 原来会在错误日志里留一行 `ERROR Fail to proxy: HTTPStatus ...`(pingora 的 `suppress_error_log` 默认 false)。被拒的客户端每被拒一次白拿一行 ERROR,日志就成了攻击者填的第二样东西。实现了 `suppress_error_log`:只放过**来源不是后端**的 4xx/5xx。另一处抛 `HTTPStatus` 的是 `next_upstream.statuses`(后端回了 502,丢掉换一台),来源是后端,照旧进日志。m2 里加了前后行数对比的断言。
+
+**测试脚手架的两处修正**(都是脚手架的问题,不是产品的):①`tmp/echo.py` 原来只按 `Content-Length` 读体,chunked 的身体留在 socket 上,**把这条复用的后端连接的下一个请求打成 501**(请求行读成了身体字节)—— 现在每条路由都把身体抽干(h1 chunked 自己解帧,含 trailer),并把读到的字节数报成 `body_bytes`,于是「上限没有吃字节」这种话有得断;②访问日志一秒 flush 一次,断言前得等那一下。
+
+**记一笔待查**:`tmp/m2.yaml` 的 `tls` 监听口自己带了证,但 SNI 写 `body.test`(一个没有自己证书、却和带证站点共用这个口的名字)握手直接失败(`sslv3 alert handshake failure`),写 `tls.test` 正常;本机预览实例(整个配置里没有一张站点证)同样的口服务 `demo.local` 正常。看起来是「证库里一旦有按名字的证,没证的名字就不落到监听口那张默认证上」。与本次改动无关,没动代码,回头单独看。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净

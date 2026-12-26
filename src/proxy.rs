@@ -184,6 +184,12 @@ pub struct Ctx {
     /// rebuilt per chunk, and pingora's own module for it cannot be used here: a module is built
     /// once for the whole service, while the codings are per location.
     compress: Option<Encoder>,
+    /// The body cap that applies to this request, `0` when nothing caps it. A declared
+    /// `Content-Length` is rejected in `request_filter`; a chunked body has no length to read, so
+    /// the cap travels here and `request_body_filter` measures the bytes as they stream past.
+    body_cap: u64,
+    /// Request body bytes this request has streamed so far, counted against `body_cap`.
+    body_seen: u64,
 }
 
 impl Default for Ctx {
@@ -207,6 +213,8 @@ impl Default for Ctx {
             stale_on_error: false,
             _active: None,
             compress: None,
+            body_cap: 0,
+            body_seen: 0,
         }
     }
 }
@@ -526,15 +534,22 @@ impl ProxyHttp for Orbweb {
         let location = &site.locations[index];
         ctx.location = Some(index);
 
-        // Only a declared length can be rejected here: a chunked body has none, and orbweb
-        // streams it to the upstream instead of buffering it to measure it. `0` is a configured
-        // "no cap", which is how a location lifts the cap its site set.
-        if let Some(cap) = location.max_body_size.or(site.max_body_size) {
-            let declared = content_length(session);
-            if cap > 0 && declared.is_some_and(|len| len > cap) {
-                ctx.status = 413;
-                respond_error(session, 413).await?;
-                return Ok(true);
+        // `0` is a configured "no cap", which is how a location lifts the cap its site set.
+        if let Some(cap) = location.max_body_size.or(site.max_body_size)
+            && cap > 0
+        {
+            match content_length(session) {
+                // A declared length is rejected here, before anything else about the request is
+                // looked at; framing holds the rest of the promise afterwards.
+                Some(len) if len > cap => {
+                    ctx.status = 413;
+                    respond_error(session, 413).await?;
+                    return Ok(true);
+                }
+                // No declared length -- `Transfer-Encoding: chunked`, or neither header: the cap
+                // can only be enforced by measuring what arrives, so it goes to the body filter.
+                None => ctx.body_cap = cap,
+                Some(_) => {}
             }
         }
 
@@ -582,6 +597,38 @@ impl ProxyHttp for Orbweb {
             .then(|| compressor(location.codings, session.req_header()))
             .flatten();
         Ok(false)
+    }
+
+    /// A chunked body declares no length, so `max_body_size` can only hold there by measuring
+    /// what arrives. The counter runs only where a cap applies (`body_cap` is `0` everywhere
+    /// else, and a request with a declared length never gets one), and it is one `u64` add per
+    /// chunk: the bytes are already in hand on their way to the upstream, so nothing gets
+    /// buffered in order to weigh them.
+    ///
+    /// Crossing the cap answers 413 and ends the request. Part of the body may already be at the
+    /// backend by then, so the error is marked non-retryable -- another backend would only be
+    /// handed the same oversized body.
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if ctx.body_cap == 0 {
+            return Ok(());
+        }
+        let Some(chunk) = body.as_ref() else {
+            return Ok(());
+        };
+        ctx.body_seen = ctx.body_seen.saturating_add(chunk.len() as u64);
+        if ctx.body_seen > ctx.body_cap {
+            ctx.status = 413;
+            let mut error = Error::new(HTTPStatus(413));
+            error.set_retry(false);
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn upstream_peer(
@@ -1022,6 +1069,19 @@ impl ProxyHttp for Orbweb {
             // The request may have been partially forwarded; do not reuse the connection.
             can_reuse_downstream: false,
         }
+    }
+
+    /// A status we chose to answer with is not a proxy failure. The body cap is the one today: it
+    /// is already in the access log with its status and in the site's counters, and a client being
+    /// refused should not get a free ERROR line for every refusal -- that is how a log file
+    /// becomes the second thing an attack fills up.
+    ///
+    /// The other place that raises `HTTPStatus` is `next_upstream.statuses`, a backend that
+    /// answered 502 and gets discarded: that one comes from upstream and stays in the log, because
+    /// a backend that keeps answering 502 is worth reading about.
+    fn suppress_error_log(&self, _session: &Session, _ctx: &Self::CTX, e: &Error) -> bool {
+        matches!(e.etype(), HTTPStatus(code) if (400..500).contains(code))
+            && *e.esource() != ErrorSource::Upstream
     }
 
     /// Retry a `POST`/`PATCH` as well when `non_idempotent: true` says the upstream is

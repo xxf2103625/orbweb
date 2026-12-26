@@ -358,9 +358,23 @@ locations:
 
 ## 请求体上限
 
-`max_body_size` 站点级,location 级覆盖站点级,`0` = 不限(location 的 `0` 可以解除站点设的上限)。
+`max_body_size` 站点级,location 级覆盖站点级,`0` = 不限(location 的 `0` 可以解除站点设的上限)。声明的长度与没声明的长度各有各的查法,与 nginx 的 `client_max_body_size` 同语义:
 
-只检查 `Content-Length`:声明的长度超过上限 → **413**(pingora 默认错误应答,空 body)。`Transfer-Encoding: chunked` 没有声明长度,orbweb 流式转发而不是先缓冲再量,所以**不受 `max_body_size` 约束**。
+| 请求 | 查法 | 结果 |
+| --- | --- | --- |
+| 声明了 `Content-Length` | 在 `request_filter` 里比一下,一个 body 字节都不读就能拒 | **413**,空 body |
+| `Transfer-Encoding: chunked`,或两个头都没有 | 没有长度可查,只能在流式转发的路上量:`request_body_filter` 每块累加一个 `u64`,越过上限就断 | **413**,这条连接随即收尾 |
+
+h2 上没有 `Transfer-Encoding: chunked` 这个头,「没声明长度」就是请求不带 `content-length`,量的换成 DATA 帧 —— 同一个计数器,同一条断法。实测(上限 1k,`tmp/m2.yaml` 的 `tls.test`):8 MiB 无长度身体 → **这一条流拿到 413**,**整条连接不受影响**(同一条连接上紧接着的 GET 照常 200,没有 GOAWAY,客户端没有流错误);900 字节的无长度身体原样送到后端(后端报 `body_bytes: 900`)。h1 上断在中间要关连接(半截身体还挂在读缓冲里),h2 是流级别的断,别的流不受牵连。
+
+自己选出来的应答状态**不进错误日志**:`suppress_error_log` 只放过来源不是后端的 4xx/5xx —— 访问日志与站点指标里已经有它了,被拒的客户端不该每被拒一次就白拿一行 ERROR,否则日志文件就成了攻击者填的第二样东西。`next_upstream.statuses` 那种「后端回了 502,换一台」也是 `HTTPStatus`,来源是后端,照旧进日志 —— 一台总回 502 的后端值得看见。
+
+**为什么不先收完再量**:上限的意义就是别提前把内存花掉。代价是每个 chunk 一次加法 —— 1 GiB/s 的 body 按 16 KiB 一块是 6.5 万块/秒,约 0.3 ms/s CPU;没有上限的位置(`body_cap` 为 `0`)直接返回,连这次加法都不做。声明了长度的位置也不计数:长度已经查过,剩下的由分帧保证(h1 的分帧、h2 的 `content-length` 校验)。
+
+两处边界:
+
+- **越线之前那一段可能已经送到后端**。流式转发不等收完就发,所以断在中途时后端可能收到半截请求。这个 413 标成**不可重试**:换一台后端只会再收一遍同样的身体。
+- **不回源的位置量不到 chunked**。`return:` 与静态文件根本不读请求体,`request_body_filter` 不会被调用;但声明了长度的在那里照样先被拒。nginx 同形:它的声明长度检查在内容阶段(`ngx_http_core_module.c` 里比 `client_max_body_size` 与 `content_length_n`),chunked 的检查在读体的路上(`ngx_http_request_body.c` 的 `client_max_body_size - content_length_n < rb->chunked->size`),而 `return:` 根本不读体。
 
 ## 限速与并发
 
@@ -418,7 +432,7 @@ locations:
 | 空闲连接不放手 | 一个完整请求之后空闲 100 秒,服务端不关 | **缺**(见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」) |
 | 超大请求头(h1) | 700 KiB 单头通过;2 MiB 连接被断;头数量 253 个通过、**254 个 → `400` + `Connection: close`** | **有**,但是别人的常量 |
 | 超大请求头(h2) | 40 KiB 单头 → 200;3000 个小头(78 KiB)→ **`431`**;100 KiB 单头 → **整条连接 GOAWAY** | **有**(解码后 64 KiB,HPACK 放大被挡住) |
-| 超大请求体 | `max_body_size: 1m` 时 2 MiB 带 `Content-Length` → **`413`**;同一份走 chunked → **200** | **半**,只量声明的长度 |
+| 超大请求体 | `max_body_size: 1m` 时 2 MiB 带 `Content-Length` → **`413`**;同一份走 chunked → 改之前是 200,现在也是 **`413`**(在流式路径上量到) | **有** |
 | 流量放大 | 404 = 151 B 响应头 + **0 B body**(请求 36 B);8 MiB 请求体流式转发,内存不涨 | 放大倍数低 |
 | HTTP/2 Rapid Reset | 4 条连接打出 **775,000 条流 / 6 秒(12.9 万流每秒)**:RSS 40,048 → 40,928 KiB,四条连接全被切 | **已防住** |
 
@@ -454,7 +468,7 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 **能在 orbweb 这层做,性能代价近乎零:**
 
 1. **按年龄收掉挂着的连接 —— 已落地,`server.keepalive_time`(默认 1h)**。判的是连接年龄不是空闲时长,年龄直接取自 L4 digest 的 `established_ts`(`accept()` 那一刻写下,复用连接时带进每一个请求),所以**不需要记账也不需要定时器**;超龄就 `set_keepalive(None)`,`Connection: close` 由 pingora 自己插。旁边的 `keepalive_requests`(默认 1000)是同一思路的另一半:nginx 的 `keepalive_timeout 75s` 是靠每条连接一个定时器事件换来的,我们用「下一个请求上收尾」换掉了它。剩下真正做不到的只有「空闲 N 秒自己断开并把缓冲交出去」—— 那要往 pingora 提一个 h1 空闲超时(见 [11-roadmap.md](11-roadmap.md))。
-2. **流式字节累计上限**(治 chunked 无限体)。在 `request_body_filter` 里给每请求累加一个 `u64`,超过阈值就断流。成本是**每个 body chunk 一次加法**:1 GiB/s 的 body 按 16 KiB 一块是 6.5 万块/秒,约 0.3 ms/s CPU,量不出来。同一处顺手能加「距上次进展的时间」看门狗(每块一次 `Instant::now()`,同一量级),把慢速 body 一起覆盖 —— 但**请求头阶段够不到**,那段读发生在 pingora 里,任何 `ProxyHttp` 回调都还没被调用。
+2. **流式字节累计上限 —— 已落地**,`max_body_size` 现在也管 chunked(见「请求体上限」)。同一处还能加「距上次进展的时间」看门狗(每块一次 `Instant::now()`,同一量级),把慢速 body 一起覆盖 —— 但**请求头阶段够不到**,那段读发生在 pingora 里,任何 `ProxyHttp` 回调都还没被调用。
 3. **把 h2 的限额接出来**。`HttpServerOptions.h2_options` 是公开字段,现在传 `None`。加一个 `listen[].h2_settings`(并发流、解码后头上限、RST 限额)只在握手期写一次 SETTINGS,请求路径零成本。h1 那两个常量(1 MiB、256)是 `pub(super)`,orbweb 改不动。
 
 **要等 pingora(或给它提改动):** 请求头读超时、下游写超时、h1 的空闲超时、h1 的头大小与头数量。这不是「我们懒得写」:请求头那段读发生在任何 `ProxyHttp` 回调之前,h1 的 `set_keepalive` 是私有函数,`MAX_HEADER_SIZE`/`MAX_HEADERS` 是 `pub(super)` —— 四处都在 `pingora-core` 里且没留钩子。

@@ -372,7 +372,7 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | `limits.rate` / `limits.burst` | `rate` 无(不限);`burst` 默认取 `rate` | 每 key 的令牌桶。`burst` 决定能容忍多大的突发,`rate` 是稳态上限。 | 热加载 |
 | `limits.concurrent` | 无(不限) | 每 key 同时在途的请求数,槽位随请求 drop 归还(客户端提前断开也归还)。 | 热加载 |
 | `limits.status` / `limits.retry_after` | `429` / 未设时按 refill 估计,最小 1s | 超限的状态码与 `Retry-After`。并发超限用配置值。 | 热加载 |
-| `max_body_size` | 未设 = 不限 | 请求体上限,站点级 + location 级,`0` 解除站点上限;只看声明的 `Content-Length`。 | 热加载 |
+| `max_body_size` | 未设 = 不限 | 请求体上限,站点级 + location 级,`0` 解除站点上限;声明的长度超了先拒,chunked 在流式转发时逐块量。 | 热加载 |
 
 判断该调哪个的粗略依据:
 

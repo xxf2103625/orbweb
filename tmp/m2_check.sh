@@ -1036,7 +1036,30 @@ want "rewrite redirect target" "$(hdrs rw.test /moved | grep '^location:')" 'loc
 want "redirect rewrite defaults to 302" "$(status rw.test /drifted)" "302"
 want "oversized body -> 413" "$(head -c 2000 /dev/zero | curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body.test' -X POST --data-binary @- "$BASE/")" "413"
 want "small body passes" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body.test' -X POST -d hi "$BASE/")" "200"
+LOGMARK=$(( $(wc -l < tmp/run.log) + 1 ))
+want "chunked over the cap -> 413" "$(head -c 2000 /dev/zero | curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body.test' -X POST -H 'Transfer-Encoding: chunked' --data-binary @- "$BASE/app")" "413"
+# 访问日志一秒 flush 一次,读它之前先等过那一下。
+sleep 2
+grep -q '"status":413' tmp/access.log && ok "the mid-body 413 is in the access log" || bad "the mid-body 413 is in the access log" "no status 413 line"
+hasnt "and a refusal we chose stays out of the error log" "$(tail -n +$LOGMARK tmp/run.log)" "HTTPStatus"
+want "chunked under the cap -> 200" "$(head -c 500 /dev/zero | curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body.test' -X POST -H 'Transfer-Encoding: chunked' --data-binary @- "$BASE/app")" "200"
+has "the 413 mid-body says it too" "$(head -c 2000 /dev/zero | curl -sS -m 5 -D - -o /dev/null -H 'Host: body.test' -X POST -H 'Transfer-Encoding: chunked' --data-binary @- "$BASE/app" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" 'server: orbweb'
+want "a chunked body the cap lets through arrives whole" "$(head -c 900 /dev/zero | curl -sS -m 5 -H 'Host: body.test' -X POST -H 'Transfer-Encoding: chunked' --data-binary @- "$BASE/app" | grep -o '"body_bytes": [0-9]*')" '"body_bytes": 900'
 want "max_body_size: 0 lifts the cap" "$(head -c 2000 /dev/zero | curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body0.test' -X POST --data-binary @- "$BASE/free")" "200"
+want "and lifts it for chunked too" "$(head -c 2000 /dev/zero | curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body0.test' -X POST -H 'Transfer-Encoding: chunked' --data-binary @- "$BASE/free")" "200"
+# h2 has no `Transfer-Encoding: chunked`: a body from stdin simply carries no `content-length`,
+# which is the same "no declared length" case, counted off the DATA frames instead.
+H2S=https://tls.test:18443
+H2R="--http2 -ksS -m 5 -o /dev/null --resolve tls.test:18443:127.0.0.1"
+want "the capped site answers over h2" "$(curl $H2R -w '%{http_version}' $H2S/app)" "2"
+want "h2 body with no length over the cap -> 413" "$(head -c 2000 /dev/zero | curl $H2R -w '%{http_code}' -X POST --data-binary @- $H2S/app)" "413"
+want "h2 body with no length under the cap -> 200" "$(head -c 500 /dev/zero | curl $H2R -w '%{http_code}' -X POST --data-binary @- $H2S/app)" "200"
+want "h2 body with no length arrives whole" "$(head -c 900 /dev/zero | curl --http2 -ksS -m 5 --resolve tls.test:18443:127.0.0.1 -X POST --data-binary @- $H2S/app | grep -o '\"body_bytes\": [0-9]*')" '"body_bytes": 900'
+# A file, not a pipe: curl only declares a length when it knows one, and a request that declares
+# 2000 and sends nothing is a framing error of the client's own, not a test of the cap.
+head -c 2000 /dev/zero > tmp/body2k
+want "h2 body declaring a length over the cap -> 413" "$(curl $H2R -w '%{http_code}' -X POST --data-binary @tmp/body2k $H2S/app)" "413"
+want "h1 body declaring a length over the cap -> 413" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body.test' -X POST --data-binary @tmp/body2k "$BASE/app")" "413"
 want "the site cap still applies beside it" "$(head -c 2000 /dev/zero | curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: body0.test' -X POST --data-binary @- "$BASE/")" "413"
 want "https listener serves the site" "$(curl -ksS -m 5 --resolve tls.test:18443:127.0.0.1 https://tls.test:18443/)" "tls ok"
 ver=$(curl -ksS -m 5 -o /dev/null -w '%{http_version}' --resolve tls.test:18443:127.0.0.1 https://tls.test:18443/)

@@ -391,6 +391,10 @@ sites:
     listen: [web]
     max_body_size: 1k
     locations:
+      # A chunked body has no declared length, so the cap there can only be measured while the
+      # bytes stream by -- which happens on the way to an upstream, not at a `return:`.
+      - path: /app
+        upstream: app-a
       - path: /
         return:
           status: 200
@@ -426,7 +430,12 @@ sites:
     server_names: [tls.test]
     listen: [tls]
     default_site: true
+    # The body cap again, on the listener that speaks h2: h2 has no `Transfer-Encoding: chunked`,
+    # so this is the same "no declared length" case arriving as DATA frames instead.
+    max_body_size: 1k
     locations:
+      - path: /app
+        upstream: app-a
       - path: /
         return:
           status: 200

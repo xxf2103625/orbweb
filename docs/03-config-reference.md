@@ -229,7 +229,7 @@ servers:
 | `access` | 规则列表 | `[]` = 全允许 | 每条恰好一个 `allow` 或 `deny`;值是 IP、CIDR 或 `all`/`any` | 热加载 |
 | `basic_auth` | 映射 | 未配 = 不认证 | `realm` 非空且不含控制字符;`file` 必须存在 | 热加载 |
 | `limits` | 映射 | 未配 = 不限 | 见 `limits:` | 热加载 |
-| `max_body_size` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限 | 热加载 |
+| `max_body_size` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限;声明的长度超了先拒,chunked 在流式转发时逐块量(见 [04-features.md](04-features.md) 的「请求体上限」) | 热加载 |
 | `redirect_https` | bool | `false` | 明文连接进来先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`;跳转跑在 `basic_auth`/`access`/location 匹配之前,方法不挑。`listen` 里一个明文 listener 都没有 → warn。TLS 不在 443 时 `$host` 去端口会跳错目标,那种部署用带 `status` 的 `rewrite` 自己写 | 热加载 |
 | `redirect_https` | bool | `false` | 站点表里这一格是整站;location 上同名的一格只管**落进这条 location** 的请求:明文请求在网关(`basic_auth`/`access`)之前先答 `301 https://$host$request_uri`,TLS 请求照常服务。同一条 location 上写了带 `status` 的 `rewrite` 时以那条为准(它更具体)。站点级的那格先跑,两边都写就是站点说了算。`listen` 里一个明文 listener 都没有 → warn | 热加载 |
 | `auto_tls` | bool | `false` | 需要 `server.auto_tls`;`server_names` 里至少一个可签发名(`*.` 要 DNS-01、`~` 是集合不是名字,都不行),否则 error;`listen` 里至少一个明文 listener 供 CA 回访,全是 TLS listener → error;那个 listener 端口不是 80 → warn | 热加载(改完下一次扫描就进签发队列,不用重启) |
@@ -289,7 +289,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `index` | 字符串列表 | `["index.html", "index.htm"]` | 清空且 `autoindex: false` → warn(目录请求必然 404) | 热加载 |
 | `fallback` | 路径或列表 | 未配 | 静态 location 的 `try_files`:请求没有落上任何文件时改发这个入口文件(深链 `/deep/route` 拿到 SPA 外壳)。也可以给一个列表,按写下的顺序逐级试,第一个存在的文件答复(`[/en/index.html, /index.html]`)。每一项都必须以 `/` 开头、相对 `root`/`alias`、不含 `.`/`..` 或空段(否则 error,报错点名是哪一项);没有 `root`/`alias` → error;空列表 → error;根在而**一个都不在** → warn。顺序 `index` → `autoindex` → `fallback`,整条链只走一遍,不递归 | 热加载 |
 | `rewrite` | 字符串 或 映射 | 未配 | 字符串 = 内部重写;映射 = `{to, status}` 跳转。目标非空且 `/` 开头或含 `://`;内部重写含 `://` → error;`status` 只能 301/302/303/307/308;相对目标 → warn | 热加载 |
-| `max_body_size` | 字节大小 | 未配 = 用站点值 | `parse_byte_size`;`0` = 解除站点上限 | 热加载 |
+| `max_body_size` | 字节大小 | 未配 = 用站点值 | `parse_byte_size`;`0` = 解除站点上限;查法同站点级 | 热加载 |
 | `connect_timeout` | 时长 | 未配 = 用 upstream 值 | `humantime_serde`(`300ms`、`5s`);`0s` → error;本条 location 不接后端(是 `return`/静态)→ warn(写了也不会被花掉) | 热加载 |
 | `read_timeout` | 时长 | 未配 = 用 upstream 值 | 同上。等后端下一个字节 —— WebSocket 隧道上「空闲」就是一次不来的读,所以这一项对隧道要大于 ping 间隔 | 热加载 |
 | `write_timeout` | 时长 | 未配 = 用 upstream 值 | 同上。等把请求交给后端 | 热加载 |
