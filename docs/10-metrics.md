@@ -1,6 +1,6 @@
 # 指标与健康端点(M5)
 
-本文范围:`/metrics` 暴露什么、Prometheus 文本格式约定、`/healthz` 与 `/readyz`、运行时改日志级别。全部已实现;端到端断言在 `tmp/metrics_check.sh`(55 项,含计数自洽、缓存命中、限速拒绝、后端全挂时的 readiness、日志级别热调)。给抓取器单开一个 `role: viewer` 的 token:它读得到全部指标,写不动任何东西。
+本文范围:`/metrics` 暴露什么、Prometheus 文本格式约定、`/healthz` 与 `/readyz`、运行时改日志级别。全部已实现;端到端断言在 `tmp/metrics_check.sh`(55 项,含计数自洽、缓存命中、限速拒绝、后端全挂时的 readiness、日志级别热调)。抓取器用的就是账号 `orbweb` 的那一个密码:没有只读凭据那一档,`/metrics` 与写接口认的是同一个密码。
 
 ## 暴露位置
 

@@ -164,9 +164,9 @@ server:
 
 ```sh
 A=http://127.0.0.1:8088
-H='Authorization: Bearer s3cret'
+H='Authorization: Bearer s3cret'                    # 账号只有一个:`orbweb`;这个头带的就是它的密码
 
-curl -s $A/healthz                                  # 不要 token,给监控用
+curl -s $A/healthz                                  # 不要密码,给监控用
 curl -s -H "$H" $A/status | jq                        # 版本、每个 listener 的站点数、后端 marked_down
 curl -s -D - -H "$H" $A/config -o candidate.yaml      # 响应头的 ETag 就是版本号
 curl -s -H "$H" -H 'Content-Type: text/yaml' \
@@ -188,8 +188,8 @@ curl -s -H "$H" $A/certs | jq                                        # 每个 SN
                                                                     # 哪些站点在等首次签发
 curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
      -d '{"site":"acme"}' $A/certs/issue                            # 首次签发要人下单,见 08-tls-acme.md
-curl -s -H "$H" $A/metrics                                           # Prometheus 文本,见 10-metrics.md
-curl -s -H 'Authorization: Bearer read-only-token' $A/metrics         # 抓取器用只读 token:写得动就错了
+curl -s -H "$H" $A/metrics                                           # Prometheus 文本,见 10-metrics.md;
+                                                                    # 抓取器也用这一个密码,没有只读那档
 curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
      http://admin/status                                             # listen: unix:/var/run/... 时没有端口
 ```
@@ -202,8 +202,18 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 - 版本是进程内计数,重启回到 1,内存里的历史也只剩启动时那一版。`server.admin.audit_log` 记的 JSONL 是磁盘上唯一的变更线索,想留历史就把它交给日志轮转以外的归档。
 - 日志级别可以运行中调(`PUT /log/level`),证书首次签发要人下单(`POST /certs/issue`),这两个都不改配置文件。
 - `server.admin.allow` 不写就是**只允许本机回环**。把 `listen` 改成 `0.0.0.0:8088` 而不写 `allow`,端口在每个接口上都开着,但除了 `/healthz` 谁都问不出东西 —— 这是想要的默认,不是 bug,想让别人问就得把他列进 `allow`。
-- `role: viewer` 的 token 做写操作得到 `403`(它证明了身份,缺的是权限),`401` 是「token 不对」。
+- 只有一个账号,所以没有「读得到写不动」的凭据:抓取器用的也是这一个密码,`401` 就是密码不对(没有 `403` 那一档,`403` 只留给来源地址与 CSRF)。
 - `/cache/purge` 清的是响应缓存,不是配置:不要求 `If-Match`、不产生新版本、不进审计日志,只回 `{"purged":N,"bytes_freed":B,…}`。正文里的 URL 必须和当初存它时那次请求的 `scheme://host/path?query` 完全一致,`?v=1` 清不掉 `?v=2` 的条目;`server.cache.max_bytes: 0` 时没有存储,返回 409。
+
+### 密码从哪来,怎么换
+
+`server.admin.password` 写了就以它为准;没写,进程启动时生成一个 24 位密码,打到 console(`journalctl -u orbweb -b | grep 管理员` 找得到),并写进**入口配置所在目录**的 `admin-account.json`(0600,属主是服务账号)。启动行里也写了它是哪来的:`admin api on http://127.0.0.1:8088 (account orbweb, bearer password required, password generated, written to /etc/orbweb/admin-account.json; …)`。
+
+- **换密码 = 删掉那个文件再重启**(或 `--upgrade`)。不删就是同一个,`--upgrade` 不掉登录。
+- 换密码不影响已经登录的浏览器:会话是进程内的,新进程一启就全部作废,所有人重新输一次。
+- `orbweb check` 不生成也不写这个文件,所以 `ExecStartPre` 不会留下它。
+- 目录写不进去(`ProtectSystem=strict` 把 `/etc` 挂成只读、或目录属主是 root 而服务跑在 `User=orbweb` 下)不拦启动:密码只在本次进程有效,console 会说明,于是**每次重启都是一个新密码**。`ReadWritePaths` 要包含 `/etc/orbweb`,见 systemd 一节。
+- 共用这一个密码的脚本要在审计里分清自己:带 `X-Orbweb-Actor: ci-deploy`,否则审计里全是 `orbweb`。
 
 ## 零停机升级
 
@@ -276,9 +286,9 @@ TimeoutStopSec=45s
 - `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
 - `KillSignal=SIGTERM` 是优雅停机:pingora 收到 SIGTERM 就停止接受新连接、排空存量请求(上限 `server.grace_period`)再退出,只是**不发监听 fd** —— 发 fd 是 SIGQUIT 独有的 graceful upgrade。要让 unit 完成交接就显式发一枪 `systemctl kill -s QUIT orbweb`。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
-- `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
+- `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、`admin-account.json`(没写 `password` 时启动要落它)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
-- **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin token,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。
+- **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin 密码,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。生成的那个 `admin-account.json` 是服务账号自己的 `0600`,不需要额外放行;但**目录**必须对它可写,否则每次重启都换一个密码(见 Admin API 的「密码从哪来」)。
 - **`ProtectHome=true` 会吃掉 `/home` 下的静态根**:静态 `root`/`alias` 指到 `/home/...` 时(把站点放在用户家目录是很常见的临时做法),`ProtectHome=true` 给服务看到的是空的 `/home`,那些站点**全部 404**。`check` 与启动现在会 warn `site … location #N: /home/… cannot be read (No such file or directory), every request here will 404; under systemd, ProtectHome=true shows the service an empty /home`(根是一个文件时换成 `is not a directory`),但仍然是 warn 不是 error —— 部署还没落文件是合法状态。用 `ProtectHome=read-only`(仓库 unit 已改)。
 - **`KillSignal=SIGQUIT` 时普通停机会留下两行 ERROR**(仓库 unit 默认 `SIGTERM`,不会有;显式 `systemctl kill -s QUIT` 才会有):SIGQUIT 同时也是 fd 交接信号,于是停机时进程会试着把监听 fd 发给「等它的新进程」,没人等就重试到上限:
 
@@ -341,6 +351,8 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | `cargo` 打印 `failed to auto-clean cache data … Permission denied` | 全局 registry 里有 root 属主的旧目录挡住 cargo 的缓存 GC | 与 orbweb 运行无关,只是构建期告警。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。 |
 | 启动就一条 `server.error_log only takes effect …` | 前景模式跑,配了 `error_log` | 预期告警。systemd 下让 journald/stderr 收日志,或改 `daemon: true`。 |
 | 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |
+| 每次重启密码都不一样、`/ui/` 每次都重新要密码 | 没写 `server.admin.password`,而配置目录对服务账号不可写:`admin-account.json` 写不下去,密码只在本次进程有效 | console 里那一行会说明写不进去。把目录加进 `ReadWritePaths` 并让它对 `User=` 那个账号可写,或者干脆在配置里把 `password` 写死 |
+| `curl` 打管理口全 `401`,而页面能登录 | 密码换了(删过 `admin-account.json` 或那个文件写不下去),脚本里还是旧密码 | `journalctl -u orbweb -b | grep 管理员` 看现在这个;要脚本稳定就把 `server.admin.password` 写进配置 |
 | 改完配置 `orbweb reload` 退出 0 但没生效 | 退出 0 只代表信号送达 | 看 error log 是否 `reload failed`;或看有没有 `listener <id>: reloaded, N site(s) -> M site(s)`。 |
 
 ## 调优
