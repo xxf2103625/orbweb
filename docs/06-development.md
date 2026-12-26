@@ -11,7 +11,7 @@ cargo clippy --all-targets -- -D warnings
 rustfmt --edition 2024 --check src/*.rs
 cd web && pnpm install           # 前端依赖(只有 `web/` 需要 node)
 cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
-cd web && pnpm test              # 前端单元(vitest,148 项)
+cd web && pnpm test              # 前端单元(vitest,166 项)
 cd web && pnpm lint              # oxlint
 ./tmp/m2_check.sh                # 端到端:309 项 curl 断言,约 40 秒
 ./tmp/cache_check.sh             # 响应缓存:170 项断言,约 70 秒
@@ -54,7 +54,7 @@ cd web && pnpm lint              # oxlint
 
 | 层 | 位置 | 覆盖什么 |
 | --- | --- | --- |
-| 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,148 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架(含静态目录 `root:`、路径前缀的规范化、TLS 监听口的判定)、新建后端的 `upstreams:` 块(带不带权重的两种写法)与它插进文件的位置、段里已有名字的识别、复制站点时那几行的改写(块式与单行流式、跨行写的 `server_names:`、`&anchor` 要摘、从 fragment 抄进入口文件时的缩进平移)、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性、日志流的 SSE 帧解析与断线续传 |
+| 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,166 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架(含静态目录 `root:`、路径前缀的规范化、TLS 监听口的判定)、新建后端的 `upstreams:` 块(带不带权重的两种写法)与它插进文件的位置、段里已有名字的识别、复制站点时那几行的改写(块式与单行流式、跨行写的 `server_names:`、`&anchor` 要摘、从 fragment 抄进入口文件时的缩进平移)、校验错误落到第几行(后端给的 `at line`、`while scanning` 那个数字优先、`location #K` 的序号是兜底、值要成词才命中、认不出来就什么都不指)、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性、日志流的 SSE 帧解析与断线续传 |
 | 单元 | 各 `src/*.rs` 的 `mod tests`(238 项,Linux 上 239) | 纯函数语义:路径解码与包含性、条件请求(含 412 前置条件)与 Range(含多区间)、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断);并发下的读-改-写(「这张证是我们签的」名单与两张验证答题表,32 个线程各写一个键,一个都不许丢 —— 去掉锁这三条都会红) |
 | 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
 | 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限、淘汰与按 URL/前缀/站点清理;另起一个 `server.cache.dir` 的进程,断言 body 落成文件、重启读回(含 gzip 变体)、被读不懂的文件当场丢掉。缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |

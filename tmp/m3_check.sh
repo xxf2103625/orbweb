@@ -547,6 +547,18 @@ want "and a site nobody defined is 404" \
   "$(check_site nosuch "$(sed 's/name: one/name: nosuch/' <<<"$good")" | code_of)" "404"
 want "checking does not apply: the site still serves what it served" \
   "$(req one.test / | grep -o '"backend": "a[12]"')" '"backend": "a2"'
+# The page's "第 N 行" button rests on these two facts. A body that does not parse is reported
+# against the body's own lines -- and of libyaml's two numbers, the one worth jumping to is the
+# key it was scanning (line 6 below), not the place it gave up (line 7). And a semantic error
+# carries the index the validator counted, which is how the page finds a line for an error that
+# has no line number: serde keeps no spans, so the backend cannot say "line 6 of your block".
+broken=$(sed '6s/upstream: app-a/upstream app-a/' <<<"$good")
+has "a body that does not parse is reported against the body's own line" \
+  "$(check_site one "$broken" | body_of)" "while scanning a simple key at line 6"
+has "  and a semantic error says which location it counted" \
+  "$(check_site one "${good}  - path: /api
+    upstream: nosuch
+" | body_of)" "location #1"
 
 # A check of a fragment must not touch the disk at all. The candidate used to be written into the
 # fragment, read back as part of the whole configuration, and written back: two fsyncs inside the
