@@ -143,7 +143,7 @@ export default function Metrics() {
         <Card
           size="small"
           title={
-            <Space size={6}>
+            <Space size={6} wrap>
               <span>响应延迟分位</span>
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 从收到请求头到写完响应;超过 10s 时线断开
@@ -178,7 +178,8 @@ export default function Metrics() {
         <Card
           size="small"
           title={
-            <Space size={6}>
+            // 卡片头是 overflow: hidden 的一行:不 wrap 的话那句说明会被裁掉半截,手机上连划都划不动
+            <Space size={6} wrap>
               <span>缓存命中率</span>
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                 分母含 BYPASS 的那条与 docs/10 给 Prometheus 的算法一致

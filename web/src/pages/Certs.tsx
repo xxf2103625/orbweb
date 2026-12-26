@@ -110,6 +110,9 @@ function Issued({
     <Card size="small" title={`已签发 ${rows.length} 张`}>
       <Table<Certificate>
         size="small"
+        // 手机上让表格在自己的框里左右滑,页面宽度不动(与站点页同一口径:页面被撑开之后,弹窗是
+        // 相对文档居中的,会被摆到屏幕外)
+        scroll={{ x: "max-content" }}
         rowKey="name"
         pagination={false}
         dataSource={rows}
@@ -238,6 +241,7 @@ function Planned({ rows }: { rows: PlannedCert[] }) {
     <Card size="small" title="计划中(server.auto_tls)">
       <Table<PlannedCert>
         size="small"
+        scroll={{ x: "max-content" }}
         rowKey="site"
         pagination={false}
         dataSource={rows}
@@ -317,6 +321,7 @@ function Pending({ rows, renewBefore }: { rows: Record<string, PendingCert>; ren
     >
       <Table<{ name: string } & PendingCert>
         size="small"
+        scroll={{ x: "max-content" }}
         rowKey="name"
         pagination={false}
         dataSource={entries.map(([name, value]) => ({ name, ...value }))}
