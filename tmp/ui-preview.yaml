@@ -30,9 +30,10 @@ server:
     ui: true
 
 listen:
-  - id: web
+  # 名字里带端口:站点的 `listen:` 用的就是这个名字,叫 `web` 看不出它听在哪儿。
+  - id: 18080端口
     addr: 127.0.0.1:18080
-  - id: web-tls
+  - id: 18443端口
     addr: 127.0.0.1:18443
     tls:
       # conf/certs/example.* 是仓库里那张一次性的自签证书(demo.local)。
@@ -67,7 +68,7 @@ sites:
   # 这两个,所以 https 也握得上手(否则 SNI 按名字找不到证,TLS 直接失败)。
   - name: preview-static
     server_names: [demo.local]
-    listen: [web, web-tls]
+    listen: [18080端口, 18443端口]
     locations:
       - path: /
         root: ../conf/conf.d/htdocs
@@ -77,7 +78,7 @@ sites:
 
   - name: preview-app
     server_names: [app.demo.local]
-    listen: [web, web-tls]
+    listen: [18080端口, 18443端口]
     locations:
       - path: /down
         upstream: down
@@ -91,7 +92,7 @@ sites:
   - name: "demo-shop"
     enabled: true
     server_names: ["shop.demo.local"]
-    listen: [web, web-tls]
+    listen: [18080端口, 18443端口]
     locations:
       - path: /
         upstream: "echo"

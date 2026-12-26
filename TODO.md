@@ -1345,11 +1345,53 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 | `tmp/m3_check.sh` | **354 passed / 0 failed**(+16:中文备注进 `note` 键、`%0A` 变空格且审计只多一行、不带这个头就没有 `note` 键、250 字截到 200、被拒的写带备注回 422 且日志行尾有备注但不多审计行、原句逐字不动) |
 | 浏览器 | 窄屏抽屉、开关确认(含取消不写文件)、复制的下一步跳转、带备注写入 → 服务端 ` note="…"` 四件事都实走;顺带发现 `PUT /account` 的备注也挂得上 |
 
+### 6.33 监听口页:名字里带端口,以及「写了没生效」这件事得看得见(已执行)
+
+一个口径:监听口改不动是事实,页面不该假装能。用户这一轮:「按c,加上监听端口页面,默认2条:80和433,创建或修改后orbweb run --upgrade」(433 是 443 的笔误),中途追了两句:「web和web-tls名称改成更直观的80端口和443端口」、「可以用中文名称吗」。
+
+**先量:监听口为什么不能热创建。** `listen[]` 是结构性项 —— `structural_parts()` 逐条给 `listen \`id\`` 打指纹 `(addr, tls, connection_read_buffer)`,加、删、改地址、开关 TLS 全算结构性,`Reject::Structural` 在 `admin.rs` 映射成 409。但根因不在指纹,在 pingora:一个 `listen[]` 一个 `http_proxy_service`,`main.rs` 那个循环 `add_listener` + `server.add_service()` 全在 `run()` 之前,而 `Server::run(mut self)` / `run_forever(self)`(`pingora-core-0.9.1/src/server/mod.rs:626,642`)把 `Server` 整个搬走,`ServiceHandle` 只有 `name`/`add_dependency` —— **进程跑起来之后再没有登记服务的入口**,也就没有第二个 bind。每个 listener 还各带一张 `SiteTable`,热加载只换已存在的那些表。预览实例上实测:不带 stage 的 `PUT /config`(多一条 `web-extra` @ `127.0.0.1:18081`)→ `HTTP 409` + `listen \`web-extra\` (added) changed; apply with \`orbweb run --upgrade\` (…)`,文件一个字不动;带 `X-Orbweb-Stage: 1` → `HTTP 200 {"applied":false,"restart_required":true,"structural":["listen \`web-extra\` (added)"],"version":2}`,文件写进去了、版本花了、18081 上没人听。「按 C」= 接受重启,把 `orbweb run --upgrade` 当成明确的下一步,而不是在页面上放一个做不到的按钮。
+
+**页面。** `web/src/pages/Listeners.tsx` + `web/src/listeners.ts`(纯函数 + 单测):表里一行是 `listen:` 段里的一条,列是「名字 / **在听** / **文件里写的** / TLS / 挂着的站点 / 状态」。状态四态各自说准:`在听`(文件与 socket 一致)、`只在文件里`(还没人听它)、`地址没生效`(在听的是旧地址)、`文件里删了`(socket 还开着,要重启才真停)。新建与改地址都走 `checkConfig` → `putConfig(candidate, etag, {stage: true, note})`,成功用 `notification`(`duration: false`)把命令原文 `orbweb run --upgrade -c <GET /status 给的 config>` 留在屏幕上可复制,并说明非 Linux 上它会在启动前退出、普通重启等效。黄条把对不上的那几条列在一起,同一命令再给一次。
+
+**`/status.listeners` 多了 `addr`。** 没有它这一页就是假的:`/status` 原来只给 `{listen, sites, tls}`,把 `web` 的地址从 `:80` 改成 `:8080` 之后,那一行看着完全正常,而实际在听的是 `:80`。所以 `ReloadableTable` 多带一个 `addr`(结构性,不会在表活着的时候变,存着安全)+ `addr()` 访问器,`Applier::listeners()` 变成 `(id, addr, sites, tls)`,`admin.rs` 的 json 多一个键。
+
+**名字。** 默认两条与两个快捷项叫 `80端口` / `443端口`(新建表单的初值就是它们),预览文件里的 `web`/`web-tls` 也改成 `18080端口`/`18443端口`(改完 `orbweb check` 打印 `listen 18080端口  127.0.0.1:18080 plain`,启动日志 `listen 18443端口: 3 site(s) on 127.0.0.1:18443 (tls)`)。中文名能用:后端对 `listen[].id` 只查非空与不重名,没有字符集限制,pingora 那边的服务名也不含它(两个口的服务名都是 `Pingora HTTP Proxy Service`)。前端那条 pattern 从「字母数字开头」放开到允许中文,`setListenAddr` 里把名字拼进 RegExp 之前先转义(`.` 是元字符)。
+
+六个不那么显然的决定:
+
+- **「默认2条」是新建的初值,不是表里的两行假数据。** 页面上谎报一个在听的东西,比少一行更糟;文件里没有就是没有。
+- **修改只做 `addr:`。** 开关 TLS 要写整块 `tls:` 并涉及证书路径(`listen[].tls = {cert, key, h2}`),第一版不在页面上做,给一句「去配置页改那几行」的链接。改地址只替换那一条的 `addr:` 一行,保留原来的引号写法与行尾注释 —— 与后端 `edit.rs` 同一套规矩,注释不许被洗掉。
+- **不开后端端点。** 项目里「新建」一直是客户端拼块(`appendUpstream`/`appendSite` + `PUT /config` 带 stage),「改」一直是行级替换;监听口两头都套用既有形状,`listeners.ts` 的 `parseListeners`/`appendListen`/`setListenAddr` 就是这一页的全部"接口"。
+- **不给「点这里升级」按钮。** `orbweb run --upgrade` 是新进程连旧进程的 upgrade socket 要 fd,运行中的进程没法对自己做这件事(Linux 之外它直接拒绝)。给命令原文比给一个做不到的按钮诚实。
+- **删掉了刚写的空态。** 原本给「文件里一条 `listen:` 都没有」准备了「建默认两条」按钮,写完才想清楚它到不了:一条监听口都没有的进程根本起不来(`orbweb check` 实测 `no \`listen\` endpoint defined` + exit 1),而 `/status.listeners` 永远至少一条,表格就不会空。删掉组件与 `appendDefaultListeners`,「文件里删了」那一态已经是它的替身。
+- **`EditAddrModal` 换行时必须显式写值。** `form` 实例跨两次打开是同一个,`initialValues` 与 `resetFields` 都只认第一次挂载那一份 —— 给 A 敲过地址、「取消」、再打开 B,B 的框里躺着的是 A 的地址,而「校验并写入文件」会把 A 的地址写进 B 那一行。改成换行时 `setFieldsValue({ addr: 这一行的地址 })`,顺手清掉备注与错误。
+
+实测(预览实例 `tmp/ui-preview.yaml`,浏览器里点出来的;`/status.listeners` 现在是 `{"addr":"127.0.0.1:18080","listen":"18080端口","sites":3,"tls":false}` 这种形状):
+
+| 情形 | 实测 |
+| --- | --- |
+| 打开页面 | 「2 个监听口」两行都是 `在听`,TLS 那行悬停给出 `握的是 ../conf/certs/example.crt(一个口一张证书,按 SNI 挑站点证书是另一回事)` |
+| 新建(中文名) | 快捷项 `443端口(TLS)` 一勾上,证书两个框就填好且 extra 写「抄自监听口「18443端口」,改成别的路径也行」;填 `18081端口` @ `127.0.0.1:18081` → 预览 `  - id: 18081端口 / addr: 127.0.0.1:18081` → 写入 → 通知 `已把监听口「18081端口」写进 tmp/ui-preview.yaml` + 可复制命令;表里那行 `没人听` / `只在文件里`;黄条 `有 1 个监听口与文件对不上,要重启才生效`;`git diff` 只有新增两行 |
+| 改地址 | 弹窗 `此刻在听的是 127.0.0.1:18443` + `只替换文件第 37 行的 \`addr:\``(那一行确实是 37)→ 预览 `addr: 127.0.0.1:18443 → addr: 127.0.0.1:18444` → 写入后那行「在听 18443 / 文件里 18444」状态 `地址没生效`、黄条两条;`git diff` 只动那一行,`tls:` 块里的中文注释没动 |
+| 换一行打开 | 给第 1 行敲 `127.0.0.1:9999` → 取消 → 打开第 2 行:框里是 `127.0.0.1:18443`(不是 9999),写按钮 disabled |
+| 备注 | 日志 `admin PUT /config: 版本 5 写进文件但没应用(listen \`18080端口\`) by \`orbweb\` note="监听口页实测:改地址带备注"`;没填备注的那两次写入日志里没有 `note=`(整个头都不发) |
+| 中文名跑起来 | `orbweb check`:`listen 18080端口  127.0.0.1:18080  plain`、`configuration is valid`;启动日志 `listen 18443端口: 3 site(s) on 127.0.0.1:18443 (tls)` |
+
+验证:
+
+| 检查 | 结果 |
+| --- | --- |
+| `pnpm exec tsc -b` / `pnpm lint` / `pnpm build` | 0 / 干净 / 通过 |
+| `pnpm test` | **187 passed / 0 failed**(+17:`listen:` 段的读(块式、`tls:` 块、注释与空行、单行流式、没有这一段)、写(接在段尾不动下一个顶层键、没有段就整段建、`h2: false` 才写)、改地址(只换那一行、保留引号与行尾注释、流式改段里的值、没那条就抛、中文名)、`pendingListeners` 的四态、默认两条) |
+| `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test` | 干净 / 0 / **239 passed / 0 failed**(表带 `addr` 没有新增单测,行为由 m3 那四条端到端钉住) |
+| `tmp/m3_check.sh` | **358 passed / 0 failed**(+4:staged 的地址搬家 `applied:false`、点名 `listen \`web\``、`/status` 仍报真正开着的那两个 socket、而文件里已经是新地址) |
+| 浏览器 | 上表六行都是实走;新建与改地址各写一次,`git diff` 逐行核过,测完还原 |
+
 ## 7. 验证方案
 
-- [x] 前端:`cd web && pnpm test` 170 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头),`pnpm lint` 与 `pnpm build` 干净
+- [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净
 - [x] 单元:`cargo test` 239 项(Linux 上 240;备注的 percent-decode 与压平换行与按字符截断;管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 309 项 + `tmp/m3_check.sh` 354 项 + `tmp/cache_check.sh` 170 项 + `tmp/watch_check.sh` 27 项)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 309 项 + `tmp/m3_check.sh` 358 项 + `tmp/cache_check.sh` 170 项 + `tmp/watch_check.sh` 27 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 后端 HTTP/2:`tmp/h2_check.sh` 20 项。一个 orbweb 回源到自己(一个站点当前端、另一个当后端),前端只听明文,所以后端日志里的 `HTTP/2.0` 只可能来自回源那一跳;`h2: true` 与 `h2: false` 各断言一次,证明这个字段接在 ALPN 上,另外断言请求头、`Host`、80 KB 请求体(五个 h2 帧)原样到达与后端 500 原样回来
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1

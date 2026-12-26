@@ -18,6 +18,7 @@ export const ROUTE_META: Record<string, RouteMeta> = {
   "/overview": { title: "概览" },
   "/sites": { title: "站点" },
   "/upstreams": { title: "后端" },
+  "/listeners": { title: "监听口" },
   "/certs": { title: "证书" },
   "/config": { title: "配置" },
   "/logs": { title: "日志" },
