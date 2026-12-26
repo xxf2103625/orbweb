@@ -1,11 +1,37 @@
 import { useState } from "react";
-import { Alert, App, Form, Input, Modal, Select, Typography } from "antd";
+import { Alert, App, Checkbox, Form, Input, Modal, Radio, Select, Typography } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { checkConfig, etagOf, getConfig, putConfig } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
-import { appendSite, siteBlock, type NewSite } from "../newSite";
+import { appendSite, hasTlsListener, siteBlock, type NewSite } from "../newSite";
 import ErrorList from "./ErrorList";
 import { useStatus } from "../hooks/useStatus";
+
+/** 这个站点拿什么回:转后端、回静态目录,还是先回 404(建完再去编辑页补) */
+type Serves = "upstream" | "root" | "none";
+
+interface FormValues {
+  name: string;
+  serverNames: string[];
+  listen: string[];
+  /** 前缀,不含前导 `/`(`Input` 的 `addonBefore` 已经把 `/` 摆在框外了);空 = 整站 */
+  path: string;
+  serves: Serves;
+  upstream?: string;
+  root?: string;
+}
+
+/**
+ * 表单 → 要写进文件的那一块。预览与提交走同一个函数,所以「看到的这几行」就是「写下去的这几行」。
+ */
+const toSite = (values: Partial<FormValues>): NewSite => ({
+  name: values.name ?? "",
+  serverNames: values.serverNames ?? [],
+  listen: values.listen ?? [],
+  path: values.path,
+  upstream: values.serves === "upstream" ? values.upstream || undefined : undefined,
+  root: values.serves === "root" ? values.root?.trim() || undefined : undefined,
+});
 
 /**
  * 新建站点。
@@ -16,14 +42,11 @@ import { useStatus } from "../hooks/useStatus";
  *
  * 版本号取**当下**的:弹窗打开后别人也可能写过,所以确定时重新 `GET /config` 拿 ETag,而不是用
  * 打开时缓存的那一份。412 就把后端的句子原样贴在弹窗里,让用户决定是重开还是去配置页。
+ *
+ * 表单能填的就三样:挂哪些监听口(HTTPS 口标出来了,勾一下一并挂上)、location 的前缀、这一条拿什么
+ * 回(后端 / 静态目录 / 先回 404)。再往下的东西 —— `try_files`、`cache:`、`access:`、限速 —— 是
+ * 站点编辑页的活,这里塞进去只会让一个「先建起来」的动作变成填表。
  */
-interface FormValues {
-  name: string;
-  serverNames: string[];
-  listen: string[];
-  upstream?: string;
-}
-
 export default function NewSiteModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { message } = App.useApp();
   const client = useQueryClient();
@@ -33,23 +56,25 @@ export default function NewSiteModal({ open, onClose }: { open: boolean; onClose
   const [busy, setBusy] = useState(false);
   const watched = Form.useWatch([], form) as FormValues | undefined;
 
-  const preview = watched?.name
-    ? siteBlock({
-        name: watched.name,
-        serverNames: watched.serverNames ?? [],
-        listen: watched.listen ?? [],
-        upstream: watched.upstream || undefined,
-      })
-    : "";
+  const preview = watched?.name ? siteBlock(toSite(watched)) : "";
+
+  // 「同时挂 HTTPS」不是第三个独立的选中项:它就是这个站点的 `listen` 里有没有那些 TLS 口。
+  // 所以它是从 `listen` 算出来的,勾选框与监听口多选框永远不会互相打脸。
+  const listeners = status.data?.listeners ?? [];
+  const tlsIds = listeners.filter((row) => row.tls).map((row) => row.listen);
+  const chosen = watched?.listen ?? [];
+  const onHttps = tlsIds.length > 0 && tlsIds.every((id) => chosen.includes(id));
+  const serves = watched?.serves ?? "upstream";
+  const toggleHttps = (on: boolean) => {
+    const plain = ((form.getFieldValue("listen") as string[] | undefined) ?? []).filter(
+      (id) => !tlsIds.includes(id),
+    );
+    form.setFieldValue("listen", on ? [...plain, ...tlsIds] : plain);
+  };
 
   const submit = async () => {
     const values = await form.validateFields();
-    const site: NewSite = {
-      name: values.name,
-      serverNames: values.serverNames ?? [],
-      listen: values.listen ?? [],
-      upstream: values.upstream || undefined,
-    };
+    const site: NewSite = toSite(values);
     setBusy(true);
     setErrors([]);
     try {
@@ -57,7 +82,12 @@ export default function NewSiteModal({ open, onClose }: { open: boolean; onClose
       const candidate = appendSite(config.text, site);
       await checkConfig(candidate);
       await putConfig(candidate, config.etag ?? etagOf(status.data?.version ?? 0));
-      message.success(`已新建站点「${site.name}」`);
+      // 挂了 TLS 口却没证可握,是「建完了但 https 打不开」最常见的样子,所以当场说清还差一步
+      message.success(
+        hasTlsListener(listeners, site.listen)
+          ? `已新建站点「${site.name}」,挂在 HTTPS 监听口上;这个 Host 的证书还要在证书页点一次「签发」`
+          : `已新建站点「${site.name}」`,
+      );
       await client.invalidateQueries({ queryKey: ["sites"] });
       await client.invalidateQueries({ queryKey: ["status"] });
       form.resetFields();
@@ -83,7 +113,11 @@ export default function NewSiteModal({ open, onClose }: { open: boolean; onClose
       confirmLoading={busy}
       width={640}
     >
-      <Form form={form} layout="vertical" initialValues={{ listen: [], serverNames: [] }}>
+      <Form
+        form={form}
+        layout="vertical"
+        initialValues={{ listen: [], serverNames: [], path: "", serves: "upstream" as Serves }}
+      >
         <Form.Item
           name="name"
           label="站点名"
@@ -111,21 +145,69 @@ export default function NewSiteModal({ open, onClose }: { open: boolean; onClose
           <Select
             mode="multiple"
             placeholder="web"
-            options={(status.data?.listeners ?? []).map((listener) => ({
+            options={listeners.map((listener) => ({
               value: listener.listen,
-              label: listener.listen,
+              // 哪个口是 HTTPS 只能问 `/status`:名字里带不带 `tls` 是写配置的人的口味,不是事实
+              label: listener.tls ? `${listener.listen} · HTTPS` : listener.listen,
             }))}
           />
         </Form.Item>
-        <Form.Item name="upstream" label="后端" extra="留空则 `location /` 先回 404,建好再补">
-          <Select
-            allowClear
-            placeholder="(先不接后端)"
-            options={[...new Set((status.data?.upstreams ?? []).map((row) => row.name))].map(
-              (name) => ({ value: name, label: name }),
-            )}
+        <Form.Item>
+          <Checkbox checked={onHttps} disabled={tlsIds.length === 0} onChange={(e) => toggleHttps(e.target.checked)}>
+            同时挂 HTTPS
+          </Checkbox>
+          <Typography.Text type="secondary" style={{ display: "block", fontSize: 12.5 }}>
+            {tlsIds.length > 0
+              ? `这个实例的 TLS 监听口:${tlsIds.join("、")}。https 还要一张这个 Host 的证书,建好去证书页点「签发」。`
+              : "这个实例没有配 TLS 监听口(入口文件里 `listen[].tls`),所以勾不了 https —— 要先加一个 TLS 口。"}
+          </Typography.Text>
+        </Form.Item>
+        <Form.Item name="path" label="路径前缀" extra="留空就是整站(`/`);填 `api` 就是只管 `/api` 这一段,其余路径另建一条。">
+          <Input addonBefore="/" placeholder="api" autoComplete="off" />
+        </Form.Item>
+        <Form.Item name="serves" label="这个站点回什么">
+          <Radio.Group
+            optionType="button"
+            options={[
+              { value: "upstream", label: "转发给后端" },
+              { value: "root", label: "静态目录" },
+              { value: "none", label: "先回 404" },
+            ]}
           />
         </Form.Item>
+        {serves === "upstream" ? (
+          <Form.Item
+            name="upstream"
+            label="后端"
+            extra="下拉是空的?那要先在入口文件里加 `upstreams:` —— 新增后端是结构性改动,得 `orbweb run --upgrade`。"
+          >
+            <Select
+              allowClear
+              placeholder="(还没有后端)"
+              options={[...new Set((status.data?.upstreams ?? []).map((row) => row.name))].map(
+                (name) => ({ value: name, label: name }),
+              )}
+            />
+          </Form.Item>
+        ) : null}
+        {serves === "root" ? (
+          <Form.Item
+            name="root"
+            label="静态目录"
+            rules={[{ required: true, message: "要给个目录" }]}
+            extra="相对路径按入口文件所在目录解析,目录里要有 `index.html`(那是默认的 `index`)。`root` 把整条路径接在目录后面(nginx 同义):前缀填了 `site` 就是找 `<目录>/site/…`,要前缀被去掉,建好之后把 `root:` 换成 `alias:`。"
+          >
+            <Input placeholder="/var/www/shop" autoComplete="off" />
+          </Form.Item>
+        ) : null}
+        {serves === "none" ? (
+          <Alert
+            type="info"
+            showIcon
+            title="这条 location 先挂一个 `return: 404`,建好之后在站点编辑页把它换成后端或静态目录。"
+            style={{ marginBottom: 16 }}
+          />
+        ) : null}
       </Form>
       {preview ? (
         <>
