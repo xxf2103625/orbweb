@@ -23,7 +23,8 @@ interface Session {
   probeError: string | null;
   clear: () => void;
   /**
-   * `POST /login`:用账号 `orbweb` 的密码换会话,然后问一次 `/whoami` 拿权威身份。
+   * `POST /login`:用管理员密码换会话,然后问一次 `/whoami` 拿权威身份(账号名也在那里,它由
+   * `admin-account.txt` 的第一行决定,不是页面写死的)。
    * 失败抛 `ApiError`,401 的正文是「that is not the admin password」,429 的正文里有还要等多久。
    */
   login: (password: string) => Promise<Whoami | null>;

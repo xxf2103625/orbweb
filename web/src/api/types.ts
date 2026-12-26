@@ -1,9 +1,21 @@
 // 与 docs/07-admin-api.md 的接口表严格同步。orbweb 没有响应信封:成功就是那个对象本身,
 // 失败是「HTTP 状态码 + `{"error":"…"}`」,句子是写给人看的,前端原样显示,不改写。
 
+/** PUT /account —— 改账号名。`persisted: false` 时新名字只活到这个进程,重启回到 `previous` */
+export interface AccountResult {
+  ok: true;
+  name: string;
+  previous: string;
+  /** 名字写回哪儿(配置目录的 `admin-account.txt` 第一行) */
+  file: string;
+  persisted: boolean;
+  /** 没写进去的原因,原样来自服务端 */
+  reason?: string;
+}
+
 /** GET /whoami —— 这个请求是哪个账号、怎么证明的 */
 export interface Whoami {
-  /** 账号名:只有一个,`orbweb` */
+  /** 账号名:一个进程只有一个,默认 `orbweb`,改 `admin-account.txt` 第一行就是换一个 */
   name: string;
   /**
    * 这次是怎么认出来的:`session` 是 `POST /login` 换来的 cookie(有会话可退),
@@ -53,9 +65,13 @@ export interface Status {
   pid: number;
   uptime_secs: number;
   config: string;
+  /** 去重后的站点数;`listeners[].sites` 是按 listener 算的,一个站点点两个口就是两次 */
+  sites: number;
   listeners: ListenerRow[];
   upstreams: UpstreamRow[];
   cache: CacheStatus | null;
+  /** 入口文件(`config`)坏了、进程回退到上一次能正常启动的那份时,这里是那个缓存文件的路径;正常启动为 null */
+  fallback: string | null;
 }
 
 /** GET /sites 的一行。`live: false` = 文件里有、运行中的配置里没有 */
@@ -159,12 +175,6 @@ export interface ApplyResult {
 export interface CheckFailure {
   ok: false;
   errors: string[];
-}
-
-/** GET /config/history */
-export interface ConfigHistory {
-  current: number;
-  available: number[];
 }
 
 /** POST /cache/purge */

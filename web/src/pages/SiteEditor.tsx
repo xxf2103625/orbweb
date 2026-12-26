@@ -5,7 +5,6 @@ import { Link, useParams } from "react-router";
 import { checkSite, getSites, getSite, putSite, setSiteEnabled } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
 import { useApiReady } from "../store/session";
-import { useStatus } from "../hooks/useStatus";
 import QueryState from "../components/QueryState";
 import ErrorList from "../components/ErrorList";
 import YamlEditor from "../components/YamlEditor";
@@ -28,7 +27,6 @@ export default function SiteEditor() {
   const name = decodeURIComponent(raw);
   const { message } = App.useApp();
   const client = useQueryClient();
-  const status = useStatus();
   const ready = useApiReady();
   const query = useQuery({ queryKey: ["site", name], queryFn: () => getSite(name), enabled: ready });
   // 开关显示的是**服务端那份**的启停状态(`GET /sites` 的行),不是从编辑器正文里正则出来的:
@@ -75,9 +73,9 @@ export default function SiteEditor() {
       await checkSite(name, text);
       setErrors([]);
       const result = await putSite(name, text, force ? "*" : (query.data?.etag ?? null));
-      // 版本没动 = 什么都没发生(片段里本来就是这份内容),那就说出来,别报「已生效」
-      if (result.unchanged) message.info(result.note ?? "文件里已经是这个内容,没有产生新版本");
-      else message.success(`已保存「${name}」,配置版本 v${result.version}`);
+      // 什么都没写 = 片段里本来就是这份内容,那就说出来,别报「已生效」
+      if (result.unchanged) message.info(result.note ?? "文件里已经是这个内容,没有改动");
+      else message.success(`已保存「${name}」`);
       setDiffOpen(false);
       setConflict(null);
       await query.refetch();
@@ -96,8 +94,8 @@ export default function SiteEditor() {
   const toggle = async (enabled: boolean) => {
     setBusy("toggle");
     try {
-      const result = await setSiteEnabled(name, enabled, query.data?.etag ?? null);
-      message.success(`已${enabled ? "启用" : "停用"},配置版本 v${result.version}`);
+      await setSiteEnabled(name, enabled, query.data?.etag ?? null);
+      message.success(`已${enabled ? "启用" : "停用"}「${name}」`);
       await query.refetch();
       await client.invalidateQueries({ queryKey: ["sites"] });
     } catch (error) {
@@ -128,7 +126,6 @@ export default function SiteEditor() {
               title={
                 <Space size={8} wrap>
                   <Typography.Text code>{data.file ?? "入口文件"}</Typography.Text>
-                  <Tag>v{status.data?.version ?? "?"}</Tag>
                   {dirty ? <Tag color="blue">未保存</Tag> : null}
                 </Space>
               }

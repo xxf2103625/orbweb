@@ -1,21 +1,18 @@
 import { useState } from "react";
 import { Alert, Button, Card, Input, Typography } from "antd";
-import { LockOutlined, UserOutlined } from "@ant-design/icons";
+import { LockOutlined } from "@ant-design/icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../api/http";
 import { useSession } from "../store/session";
-
-/** 账号写死在服务端(`src/account.rs` 里的 `ACCOUNT`),页面上没有第二个可填的东西 */
-const ACCOUNT = "orbweb";
 
 /**
  * 没有有效会话时整个页面就是这一屏(门在 `router/BasicLayout.tsx`):菜单、面包屑、别的页面都不
  * 渲染,所以「没登录只能看登录页」不靠每个页面自己判断(docs/07-admin-api.md 的「认证」)。
  *
- * 只有一个密码框。密码只出现在 `POST /login` 这一次请求里,之后靠 HttpOnly 的会话 cookie,浏览器
- * 存储里不留凭据。这张卡片也是页面唯一解释「密码从哪来、怎么换」的地方,所以两种来源都要说到:
- * 写了 `server.admin.password` 就以它为准(没有那个文件),没写才是生成一个并记在
- * `admin-account.json` 里(0600)。
+ * 只有一个密码框,屏上没有别的字,也没有账号框:登录不要账号名(密码就是全部凭据),账号叫什么是
+ * `admin-account.txt` 第一行的事,登录后顶栏上就是它。密码从哪来、怎么换、会话活多久是文档的事(docs/07-admin-api.md
+ * 的「认证」、docs/05-operations.md 的「密码从哪来,怎么换」),这一屏只负责把密码要到手。密码只出现
+ * 在 `POST /login` 这一次请求里,之后靠 HttpOnly 的会话 cookie,浏览器存储里不留凭据。
  */
 export default function LoginScreen() {
   const login = useSession((state) => state.login);
@@ -60,12 +57,8 @@ export default function LoginScreen() {
         <Typography.Title level={4} style={{ marginTop: 0 }}>
           orbweb 管理后台
         </Typography.Title>
-        <Typography.Paragraph type="secondary">
-          登录后才看得到概览、站点、后端、证书、配置、日志与指标。会话在这个进程里,服务重启就要重新登录。
-        </Typography.Paragraph>
-        <Input value={ACCOUNT} prefix={<UserOutlined />} readOnly aria-label="账号" />
         <Input.Password
-          style={{ marginTop: 8 }}
+          style={{ marginTop: 0 }}
           placeholder="密码"
           prefix={<LockOutlined />}
           value={password}
@@ -100,11 +93,6 @@ export default function LoginScreen() {
             }
           />
         ) : null}
-        <Typography.Paragraph type="secondary" style={{ marginTop: 12, marginBottom: 0, fontSize: 12 }}>
-          没写 <Typography.Text code>server.admin.password</Typography.Text> 时,密码在服务端启动时打到
-          console,也记在配置目录的 <Typography.Text code>admin-account.json</Typography.Text>{" "}
-          里(0600),删掉那个文件再重启就是换一个密码;写了就以配置为准,那个文件既不读也不写。
-        </Typography.Paragraph>
       </Card>
     </div>
   );

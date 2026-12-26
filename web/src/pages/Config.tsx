@@ -11,7 +11,6 @@ import {
   Segmented,
   Select,
   Space,
-  Table,
   Tag,
   Typography,
 } from "antd";
@@ -19,17 +18,16 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   checkConfig,
   getConfig,
-  getHistory,
   getLogLevel,
   purge,
   putConfig,
   reload,
-  rollback,
   setLogLevel,
 } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
 import { useApiReady } from "../store/session";
 import { useStatus } from "../hooks/useStatus";
+import FallbackNotice from "../components/FallbackNotice";
 import QueryState from "../components/QueryState";
 import ErrorList from "../components/ErrorList";
 import YamlEditor from "../components/YamlEditor";
@@ -38,7 +36,7 @@ import { diffLines } from "../components/diff";
 import { bytes } from "../format";
 
 /**
- * 配置页:入口文件的原文,加三个只动运行状态的小工具。
+ * 配置页:入口文件的原文,加两个只动运行状态的小工具。
  *
  * 编辑的是**入口文件**(`GET /config` 给的那一份),`conf.d/` 里的片段这里看不到也改不了 ——
  * 想改片段就用站点/后端那两个页面,它们会自己找到定义那个条目的文件。
@@ -97,10 +95,10 @@ export default function ConfigPage() {
       setErrors([]);
       const result = await putConfig(text, force ? "*" : (query.data?.etag ?? null));
       if (result.unchanged) {
-        message.info(result.note ?? "文件里已经是这个内容,没有产生新版本");
+        message.info(result.note ?? "文件里已经是这个内容,没有改动");
       } else {
         message.success(
-          `已写回并应用:站点 ${result.sites_before?.length ?? "?"} → ${result.sites_after?.length ?? "?"},版本 v${result.version}`,
+          `已写回并应用:站点 ${result.sites_before?.length ?? "?"} → ${result.sites_after?.length ?? "?"}`,
         );
       }
       setShowDiff(false);
@@ -120,8 +118,8 @@ export default function ConfigPage() {
   const applyDisk = async () => {
     setBusy("reload");
     try {
-      const result = await reload();
-      message.success(`已应用磁盘上的配置,版本 v${result.version}`);
+      await reload();
+      message.success("已应用磁盘上的配置");
       await query.refetch();
       await refresh();
     } catch (error) {
@@ -135,6 +133,11 @@ export default function ConfigPage() {
   const view = diffLines(original, text);
   return (
     <Row gutter={[12, 12]}>
+      {status.data?.fallback ? (
+        <Col xs={24}>
+          <FallbackNotice status={status.data} />
+        </Col>
+      ) : null}
       <Col xs={24} xl={16}>
         <Card
           size="small"
@@ -142,7 +145,6 @@ export default function ConfigPage() {
           title={
             <Space size={8} wrap>
               <Typography.Text code>{status.data?.config ?? "入口文件"}</Typography.Text>
-              <Tag>v{status.data?.version ?? "?"}</Tag>
               {dirty ? <Tag color="blue">未保存</Tag> : null}
             </Space>
           }
@@ -245,82 +247,11 @@ export default function ConfigPage() {
       </Col>
       <Col xs={24} xl={8}>
         <Space direction="vertical" size={12} style={{ width: "100%" }}>
-          <History />
           <LogLevel />
           <Purge />
         </Space>
       </Col>
     </Row>
-  );
-}
-
-/** 可回滚的版本:内存环形缓冲里还剩几个就列几个(docs/07-admin-api.md 的审计与回滚一节) */
-function History() {
-  const { message } = App.useApp();
-  const client = useQueryClient();
-  const query = useQuery({ queryKey: ["history"], queryFn: getHistory, enabled: useApiReady() });
-  const [busy, setBusy] = useState<number | null>(null);
-
-  const back = async (version: number) => {
-    setBusy(version);
-    try {
-      const result = await rollback(version);
-      message.success(`已把版本 ${version} 当作一次新的改动应用,现在在 v${result.version}`);
-      await client.invalidateQueries({ queryKey: ["config"] });
-      await client.invalidateQueries({ queryKey: ["sites"] });
-      await client.invalidateQueries({ queryKey: ["status"] });
-      await query.refetch();
-    } catch (error) {
-      message.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  return (
-    <Card size="small" title="配置历史">
-      <QueryState query={query} loading={null}>
-        {(data) => (
-          <Table<{ version: number }>
-            size="small"
-            rowKey="version"
-            pagination={false}
-            dataSource={data.available.map((version) => ({ version }))}
-            locale={{ emptyText: "这次启动以来还没有过通过接口做出的改动" }}
-            columns={[
-              {
-                title: "版本",
-                dataIndex: "version",
-                render: (version: number) => (
-                  <Space size={4}>
-                    <span>v{version}</span>
-                    {version === data.current ? <Tag color="green">当前</Tag> : null}
-                  </Space>
-                ),
-              },
-              {
-                title: "",
-                width: 72,
-                render: (_, row) =>
-                  row.version !== data.current ? (
-                    <Popconfirm
-                      title={`回到 v${row.version}?`}
-                      description="不是把版本退回去,而是把那一版的内容当作一次新的改动再应用一次。"
-                      onConfirm={() => void back(row.version)}
-                      okText="回滚"
-                      cancelText="取消"
-                    >
-                      <Button size="small" type="text" loading={busy === row.version}>
-                        回滚
-                      </Button>
-                    </Popconfirm>
-                  ) : null,
-              },
-            ]}
-          />
-        )}
-      </QueryState>
-    </Card>
   );
 }
 

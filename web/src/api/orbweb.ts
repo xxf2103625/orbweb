@@ -1,9 +1,9 @@
 import { api } from "./http";
 import type {
+  AccountResult,
   ApplyResult,
   CertsStatus,
   Certificate,
-  ConfigHistory,
   LogLevel,
   PurgeResult,
   SitesList,
@@ -29,7 +29,6 @@ export const getStatus = () => api.get<Status>("/status");
 export const getSites = () => api.get<SitesList>("/sites");
 export const getConfig = () => api.getText("/config");
 export const getSite = (name: string): Promise<RawText> => api.getText(`/sites/${seg(name)}`);
-export const getHistory = () => api.get<ConfigHistory>("/config/history");
 export const getCerts = () => api.get<CertsStatus>("/certs");
 export const getLogLevel = () => api.get<LogLevel>("/log/level");
 
@@ -65,14 +64,18 @@ export const putServers = (name: string, servers: ServerEntry[], etag: string | 
 /** 把磁盘上已经改好但没应用的入口文件应用掉(`watch_config` 关着时编辑器的改动就停在那儿) */
 export const reload = () => api.post<ApplyResult>("/reload");
 
-export const rollback = (version: number) => api.post<ApplyResult>("/config/rollback", { version });
-
 /** 首次签发只能从这里下单,续期由后台自动做(docs/08-tls-acme.md) */
 export const issueCert = (site: string, force = false) =>
   api.post<Certificate>("/certs/issue", force ? { site, force: true } : { site });
 
 export const setLogLevel = (level: string, target?: string) =>
   api.put<LogLevel>("/log/level", target ? { level, target } : { level });
+
+/**
+ * 改账号名(下一个请求就是新名字,不用重启;服务端同时把它写回配置目录的 `admin-account.txt` 第一行)。
+ * 登录本身只认密码,这个名字只是启动行、审计与顶栏怎么称呼这个后台。
+ */
+export const putAccount = (name: string) => api.put<AccountResult>("/account", { name });
 
 export const purge = (
   body: { url: string } | { prefix: string } | { site: string } | { all: true },

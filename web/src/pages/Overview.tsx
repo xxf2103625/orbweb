@@ -7,12 +7,13 @@ import { useApiReady } from "../store/session";
 import { useStatus } from "../hooks/useStatus";
 import { bytes, duration, expiryTone } from "../format";
 import { backendNote } from "../components/HealthDot";
+import FallbackNotice from "../components/FallbackNotice";
 import QueryState from "../components/QueryState";
 
 /**
  * 概览:开页面第一眼要回答的是「现在有没有事要我做」,不是重复站点列表。
  *
- * 所以顺序是:先「需要人看的事」(未生效的文件、快到期与待签发的证书、被摘除的后端),
+ * 所以顺序是:先「需要人看的事」(配置回退中、未生效的文件、快到期与待签发的证书、被摘除的后端),
  * 再是数字。数据全来自 `GET /status` + `GET /sites` + `GET /certs` 三个只读接口,
  * 轮询与顶栏共用 `["status"]` 那一份(`hooks/useStatus.ts`),页面切走即停。
  */
@@ -132,6 +133,7 @@ export default function Overview() {
     <Row gutter={[16, 16]}>
       <Col xs={24}>
         <Space direction="vertical" style={{ width: "100%" }} size={8}>
+          <FallbackNotice status={status.data} />
           {attention.map((item) => (
             <Alert
               key={item.key}
@@ -140,7 +142,7 @@ export default function Overview() {
               title={item.to ? <Link to={item.to}>{item.text}</Link> : item.text}
             />
           ))}
-          {attention.length === 0 && status.data ? (
+          {attention.length === 0 && status.data && !status.data.fallback ? (
             <Alert type="success" showIcon title="没有待处理的事:站点都生效、证书充裕、后端可用" />
           ) : null}
         </Space>
@@ -150,9 +152,9 @@ export default function Overview() {
           <QueryState query={status} loading={null}>
             {(data) => (
               <Statistic
-                title="配置版本"
-                value={`v${data.version}`}
-                suffix={<Typography.Text type="secondary">运行 {duration(data.uptime_secs)}</Typography.Text>}
+                title="运行时长"
+                value={duration(data.uptime_secs)}
+                suffix={<Typography.Text type="secondary">进程 {data.pid}</Typography.Text>}
               />
             )}
           </QueryState>

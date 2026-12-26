@@ -40,7 +40,7 @@ const http = axios.create({ timeout: 15000 });
 /** 网络层错误的中文口径,页面级兜底(components/QueryState)与全局 toast 共用这一份 */
 export function transportErrorText(status?: number): string {
   if (!status) return "网络异常,orbweb 没有应答";
-  if (status === 401) return "没登录,或者会话已经过期:用账号 `orbweb` 的密码重新登录一次";
+  if (status === 401) return "没登录,或者会话已经过期:用管理员密码重新登录一次";
   if (status === 403) return "请求被拒(HTTP 403):跨站写请求没过 CSRF 校验也是这个码";
   return `请求失败(HTTP ${status})`;
 }
