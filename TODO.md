@@ -1672,6 +1672,21 @@ server: orbweb
 验证(浏览器里三条路各走一遍):加一行注释 → 「已写回并应用:站点 6 → 6」;加一个后端 → 「已写回 tmp/ui-preview.yaml,但这些热加载接不动,要 `orbweb run --upgrade`:upstream `probe-ui` (added)」,并且文件里真多了一项(不带这个头就是 409,一个字都不会写进去)、`GET /sites` 的 `pending_upstreams` 报出 `probe-ui`;再把它删掉 → 「已写回并应用:站点 6 → 6」(删掉之后与已应用那份已无结构差,所以是应用)。`pnpm exec tsc -b`、`pnpm lint` 干净,`pnpm test` 205/0。
 
 
+### 6.47 `/status` 报出协议,监听口页与后端页各加一列并且都能改(已执行)
+
+两件小事:①`/status` 说得出每个口与每个后端组讲的协议,两页各显示一列;②`listen.<id>.tls.h2` 与 `upstreams.<name>.h2` 在页面上能设。做之前先把协议这件事的边界量清楚,写进 [04-features.md](docs/04-features.md) 的「协议:一个口对外讲什么,对内讲什么」。
+
+**协议不是站点能决定的。** ALPN 写在 ClientHello 里,早于按 SNI 找站点(`src/main.rs` 的 `AlpnPicker::select(ssl, offered, h2)` 手里只有 SSL 连接),所以同一个 TLS 口上所有站点共用一次协商结果 —— 「这个站点只走 h1」只能靠给它一个自己的 `tls.h2: false` 的口来表达。实测:TLS 口 `--http2` → `HTTP/2`、`--http1.1` → `HTTP/1.1`;明文口 `--http2-prior-knowledge` → `HTTP/2`、普通 → `HTTP/1.1`,**两种都收且没有开关**。所以 `/status.listeners[].h2` 用 bool 而不是 null:明文口固定 `false`,那个「h1 与 h2c 都收」的第三态由页面从 `tls:false` 推出来显示成 `h1 + h2c`。
+
+**后端侧顺带补 `tls`。** ALPN 是 TLS 的一部分,`upstreams.<name>.h2: true` 配在明文后端上不改任何行为;只报 `h2` 页面就没法诚实提示这一点,所以 `UpstreamStatus` 一次加两个字段。后端侧也没有 h2c 客户端 —— 内网想省 TLS 握手又要多路复用现在做不到,这是真缺口。`grep -c quinn Cargo.lock` = 0,没有 HTTP/3。
+
+- Rust:`UpstreamStatus` 加 `tls`/`h2`;`ReloadableTable` 加 `h2`,`Applier::listeners()` 变 5 元组 `(id, addr, sites, tls, h2)`;`/status` 两处 JSON 各多两个键。`tls.h2` 在结构指纹里(`{:?}` 整个 `Option<TlsConfig>`),所以它跟着 `listen[]` 一起算结构性 —— 页面写完要 `--upgrade`,这话没说错。
+- 前端:`setListenH2`(块式换/插 `h2:`,单行流式 `tls: {…}` 换那一段里的字段,明文口抛错)、`setUpstreamH2`(改一个后端组的 `h2`,插在条目末行之后)、`protocolOf`;两页各加一列与一个「改协议」弹窗,新建监听口的表单多一个只在勾了 TLS 时出的 h2 开关。顺带让 `parseFlow` 能读里层的 `tls: {…}` —— 不然自己写完就读不出那是个 TLS 口。
+
+验证:`cargo fmt`/`build`/`test` **237 passed / 0 failed**、clippy 0;`tsc -b`/`lint` 干净、web 测试 **214 passed / 0 failed**(新增 9 条);`tmp/m3_check.sh` **350 passed / 0 failed**(新增 3 条:明文口的 `h2`、TLS 口的 `tls && h2`、明文后端的 `tls/h2` 是 `false/false`);`pnpm build` 之后 `cargo build`,浏览器实测:明文口的「改协议」按钮 disabled,TLS 口写入只动 `h2:` 那一行(`git diff` 就一行)且通知说「在听的还是 h2 + h1 —— ALPN 写在 TLS 握手里」,后端写入后表格变成 warning 标签。
+
+部署:00:27-00:28 上部署机,产物 sha256 前缀 `6a9cd4f623e01076`(构建 4m06s),备份 `orbweb.prev-20261227-0027`。这一版把 6.46 的配置页修复一起带上去(线上页面 bundle 与本机 `dist` 同为 `orbweb-B63xrWKi.js`)。探针这次**把管理口也放进去**:`80` 131 次全 `301`、`443` 119 次全 `200`、`18080` 130 次 `200` + **1 次 `000`** —— 日志里 `admin: 0.0.0.0:18080 is still held (Address already in use)`,新进程在旧进程松手前 bind 不上管理口,等到了为止;也就是说交接期间管理口有一个约 200ms 的空窗,业务口没有。归位三核对通过:`MainPID` = pid 文件 = **3184305**,80/443/18080 同一个 pid,只剩这一个进程。公网复验:`/status` 报出 `web tls:false h2:false` / `web-tls tls:true h2:true`,三个后端组 `tls:false h2:false`,`/` → 301 → `https://www.backrun.cn/`。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净
