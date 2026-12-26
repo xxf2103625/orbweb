@@ -16,11 +16,12 @@
 ```yaml
 server:
   admin:
-    listen: 127.0.0.1:8088        # 数字 IP:port(与 listen.addr 同形),或 unix:/var/run/orbweb-admin.sock
+    listen: 0.0.0.0:18080         # 数字 IP:port(与 listen.addr 同形),默认就是它;或 unix:/var/run/orbweb-admin.sock
     # password 省略 = 启动时随机生成一个 24 位密码,打到 console,并写进「这个配置文件所在目录」的
     # admin-account.txt(0600,两行:第一行账号、第二行密码)。写在这里就以它为准,那个文件整个不读也不写。
+    # 但 listen 不是回环地址时省略它是 error:公网口不能拿一个没人写过的密码去挡。
     password: "s3cret-enough"
-    allow: ["127.0.0.1/32", "::1/128"]   # 来源白名单;省略 = 只允许本机回环。注意加引号:裸 `::1/128` 在 YAML 里是隐式键
+    allow: ["10.0.0.0/8"]         # 来源白名单;省略 = 任何来源(与默认的公网绑定是一对)。注意加引号:裸 `::1/128` 在 YAML 里是隐式键
     audit_log: /var/log/orbweb/audit.jsonl   # 省略则不记审计
 ```
 
@@ -193,7 +194,7 @@ server:
 
 ```console
 $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-    -d '{"url":"https://one.test/img/logo.png"}' http://127.0.0.1:8088/cache/purge
+    -d '{"url":"https://one.test/img/logo.png"}' http://127.0.0.1:18080/cache/purge
 {"ok":true,"purged":1,"bytes_freed":118,"entries_left":41,"bytes_held":1048576}
 ```
 

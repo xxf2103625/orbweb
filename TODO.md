@@ -1526,6 +1526,60 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 实测(浏览器实走):分段器三段文案是 `访问日志 / 系统日志 / 两者`;点「系统日志」之后流里照旧出行(样本是 `[… INFO orbweb::pool] upstream \`echo\`: 1 backend(s)…`、`[… WARN pingora_load_balancing] Backend … becomes unhealthy`),站点筛选那一格按口径禁用;底下一句是 `orbweb 在内存里为每种日志留最近 500 行(此刻:访问 0 行、系统 22 行)。这条流从那里开始,更早的在日志文件里。` 前端 `tsc -b` 0、`pnpm lint` 干净、`pnpm test` 205/0、`pnpm build` + `cargo build` 通过。
 
 
+### 6.39 访问日志那一行的时间挪到最前面(已执行)
+
+用户口径一句:「日志里把访问日志的时间字段放到最前面」。
+
+**改了什么。**`logging.rs::format_text` 先写 `[time]`,再写 `client - user`,后面照旧。落盘的一行:
+
+```text
+[26/Dec/2026:22:09:41 +0800] 127.0.0.1:64145 - - "GET /two HTTP/1.1" 200 10 "-" "curl/8.7.1" listener=web site=to-file location=/ upstream=- backend=- rt=0.000 ut=0.000 recv=0 attempts=0
+```
+
+**为什么这么改、代价在哪。**这是这一行唯一偏离 nginx `combined` 的地方,所以代价写清楚:拿 combined 解析器读它的脚本要跟着改(字段位置全变)。换来的是两件事:JSON 格式的第一个键本来就是 `time`,两种格式从此同一个口径;而日志文件是按时间读、`tail`、`sort` 的,时间打头之后 `cut -d' ' -f1-2` 与裸 `sort` 不用先算字段位置。查过没有外部消费者踩这条:部署机 上没有 logrotate 条目、没有 fail2ban、`/root` 下没有读 `access.log` 的脚本。**JSON 格式没动**(`time` 已经是第一个键)。管理页不解析这一行、原样渲染,所以前端只有 `useLogStream.test.ts` 的两处样例文本跟着换形状。
+
+验证:`cargo test` **239/0**、`cargo clippy --all-targets -- -D warnings` 0、`bash tmp/logs_check.sh` **37/0`(重编之后落盘那一行才是上面这个形状;第一次跑的是旧二进制,那 37 项全是与顺序无关的子串断言,两种形状都绿)`、`cargo fmt` 干净;`docs/04` 的样例行与字段表按实测改过(`[time]` 提到表首)。
+
+
+### 6.40 管理口默认改成公网 `0.0.0.0:18080`,并给公网口加一条「必须写 password」(已执行)
+
+用户口径三句:「管理后台默认绑定公网」、「管理后台默认端口用18080」、以及在我把 `allow` 讲清楚之后的一句「按建议」(= 不删 `allow`,换成一条硬规则)。
+
+**改了什么。**
+
+- `AdminConfig::default().listen`:`127.0.0.1:8088` → **`0.0.0.0:18080`**;`DEFAULT_ALLOW`:`127.0.0.0/8` + `::1/128` → **`0.0.0.0/0` + `::/0`**。两个必须一起改:只把端口绑到公网而 `allow` 还是回环,那扇门看着开了其实推不动。
+- `check` 新增一条 error:`listen` 不是回环地址(也不是 `unix:`)而 `password` 没写 → 拒。这是「减面」那条路 —— 公网口不许拿一个没人写过的生成密码去挡。回环口与 unix socket 不受限,照旧自动生成 24 位。
+- `allow` **留着**。它是 `gate` 中间件(`admin.rs:994`,注册在 `:494`):看 TCP 对端地址(不看 XFF)、跑在鉴权**之前**、不在名单 → `403` 且**与有没有配密码回的一模一样**,所以扫端口的人连「后面有 API」都学不到;`/healthz`、`/readyz` 在门外,unix socket 整个跳过(那时文件权限 `0600` 就是它)。它不是防火墙(连接先完成,再给 403)、不是角色(6.26 之后只有一个账号)、也管不了 XFF 后面的真浏览器(那是 `real_ip_from`,而且它明确不动这道门)。删它的代价在 `docs/03`、`docs/05`、`docs/07`、`docs/09`、`conf/orbweb.yaml`、`tmp/m3_check.sh` 三处,而它换回来的是「公网绑定 + 只给某几个地址」这一件别处做不到的事。
+
+**行为变化,对着已有部署说清。**显式写了 `listen: 0.0.0.0:…` 而没写 `allow` 的配置,以前等于「开着但谁都不理」,现在等于「开着并且真的答话」。兜住它的是新那条 error:公网口必须有写下来的密码。
+
+实测(本机 `192.0.2.77` 打 `0.0.0.0:18080`):
+
+| 配置 | `check` | 非回环地址打 `/status`(不带密码) | 启动行 `sources:` |
+| --- | --- | --- | --- |
+| `listen: 0.0.0.0:18080`,不写 `password` | **error**,退出码 1 | — | — |
+| 同上 + `password: public-bind-pass-1` | valid,退出码 0 | `401 missing or wrong bearer token` | `0.0.0.0/0, ::/0` |
+| `listen: 127.0.0.1:18080`,不写 `password` | valid(自动生成) | — | — |
+| `listen: unix:…`,不写 `password` | valid | — | — |
+| `allow: ["127.0.0.1/32"]` 时从 `192.0.2.77` 打 | — | `403 192.0.2.77 is not in \`server.admin.allow\`` | `127.0.0.1/32` |
+
+验证:`cargo test` **239/0**、`cargo clippy --all-targets -- -D warnings` 0、`tmp/m3_check.sh` 新增三项(公网口不写密码 → error、写了 → 0、回环口不写 → 0)全绿;`tmp/*.yaml` 那批 fixture 的 admin 块全是 `127.0.0.1:*` 或 `unix:`,一条都不受新规则影响(逐个查过)。见 docs/03 的 `password`/`allow` 两行、docs/05 那条 bullet、docs/07 样例、docs/09 开头、`conf/orbweb.yaml` 的样例注释(那份样例还留着 6.26 删掉的 `token:`/`tokens:`,一并换成 `password:`)。
+
+### 6.41 访问日志的时间改成 `2026-12-26 22:24:07 +0800`(已执行)
+
+用户口径一句:「访问日志里面的时间日期格式改成中文习惯」。
+
+**改了什么。**`logging.rs` 的 `TIME_LOCAL`(`%d/%b/%Y:%H:%M:%S %z`,nginx `$time_local`)换成 `TIME_STAMP` = `%Y-%m-%d %H:%M:%S %z`,常量名也跟着改,因为它已经不是 `$time_local` 了。落盘的一行:
+
+```text
+[2026-12-26 22:28:39 +0800] 127.0.0.1:50527 - - "GET /two HTTP/1.1" 200 10 "-" "curl/8.7.1" listener=web site=to-file location=/ upstream=- backend=- rt=0.000 ut=0.000 recv=0 attempts=0
+```
+
+**为什么这个形状。**`%b` 的月份名只有英文的(`Dec`),读的人要在脑子里换一次;年月日在前之后裸 `sort` 就能按时间排,`cut -d' ' -f1-3` 直接切出时间;JSON 格式的第一个键 `time` 是 RFC 3339,本来就是年月日在前,两种格式从此同一个口径。**时区偏移留着**(`+0800`),日志会跨机器读。6.39 里那行样例的时间形状已被本节取代。
+
+验证:`cargo test` **239/0**(含那条按 `TIME_STAMP` 反解时间戳的断言)、`cargo clippy --all-targets -- -D warnings` 0、`bash tmp/logs_check.sh` **37/0**(上面那行就是它落盘的第一行,`head -1 tmp/logs-access.log` 取的)、`cd web && pnpm test` **205/0**(`useLogStream.test.ts` 的两处样例文本换成新形状);管理页不解析这一行,原样渲染。docs/04 的样例行与字段表按实测改过。
+
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净

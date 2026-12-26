@@ -163,7 +163,7 @@ server:
 `server.admin` 配了才有,默认不开(它能改配置、能写文件)。完整语义与错误码见 [07-admin-api.md](07-admin-api.md),这里是日常几条:
 
 ```sh
-A=http://127.0.0.1:8088
+A=http://127.0.0.1:18080
 H='Authorization: Bearer s3cret'                    # 账号只有一个:`orbweb`;这个头带的就是它的密码
 
 curl -s $A/healthz                                  # 不要密码,给监控用
@@ -200,7 +200,7 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 - 写请求先验后写:校验或结构指纹过不去时**文件保持原样**,运行中的配置也不动,所以 409/422 之后不需要任何补救动作。
 - 版本是进程内计数,重启回到 1,内存里的历史也只剩启动时那一版。`server.admin.audit_log` 记的 JSONL 是磁盘上唯一的变更线索,想留历史就把它交给日志轮转以外的归档。
 - 日志级别可以运行中调(`PUT /log/level`),证书首次签发要人下单(`POST /certs/issue`),这两个都不改配置文件。
-- `server.admin.allow` 不写就是**只允许本机回环**。把 `listen` 改成 `0.0.0.0:8088` 而不写 `allow`,端口在每个接口上都开着,但除了 `/healthz` 谁都问不出东西 —— 这是想要的默认,不是 bug,想让别人问就得把他列进 `allow`。
+- `server.admin.allow` 不写就是**任何来源**,与默认的 `0.0.0.0:18080` 是一对:端口在每个接口上开着,并且真的答话。它是应用层的门,不是防火墙 —— TCP 连接先完成,不在名单里的地址拿 `403`(那句是 `<ip> is not in \`server.admin.allow\``),而且有没有配密码回的一样,所以扫端口的人既不知道后面有 API、也不知道哪个密码对。于是公网那条路上真正拦事的是密码:生成的是 24 位,短于 12 位 `check` 会 warn。只想给本机就写 `listen: 127.0.0.1:18080`,或者把自己的网段列进 `allow`。还有一条硬的:`listen` 不是回环地址而 `password` 没写 → `check` 直接 error(`is not a loopback address and no \`password\` is written here`),因为那种组合用的是启动时生成的密码,而它没人看过一眼;回环口和 unix socket 不受这条限制。
 - 只有一个账号,所以没有「读得到写不动」的凭据:抓取器用的也是这一个密码,`401` 就是密码不对(没有 `403` 那一档,`403` 只留给来源地址与 CSRF)。
 - `/cache/purge` 清的是响应缓存,不是配置:不要求 `If-Match`、不产生新版本、不进审计日志,只回 `{"purged":N,"bytes_freed":B,…}`。正文里的 URL 必须和当初存它时那次请求的 `scheme://host/path?query` 完全一致,`?v=1` 清不掉 `?v=2` 的条目;`server.cache.max_bytes: 0` 时没有存储,返回 409。
 

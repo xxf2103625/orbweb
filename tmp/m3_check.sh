@@ -88,6 +88,19 @@ has "check refuses an empty \`password\` and names what dropping the key does" \
 printf 'server:\n  admin:\n    listens: 127.0.0.1:18088\n' > tmp/m3-bad3.yaml
 [ "$($BIN check -c tmp/m3-bad3.yaml >/dev/null 2>&1; echo $?)" != 0 ] \
   && ok "check rejects an unknown admin key" || bad "check rejects an unknown admin key" "exit 0"
+# A public bind with a password nobody wrote: refused. The alternative is a generated 24-character
+# password facing the internet while `allow` admits every address, so `POST /login` gets guessed at
+# by whoever shows up.
+admin_cfg '    listen: 0.0.0.0:18080' tmp/m3-pw-public.yaml
+has "check refuses a public admin bind with no \`password\` written" \
+  "$($BIN check -c tmp/m3-pw-public.yaml 2>&1)" \
+  "is not a loopback address and no \`password\` is written here"
+admin_cfg '    listen: 0.0.0.0:18080\n    password: public-bind-pass-1' tmp/m3-pw-public-ok.yaml
+want "the same public bind passes once the password is written" \
+  "$($BIN check -c tmp/m3-pw-public-ok.yaml >/dev/null 2>&1; echo $?)" "0"
+admin_cfg '    listen: 127.0.0.1:18080' tmp/m3-pw-loopback.yaml
+want "while a loopback bind still generates one" \
+  "$($BIN check -c tmp/m3-pw-loopback.yaml >/dev/null 2>&1; echo $?)" "0"
 
 # A configuration that is otherwise valid, so the only thing a `check` answer can be about is the
 # admin block handed to the helper.

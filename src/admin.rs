@@ -153,10 +153,12 @@ const SESSION_COOKIE: &str = "orbweb_session";
 const CSRF_COOKIE: &str = "orbweb_csrf";
 const CSRF_HEADER: &str = "x-csrf-token";
 
-/// What `server.admin.allow` means when it is not written: the API answers to this machine only.
-/// A management port bound to `0.0.0.0` with nothing said about who may connect is a port on every
-/// interface the box has.
-const DEFAULT_ALLOW: [&str; 2] = ["127.0.0.0/8", "::1/128"];
+/// What `server.admin.allow` means when it is not written: every source address, which is the pair
+/// the default bind (`0.0.0.0:18080`) is meant to have -- a port on every interface that answers to
+/// nobody but the box itself is a port nobody asked for. The gate is `gate`, an HTTP `403` on the
+/// peer address, so the password is what the internet actually meets; that is why the generated one
+/// is 24 characters and `check` warns below 12.
+const DEFAULT_ALLOW: [&str; 2] = ["0.0.0.0/0", "::/0"];
 
 struct AdminState {
     applier: Arc<Applier>,

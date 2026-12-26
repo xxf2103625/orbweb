@@ -227,12 +227,15 @@ impl AutoTlsConfig {
 }
 
 /// `server.admin`: the HTTP control API the Web UI talks to. It changes the running
-/// configuration, so it is off unless configured, and it defaults to loopback.
+/// configuration, so it is off unless configured. Configured, its default is a page reachable from
+/// anywhere: `0.0.0.0:18080` with `allow` unset, which then means every source address. What stands
+/// between the internet and a config write is the password, so the generated one is 24 characters
+/// and `check` warns below 12 — narrow `allow` to a net when that is not the trade you want.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AdminConfig {
-    /// Numeric `IP:port` to bind, same form as a `listen` address, or `unix:/path` for a socket
-    /// only this machine can reach.
+    /// Numeric `IP:port` to bind, same form as a `listen` address (`0.0.0.0:18080` by default), or
+    /// `unix:/path` for a socket only this machine can reach.
     pub listen: String,
     /// The password for the one admin account. Every request must carry it, as
     /// `Authorization: Bearer <password>` for a script or as the session cookie the page gets from
@@ -246,9 +249,13 @@ pub struct AdminConfig {
     #[serde(default)]
     pub password: Option<String>,
     /// Which source addresses may talk to the API: `127.0.0.0/8`, `10.0.3.7`, `all`. Unset means
-    /// loopback only -- binding `0.0.0.0:8088` without saying who may connect is how a management
-    /// port ends up on the public interface. Ignored on a unix socket, which has no source address
-    /// to check; `/healthz` is always reachable so a monitor does not need to be listed.
+    /// every address, which is the pair the default bind is meant to have: a public port you cannot
+    /// reach from your own laptop is not a management port. It is an application-layer gate, not a
+    /// firewall -- the TCP connection completes and an unlisted address gets `403 is not in
+    /// `server.admin.allow``, which is the same flat refusal whether or not a password is set, so a
+    /// scan learns neither that an API lives there nor which password fits. Name one net to narrow
+    /// it. Ignored on a unix socket, which has no source address to check; `/healthz` and `/readyz`
+    /// are always reachable so a monitor does not need to be listed.
     pub allow: Option<Vec<String>>,
     /// Which proxies may name the client in `X-Forwarded-For`. Unset means the peer address *is*
     /// the client, which is right when nothing stands in front of this port. Put the front's address
@@ -271,7 +278,7 @@ pub struct AdminConfig {
 impl Default for AdminConfig {
     fn default() -> Self {
         AdminConfig {
-            listen: "127.0.0.1:8088".into(),
+            listen: "0.0.0.0:18080".into(),
             password: None,
             allow: None,
             real_ip_from: Vec::new(),
@@ -2437,6 +2444,27 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 }
             }
         }
+        // A public socket and a password nobody wrote. The process would generate a 24-character one
+        // and print it on the console -- fine behind loopback, and a coin flip in front of the
+        // internet, where anyone may send guesses to `POST /login` for as long as the port is up.
+        // So: own the password, or keep the port local. `allow` narrows who gets an answer, but the
+        // generated password is what every address it admits gets to guess at.
+        if admin.password.is_none()
+            && socket.is_none()
+            && admin
+                .listen
+                .parse::<SocketAddr>()
+                .is_ok_and(|a| !a.ip().is_loopback())
+        {
+            errors.push(format!(
+                "server.admin: `listen` {} is not a loopback address and no `password` is written \
+                 here, so this process would generate one; write `password`, or bind `127.0.0.1:{}` \
+                 or a `unix:` socket",
+                admin.listen,
+                admin.listen.rsplit(':').next().unwrap_or("18080")
+            ));
+        }
+
         if admin.password.as_deref().is_some_and(str::is_empty) {
             errors.push(
                 "server.admin: `password` is empty; drop the key to have a random one generated at \
