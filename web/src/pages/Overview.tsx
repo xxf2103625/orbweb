@@ -217,6 +217,8 @@ export default function Overview() {
             {(data) => (
               <Table
                 size="small"
+                // 手机上让表格在自己的框里左右滑,页面宽度不动(与站点页同一口径)
+                scroll={{ x: "max-content" }}
                 rowKey="name"
                 pagination={false}
                 dataSource={data.upstreams}

@@ -68,6 +68,9 @@ export default function Upstreams() {
           >
             <Table<UpstreamRow>
               size="small"
+              // 手机上让表格在自己的框里左右滑,页面宽度不动(与站点页同一口径:页面被撑开之后,弹窗
+              // 是相对文档居中的,会被摆到屏幕外)
+              scroll={{ x: "max-content" }}
               rowKey="name"
               pagination={false}
               dataSource={data.upstreams}
@@ -296,6 +299,7 @@ function Backends({ row }: { row: UpstreamRow }) {
   return (
     <Table<BackendRow>
       size="small"
+      scroll={{ x: "max-content" }}
       rowKey="addr"
       pagination={false}
       dataSource={row.backends}

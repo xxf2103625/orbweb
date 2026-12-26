@@ -1456,6 +1456,29 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 | 浏览器 | 上表五行 + 手指划表 + 划到底点「编辑」都是实走;`cargo build` 只为把新前端嵌进二进制,Rust 侧一个字没动 |
 
 
+### 6.36 表格的窄屏口径推到全部页面(已执行)
+
+一个口径:「其它页面的表格手机端样式也改成和站点的表格一样」—— 不藏列、不折行,在自己的框里左右滑。
+
+**改了什么。** 剩下那六个 `<Table>` 各加 `scroll={{ x: "max-content" }}`:`pages/Certs.tsx` 三张(已签发 / `planned` / `pending`)、`pages/Listeners.tsx`、`pages/Overview.tsx`(后端健康那张)、`pages/Upstreams.tsx` 两张(upstream 汇总 / 展开的后端)。加上站点页,七个表一口口径。
+顺手修掉检查时撞见的另一处窄屏缺陷:`pages/Metrics.tsx` 两处卡片头(「响应延迟分位」「缓存命中率」)的 `<Space size={6}>` 加 `wrap` —— 卡片头是 `overflow: hidden` 的一行 flex,不 wrap 那句说明被裁掉半截,而且它在 hidden 容器里,连划都划不动。
+
+实测(390×844,`isMobile`/`hasTouch`,八个页面逐个走):
+
+| 页面 | 页面 `scrollWidth` | 表格需要滑 |
+| --- | --- | --- |
+| 概览 | 390 | 0(本来就放得下) |
+| 站点 | 390 | 688 |
+| 后端 | 390 | 199 |
+| 监听口 | 390 | 497 |
+| 证书 | 390 | 625 |
+| 配置 / 日志 / 指标 | 390 | 无表格 |
+
+「被裁掉」的元素一个都没有:遍历 `main *`,凡是比视口宽的就沿祖先找 `overflow-x`,落在 `auto` 的算能滑,落在 `hidden`/`clip` 之前没有落单的。两个附带结论:后端页那个 `127.0.0.1:18090` **不再折行**了(元素高 20 = 一行行高 19)—— 之前它被挤扁才折成两行,这条一直记在"已报告未修"里,这次顺带没了;回到 1440,四个表格页「需要滑」全是 0,桌面没有多出滚动条。
+
+验证:`pnpm exec tsc -b` 0、`pnpm lint` 干净、`pnpm test` **187/0**、`pnpm build` + `cargo build` 通过(浏览器实走上表)。
+
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净
