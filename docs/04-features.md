@@ -435,7 +435,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 **HTTP/2 上没有这件事**:`Connection` 与 `Upgrade` 是连接专用头,h2 里不允许出现,所以 h2 连接上一个写着 `Upgrade: websocket` 的请求就是普通 GET(后端看到什么就回什么,orbweb 不报错也不隧道)。浏览器为 `wss://` 在 ALPN 里给的是 `http/1.1`,orbweb 的 ALPN 是 `h2, http/1.1`,所以 wss 落在 HTTP/1.1 上正常工作;在 h2 上跑 WebSocket 的 RFC 8441(extended CONNECT)未实现,列在 [11-roadmap.md](11-roadmap.md)。
 
-端到端断言在 `tmp/ws_check.sh`(43 项):握手与转发头、101 之后双向字节(含 66000 字节这种一帧装不下的、分片的、ping/pong)、`concurrent` 的归还、ACL 拒绝、reload 前后、`read_timeout` 掐断、TLS 上 h1 隧道与 h2 不隧道。
+端到端断言在 `tmp/ws_check.sh`(44 项):握手与转发头、101 之后双向字节(含 66000 字节这种一帧装不下的、分片的、ping/pong)、`concurrent` 的归还、ACL 拒绝、reload 前后、`read_timeout` 掐断、TLS 上 h1 隧道与 h2 不隧道。
 
 ## 响应缓存
 
