@@ -200,17 +200,31 @@ fn build_plan(cfg: &Config) -> Vec<SitePlan> {
 #[derive(Default)]
 pub struct Challenges {
     answers: ArcSwap<BTreeMap<String, String>>,
+    /// `ArcSwap` makes a read cheap, not a read-modify-write atomic — and more than one validation
+    /// can be live at a time. Without this, the second `publish` stores a map cloned before the
+    /// first one inserted, and that token stops answering: the CA gets nothing for it, the order is
+    /// voided for a reason nobody can read off the log, and the name waits for the next sweep. Same
+    /// shape as `levels::write_lock` in `logger.rs`.
+    write_lock: Mutex<()>,
 }
 
 impl Challenges {
     /// Make `token` answerable for the rest of this order.
     pub fn publish(&self, token: &str, key_authorization: &str) {
+        let _writing = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut map = (**self.answers.load()).clone();
         map.insert(token.to_string(), key_authorization.to_string());
         self.answers.store(Arc::new(map));
     }
 
     pub fn retract(&self, token: &str) {
+        let _writing = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut map = (**self.answers.load()).clone();
         if map.remove(token).is_some() {
             self.answers.store(Arc::new(map));
@@ -1575,6 +1589,29 @@ mod tests {
         assert_eq!(value["bad.test"]["failures"], 1);
         assert_eq!(value["bad.test"]["error"], "dns problem");
         assert!(value["bad.test"]["retry_in_secs"].as_u64().unwrap() >= 1);
+    }
+
+    /// The same race on the HTTP-01 answer table: a token that stops answering costs its order a
+    /// validation the CA reports as a plain unauthorized, with nothing in our log saying the answer
+    /// was simply never stored.
+    #[test]
+    fn publishing_tokens_at_once_loses_none() {
+        let challenges = Challenges::default();
+        let tokens: Vec<String> = (0..32).map(|i| format!("token-{i}")).collect();
+        std::thread::scope(|scope| {
+            for token in &tokens {
+                let challenges = &challenges;
+                let token = token.clone();
+                scope.spawn(move || challenges.publish(&token, &format!("{token}-auth")));
+            }
+        });
+        for token in &tokens {
+            assert_eq!(
+                challenges.answer(token).as_deref(),
+                Some(format!("{token}-auth").as_str()),
+                "{token} was lost by a concurrent publish"
+            );
+        }
     }
 
     /// A name marked by a concurrent mark must still be in the set: the loser of an unlocked
