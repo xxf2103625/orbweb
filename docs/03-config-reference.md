@@ -134,7 +134,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls` | 映射 | 未配 = 明文 | 见下 | `--upgrade` |
 | `tls.cert` | 路径 | 未配 = error | 相对所在文件解析;必须存在;`check` 还会用 `TlsSettings::intermediate` 真解析一次。它只回答**不带 SNI** 的连接和它自己 SAN 里的名字,不再替这个 listener 上任何「名字没有证书」的连接兜底 | `--upgrade` |
 | `tls.key` | 路径 | 未配 = error | 同上 | `--upgrade` |
-| `tls.h2` | bool | `true` | 无 | `--upgrade` |
+| `tls.h2` | bool | `true` | 这个 TLS 口在 ALPN 里给不给 `h2`。给了而客户端不接,自己退回 `http/1.1`;关掉就是只报 `http/1.1`。ALPN 在 ClientHello 里就定了,早于按 SNI 找站点,所以它只能是口上的属性:同一个口上所有站点共用一次协商结果,想让某个站点只走 h1 就给它一个自己的 `tls.h2: false` 的口。明文口没有这个键(没有 ALPN 可谈,h1 与 h2c 都收)。监听口页的「协议」列与「改协议」按钮写的就是它 | `--upgrade` |
 | `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。列在这里的对端可以用 `X-Forwarded-For` 替客户端报名;`all` → warn。语义与它影响哪几处判定见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
 | `connection_read_buffer` | 字节数 | `16k` | 写法同 `parse_byte_size`(`16k`/`64k`/`1m`);`< 1024` 字节 → error;TLS 口上 `< 16k` → warn(一个 TLS 记录就是 16 KiB,比它小就把每条记录拆成几次读)。这是**每条连接**的读缓冲,连接一被 accept 就分配、空闲也占着:pingora 自己的默认 64 KiB 在这里量出来是每条空闲连接 91.3 KiB,16 KiB 是 43.2 KiB,而静态 keepalive 的吞吐在噪声里没动(见 [TODO.md](../TODO.md) 的 6.17)。请求头特别大(几 KiB 的 cookie)或者嫌大缓冲碍事的,都可以在这儿改 | `--upgrade` |
 
@@ -151,7 +151,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls` | bool | `false` | 与后端讲 TLS | 热加载 |
 | `sni` | 字符串 | 未配 = 第一个后端的主机名(去端口) | `tls: true` 且无 `sni` → warn(RFC 6066 禁止 IP 字面量当 SNI);`tls: false` 时配了 → warn 忽略 | 热加载 |
 | `verify_cert` | bool | `false` | `tls: true` 且 `verify_cert: true` 而 `sni` 未显式给出 → error | 热加载 |
-| `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`)。ALPN 只在 TLS 上存在,所以 `tls: false` 时这个开关只是不改行为(`tmp/h2_check.sh` 两种都断言了) | 热加载 |
+| `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`)。ALPN 只在 TLS 上存在,所以 `tls: false` 时这个开关只是不改行为(`tmp/h2_check.sh` 两种都断言了);后端页的「协议」列会把这种组合标黄,「改协议」按钮写的就是它 | 热加载 |
 | `connect_timeout` | 时长 | `3s` | `0s` → error | 热加载 |
 | `read_timeout` | 时长 | `30s` | `0s` → error;`Upgrade` 隧道也受它管(空闲超过就断),WebSocket 站点必须设得大于客户端 ping 间隔,见 [04-features.md](04-features.md) 的隧道一节 | 热加载 |
 | `write_timeout` | 时长 | `30s` | `0s` → error | 热加载 |

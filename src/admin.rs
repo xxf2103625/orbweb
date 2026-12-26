@@ -1509,8 +1509,8 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         .applier
         .listeners()
         .into_iter()
-        .map(|(listen, addr, sites, tls)| {
-            json!({ "listen": listen, "addr": addr, "sites": sites, "tls": tls })
+        .map(|(listen, addr, sites, tls, h2)| {
+            json!({ "listen": listen, "addr": addr, "sites": sites, "tls": tls, "h2": h2 })
         })
         .collect::<Vec<_>>();
     let cache = crate::cache::handle().map(|store| {

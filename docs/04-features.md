@@ -324,6 +324,38 @@ locations:
 
 `autoindex`:200 + `text/html`,`<pre>` 里每行一条,按名字排序,目录在链接文字与目标后都加 `/`,非根目录多一行 `../`;显示名做 HTML 转义,链接目标按字节 percent-encode,点开也就落在同一个文件上(名字不是合法 UTF-8 也一样,见上面第 1 步);时间 UTC `%Y-%m-%d %H:%M:%S`,大小右对齐 14 位,目录大小列是 `-`。目录读不了 → 403,目录消失 → 404。
 
+## 协议:一个口对外讲什么,对内讲什么
+
+**ALPN 是连接属性,不是站点属性。** 客户端报什么协议写在 ClientHello 的 ALPN 扩展里,这一步早于按 SNI 找站点:`src/main.rs` 的 `AlpnPicker::select(ssl, offered, h2)` 是握手回调,手里只有那条 SSL 连接,还没有站点。所以 `listen[].tls.h2` 只能是口上的键,同一个 TLS 口上挂的所有站点共用同一次协商结果。「这个站点只走 h1」在这套配置里表达不出来 —— 要表达,就给它一个自己的 `tls.h2: false` 的口(按 SNI 改 ALPN 技术上可行,现在没必要)。
+
+实测(本机 `tmp/ui-preview.yaml`,`tls.h2: true` 的 18443 口与明文 18080 口):
+
+| 口 | 客户端 | 协商结果 |
+| --- | --- | --- |
+| TLS | `curl --http2` | `HTTP/2` |
+| TLS | `curl --http1.1` | `HTTP/1.1` |
+| 明文 | `curl --http2-prior-knowledge` | `HTTP/2`(h2c) |
+| 明文 | `curl` | `HTTP/1.1` |
+
+明文口没有 ALPN 可谈,两种客户端都收,而且**不可配** —— 没有「这个明文口只收 h1」这个开关。所以监听口页对明文口显示 `h1 + h2c`,`/status.listeners[].h2` 在明文口上固定 `false`:它说的是「没有 ALPN 这回事」,不是「h2 被关掉了」。
+
+**后端侧的 `h2` 只在 TLS 上有意义。** ALPN 是 TLS 的一部分,明文后端没有这一步,`upstreams.<name>.h2: true` 配在明文后端上不改任何行为(后端页把这种组合标黄)。orbweb 也没有 h2c 客户端:对明文后端只有 h1。想省掉内网 TLS 握手又想要多路复用,现在做不到 —— 这是一个真实缺口,不是文档没写。
+
+**没有 HTTP/3。** `grep -c quinn Cargo.lock` 是 0,依赖树里没有 QUIC,`HttpServerOptions` 也没开 h3:只有 TCP。
+
+**WebSocket 只能走 h1。** 隧道靠 `Upgrade` 头,h2 上要它得用 EXTENDED_CONNECT(RFC 8441),orbweb 的 h2 下游不认,浏览器自己退回 h1 建 WS 连接。
+
+线上两种协议都在跑(部署机,2026-12-26 全天的 `*.log.1.gz`,`format: text` 里协议写在请求行的第三个字段):
+
+| 日志文件 | `HTTP/1.1` | `HTTP/2.0` |
+| --- | --- | --- |
+| `rust-doc.log` | 3 | 1934 |
+| `book.log` | 434 | 940 |
+| `rust_ws.log` | 67 | 461 |
+| `access.log`(全局那份:没单独配日志的站点 + 不带 SNI 的扫描流量) | 6123 | 27 |
+
+最后一行是关掉 h2 的代价所在:扫描器与 IP 直连基本不做 ALPN,而浏览器侧 h2 是多数。`format: text` 不带 Host 字段,所以混在同一份日志里的多个站点没法按名字分开算 —— 要按站点看协议分布,给那个站点单独配 `access_log.file`。
+
 ## 请求体上限
 
 `max_body_size` 站点级,location 级覆盖站点级,`0` = 不限(location 的 `0` 可以解除站点设的上限)。

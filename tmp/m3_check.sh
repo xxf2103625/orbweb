@@ -228,6 +228,11 @@ want "one site on two listeners is counted twice per listener" \
   "$(echo "$two" | jq '[.listeners[].sites]|add')" "2"
 want "and every plain listener says it is not TLS" \
   "$(echo "$two" | jq -r '[.listeners[].tls]|@csv')" "false,false"
+# A plain listener has no ALPN to negotiate, so it takes h1 and h2c alike and cannot be configured
+# either way. The page says "h1 + h2c" for it, which it derives from `tls:false` -- `h2` must not
+# claim otherwise behind its back.
+want "  and a plain listener offers no h2 of its own" \
+  "$(echo "$two" | jq -r '[.listeners[].h2]|@csv')" "false,false"
 want "  and once in \`sites\`, which is what the page shows" \
   "$(echo "$two" | jq -r .sites)" "1"
 
@@ -1230,6 +1235,15 @@ want "an asset answers over the front's own certificate" \
 has "and keeps the immutable cache line through the proxy" \
   "$(front_headers "$asset" | tr -d '\r')" "cache-control: public, max-age=31536000, immutable"
 has "the front speaks h2 to the browser" "$(front_headers /ui/ | tr -d '\r')" "HTTP/2"
+# Both pages show one column for "what this speaks", and they take it from `/status`: the listener
+# page's is what ALPN actually offered (`tls.h2`), the upstream page's is `upstreams.<name>.h2`.
+# The front is the one instance here with a TLS listener, so it is also the only place the positive
+# case can be checked.
+fstatus=$(curl -sS -m 5 -H "Authorization: Bearer front-token-pass" http://127.0.0.1:18106/status 2>/dev/null)
+want "and /status says which protocol that listener offers" \
+  "$(echo "$fstatus" | jq -r '[.listeners[]|select(.listen=="web-tls")]|(.[0].tls and .[0].h2)')" "true"
+want "while the plaintext backend behind it reports no h2, since ALPN needs TLS" \
+  "$(echo "$fstatus" | jq -r '.upstreams[]|select(.name=="admin-api")|"\(.tls)/\(.h2)"')" "false/false"
 login_headers=$(curl -sk -m 10 $RES -o /dev/null -D - -X POST \
   -H 'Content-Type: application/json' -d '{"password":"front-token-pass"}' "$FRONT/login" 2>/dev/null | tr -d '\r')
 has "a login through the front sets the session cookie" "$login_headers" "set-cookie: orbweb_session="

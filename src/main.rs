@@ -570,6 +570,7 @@ fn build_listeners(
             listen.addr.clone(),
             SiteTable::build(cfg, &listen.id)?,
             listen.tls.is_some(),
+            listen.tls.as_ref().is_some_and(|tls| tls.h2),
         ));
         let app = Orbweb::new(
             listen.id.clone(),

@@ -478,6 +478,12 @@ pub struct BackendStatus {
 pub struct UpstreamStatus {
     pub name: String,
     pub algorithm: &'static str,
+    /// Whether this group reaches its backends over TLS (`upstreams.<name>.tls`).
+    pub tls: bool,
+    /// Whether this group may speak HTTP/2 to its backends (`upstreams.<name>.h2`, ALPN `h2,h1`).
+    /// Only meaningful with `tls` -- ALPN is a TLS thing, so a plaintext backend is reached over
+    /// HTTP/1.1 whatever this says.
+    pub h2: bool,
     pub backends: Vec<BackendStatus>,
 }
 
@@ -581,6 +587,8 @@ impl Pools {
                     LbAlgorithm::IpHash => "ip_hash",
                     LbAlgorithm::LeastConn => "least_conn",
                 },
+                tls: group.options().tls,
+                h2: group.options().h2,
                 backends: group
                     .balancer
                     .backends()

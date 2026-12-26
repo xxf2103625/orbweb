@@ -40,15 +40,20 @@ pub struct ReloadableTable {
     /// correct without refreshing, because `listen[].tls` is in [`structural_parts`] -- turning TLS
     /// on or off is an `--upgrade`, which builds new tables in a new process.
     tls: bool,
+    /// Whether this listener offers HTTP/2 over ALPN (`listen[].tls.h2`). Carried and refreshed the
+    /// same way as `tls`: `listen[]` is in [`structural_parts`], so changing it is an `--upgrade`,
+    /// which builds new tables in a new process.
+    h2: bool,
 }
 
 impl ReloadableTable {
-    pub fn new(listen_id: String, addr: String, table: SiteTable, tls: bool) -> Self {
+    pub fn new(listen_id: String, addr: String, table: SiteTable, tls: bool, h2: bool) -> Self {
         ReloadableTable {
             swap: ArcSwap::from_pointee(table),
             listen_id,
             addr,
             tls,
+            h2,
         }
     }
 
@@ -75,6 +80,10 @@ impl ReloadableTable {
 
     pub fn tls(&self) -> bool {
         self.tls
+    }
+
+    pub fn h2(&self) -> bool {
+        self.h2
     }
 }
 
@@ -579,13 +588,13 @@ impl Applier {
         &self.path
     }
 
-    /// `(id, addr, sites, tls)` for every socket this process is holding open.
+    /// `(id, addr, sites, tls, h2)` for every socket this process is holding open.
     ///
     /// The page's 「新建站点」 needs the TLS flag to say which listener a site has to be added to for
     /// `https://` to work at all -- and it must not be guessed from the listener's name. The address
     /// is here because the file cannot answer it: the file says what *should* be listening, this
     /// says what is, and the gap between the two is an edit waiting for `--upgrade`.
-    pub fn listeners(&self) -> Vec<(String, String, usize, bool)> {
+    pub fn listeners(&self) -> Vec<(String, String, usize, bool, bool)> {
         self.tables
             .iter()
             .map(|t| {
@@ -594,6 +603,7 @@ impl Applier {
                     t.addr().to_string(),
                     t.site_count(),
                     t.tls(),
+                    t.h2(),
                 )
             })
             .collect()
@@ -1566,6 +1576,7 @@ sites:
                     "web".to_string(),
                     "127.0.0.1:8080".to_string(),
                     table,
+                    false,
                     false,
                 ))
             })
