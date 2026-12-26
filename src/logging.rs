@@ -553,14 +553,12 @@ mod tests {
     fn text_line_leads_with_the_timestamp_then_the_combined_tail() {
         let line = line(LogFormat::Text, &fields());
         // The timestamp is the only non-deterministic part: assert around it, exactly.
-        let (head, tail) = line.split_once("] ").expect("bracketed timestamp");
-        let (identity, stamp) = head.split_once(" [").expect("timestamp is bracketed");
-        assert_eq!(identity, "203.0.113.7:52134 - bob");
         let (stamp, rest) = line
             .split_once("] ")
             .expect("the line opens with a bracketed stamp");
-        chrono::NaiveDateTime::parse_from_str(stamp, TIME_LOCAL)
-            .expect("timestamp parses as nginx $time_local");
+        let stamp = stamp.strip_prefix('[').expect("the timestamp is bracketed");
+        chrono::NaiveDateTime::parse_from_str(stamp, TIME_STAMP)
+            .expect("the stamp is `YYYY-MM-DD HH:MM:SS +HHMM`");
         assert_eq!(
             rest,
             "203.0.113.7:52134 - bob \"GET /api/v1/items?page=2 HTTP/1.1\" 200 1234 \
