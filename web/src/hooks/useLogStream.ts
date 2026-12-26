@@ -23,7 +23,7 @@ interface Options {
   follow: boolean;
   /** 第一次打开往回要多少行 */
   tail: number;
-  /** false 就不建连接:没填 token、标签页在后台 */
+  /** false 就不建连接:没登录、标签页在后台 */
   enabled: boolean;
 }
 
@@ -84,13 +84,12 @@ async function problemOf(res: Response): Promise<string> {
 /**
  * `GET /logs/stream` 的读取端。
  *
- * 为什么不用 `EventSource`:它不能带请求头,而 orbweb 的凭据是 `Authorization: Bearer`
- * (docs/07-admin-api.md)。把 token 塞进 URL 也能跑,但那样 token 会进访问日志、进代理日志、进
- * 浏览器历史 —— 为一个前端的方便把凭据写进这三处不值。所以这里用 `fetch` 自己读流,顺带把重连
- * 与 `Last-Event-ID` 也握在自己手里。
+ * 为什么用 `fetch` 而不是 `EventSource`:凭据是登录换来的会话 cookie(docs/07-admin-api.md),
+ * 两种请求都会带上它,但重连的节奏、从第几行续(`Last-Event-ID`)、401 时把会话清掉这三件事
+ * `EventSource` 都不肯交出来。把密码塞进 URL 倒是能用 `EventSource`,代价是密码进访问日志、
+ * 进代理日志、进浏览器历史 —— 为一个前端的方便不值。
  */
 export default function useLogStream({ kind, follow, tail, enabled }: Options): LogStream {
-  const token = useSession((state) => state.token);
   const clearSession = useSession((state) => state.clear);
   const [lines, setLines] = useState<LogLine[]>([]);
   const [state, setState] = useState<StreamState>("idle");
@@ -157,7 +156,6 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
     const connect = async () => {
       setState("connecting");
       const headers: Record<string, string> = { accept: "text/event-stream" };
-      if (token) headers.authorization = `Bearer ${token}`;
       // 只有重连才带:第一次打开要的是尾巴,不是从进程写下的第一行开始
       if (lastSeq.current > 0) headers["last-event-id"] = String(lastSeq.current);
       const query = new URLSearchParams({ kind, tail: String(tail) });
@@ -165,7 +163,7 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
       try {
         const res = await fetch(`/logs/stream?${query.toString()}`, { headers, signal: controller.signal });
         if (!res.ok) {
-          // token 失效由服务端说了算:清掉之后顶栏的输入框会回来,查询也跟着停(enabled 变 false)
+          // 会话失效由服务端说了算:清掉之后登录屏会回来,查询也跟着停(enabled 变 false)
           if (res.status === 401) clearSession();
           setProblem(await problemOf(res));
           setState("error");
@@ -210,7 +208,7 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
       clearTimeout(timer);
       controller.abort();
     };
-  }, [kind, follow, tail, enabled, token, nonce, clearSession]);
+  }, [kind, follow, tail, enabled, nonce, clearSession]);
 
   const restart = useCallback(() => {
     setProblem(null);

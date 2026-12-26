@@ -5,7 +5,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { etagOf, putServers } from "../api/orbweb";
 import { errorsOf } from "../api/http";
 import type { BackendRow, UpstreamRow } from "../api/types";
-import { canWrite, useSession } from "../store/session";
 import { useStatus } from "../hooks/useStatus";
 import useHiddenTab from "../hooks/useHiddenTab";
 import QueryState from "../components/QueryState";
@@ -36,8 +35,6 @@ const EMPTY_POOL =
 export default function Upstreams() {
   const hidden = useHiddenTab();
   const status = useStatus(hidden, 5_000);
-  const { who } = useSession();
-  const writable = canWrite(who);
   const [editing, setEditing] = useState<UpstreamRow | null>(null);
 
   return (
@@ -51,7 +48,7 @@ export default function Upstreams() {
               pagination={false}
               dataSource={data.upstreams}
               expandable={{
-                expandedRowRender: (row) => <Backends row={row} writable={writable} />,
+                expandedRowRender: (row) => <Backends row={row} />,
                 rowExpandable: (row) => row.backends.length > 0,
               }}
               columns={[
@@ -84,12 +81,11 @@ export default function Upstreams() {
                 {
                   title: "",
                   width: 96,
-                  render: (_, row) =>
-                    writable ? (
-                      <Button size="small" type="text" onClick={() => setEditing(row)}>
-                        编辑后端
-                      </Button>
-                    ) : null,
+                  render: (_, row) => (
+                    <Button size="small" type="text" onClick={() => setEditing(row)}>
+                      编辑后端
+                    </Button>
+                  ),
                 },
               ]}
             />
@@ -102,7 +98,7 @@ export default function Upstreams() {
   );
 }
 
-function Backends({ row, writable }: { row: UpstreamRow; writable: boolean }) {
+function Backends({ row }: { row: UpstreamRow }) {
   return (
     <Table<BackendRow>
       size="small"
@@ -137,7 +133,7 @@ function Backends({ row, writable }: { row: UpstreamRow; writable: boolean }) {
             backend.passive_down_secs_left === null ? "—" : duration(backend.passive_down_secs_left),
         },
       ]}
-      footer={writable ? () => <Typography.Text type="secondary">摘除与恢复用上方「编辑后端」,写回定义它的文件。</Typography.Text> : undefined}
+      footer={() => <Typography.Text type="secondary">摘除与恢复用上方「编辑后端」,写回定义它的文件。</Typography.Text>}
     />
   );
 }

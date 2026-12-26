@@ -26,13 +26,8 @@ const notifyError = (content: string) => {
 };
 
 // ---- 与 session store 的接线（避免模块循环依赖）----
-let tokenGetter: () => string | null = () => null;
 let unauthorizedHandler: () => void = () => undefined;
-export const registerAuthHooks = (hooks: {
-  getToken: () => string | null;
-  onUnauthorized: () => void;
-}) => {
-  tokenGetter = hooks.getToken;
+export const registerAuthHooks = (hooks: { onUnauthorized: () => void }) => {
   unauthorizedHandler = hooks.onUnauthorized;
 };
 
@@ -45,8 +40,8 @@ const http = axios.create({ timeout: 15000 });
 /** 网络层错误的中文口径,页面级兜底(components/QueryState)与全局 toast 共用这一份 */
 export function transportErrorText(status?: number): string {
   if (!status) return "网络异常,orbweb 没有应答";
-  if (status === 401) return "没登录,或者会话已经过期:用 `server.admin` 里的 token 重新登录一次";
-  if (status === 403) return "这个凭据是只读的(role: viewer),写不动配置";
+  if (status === 401) return "没登录,或者会话已经过期:用账号 `orbweb` 的密码重新登录一次";
+  if (status === 403) return "请求被拒(HTTP 403):跨站写请求没过 CSRF 校验也是这个码";
   return `请求失败(HTTP ${status})`;
 }
 
@@ -75,15 +70,10 @@ export function csrfFromCookie(): string | null {
 const READ_ONLY: Record<string, true> = { get: true, head: true };
 
 /**
- * 请求拦截:手填的 token 走 `Authorization`,会话 cookie 由浏览器自己带,这里只补 CSRF 头。
- * 两个都在时以 token 为准(服务端同序),所以带了 token 就不必再证明 CSRF。
+ * 请求拦截:页面只有会话这一条路(cookie 由浏览器自己带),所以这里只补写请求的 CSRF 头。
+ * `Authorization: Bearer <密码>` 留给 curl:那是服务端认的另一种凭据,页面自己不产生它。
  */
 http.interceptors.request.use((config) => {
-  const token = tokenGetter();
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-    return config;
-  }
   if (!READ_ONLY[(config.method ?? "get").toLowerCase()]) {
     const csrf = csrfFromCookie();
     if (csrf) config.headers["X-CSRF-Token"] = csrf;
