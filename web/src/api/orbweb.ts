@@ -51,6 +51,13 @@ export const putConfig = (text: string, etag: string | null, opts?: { stage?: bo
 export const putSite = (name: string, text: string, etag: string | null) =>
   api.putText<ApplyResult>(`/sites/${seg(name)}`, text, etag);
 
+/**
+ * 删掉一个站点:定义它的那个文件里,那一个条目的几行被剪掉,别的一个字不动。
+ * 没有撤销 —— 进程只留「上一次能启动的配置」那一份快照,那是给启动失败回退用的,不是撤销。
+ */
+export const deleteSite = (name: string, etag: string | null) =>
+  api.del<ApplyResult>(`/sites/${seg(name)}`, etag);
+
 export const setSiteEnabled = (name: string, enabled: boolean, etag: string | null) =>
   api.put<ApplyResult>(
     `/sites/${seg(name)}/enabled`,

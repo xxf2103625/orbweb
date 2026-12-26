@@ -1,9 +1,22 @@
 import { useMemo, useState } from "react";
-import { App, Button, Card, Descriptions, Input, Space, Switch, Table, Tag, Typography } from "antd";
+import {
+  App,
+  Button,
+  Card,
+  Descriptions,
+  Input,
+  Popconfirm,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Typography,
+} from "antd";
 import { PlusOutlined, SearchOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
-import { etagOf, getCerts, getSites, setSiteEnabled } from "../api/orbweb";
+import { deleteSite, etagOf, getCerts, getSites, setSiteEnabled } from "../api/orbweb";
+import { isConflict } from "../api/http";
 import type { Certificate, CertsStatus, SiteRow } from "../api/types";
 import { useApiReady } from "../store/session";
 import { useStatus } from "../hooks/useStatus";
@@ -11,6 +24,7 @@ import useHiddenTab from "../hooks/useHiddenTab";
 import { bytes, duration, expiryTone, unixStamp } from "../format";
 import QueryState from "../components/QueryState";
 import NewSiteModal from "../components/NewSiteModal";
+import CopySiteModal from "../components/CopySiteModal";
 import Hint from "../components/Hint";
 
 /**
@@ -53,8 +67,11 @@ export default function Sites() {
   });
   const [keyword, setKeyword] = useState("");
   const [creating, setCreating] = useState(false);
+  const [copying, setCopying] = useState<SiteRow | null>(null);
   // 正在写的那个站点名:开关得转圈,不然连点两次会发两个 PUT
   const [pending, setPending] = useState<string | null>(null);
+
+  const onlyOne = (query.data?.sites.length ?? 0) <= 1;
 
   const rows = useMemo(() => {
     const all = query.data?.sites ?? [];
@@ -91,6 +108,34 @@ export default function Sites() {
       // 让用户拿着最新的版本号重试,而不是静默覆盖别人刚写的东西。
       message.error(error instanceof Error ? error.message : String(error));
       await query.refetch();
+    } finally {
+      setPending(null);
+    }
+  };
+
+  /**
+   * 删掉一个站点:定义它的那个文件里,那一个条目的几行被剪掉,别的一个字不动。
+   *
+   * 这里没有撤销 —— 配置历史已经没有了,进程只留「上一次能启动的配置」那一份快照,那是给启动
+   * 失败回退用的。所以确认框由 `Popconfirm` 承担,并且把文件路径写在里面:删错了要手动写回去,
+   * 得知道写回哪儿。
+   */
+  const remove = async (site: SiteRow) => {
+    if (status.data === undefined) {
+      message.warning("还没读到运行中的配置状态,稍等一下再删");
+      return;
+    }
+    setPending(site.name);
+    try {
+      const result = await deleteSite(site.name, etagOf(status.data.version));
+      message.success(`已删掉站点「${site.name}」,改动在 ${result.file ?? site.file}`);
+      await query.refetch();
+      await client.invalidateQueries({ queryKey: ["status"] });
+    } catch (error) {
+      // 412 的意思是「你看到的不是最新的」:贴原话、刷新列表,让用户对着新的版本号再决定一次,
+      // 而不是替他删。422 是校验没过(比如那是最后一个站点),文件没动,句子同样照贴。
+      message.error(error instanceof Error ? error.message : String(error));
+      if (isConflict(error)) await query.refetch();
     } finally {
       setPending(null);
     }
@@ -282,13 +327,48 @@ export default function Sites() {
               },
               {
                 title: "",
-                width: 64,
+                width: 150,
                 render: (_, site) => (
-                  <Link to={`/site/${encodeURIComponent(site.name)}`}>
-                    <Button size="small" type="text">
-                      编辑
+                  <Space size={0}>
+                    {/* 站点列表来自 `GET /sites`,那是**文件里**写的东西:删到零个是过不了校验的,
+                        所以判断依据用它,而不是 `/status` 里在跑的那几张表 */}
+                    <Link to={`/site/${encodeURIComponent(site.name)}`}>
+                      <Button size="small" type="text">
+                        编辑
+                      </Button>
+                    </Link>
+                    <Button size="small" type="text" onClick={() => setCopying(site)}>
+                      复制
                     </Button>
-                  </Link>
+                    {/* 至少要留一个站点:`sites:` 空了校验直接说 `no \`sites\` defined`。与其让人
+                        点一下吃一句 422,不如在确认框里就把「最后这一条删不掉」写在脸上 ——
+                        禁用按钮是点不动,确认框里的那句才是能读懂的原因 */}
+                    <Popconfirm
+                      title={`删掉站点「${site.name}」?`}
+                      description={
+                        <>
+                          <div>{`定义它的那个文件里,这一条的几行会被删掉:${site.file}`}</div>
+                          <div>没有撤销 —— 上一次能用的配置只在启动失败时才用。</div>
+                          {site.default_site ? (
+                            <div>它是兜底站点,删掉之后没人认领的 Host 会吃 404。</div>
+                          ) : null}
+                          {onlyOne ? (
+                            <div>
+                              这是文件里最后一个站点:orbweb 至少要有一个站点,所以这一条删不掉。
+                            </div>
+                          ) : null}
+                        </>
+                      }
+                      okText="删掉"
+                      cancelText="留着"
+                      okButtonProps={{ danger: true, disabled: onlyOne, loading: pending === site.name }}
+                      onConfirm={() => void remove(site)}
+                    >
+                      <Button size="small" type="text" danger loading={pending === site.name}>
+                        删除
+                      </Button>
+                    </Popconfirm>
+                  </Space>
                 ),
               },
             ]}
@@ -296,6 +376,12 @@ export default function Sites() {
         )}
       </QueryState>
       <NewSiteModal open={creating} onClose={() => setCreating(false)} />
+      <CopySiteModal
+        open={copying !== null}
+        site={copying}
+        existing={(query.data?.sites ?? []).map((site) => site.name)}
+        onClose={() => setCopying(null)}
+      />
     </Card>
   );
 }
