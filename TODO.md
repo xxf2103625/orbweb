@@ -1653,7 +1653,7 @@ server: orbweb
 - 没动的:流式 200(`text/event-stream` 的 `rt` 同样是寿命)—— 要先有「这次是流式」的信号,不像 101 一眼可判。
 
 验证:`tmp/logs_check.sh` **39 passed / 0 failed**(新增两条:`slow` 行的前缀是 `[WARN  slow] [20…`、整行只有一个时间戳);`tmp/ws_check.sh` **45 passed / 0 failed**(`tmp/ws.yaml` 的 `access_log` 加 `slow: 300ms`,让夹具里每条隧道都超过它,断言没有任何 101 进 `slow`;正向那一半「普通慢请求照样告警」本来就在那条 `GET /slow` 上);`cargo test` **237/0**(新增 `the_slow_prefix_leaves_the_time_to_the_line_it_repeats`)、clippy 0、`tmp/m3_check.sh` 同轮 **347/0**。docs/04 的「落地与 `slow`」那节写了为什么除外、以及前缀只剩等级与 target。
-
+部署:23:27-23:33 上部署机,这一版把 6.44 与 6.45 一起带上去(产物 sha256 前缀 `a8cad07de69aaf5d`,构建 3m48s)。配置顺手加了 `account: "orbweb"`(值就是默认值,写出来是为了让「账号名从哪来」在文件里看得见),`sed -i` 之后补 `chown orbweb:orbweb` + `chmod 640`,`orbweb check` 通过。交接期间探针 **273 次、全部 `301 200`、0 次不寻常**;`MainPID` = pid 文件 = **3179303**,80/443/18080 同一个 pid,`pgrep` 只剩一个。公网实测:`/` → 307 + `location: /ui/`,`-L` 落 `200 / 1304 B`;`PUT /account` → **404**;`/whoami` 的 `name` = `orbweb`;公网 `POST /login` → 200,cookie 之后 `/whoami` 是 `via: session`;启动行 `管理员账号 orbweb,密码来自配置 server.admin.password`。**真 101 的验证**:23:33:52 与 23:34:59 两条 Chrome 的房间 WS(`rt=60.450` / `60.386`,阈值 500ms 的 120 倍)之后,`journalctl -u orbweb | grep -c "WARN  slow"` 仍是交接前的 50 —— 旧二进制上这两条都会是告警。备份 `/usr/local/bin/orbweb.prev-20261226-2330`、`/root/orbweb.yaml.bak-20261226-2330`。
 
 ## 7. 验证方案
 
