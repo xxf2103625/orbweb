@@ -116,7 +116,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 `challenge: alpn01` 只改掉一条:站点要的是 **TLS listener**(CA 拨的是 443),只有明文口 → error,那条「验证 listener 不在 80」的 warn 同样不再说。通配名照旧签不出来 —— 握手里的答案是按主机名给的。
 
-`check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe、`PUT /config` 要写回这里(`server.admin` 配了而没写 `password` 时,这个目录还要能放下 `admin-account.json` —— 写不下去不报错,只是密码只在本次进程有效,见 [07-admin-api.md](07-admin-api.md));`fallback` 指的那个入口文件不在 → warn `is not a file, every miss here will still 404`(写成一条链时,只有每一环都不在才 warn,句子改成 `no \`fallback\` file exists, …` 并列出缺的是哪几个)。这些都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
+`check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe、`PUT /config` 要写回这里(`server.admin` 配了而没写 `password` 时,这个目录还要能放下 `admin-account.txt` —— 写不下去不报错,只是密码只在本次进程有效,见 [07-admin-api.md](07-admin-api.md));`fallback` 指的那个入口文件不在 → warn `is not a file, every miss here will still 404`(写成一条链时,只有每一环都不在才 warn,句子改成 `no \`fallback\` file exists, …` 并列出缺的是哪几个)。这些都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
 
 两件 `check` 看不出来的事:
 
@@ -365,7 +365,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
 | `listen` | `IP:port` 或 `unix:/path` | `127.0.0.1:8088` | 前者必须解析成 `SocketAddr`,与任一 `listen[].addr` 相同 → error;后者 `unix:` 后面必须有路径 → 否则 error。socket 建好就 `0600`;名字上还有人在听就不抢(记 error 走开),没人应答的残留文件删掉重建 | 启动 |
-| `password` | 字符串 | 未配 = 启动时随机生成 24 位 | 空串(`""`)→ error(`drop the key to have a random one generated at start-up`);短于 12 字符 → warn(生成的那个是 24)。**未配时密码落在入口配置同目录的 `admin-account.json`(0600)**,启动时打到 console,读不回来就换一个新的并覆盖写回,目录写不进去就只在本次进程有效(不让启动失败);`check` 不生成也不写它。换密码 = 删文件再重启 | 启动 |
+| `password` | 字符串 | 未配 = 启动时随机生成 24 位 | 空串(`""`)→ error(`drop the key to have a random one generated at start-up`);短于 12 字符 → warn(生成的那个是 24)。**未配时密码落在入口配置同目录的 `admin-account.txt`(0600)**,启动时打到 console,读不回来就换一个新的并覆盖写回,目录写不进去就只在本次进程有效(不让启动失败);`check` 不生成也不写它。换密码 = 删文件再重启。**账号名就是那个文件的第一行**(默认 `orbweb`;改成 1-64 个 `A-Za-z0-9._+-@` 里的名字就是换账号,启动行、`/whoami`、审计都跟着改;不像账号就整份按读不出处理) | 启动 |
 | `allow` | 字符串列表 | 未配 = 只允许本机回环(`127.0.0.0/8`、`::1/128`) | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。空列表 = 谁都拒,`/healthz` 除外(warn)。`listen` 是 unix 时 warn:socket 没有来源地址可查,访问控制是文件权限 | 启动 |
 | `real_ip_from` | 字符串列表 | 空 = 对端地址就是客户端 | 写法与 `allow` 相同(IP、CIDR、`all`),含义是「这些对端转来的 `X-Forwarded-For` 可以信」:从右往左第一个不属于本表的地址就是客户端。只改两件事 —— `POST /login` 的失败计数按哪个地址记、登录日志写哪个地址;`allow` 与凭据校验照旧看对端地址,那是客户端唯一伪造不了的东西。把页面与 API 挂在自己的站点后面(见 [09-web-ui.md](09-web-ui.md))时要把那个站点的地址写进来,否则全公司的浏览器共用一个失败额度,十次输错口令就一起被锁一分钟 | 启动 |
 | `audit_log` | 路径 | 未配 = 不记 | 不校验存在性;追加写,交给日志轮转归档 | 启动 |
@@ -656,7 +656,8 @@ server:
   admin:
     listen: 127.0.0.1:8088
     # 不写 `password` 就是「启动时生成一个 24 位密码」:打到 console,并写进这个文件同目录的
-    # admin-account.json(0600)。要自己定就写在这里,那个文件既不读也不写。
+    # admin-account.txt(0600,两行:第一行账号、第二行密码;改第一行就是改账号名)。
+    # 要自己定密码就写在这里,那样那个文件整个不读也不写,账号名也就是默认的 orbweb。
     audit_log: /var/log/orbweb/audit.jsonl
 
 include:

@@ -36,15 +36,14 @@ pub struct Issued {
     pub max_age_in: Duration,
 }
 
-/// Who a presented cookie belongs to. There is one account, so this says which name the session was
-/// issued for -- the audit log and `/whoami` are the two readers that care.
+/// What a presented cookie carries. There is one account per process and its name is process state
+/// (`crate::admin::AdminState::account`), not session state: renaming the account must not leave the
+/// sessions already handed out calling it the old name.
 pub struct Resolved {
-    pub cred: String,
     pub csrf: String,
 }
 
 struct Entry {
-    cred: String,
     csrf: String,
     idle: Instant,
     expires: Instant,
@@ -71,13 +70,13 @@ struct Inner {
 }
 
 impl Sessions {
-    /// Mint a session for the account the password matched. `None` only if the system's randomness
-    /// failed, which the caller turns into a 500 rather than a silent 401.
-    pub fn issue(&self, cred: &str) -> Option<Issued> {
-        self.issue_at(cred, Instant::now())
+    /// Mint a session. `None` only if the system's randomness failed, which the caller turns into a
+    /// 500 rather than a silent 401.
+    pub fn issue(&self) -> Option<Issued> {
+        self.issue_at(Instant::now())
     }
 
-    fn issue_at(&self, cred: &str, now: Instant) -> Option<Issued> {
+    fn issue_at(&self, now: Instant) -> Option<Issued> {
         let id = random_hex(32)?;
         let csrf = random_hex(16)?;
         let mut inner = self.inner.lock().ok()?;
@@ -99,7 +98,6 @@ impl Sessions {
         inner.by_id.insert(
             id.clone(),
             Entry {
-                cred: cred.to_string(),
                 csrf: csrf.clone(),
                 idle: now + IDLE,
                 expires: now + MAX_AGE,
@@ -127,7 +125,6 @@ impl Sessions {
         }
         entry.idle = now + IDLE;
         Some(Resolved {
-            cred: entry.cred.clone(),
             csrf: entry.csrf.clone(),
         })
     }
@@ -222,15 +219,14 @@ mod tests {
     use super::*;
 
     fn issue(sessions: &Sessions, now: Instant) -> Issued {
-        sessions.issue_at("ci", now).expect("randomness")
+        sessions.issue_at(now).expect("randomness")
     }
 
     #[test]
-    fn a_session_resolves_and_names_who_it_was_issued_for() {
+    fn a_session_resolves_to_its_csrf_value() {
         let sessions = Sessions::default();
         let issued = issue(&sessions, Instant::now());
         let resolved = sessions.resolve(&issued.id).expect("just issued");
-        assert_eq!(resolved.cred, "ci");
         assert_eq!(resolved.csrf, issued.csrf);
         // The id is what the cookie carries; the CSRF value is a separate secret.
         assert_ne!(resolved.csrf, issued.id);

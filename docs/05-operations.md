@@ -207,9 +207,10 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 
 ### 密码从哪来,怎么换
 
-`server.admin.password` 写了就以它为准;没写,进程启动时生成一个 24 位密码,打到 console(`journalctl -u orbweb -b | grep 管理员` 找得到),并写进**入口配置所在目录**的 `admin-account.json`(0600;systemd 下 `User=` 换账号发生在建服务之前,所以属主就是服务账号)。启动行里也写了它是哪来的:`admin api on http://127.0.0.1:8088 (account orbweb, bearer password required, password generated, written to /etc/orbweb/admin-account.json; …)`。
+`server.admin.password` 写了就以它为准;没写,进程启动时生成一个 24 位密码,打到 console(`journalctl -u orbweb -b | grep 管理员` 找得到),并写进**入口配置所在目录**的 `admin-account.txt`(0600,**两行纯文本:第一行账号名、第二行密码**,`cat` 就能看;systemd 下 `User=` 换账号发生在建服务之前,所以属主就是服务账号)。启动行里也写了它是哪来的:`admin api on http://127.0.0.1:8088 (account orbweb, bearer password required, password generated, written to /etc/orbweb/admin-account.txt; …)`。
 
 - **换密码 = 删掉那个文件再重启**(或 `--upgrade`)。不删就是同一个,`--upgrade` 不掉登录。
+- **改账号名最省事的办法是页面上点顶栏那个绿色名字**(或 `PUT /account {"name":"…"}`):不用重启,下一个请求就是新名字,orbweb 顺手把 `admin-account.txt` 第一行改掉;配置目录不可写时它会说「没写进去,重启就回到旧名字」。也可以直接改那个文件的第一行再重启。名字要 1-64 个 `A-Za-z0-9._+-@`(`deploy-bot`、`ops.admin`、`bot@example.com` 都行)。改对之后启动行、`/whoami`、`POST /login` 的 `name`、登录日志与审计都叫那个名;写成不像账号的样子(空、带空格、中文、超过 64)就当整份读不出:换一个新密码、账号名回到 `orbweb`,并在 console 说清是哪一行。登录本身只输密码,没有账号框。
 - 换密码不影响已经登录的浏览器:会话是进程内的,新进程一启就全部作废,所有人重新输一次。
 - `orbweb check` 不生成也不写这个文件,所以 `ExecStartPre` 不会留下它。
 - 目录写不进去(`ProtectSystem=strict` 把 `/etc` 挂成只读、或目录属主是 root 而服务跑在 `User=orbweb` 下)不拦启动:密码只在本次进程有效,console 会说明,于是**每次重启都是一个新密码**。`ReadWritePaths` 要包含 `/etc/orbweb`,见 systemd 一节。
@@ -286,9 +287,9 @@ TimeoutStopSec=45s
 - `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
 - `KillSignal=SIGTERM` 是优雅停机:pingora 收到 SIGTERM 就停止接受新连接、排空存量请求(上限 `server.grace_period`)再退出,只是**不发监听 fd** —— 发 fd 是 SIGQUIT 独有的 graceful upgrade。要让 unit 完成交接就显式发一枪 `systemctl kill -s QUIT orbweb`。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
-- `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、`admin-account.json`(没写 `password` 时启动要落它)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
+- `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、`admin-account.txt`(没写 `password` 时启动要落它)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
-- **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin 密码,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。生成的那个 `admin-account.json` 是服务账号自己的 `0600`,不需要额外放行;但**目录**必须对它可写,否则每次重启都换一个密码(见 Admin API 的「密码从哪来」)。`daemon: true` + `server.user` 那条路另有一坑:换账号发生在 pingora 的 `daemonize()` 里,而账号文件是在那之前建的,于是文件属主是 root、服务账号读不动它,后果同样是每次重启换一个密码 —— systemd 下保持 `daemon: false`,降权交给 unit 的 `User=`(见「前台与 daemon」)。
+- **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin 密码,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。生成的那个 `admin-account.txt` 是服务账号自己的 `0600`,不需要额外放行;但**目录**必须对它可写,否则每次重启都换一个密码(见 Admin API 的「密码从哪来」)。`daemon: true` + `server.user` 那条路另有一坑:换账号发生在 pingora 的 `daemonize()` 里,而账号文件是在那之前建的,于是文件属主是 root、服务账号读不动它,后果同样是每次重启换一个密码 —— systemd 下保持 `daemon: false`,降权交给 unit 的 `User=`(见「前台与 daemon」)。
 - **`ProtectHome=true` 会吃掉 `/home` 下的静态根**:静态 `root`/`alias` 指到 `/home/...` 时(把站点放在用户家目录是很常见的临时做法),`ProtectHome=true` 给服务看到的是空的 `/home`,那些站点**全部 404**。`check` 与启动现在会 warn `site … location #N: /home/… cannot be read (No such file or directory), every request here will 404; under systemd, ProtectHome=true shows the service an empty /home`(根是一个文件时换成 `is not a directory`),但仍然是 warn 不是 error —— 部署还没落文件是合法状态。用 `ProtectHome=read-only`(仓库 unit 已改)。
 - **`KillSignal=SIGQUIT` 时普通停机会留下两行 ERROR**(仓库 unit 默认 `SIGTERM`,不会有;显式 `systemctl kill -s QUIT` 才会有):SIGQUIT 同时也是 fd 交接信号,于是停机时进程会试着把监听 fd 发给「等它的新进程」,没人等就重试到上限:
 
@@ -351,8 +352,8 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | `cargo` 打印 `failed to auto-clean cache data … Permission denied` | 全局 registry 里有 root 属主的旧目录挡住 cargo 的缓存 GC | 与 orbweb 运行无关,只是构建期告警。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。 |
 | 启动就一条 `server.error_log only takes effect …` | 前景模式跑,配了 `error_log` | 预期告警。systemd 下让 journald/stderr 收日志,或改 `daemon: true`。 |
 | 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |
-| 每次重启密码都不一样、`/ui/` 每次都重新要密码 | 没写 `server.admin.password`,而配置目录对服务账号不可写:`admin-account.json` 写不下去,密码只在本次进程有效 | console 里那一行会说明写不进去。把目录加进 `ReadWritePaths` 并让它对 `User=` 那个账号可写,或者干脆在配置里把 `password` 写死 |
-| `curl` 打管理口全 `401`,而页面能登录 | 密码换了(删过 `admin-account.json` 或那个文件写不下去),脚本里还是旧密码 | `journalctl -u orbweb -b | grep 管理员` 看现在这个;要脚本稳定就把 `server.admin.password` 写进配置 |
+| 每次重启密码都不一样、`/ui/` 每次都重新要密码 | 没写 `server.admin.password`,而配置目录对服务账号不可写:`admin-account.txt` 写不下去,密码只在本次进程有效 | console 里那一行会说明写不进去。把目录加进 `ReadWritePaths` 并让它对 `User=` 那个账号可写,或者干脆在配置里把 `password` 写死 |
+| `curl` 打管理口全 `401`,而页面能登录 | 密码换了(删过 `admin-account.txt` 或那个文件写不下去),脚本里还是旧密码 | `journalctl -u orbweb -b | grep 管理员` 看现在这个;要脚本稳定就把 `server.admin.password` 写进配置 |
 | 改完配置 `orbweb reload` 退出 0 但没生效 | 退出 0 只代表信号送达 | 看 error log 是否 `reload failed`;或看有没有 `listener <id>: reloaded, N site(s) -> M site(s)`。 |
 
 ## 调优

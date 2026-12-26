@@ -234,12 +234,13 @@ pub struct AdminConfig {
     /// Numeric `IP:port` to bind, same form as a `listen` address, or `unix:/path` for a socket
     /// only this machine can reach.
     pub listen: String,
-    /// The password for the one admin account, [`crate::account::ACCOUNT`]. Every request must carry
-    /// it, as `Authorization: Bearer <password>` for a script or as the session cookie the page gets
-    /// from `POST /login`.
+    /// The password for the one admin account. Every request must carry it, as
+    /// `Authorization: Bearer <password>` for a script or as the session cookie the page gets from
+    /// `POST /login`. The account's *name* is not configured here: it is the first line of
+    /// `admin-account.txt`, `orbweb` unless that line is edited.
     ///
     /// Left out -- the default -- this process generates one at start-up, prints it in the console,
-    /// and keeps it in `<the directory this file lives in>/admin-account.json` at mode 600, so the
+    /// and keeps it in `<the directory this file lives in>/admin-account.txt` at mode 600, so the
     /// next start (and a `--upgrade`) reads the same one back. Deleting that file and restarting is
     /// how a password is rotated. Writing one here wins over the file, and nothing is written.
     #[serde(default)]
