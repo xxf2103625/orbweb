@@ -1393,11 +1393,11 @@ fn actor(headers: &HeaderMap) -> String {
 
 /// `GET /status` — what is running, and which backends are currently marked down.
 async fn status(State(state): State<Arc<AdminState>>) -> Response {
-    let sites = state
+    let listeners = state
         .applier
-        .sites()
+        .listeners()
         .into_iter()
-        .map(|(listen, sites)| json!({ "listen": listen, "sites": sites }))
+        .map(|(listen, sites, tls)| json!({ "listen": listen, "sites": sites, "tls": tls }))
         .collect::<Vec<_>>();
     let cache = crate::cache::handle().map(|store| {
         json!({
@@ -1417,7 +1417,7 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
             .fallback()
             .map(|dir| dir.display().to_string()),
         "sites": state.applier.live_site_count(),
-        "listeners": sites,
+        "listeners": listeners,
         "upstreams": state.pools.status(),
         "cache": cache,
     }))

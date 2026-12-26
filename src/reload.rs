@@ -29,13 +29,19 @@ use crate::router::SiteTable;
 pub struct ReloadableTable {
     swap: ArcSwap<SiteTable>,
     listen_id: String,
+    /// Whether this listener terminates TLS (`listen[].tls` is set). Carried on the table rather
+    /// than looked up from a configuration, because the only reader is a status view; and it stays
+    /// correct without refreshing, because `listen[].tls` is in [`structural_parts`] -- turning TLS
+    /// on or off is an `--upgrade`, which builds new tables in a new process.
+    tls: bool,
 }
 
 impl ReloadableTable {
-    pub fn new(listen_id: String, table: SiteTable) -> Self {
+    pub fn new(listen_id: String, table: SiteTable, tls: bool) -> Self {
         ReloadableTable {
             swap: ArcSwap::from_pointee(table),
             listen_id,
+            tls,
         }
     }
 
@@ -54,6 +60,10 @@ impl ReloadableTable {
 
     pub fn listen_id(&self) -> &str {
         &self.listen_id
+    }
+
+    pub fn tls(&self) -> bool {
+        self.tls
     }
 }
 
@@ -554,11 +564,13 @@ impl Applier {
         &self.path
     }
 
-    /// Sites behind each listener, `(listen_id, count)`.
-    pub fn sites(&self) -> Vec<(String, usize)> {
+    /// One entry per listener: id, how many sites it routes, whether it terminates TLS. The page's
+    /// 「新建站点」 needs the TLS flag to say which listener a site has to be added to for `https://`
+    /// to work at all -- and it must not be guessed from the listener's name.
+    pub fn listeners(&self) -> Vec<(String, usize, bool)> {
         self.tables
             .iter()
-            .map(|t| (t.listen_id().to_string(), t.site_count()))
+            .map(|t| (t.listen_id().to_string(), t.site_count(), t.tls()))
             .collect()
     }
 
@@ -1418,7 +1430,7 @@ sites:
         let built = SiteTable::build_all(&cfg).expect("the tables build");
         let tables = built
             .into_iter()
-            .map(|table| Arc::new(ReloadableTable::new("web".to_string(), table)))
+            .map(|table| Arc::new(ReloadableTable::new("web".to_string(), table, false)))
             .collect();
         Applier::new(
             path.to_path_buf(),

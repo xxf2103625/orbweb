@@ -79,7 +79,7 @@ server:
 | 方法 | 路径 | 请求 | 响应 |
 | --- | --- | --- | --- |
 | GET | `/healthz` | — | `200 ok`,不鉴权 |
-| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、`fallback`(正常是 `null`;非 `null` 时是那个缓存目录的路径,意思是**盘上那份入口文件起不来,现在跑的是上一次能正常启动的那份**)、`sites`(**去重后**的站点数)、`listeners`(每个 listener 的站点数 —— 一个站点点在两个口上这里就是两次,别拿来当站点总数)、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
+| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、`fallback`(正常是 `null`;非 `null` 时是那个缓存目录的路径,意思是**盘上那份入口文件起不来,现在跑的是上一次能正常启动的那份**)、`sites`(**去重后**的站点数)、`listeners`(每个 listener 的站点数与 `tls` —— 这个口是不是 TLS 口,页面上的「同时挂 HTTPS」靠它,不靠监听口的名字猜;站点数是一个站点点在两个口上就算两次,别拿来当站点总数)、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
 | GET | `/config` | — | `200` 入口文件原文,`ETag: "<version>"` |
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
 | PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;文件本来就是这段文字(不管条目定义在入口文件还是 fragment 里)→ 同一个 `200` 但 `"unchanged":true`、多带 `"note"`,版本不动、不写文件、不重应用 |

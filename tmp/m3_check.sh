@@ -255,6 +255,8 @@ for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healt
 two=$(curl -sS -m 5 -H "Authorization: Bearer two-listener-pass-1" http://127.0.0.1:18096/status 2>/dev/null)
 want "one site on two listeners is counted twice per listener" \
   "$(echo "$two" | jq '[.listeners[].sites]|add')" "2"
+want "and every plain listener says it is not TLS" \
+  "$(echo "$two" | jq -r '[.listeners[].tls]|@csv')" "false,false"
 want "  and once in \`sites\`, which is what the page shows" \
   "$(echo "$two" | jq -r .sites)" "1"
 kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
