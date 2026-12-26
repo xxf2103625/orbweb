@@ -277,7 +277,7 @@ want "the newest entry survived eviction" "$(cache_state '/size?n=20000&slot=3')
 
 # --- purge ------------------------------------------------------------------
 ADMIN=http://127.0.0.1:18188
-AUTH='Authorization: Bearer cachetoken'
+AUTH='Authorization: Bearer cache-check-pass'
 purge() { # purge JSON -> response body
   curl -sS -m 10 -X POST "$ADMIN/cache/purge" -H "$AUTH" -H 'Content-Type: application/json' -d "$1" 2>/dev/null
 }
@@ -345,7 +345,7 @@ want "a target without a scheme is refused" "$(purge_code '{"url":"/hit"}')" "42
 has  "and says what a key looks like" "$(purge '{"url":"/hit"}')" 'has to start with'
 want "url and prefix together is refused" "$(purge_code '{"url":"http://cache.test/","prefix":"http://cache.test/"}')" "422"
 want "an empty body is refused" "$(purge_code '{}')" "422"
-want "a purge without the token is 401" \
+want "a purge without the password is 401" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST "$ADMIN/cache/purge" -H 'Content-Type: application/json' -d '{"prefix":"http://cache.test/"}' 2>/dev/null)" "401"
 
 want "status reports what the cache holds" \
@@ -591,7 +591,7 @@ server:
     dir: tmp/cache_disk_dir
   admin:
     listen: 127.0.0.1:18193
-    token: cachetoken
+    password: cache-check-pass
 listen:
   - id: web
     addr: "127.0.0.1:18192"
@@ -642,7 +642,7 @@ want "and it is still the compressed bytes" "$(denc "$CURL2" 'Accept-Encoding: g
 
 # A purge of the rebuilt store takes the file with it, not only the index entry.
 before=$(dfiles)
-curl -sS -m 5 -X POST -H "Authorization: Bearer cachetoken" -H 'Content-Type: application/json' \
+curl -sS -m 5 -X POST -H "Authorization: Bearer cache-check-pass" -H 'Content-Type: application/json' \
      -d "{\"url\":\"http://cache.test$DURL\"}" $DADMIN/cache/purge >/dev/null
 [ "$(dfiles)" = "$((before - 1))" ] && ok "a purge deletes the file" || bad "a purge deletes the file" "$before -> $(dfiles) files"
 want "and the next request refetches" "$(dstate "$DURL")" "MISS"

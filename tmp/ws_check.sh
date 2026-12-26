@@ -18,7 +18,7 @@ LOG=/Users/xxf/work/orbweb/tmp/ws-access.log
 BASE=http://127.0.0.1:18600
 TLS=https://127.0.0.1:18643
 METRICS=http://127.0.0.1:18688/metrics
-AUTH='Authorization: Bearer wstokens'
+AUTH='Authorization: Bearer ws-check-pass'
 pass=0
 fails=()
 

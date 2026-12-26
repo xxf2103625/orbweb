@@ -8,7 +8,8 @@ BIN="${BIN:-target/debug/orbweb}"
 CFG=tmp/m3-live.yaml
 BASE=http://127.0.0.1:18081
 ADMIN=http://127.0.0.1:18088
-AUTH='Authorization: Bearer m3token'
+PW=m3-super-secret-pass
+AUTH="Authorization: Bearer $PW"
 pass=0
 fails=()
 
@@ -28,7 +29,7 @@ api() { # api METHOD PATH [BODY] [HEADER ...] -> "<status>\n<body>"
   [ $# -ge 4 ] && extra=("${@:4}")
   local args=(-sS -m 10 -X "$m" -o /tmp/m3_api -w '%{http_code}')
   [ -n "$body" ] && args+=(--data-binary "$body")
-  # The default token is only added when the call did not bring its own `Authorization`,
+  # The default password is only added when the call did not bring its own `Authorization`,
   # otherwise curl sends two of them and the server sees the good one first.
   local authed=no
   for h in "${extra[@]+"${extra[@]}"}"; do
@@ -52,6 +53,7 @@ cleanup() {
   [ -n "${UD:-}" ] && kill "$UD" 2>/dev/null
   [ -n "${DUP:-}" ] && kill "$DUP" 2>/dev/null
   [ -n "${ALP:-}" ] && kill "$ALP" 2>/dev/null
+  [ -n "${AC:-}" ] && kill "$AC" 2>/dev/null
   [ -n "${E1:-}" ] && kill "$E1" 2>/dev/null
   [ -n "${E2:-}" ] && kill "$E2" 2>/dev/null
   wait 2>/dev/null
@@ -78,9 +80,10 @@ $BIN check -c tmp/m3-bad1.yaml 2>&1 | grep -q 'numeric IP:port' \
 printf 'server:\n  admin:\n    listen: 127.0.0.1:18081\nlisten:\n  - id: web\n    addr: 127.0.0.1:18081\nsites: []\n' > tmp/m3-bad2.yaml
 $BIN check -c tmp/m3-bad2.yaml 2>&1 | grep -q 'already bound by listen' \
   && ok "check rejects an admin port a listener already has" || bad "check rejects an admin port a listener already has" "$($BIN check -c tmp/m3-bad2.yaml 2>&1 | head -3)"
-printf 'server:\n  admin:\n    token:\n    listen: 127.0.0.1:18088\n' > tmp/m3-warn.yaml
-$BIN check -c tmp/m3-warn.yaml 2>&1 | grep -q 'no .token.' \
-  && ok "check warns when the admin api has no token" || bad "check warns when the admin api has no token" "$($BIN check -c tmp/m3-warn.yaml 2>&1 | head -3)"
+printf 'server:\n  admin:\n    password: ""\n    listen: 127.0.0.1:18088\n' > tmp/m3-pw-empty.yaml
+has "check refuses an empty \`password\` and names what dropping the key does" \
+  "$($BIN check -c tmp/m3-pw-empty.yaml 2>&1)" \
+  "is empty; drop the key to have a random one generated at start-up"
 printf 'server:\n  admin:\n    listens: 127.0.0.1:18088\n' > tmp/m3-bad3.yaml
 [ "$($BIN check -c tmp/m3-bad3.yaml >/dev/null 2>&1; echo $?)" != 0 ] \
   && ok "check rejects an unknown admin key" || bad "check rejects an unknown admin key" "exit 0"
@@ -90,7 +93,7 @@ printf 'server:\n  admin:\n    listens: 127.0.0.1:18088\n' > tmp/m3-bad3.yaml
 admin_cfg() { # admin_cfg <admin lines with their indentation> <file>
   printf 'server:\n  admin:\n%b\nlisten:\n  - id: web\n    addr: 127.0.0.1:18099\nsites:\n  - name: s\n    server_names: [s.test]\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: "x\\n"\n' "$1" > "$2"
 }
-admin_cfg '    listen: unix:tmp/orbweb_check.sock\n    token: t' tmp/m3-uds-ok.yaml
+admin_cfg '    listen: unix:tmp/orbweb_check.sock\n    password: socket-pass-1' tmp/m3-uds-ok.yaml
 want "check accepts a unix admin socket" \
   "$($BIN check -c tmp/m3-uds-ok.yaml >/dev/null 2>&1; echo $?)" "0"
 admin_cfg '    listen: "unix:"' tmp/m3-uds-empty.yaml
@@ -104,13 +107,11 @@ printf 'listen:\n  - id: web\n    addr: 127.0.0.1:18090\nsites:\n  - name: app\n
 has "check names the whole sentence for an \`access\` value that is neither an address, a block nor \`all\`" \
   "$($BIN check -c tmp/m3-access-bad.yaml 2>&1)" \
   'site `app`: `access` value `10.0.0/8` is not an IP, a CIDR like 10.0.0.0/8, or `all`'
-admin_cfg '    listen: 127.0.0.1:18099\n    tokens:\n      - token: dup\n      - token: dup' tmp/m3-dup.yaml
-has "check rejects one token written twice, whose role would be a coin flip" \
-  "$($BIN check -c tmp/m3-dup.yaml 2>&1)" "configured twice"
-admin_cfg '    listen: 127.0.0.1:18099\n    tokens:\n      - token: x\n        role: editor' tmp/m3-role.yaml
-has "check rejects a role that does not exist" \
-  "$($BIN check -c tmp/m3-role.yaml 2>&1)" "unknown variant \`editor\`"
-admin_cfg '    listen: unix:tmp/orbweb_check.sock\n    token: t\n    allow: [127.0.0.0/8]' tmp/m3-uds-allow.yaml
+admin_cfg '    listen: 127.0.0.1:18099\n    password: ten-chars' tmp/m3-pw-short.yaml
+has "check warns about a hand-written password shorter than a generated one" \
+  "$($BIN check -c tmp/m3-pw-short.yaml 2>&1)" \
+  "\`password\` is only 9 characters; a generated one is 24"
+admin_cfg '    listen: unix:tmp/orbweb_check.sock\n    password: socket-pass-1\n    allow: [127.0.0.0/8]' tmp/m3-uds-allow.yaml
 has "check says an allowlist is not what guards a socket" \
   "$($BIN check -c tmp/m3-uds-allow.yaml 2>&1)" "the socket's own permissions"
 
@@ -126,6 +127,79 @@ curl -sS -m 3 -o /dev/null http://127.0.0.1:18088/status 2>/dev/null \
   && bad "no admin port without server.admin" "18088 answered" || ok "no admin port without server.admin"
 kill "$OFF" 2>/dev/null; wait "$OFF" 2>/dev/null
 
+# --- the password nobody wrote ------------------------------------------------
+# No `password:` in the configuration: the process makes one up, prints it in the console, and keeps
+# it next to the configuration file at 0600 so the next start reads the same one back. Everything an
+# operator can do with that file -- read it, restart, delete it, corrupt it -- is asserted here,
+# because the alternative is finding out during a deploy.
+ACCT=tmp/m3-acct
+SITE='sites:\n  - name: s\n    server_names: [s.test]\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: "x\\n"\n'
+rm -rf "$ACCT"; mkdir -p "$ACCT"
+printf "server:\n  pid_file: /tmp/orbweb_m3_acct.pid\n  upgrade_sock: /tmp/orbweb_m3_acct.sock\n  admin:\n    listen: 127.0.0.1:18096\nlisten:\n  - id: web\n    addr: 127.0.0.1:18095\n$SITE" > "$ACCT/orbweb.yaml"
+$BIN check -c "$ACCT/orbweb.yaml" >/dev/null 2>&1
+want "\`check\` does not write the account file" \
+  "$([ -e "$ACCT/admin-account.json" ] && echo yes || echo no)" "no"
+$BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run1.log" 2>&1 & AC=$!
+for _ in $(seq 1 40); do [ -e "$ACCT/admin-account.json" ] && break; sleep 0.25; done
+want "the first start writes the account file" \
+  "$([ -e "$ACCT/admin-account.json" ] && echo yes || echo no)" "yes"
+want "at mode 600" "$(stat -f %Lp "$ACCT/admin-account.json")" "600"
+want "for the one account" "$(jq -r .account "$ACCT/admin-account.json")" "orbweb"
+gen=$(jq -r .password "$ACCT/admin-account.json")
+want "24 characters long" "${#gen}" "24"
+want "and out of the alphabet without the shapes people confuse" \
+  "$(printf '%s' "$gen" | tr -d '23456789abcdefghjkmnpqrstuvwxyAB' | wc -c | tr -d ' ')" "0"
+has "the console names the account and shows the password" "$(cat "$ACCT/run1.log")" \
+  "管理员账号 orbweb,密码 $gen(随机的,24 位)"
+has "and says where it was written and how to rotate it" "$(cat "$ACCT/run1.log")" \
+  "已写入 $ACCT/admin-account.json(权限 600);删掉这个文件再重启就是换一个新密码"
+has "the start-up line names the file the password came from" "$(cat "$ACCT/run1.log")" \
+  "account orbweb, bearer password required, password generated, written to $ACCT/admin-account.json"
+want "the generated password authenticates a bearer request" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $gen" http://127.0.0.1:18096/status 2>/dev/null)" "200"
+want "and logs a browser in" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "{\"password\":\"$gen\"}" http://127.0.0.1:18096/login 2>/dev/null)" "200"
+kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
+$BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run2.log" 2>&1 & AC=$!
+for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healthz 2>/dev/null && break; sleep 0.25; done
+has "a second start keeps the same password and says so" "$(cat "$ACCT/run2.log")" \
+  "管理员账号 orbweb,密码沿用 $ACCT/admin-account.json"
+want "  and it still authenticates" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $gen" http://127.0.0.1:18096/status 2>/dev/null)" "200"
+kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
+rm -f "$ACCT/admin-account.json"
+$BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run3.log" 2>&1 & AC=$!
+for _ in $(seq 1 40); do [ -e "$ACCT/admin-account.json" ] && break; sleep 0.25; done
+rot=$(jq -r .password "$ACCT/admin-account.json")
+want "deleting the file and restarting mints a different password" \
+  "$([ "$rot" != "$gen" ] && echo yes || echo no)" "yes"
+want "and the old one is refused" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $gen" http://127.0.0.1:18096/status 2>/dev/null)" "401"
+# A file that cannot be read must not stop the process: it mints a new password, says what the read
+# said, and overwrites the file.
+printf 'not json at all\n' > "$ACCT/admin-account.json"
+kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
+$BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run4.log" 2>&1 & AC=$!
+for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healthz 2>/dev/null && break; sleep 0.25; done
+has "a file that is not readable JSON is replaced, not fatal" "$(cat "$ACCT/run4.log")" \
+  "读不出来"
+want "  and the password it wrote works" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(jq -r .password "$ACCT/admin-account.json")" http://127.0.0.1:18096/status 2>/dev/null)" "200"
+kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
+# A written password is the answer by itself: nothing is read, and nothing is written.
+rm -rf "$ACCT"; mkdir -p "$ACCT"
+printf "server:\n  pid_file: /tmp/orbweb_m3_acct.pid\n  upgrade_sock: /tmp/orbweb_m3_acct.sock\n  admin:\n    listen: 127.0.0.1:18096\n    password: pinned-by-hand-12\nlisten:\n  - id: web\n    addr: 127.0.0.1:18095\n$SITE" > "$ACCT/orbweb.yaml"
+$BIN run -c "$ACCT/orbweb.yaml" > "$ACCT/run5.log" 2>&1 & AC=$!
+for _ in $(seq 1 40); do curl -sS -m 2 -o /dev/null http://127.0.0.1:18096/healthz 2>/dev/null && break; sleep 0.25; done
+has "a written password says where it came from" "$(cat "$ACCT/run5.log")" \
+  "管理员账号 orbweb,密码来自配置 server.admin.password(不写文件)"
+want "  and no account file appears" \
+  "$([ -e "$ACCT/admin-account.json" ] && echo yes || echo no)" "no"
+want "  and it is the password that answers" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer pinned-by-hand-12' http://127.0.0.1:18096/status 2>/dev/null)" "200"
+kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
+rm -rf "$ACCT"
+
 # --- start with the admin api ------------------------------------------------
 $BIN run -c $CFG > tmp/m3-run.log 2>&1 & ORB=$!
 for _ in $(seq 30); do
@@ -135,18 +209,18 @@ done
 has "proxy serves the baseline site" "$(req one.test /)" '"backend": "a1"'
 
 # --- authentication ----------------------------------------------------------
-want "GET /healthz needs no token" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/healthz" 2>/dev/null)" "200"
+want "GET /healthz needs no password" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/healthz" 2>/dev/null)" "200"
 hdr_have() { # hdr_have URL HEADER-VALUE -> the response headers, folded to lower case
   curl -sS -m 5 -D - -o /dev/null "$1" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]'
 }
 has "the management port says who answers" "$(hdr_have "$ADMIN/healthz")" 'server: orbweb'
 has "an unmatched path there says it too" "$(hdr_have "$ADMIN/no-such-endpoint")" 'server: orbweb'
-want "GET /status without a token is 401" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/status" 2>/dev/null)" "401"
-want "a wrong token is 401" "$(api GET /status '' 'Authorization: Bearer nope' | code_of)" "401"
-want "the bare token without the scheme is 401" "$(api GET /status '' 'Authorization: m3token' | code_of)" "401"
-want "GET /status with the token is 200" "$(api GET /status '' | code_of)" "200"
-want "GET /certs with the token is 200" "$(api GET /certs '' | code_of)" "200"
-want "GET /certs without a token is 401" \
+want "GET /status without a password is 401" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/status" 2>/dev/null)" "401"
+want "a wrong password is 401" "$(api GET /status '' 'Authorization: Bearer nope' | code_of)" "401"
+want "the bare password without the scheme is 401" "$(api GET /status '' "Authorization: $PW" | code_of)" "401"
+want "GET /status with the password is 200" "$(api GET /status '' | code_of)" "200"
+want "GET /certs with the password is 200" "$(api GET /certs '' | code_of)" "200"
+want "GET /certs without a password is 401" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/certs" 2>/dev/null)" "401"
 # No TLS listener in this configuration, so SNI has nothing to offer and says so rather than
 # pretending there is a certificate somewhere.
@@ -350,9 +424,6 @@ want "and the list says every entry is live again" \
 ver=$(api GET /status '' | field .version)
 want "flipping it needs the version like every other write" \
   "$(api PUT /sites/gone/enabled '{"enabled":false}' 'Content-Type: application/json' | code_of)" "412"
-want "a read-only credential cannot flip it" \
-  "$(api PUT /sites/gone/enabled '{"enabled":false}' 'Content-Type: application/json' 'Authorization: Bearer m3viewer' "If-Match: $ver" | code_of)" \
-  "403"
 want "an unknown site is 404" \
   "$(api PUT /sites/nosuch/enabled '{"enabled":false}' 'Content-Type: application/json' 'If-Match: *' | code_of)" "404"
 want 'a body without `enabled` is refused' \
@@ -436,32 +507,33 @@ want "and the dangling-listener variant is still caught" \
 want "checking a fragment leaves the file's bytes alone" "$(cksum < "$frag_file")" "$frag_sum"
 want "  and its mtime does not move either" "$(stat -f %m "$frag_file")" "$frag_mtime"
 
-# `GET /whoami` answers, from the decision the middleware already made, which buttons to draw.
-want "the shorthand token is an admin, named after the setting it comes from" \
-  "$(api GET /whoami '' | field '.role + "/" + .name')" "admin/token"
+# `GET /whoami` answers, from the decision the middleware already made, what the page has to show:
+# one account, so there is nothing but its name and how this request proved itself.
+want "the bearer password is the one account" \
+  "$(api GET /whoami '' | field '.name + "/" + .via')" "orbweb/password"
 want "and it sees the address the request came from" "$(api GET /whoami '' | field .address)" "127.0.0.1"
-want "the read-only token is a viewer under its configured name" \
-  "$(api GET /whoami '' 'Authorization: Bearer m3viewer' | field '.role + "/" + .name')" "viewer/grafana"
-want "and it is authenticated, so the answer is 200 and not 401" \
-  "$(api GET /whoami '' 'Authorization: Bearer m3viewer' | code_of)" "200"
-want "no token is 401, which is a different question" \
+want "and says nothing about a role, because there is only one account" \
+  "$(api GET /whoami '' | field 'has("role")')" "false"
+want "no password at all is 401" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$ADMIN/whoami")" "401"
 # The sections below write with the version they read from the one before, so hand it on current.
 ver=$(api GET /status '' | field .version)
 
-# --- POST /login: a token in, a session cookie out ---------------------------
-# A browser cannot be asked to keep a bearer token out of its own storage, so the page trades the
-# token for this process's cookie. The cookie is the credential, which is exactly why a write also
+# --- POST /login: a password in, a session cookie out ------------------------
+# A browser cannot be asked to keep a bearer password out of its own storage, so the page trades the
+# password for this process's cookie. The cookie is the credential, which is exactly why a write also
 # has to send the CSRF value back in a header a third-party page cannot set.
 login_h=/tmp/m3_login_h
 login_b=/tmp/m3_login
 login_jar=/tmp/m3_jar
 rm -f "$login_h" "$login_b" "$login_jar"
 code=$(curl -sS -m 5 -o "$login_b" -D "$login_h" -c "$login_jar" -w '%{http_code}' \
-  -X POST -H 'Content-Type: application/json' -d '{"token":"m3token"}' "$ADMIN/login" 2>/dev/null)
-want "POST /login with a good token is 200" "$code" "200"
-want "the login body says who and for how long" \
-  "$(jq -r '.name + "/" + .role + "/" + .via' "$login_b")" "token/admin/session"
+  -X POST -H 'Content-Type: application/json' -d "{\"password\":\"$PW\"}" "$ADMIN/login" 2>/dev/null)
+want "POST /login with the right password is 200" "$code" "200"
+want "the login body says who, how, and for how long" \
+  "$(jq -r '(.ok|tostring) + "/" + .name + "/" + .via' "$login_b")" "true/orbweb/session"
+want "and carries no role, because there is only one account" \
+  "$(jq -r 'has("role")' "$login_b")" "false"
 has "the session cookie is HttpOnly" "$(tr -d '\r' <"$login_h" | tr '[:upper:]' '[:lower:]')" \
   'orbweb_session='
 want "and it is the only HttpOnly one, so the page can still read its CSRF value" \
@@ -473,8 +545,8 @@ csrf=$(jq -r .csrf "$login_b")
 
 want "the cookie authenticates a read" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b "$login_jar" "$ADMIN/status" 2>/dev/null)" "200"
-want "/whoami says this caller came in through a session" \
-  "$(curl -sS -m 5 -b "$login_jar" "$ADMIN/whoami" 2>/dev/null | jq -r '.via + "/" + .role')" "session/admin"
+want "/whoami says this caller came in through a session, as the one account" \
+  "$(curl -sS -m 5 -b "$login_jar" "$ADMIN/whoami" 2>/dev/null | jq -r '.via + "/" + .name')" "session/orbweb"
 want "a write without the CSRF header is refused" \
   "$(curl -sS -m 5 -o /tmp/m3_csrf -w '%{http_code}' -b "$login_jar" -X POST "$ADMIN/reload" 2>/dev/null)" "403"
 has "and the refusal names the header it wanted" "$(jq -r .error /tmp/m3_csrf)" "X-CSRF-Token"
@@ -484,40 +556,30 @@ want "a wrong CSRF value is as bad as none" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b "$login_jar" -H 'X-CSRF-Token: 00000000000000000000000000000000' -X POST "$ADMIN/reload" 2>/dev/null)" "403"
 want "a cookie this process never issued is 401, not a free pass" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Cookie: orbweb_session=0000000000000000000000000000000000000000000000000000000000000000' "$ADMIN/status" 2>/dev/null)" "401"
-want "a bearer token still outranks a live cookie" \
-  "$(curl -sS -m 5 -H "$AUTH" -b "$login_jar" "$ADMIN/whoami" 2>/dev/null | jq -r .via)" "token"
-
-# A viewer's session reads the same and writes the same: the role came with the token, not with the
-# way it was presented.
-curl -sS -m 5 -o /tmp/m3_vlogin -c /tmp/m3_vjar -X POST -H 'Content-Type: application/json' \
-  -d '{"token":"m3viewer"}' "$ADMIN/login" >/dev/null 2>&1
-vc=$(jq -r .csrf /tmp/m3_vlogin)
-want "a viewer session reads" \
-  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b /tmp/m3_vjar "$ADMIN/status" 2>/dev/null)" "200"
-want "and cannot write, CSRF and all" \
-  "$(curl -sS -m 5 -o /tmp/m3_vwrite -w '%{http_code}' -b /tmp/m3_vjar -H "X-CSRF-Token: $vc" -X POST "$ADMIN/reload" 2>/dev/null)" "403"
-has "with the read-only sentence, not the CSRF one" "$(jq -r .error /tmp/m3_vwrite)" "read-only credential"
+want "a bearer password still outranks a live cookie" \
+  "$(curl -sS -m 5 -H "$AUTH" -b "$login_jar" "$ADMIN/whoami" 2>/dev/null | jq -r .via)" "password"
 
 want "POST /logout ends the session" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b "$login_jar" -H "X-CSRF-Token: $csrf" -X POST "$ADMIN/logout" 2>/dev/null)" "200"
 want "and the cookie it expired no longer authenticates" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -b "$login_jar" "$ADMIN/status" 2>/dev/null)" "401"
 want "a body that is not the expected shape is 422, not a crash" \
-  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -d 'm3token' "$ADMIN/login" 2>/dev/null)" "422"
+  "$(curl -sS -m 5 -o /tmp/m3_shape -w '%{http_code}' -X POST -d "$PW" "$ADMIN/login" 2>/dev/null)" "422"
+has "and the sentence says the shape it wanted" "$(jq -r .error /tmp/m3_shape)" '"password":"<the admin password>"'
 # Last, because it locks 127.0.0.1 for the rest of the window and nothing below logs in again:
 # eleven wrong passwords get the eleventh refused before it is compared at all.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  curl -sS -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"token":"wrong"}' "$ADMIN/login" 2>/dev/null
+  curl -sS -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"password":"wrong"}' "$ADMIN/login" 2>/dev/null
 done
 want "the eleventh wrong password in a minute is 429" \
-  "$(curl -sS -m 5 -o /tmp/m3_rl -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"token":"wrong"}' "$ADMIN/login" 2>/dev/null)" "429"
+  "$(curl -sS -m 5 -o /tmp/m3_rl -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"password":"wrong"}' "$ADMIN/login" 2>/dev/null)" "429"
 want "the wait is between one second and the window" \
   "$(jq -r '(.retry_after | tonumber) as $s | if $s > 0 and $s <= 60 then "in-range" else "out:" + (.retry_after | tostring) end' /tmp/m3_rl)" "in-range"
 want "and it is announced in Retry-After too" \
-  "$(curl -sS -m 5 -D - -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"token":"wrong"}' "$ADMIN/login" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | awk -F': *' '/^retry-after/{print ($2 > 0 && $2 <= 60) ? "in-range" : "out:" $2}')" "in-range"
-want "while the window lasts even the right token waits" \
-  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"token":"m3token"}' "$ADMIN/login" 2>/dev/null)" "429"
-rm -f "$login_h" "$login_b" "$login_jar" /tmp/m3_vlogin /tmp/m3_vjar /tmp/m3_csrf /tmp/m3_vwrite /tmp/m3_rl
+  "$(curl -sS -m 5 -D - -o /dev/null -X POST -H 'Content-Type: application/json' -d '{"password":"wrong"}' "$ADMIN/login" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | awk -F': *' '/^retry-after/{print ($2 > 0 && $2 <= 60) ? "in-range" : "out:" $2}')" "in-range"
+want "while the window lasts even the right password waits" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "{\"password\":\"$PW\"}" "$ADMIN/login" 2>/dev/null)" "429"
+rm -f "$login_h" "$login_b" "$login_jar" /tmp/m3_csrf /tmp/m3_shape /tmp/m3_rl
 # The `POST /reload` calls above applied the configuration again, and an application is a version
 # like any other: the sections below write with the version they read, so hand it on current again.
 ver=$(api GET /status '' | field .version)
@@ -589,50 +651,44 @@ want "the pool is still the one that applied" \
 # made in an editor, so it has to say false.
 has "an API edit of a file is audited as an API edit" "$(tail -1 tmp/m3-audit.log)" '"from_file":false'
 
-# --- who may reach the port, and what each credential may do ------------------
-# `$AUTH` is the `token:` shorthand, which is an admin credential. `server.admin.tokens` holds a
-# named read-only one and a named one whose role is left out, so the default is exercised too.
+# --- who may reach the port --------------------------------------------------
+# One account, so the question is only whether the password was said: read and write are the same
+# credential, and there is no credential that reads but cannot write.
 ver=$(api GET /status '' | field .version)
 current=$(api GET /config '' | body_of)
-want "a read-only token reads" \
-  "$(api GET /status '' 'Authorization: Bearer m3viewer' | code_of)" "200"
-want "and scrapes /metrics" \
-  "$(api GET /metrics '' 'Authorization: Bearer m3viewer' | code_of)" "200"
-want "but a write from it is refused" \
-  "$(api PUT /config "$current" 'Authorization: Bearer m3viewer' "If-Match: $ver" | code_of)" "403"
-has "and the answer says the role is the reason" \
-  "$(api PUT /config "$current" 'Authorization: Bearer m3viewer' "If-Match: $ver" | body_of)" \
-  "read-only credential (role: viewer)"
-want "a token that is not configured gets 401, not 403" \
+want "the password reads" "$(api GET /status '' | code_of)" "200"
+want "and scrapes /metrics" "$(api GET /metrics '' | code_of)" "200"
+want "and writes" "$(api PUT /config "$current" "If-Match: $ver" | code_of)" "200"
+want "a password that is not the configured one gets 401, not 403" \
   "$(api GET /status '' 'Authorization: Bearer nothing-here' | code_of)" "401"
 want "and so does a request with no Authorization at all" \
   "$(api GET /status '' 'Authorization:' | code_of)" "401"
-want "the read-only refusal left no version behind" \
-  "$(api GET /status '' | field .version)" "$ver"
 
 # The list is `127.0.0.1/32` and this harness connects from 127.0.0.1, which is why every request
 # above got an answer at all; the refusal side is a run of its own, because macOS will not let a
 # process bind an address the loopback interface does not have.
 want "an address inside \`allow\` gets an answer" "$(api GET /status '' | code_of)" "200"
 
-# A write by a named credential that says nothing about who it is: with a token shared by a whole
-# CI fleet, the audit log is only useful if the credential's name goes into it.
-want "a \`tokens\` entry whose role is left out can write" \
-  "$(api PUT /config "$current" 'Authorization: Bearer m3ci' "If-Match: $ver" | code_of)" "200"
-has "and the audit line records that name, not whoever holds the token" \
-  "$(tail -1 tmp/m3-audit.log)" '"actor":"ci-deploy"'
-
-# --- rotating the admin token over the API ------------------------------------
-# The address, the token and the audit path are read once when the admin service is built: the
-# write has to be refused and name what needs a new process, not answered with a 200 that leaves
-# the old token in place.
+# A write that says nothing about who it is: the account is all the API knows, and that is what the
+# audit line records unless the caller brings `X-Orbweb-Actor` (asserted above).
 ver=$(api GET /status '' | field .version)
-rotated=$(api GET /config '' | body_of | sed 's/token: m3token/token: rotatedtoken/')
-want "PUT /config with a new admin token is refused" \
+current=$(api GET /config '' | body_of)
+want "a write with no actor header goes through" \
+  "$(api PUT /config "$current" "If-Match: $ver" | code_of)" "200"
+has "and the audit line records the account" \
+  "$(tail -1 tmp/m3-audit.log)" '"actor":"orbweb"'
+
+# --- rotating the admin password over the API ---------------------------------
+# The address, the password and the audit path are read once when the admin service is built: the
+# write has to be refused and name what needs a new process, not answered with a 200 that leaves the
+# old password in place. (Rotating it for real is `docs/05`: delete `admin-account.json` and restart.)
+ver=$(api GET /status '' | field .version)
+rotated=$(api GET /config '' | body_of | sed 's/password: m3-super-secret-pass/password: rotated-by-hand/')
+want "PUT /config with a new admin password is refused" \
   "$(api PUT /config "$rotated" "If-Match: $ver" | code_of)" "409"
 has "and the refusal names server.admin" \
   "$(api PUT /config "$rotated" "If-Match: $ver" | body_of)" 'server.admin'
-want "the old token still authenticates" "$(api GET /status '' | code_of)" "200"
+want "the old password still authenticates" "$(api GET /status '' | code_of)" "200"
 want "and the refused write left no version behind" \
   "$(api GET /status '' | field .version)" "$ver"
 
@@ -750,9 +806,13 @@ mv tmp/m3-live-target.yaml "$CFG"
 kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
 grep -q 'admin api on http://127.0.0.1:18088' tmp/m3-run.log \
   && ok "start-up logs the admin address" || bad "start-up logs the admin address" "$(grep -c admin tmp/m3-run.log)"
-grep -q '3 bearer tokens, 1 of them read-only' tmp/m3-run.log \
-  && ok "start-up says how many credentials answer and how many cannot write" \
-  || bad "start-up says how many credentials answer and how many cannot write" "$(grep 'admin api' tmp/m3-run.log)"
+grep -q 'account orbweb, bearer password required, password from server.admin.password' tmp/m3-run.log \
+  && ok "start-up says which account answers and where its password came from" \
+  || bad "start-up says which account answers and where its password came from" "$(grep 'admin api' tmp/m3-run.log)"
+grep -q '密码来自配置 server.admin.password(不写文件)' tmp/m3-run.log \
+  && ok "a pinned password is announced without writing a file" \
+  || bad "a pinned password is announced without writing a file" "$(grep 管理员 tmp/m3-run.log)"
+
 
 # --- the same API on a unix socket --------------------------------------------
 # No port, so no address to filter: the file mode is the access control, and the two things that can
@@ -766,12 +826,9 @@ $BIN run -c tmp/m3-uds.yaml > tmp/m3-uds-run.log 2>&1 & UD=$!
 for _ in $(seq 1 60); do [ -S "$UDS" ] && break; sleep 0.25; done
 want "the socket answers" "$(uds "$AUTH" /status | jq -r 'has("version")')" "true"
 want "and it is 0600, so another user's process cannot talk to it" "$(stat -f %Lp "$UDS")" "600"
-want "a read-only token reads over the socket" \
-  "$(uds 'Authorization: Bearer m3viewer' /status | jq -r 'has("version")')" "true"
-want "and still cannot write over it" \
-  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' --unix-socket "$UDS" -X PUT \
-      -H 'Authorization: Bearer m3viewer' -H 'If-Match: "1"' -d 'server: {}' http://orbweb/config)" \
-  "403"
+has "the same password reads \`/metrics\` over the socket" "$(uds "$AUTH" /metrics)" "# HELP"
+want "and a wrong one is refused there too" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' --unix-socket "$UDS" -H 'Authorization: Bearer not-the-password' http://orbweb/status)" "401"
 want "and \`/whoami\` on a socket has no source address to report" \
   "$(uds "$AUTH" /whoami | jq -r '.address')" "null"
 
@@ -828,7 +885,7 @@ has "and says which setting refused" \
 want "liveness still answers, which is the reason the setting is usable" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' http://127.0.0.1:18098/healthz)" "200"
 want "and the same gate covers /login, so a locked API cannot be probed for tokens" \
-  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"token":"m3token"}' http://127.0.0.1:18098/login)" "403"
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d "{\"password\":\"$PW\"}" http://127.0.0.1:18098/login)" "403"
 grep -q 'no source address is allowed' tmp/m3-allow-run.log \
   && ok "start-up says the API is answering nobody" \
   || bad "start-up says the API is answering nobody" "$(grep 'admin api' tmp/m3-allow-run.log)"
@@ -837,7 +894,7 @@ rm -f tmp/m3-allow.yaml tmp/m3-allow-run.log
 
 # --- a box that wants the API and nothing else --------------------------------
 # `ui: false` is not "an empty page", it is "those routes were never registered".
-printf 'server:\n  pid_file: /tmp/orbweb_m3_noui.pid\n  upgrade_sock: /tmp/orbweb_m3_noui.sock\n  admin:\n    listen: 127.0.0.1:18097\n    token: m3token\n    ui: false\nlisten:\n  - id: web\n    addr: 127.0.0.1:18094\nsites:\n  - name: s\n    server_names: [s.test]\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: "x\\n"\n' \
+printf 'server:\n  pid_file: /tmp/orbweb_m3_noui.pid\n  upgrade_sock: /tmp/orbweb_m3_noui.sock\n  admin:\n    listen: 127.0.0.1:18097\n    password: m3-super-secret-pass\n    ui: false\nlisten:\n  - id: web\n    addr: 127.0.0.1:18094\nsites:\n  - name: s\n    server_names: [s.test]\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: "x\\n"\n' \
   > tmp/m3-noui.yaml
 [ "$($BIN check -c tmp/m3-noui.yaml >/dev/null 2>&1; echo $?)" = 0 ] \
   && ok "check accepts \`ui: false\`" || bad "check accepts \`ui: false\`" "$($BIN check -c tmp/m3-noui.yaml 2>&1 | head -3)"
@@ -893,7 +950,7 @@ server:
   grace_period: 2s
   admin:
     listen: 127.0.0.1:18106
-    token: front-token
+    password: front-token-pass
     # The front is this box's own proxy, so the browser behind it is the client.
     real_ip_from: [127.0.0.1]
 
@@ -942,22 +999,22 @@ has "and keeps the immutable cache line through the proxy" \
   "$(front_headers "$asset" | tr -d '\r')" "cache-control: public, max-age=31536000, immutable"
 has "the front speaks h2 to the browser" "$(front_headers /ui/ | tr -d '\r')" "HTTP/2"
 login_headers=$(curl -sk -m 10 $RES -o /dev/null -D - -X POST \
-  -H 'Content-Type: application/json' -d '{"token":"front-token"}' "$FRONT/login" 2>/dev/null | tr -d '\r')
+  -H 'Content-Type: application/json' -d '{"password":"front-token-pass"}' "$FRONT/login" 2>/dev/null | tr -d '\r')
 has "a login through the front sets the session cookie" "$login_headers" "set-cookie: orbweb_session="
 has "and the CSRF cookie next to it" "$login_headers" "set-cookie: orbweb_csrf="
 curl -sk -m 10 $RES -c /tmp/m3_front_jar -o /dev/null -X POST \
-  -H 'Content-Type: application/json' -d '{"token":"front-token"}' "$FRONT/login" 2>/dev/null
+  -H 'Content-Type: application/json' -d '{"password":"front-token-pass"}' "$FRONT/login" 2>/dev/null
 csrf=$(awk '/orbweb_csrf/ {print $NF}' /tmp/m3_front_jar)
 want "the session alone gets a write through, past the front" \
   "$(front /check -b /tmp/m3_front_jar -H "X-CSRF-Token: $csrf" \
       --data-binary @tmp/m3-front/front.yaml | code_of)" "200"
 want "and the CSRF gate is still enforced one hop further out" \
   "$(front /check -b /tmp/m3_front_jar --data-binary @tmp/m3-front/front.yaml | code_of)" "403"
-want "a bearer token call works through the front too" \
-  "$(front /status -H 'Authorization: Bearer front-token' | code_of)" "200"
+want "a bearer password call works through the front too" \
+  "$(front /status -H 'Authorization: Bearer front-token-pass' | code_of)" "200"
 # The log page holds one stream open for minutes. A proxy that buffers responses turns it into a
 # page that looks alive and never updates, so the first frame has to arrive on its own.
-sse_first=$(curl -sk -m 5 -N $RES -H 'Authorization: Bearer front-token' \
+sse_first=$(curl -sk -m 5 -N $RES -H 'Authorization: Bearer front-token-pass' \
   -o /tmp/m3_front_sse -w '%{time_starttransfer}' "$FRONT/logs/stream" 2>/dev/null)
 [ "$(awk -v t="$sse_first" 'BEGIN { print (t + 0 > 0 && t + 0 < 3) ? "yes" : "no" }')" = yes ] &&
   ok "the log stream's first frame comes through in under 3s ($sse_first)" ||
@@ -965,21 +1022,21 @@ sse_first=$(curl -sk -m 5 -N $RES -H 'Authorization: Bearer front-token' \
 has "and it is a frame, not an empty 200" "$(cat /tmp/m3_front_sse)" "data:"
 
 # Every browser arrives from the same front, so an address-keyed throttle would count them as one
-# person: ten mistyped tokens in a minute and the whole team is locked out. With the front trusted,
-# the bucket is per browser and the log line names the browser too.
+# person: ten mistyped passwords in a minute and the whole team is locked out. With the front
+# trusted, the bucket is per browser and the log line names the browser too.
 # One more failure than the limiter allows (`session::MAX_FAILURES`), so the last one is refused.
 for _ in $(seq 11); do
   curl -sk -m 10 $RES -o /tmp/m3_front_429 -H 'X-Forwarded-For: 203.0.113.1' \
-    -H 'Content-Type: application/json' -d '{"token":"wrong"}' "$FRONT/login" >/dev/null 2>&1
+    -H 'Content-Type: application/json' -d '{"password":"wrong"}' "$FRONT/login" >/dev/null 2>&1
 done
-want "a burst of bad tokens from one browser is throttled" \
+want "a burst of bad passwords from one browser is throttled" \
   "$(cat /tmp/m3_front_429 | jq -r 'has("retry_after")')" "true"
 has "and the refusal names the browser, not the front" "$(cat /tmp/m3_front_429)" "203.0.113.1"
 want "while another browser behind the same front still gets its answer" \
   "$(front /login -H 'X-Forwarded-For: 203.0.113.2' -H 'Content-Type: application/json' \
-      -d '{"token":"front-token"}' | code_of)" "200"
+      -d '{"password":"front-token-pass"}' | code_of)" "200"
 want "and \`/whoami\` reports the browser, which is how the setting gets checked" \
-  "$(front /whoami -H 'Authorization: Bearer front-token' -H 'X-Forwarded-For: 203.0.113.3' |
+  "$(front /whoami -H 'Authorization: Bearer front-token-pass' -H 'X-Forwarded-For: 203.0.113.3' |
      body_of | jq -r .address)" "203.0.113.3"
 grep -q "logged in from 203.0.113.2" tmp/m3-front/run.log &&
   ok "the login is logged under the browser's address" ||

@@ -12,7 +12,7 @@ server:
   # `POST /cache/purge` and the cache block of `GET /status` are exercised at the end.
   admin:
     listen: 127.0.0.1:18188
-    token: cachetoken
+    password: cache-check-pass
 
 listen:
   - id: web

@@ -12,7 +12,7 @@ server:
     format: json
   admin:
     listen: 127.0.0.1:18688
-    token: wstokens
+    password: ws-check-pass
 
 listen:
   - id: web

@@ -73,7 +73,7 @@ server:
   # process has to wait for the old one to let go. This is that port.
   admin:
     listen: 127.0.0.1:18189
-    token: up
+    password: upgrade-check-pass
 listen:
   - id: web
     addr: 127.0.0.1:18180
