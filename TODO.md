@@ -1012,11 +1012,12 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 
 读数(口径写明,不与 6.8 的 59.7 MiB 对撞,那个是另一个 uptime):新进程 uptime 6 分钟时 `ps` 的 RSS **46.2 MiB / 18 线程**,同一刻 `systemctl show -p MemoryCurrent` = **33.8 MiB**。前者算共享的 text 页,后者是 cgroup 记的账,两个口径各是各的数。
 
-三个记下的事:
+四个记下的事:
 
 - **`file_cache` 现在没有观测面**:没有启动日志行,`/metrics` 里也没有它的那一对(只有响应缓存的 `orbweb_cache_budget_bytes` / `orbweb_cache_bytes_held` / `orbweb_cache_responses_total`)。线上因此只能证明它开着(这个键只有新二进制认,进程起来了就是开着),证明不了命中。要看得见,得照 `server.cache` 那一对加 gauge。
 - **响应缓存在 xg 上是空转**:`server.cache.max_bytes: 64m` 配着,但 `conf.d/*.yaml` 里没有一个 location 写 `cache:` —— `entries: 0` 不是刚重启才空,是本来就没有东西进得去。开哪个 location 是行为变化(内容新旧由缓存说话),没点头不动。
 - **约 12-28 有一次真续期**:`book.rust-doc.com` 剩 32 天,窗口是到期前 30 天(`auto_tls: renewing 30d before expiry`)。这是新二进制上第一次真的自动续期,过两天看一眼 `/certs` 的 `days_left` 有没有回到 90 附近。待观察那条(自签证 2027-02-22 进窗口)不变。
+- **一条与本次部署无关的既有错误**:13:00:54 `ERROR pingora_proxy] Fail to filter request: WriteError context: while writing h2 response to downstream cause: user error: unexpected frame type, status: 500, GET /images/favicon.ico, Host: book.rust-doc.com`。14 天内共 4 条(12-24、12-25 各一条,都在旧二进制上;12-26 两条一前一后),不是这 25 个提交带来的。分类是对的:指标里进的是 `status_class="err"`(1),不是 5xx —— 下游写失败就是没送出去;而它连访问日志那一行都没有(`Fail to filter request` 说的就是记那行日志的 filter 自己失败了)。像 Cloudflare 到源站那条 h2 流在响应写到一半时被 RST。
 
 部署机上的完整记录:`/root/orbweb-xg-issues.md`。
 
