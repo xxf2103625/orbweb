@@ -568,6 +568,7 @@ fn build_listeners(
         let table = Arc::new(ReloadableTable::new(
             listen.id.clone(),
             SiteTable::build(cfg, &listen.id)?,
+            listen.tls.is_some(),
         ));
         let app = Orbweb::new(
             listen.id.clone(),
