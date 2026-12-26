@@ -173,7 +173,28 @@ mod tests {
     use super::*;
 
     // Every test publishes under a kind of its own: the rings are keyed by kind, so nothing one
-    // test overflows can be seen by another.
+    // test overflows can be seen by another. The broadcast queue is not keyed that way — one per
+    // process, because a stream that carries both kinds has to be able to say which lines it
+    // skipped — so whoever subscribes reads its own kind out of the stream.
+
+    /// The next line of `kind` off the stream, skipping what the tests running beside this one
+    /// published. `publish` is synchronous, so a line this test wrote is already queued by the time
+    /// it asks: `Empty` means it is not coming.
+    fn recv_kind(rx: &mut broadcast::Receiver<Arc<Line>>, kind: &str) -> Arc<Line> {
+        loop {
+            match rx.try_recv() {
+                Ok(line) if line.kind == kind => return line,
+                Ok(_) => continue,
+                // Losing the place to a neighbour's flood is survivable: what matters is the next
+                // line of this kind, and one test's output is far smaller than the queue.
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(broadcast::error::TryRecvError::Empty) => {
+                    panic!("no line of kind {kind} reached the stream")
+                }
+                Err(why) => panic!("stream closed: {why}"),
+            }
+        }
+    }
 
     #[test]
     fn a_published_line_is_held_and_counted() {
@@ -261,11 +282,12 @@ mod tests {
         publish("test-bus", "before");
         let mut rx = subscribe();
         publish("test-bus", "arrives");
-        // A line published before subscribing is not queued: that is what the ring is for.
-        let line = rx.try_recv().expect("the line is queued");
-        assert_eq!(line.text, "arrives");
+        // A line published before subscribing is not queued: that is what the ring is for. It
+        // cannot show up here even read by kind — it predates `subscribe()`, and no other test
+        // publishes under this kind.
+        assert_eq!(recv_kind(&mut rx, "test-bus").text, "arrives");
         publish("test-bus", "later");
-        assert_eq!(rx.try_recv().expect("queued").text, "later");
+        assert_eq!(recv_kind(&mut rx, "test-bus").text, "later");
     }
 
     #[test]
