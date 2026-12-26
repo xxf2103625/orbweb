@@ -93,7 +93,7 @@ server:
 | POST | `/login` | `{"password":"…"}`(≤8 KiB) | `200 {"ok":true,"name":"orbweb","via":"session","csrf","expires_in":86400}` + 两个 `Set-Cookie`;body 不是那个形状 → `422`(`expected \`{"password":"<the admin password>"}\``);密码不对 → `401`(`that is not the admin password`,并计入这个地址的失败数);进程手上没密码 → `503`;一分钟内失败满 10 次 → `429` 带 `Retry-After` | 见「会话与 CSRF」 |
 | POST | `/logout` | — | `200 {"ok":true,"revoked":true\|false}`,两个 cookie 都被清掉(`Max-Age=0`) | `revoked:false` 只是「这次带来的 cookie 本来就不认识」(过期,或进程换过),对正要关标签的浏览器不必争论 |
 | POST | `/check` | 候选 YAML 全文 | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` |
-| PUT | `/config` | 候选 YAML 全文,`If-Match` 必填 | `200 {"ok":true,"version":N,"sites_before":…,"sites_after":…}`;带 `X-Orbweb-Stage: 1` 时结构性改动不再 409,见「写进去但没生效」 |
+| PUT | `/config` | 候选 YAML 全文,`If-Match` 必填 | `200 {"ok":true,"sites_after":6,"sites_before":6,"version":N}` —— 那两个是站点**条数**,不是名字表;带 `X-Orbweb-Stage: 1` 时结构性改动不再 409,见「写进去但没生效」 |
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
 | GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left","source"}]}`(`source` = `acme` / `config` / `listener`:谁供的这张证,也就决定谁会换掉它 —— `acme` 归续期扫描,`config` 归 reload,`listener` 要 `--upgrade`),开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued","awaiting_first_order","renewing"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
 | POST | `/certs/issue` | `{"site":"site-a"}`,可选 `"force":true` | `200` 那张证书的 names 与倒计时(与 `/certs` 里 `certificates` 的元素同形状);站点不存在 → `404`,没配 `server.auto_tls`(根本没有 CA 可下单)→ `422`,名字没解析到本机 listener → `422`,已经有一张证且没给 `force` → `409`,同一个名字正有一单在跑 → `409`,共用 `server.auto_tls.dir` 的另一个 orbweb 正拿着下单锁(等 15 秒仍未拿到)→ `409`,消息点名 `acme.lock` | **首次签发只能从这里下单**,续期由后台自动做,见 [08-tls-acme.md](08-tls-acme.md) |
@@ -138,7 +138,7 @@ server:
 
 - 校验(上面 1–4 步)一个字没放松,不过还是 `422`,文件不动;
 - 校验过了、而且能热应用 → 与不带这个头完全一样,响应里也不多字段;
-- 校验过了、但差的是结构性的东西 → 只走 5(原子写入口文件)+ 版本 +1 + 审计一行,然后回 `200 {"ok":true,"version":N,"sites_before":…,"sites_after":…,"applied":false,"restart_required":true,"structural":["upstream \`probe\` (added)"]}`。
+- 校验过了、但差的是结构性的东西 → 只走 5(原子写入口文件)+ 版本 +1 + 审计一行,然后回 `200 {"applied":false,"ok":true,"restart_required":true,"sites_after":6,"sites_before":6,"structural":["upstream \`probe\` (added)"],"version":N}`(实测原文,键按字母序)。
 
 三条要紧的取舍:
 
@@ -146,9 +146,11 @@ server:
 - **结构指纹、站点表、后端池都不动**,`<入口文件>.last-good/` 也不刷新 —— 这份配置从没被应用过,不能成为下次启动回退的目标。
 - **watcher 的基准跟着文件挪。**不挪的话这次写入在 `If-Match` 眼里就成了「盘上有一处没应用的改动」,之后每个写请求都吃 `412`,直到有人重启 —— 那比 409 更难解释。
 
-`applied:false` 不是失败,也不该被页面写成失败:后端页据此说「已写进 <文件>,要 `orbweb run --upgrade` 才接流量」,并把 `GET /sites` 的 `pending_upstreams` 那几个名字挂出来。不带这个头的调用方(脚本、配置页的保存)看到的还是原来的 409。
+`applied:false` 不是失败,也不该被页面写成失败:后端页据此说「已写进 <文件>,要 `orbweb run --upgrade` 才接流量」,并把 `GET /sites` 的 `pending_upstreams` 那几个名字挂出来。不带这个头的调用方(脚本)看到的还是原来的 409。
 
-**等待期内其余的写入怎么办。**指纹记的是**已应用**的那份,所以在 `probe` 真的生效之前,任何想「应用」的写入都还是 409(点名 `upstream \`probe\` (added)`),`If-Match` 反倒不会挡 —— 版本跟着文件走了,watcher 的基准也挪了,不会退化成一句「盘上有处没应用的改动」。这不是 bug:热应用不上的东西不该被假装应用。它的实际后果是「建了个等重启的后端之后,页面上别的写也做不了」,所以页面的两个「新建」(站点、后端)都带这个头:文件继续是唯一真源,改动一条条写进去,`--upgrade` 一次全带上。配置页的保存不带,那里要的是严格契约。
+**等待期内其余的写入怎么办。**指纹记的是**已应用**的那份,所以在 `probe` 真的生效之前,任何想「应用」的写入都还是 409(点名 `upstream \`probe\` (added)`),`If-Match` 反倒不会挡 —— 版本跟着文件走了,watcher 的基准也挪了,不会退化成一句「盘上有处没应用的改动」。这不是 bug:热应用不上的东西不该被假装应用。它的实际后果是「建了个等重启的后端之后,页面上别的写也做不了」,所以页面的两个「新建」(站点、后端)都带这个头:文件继续是唯一真源,改动一条条写进去,`--upgrade` 一次全带上。
+
+**配置页的保存也带。**它原来不带,为的是「写进去的就已经生效」这句更严格的话;但那一页编辑的是**入口文件的原文**,在 `upstreams:` 里加一个后端是最寻常的编辑之一,而 409 在那里没有出路 —— 页面不能对着用户自己改出来的原文说一句「去编辑文件」。严格性改由响应保住:`applied:false` 时页面把 `structural` 里后端的原话点名出来,并说清要 `orbweb run --upgrade`,绝不含糊成「已生效」。同理,处在等待窗口里(已经有一个没应用的结构改动)时,这一页还能继续写,不会像以前那样条条吃 409。
 
 错误码:
 

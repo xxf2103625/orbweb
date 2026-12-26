@@ -1655,6 +1655,23 @@ server: orbweb
 验证:`tmp/logs_check.sh` **39 passed / 0 failed**(新增两条:`slow` 行的前缀是 `[WARN  slow] [20…`、整行只有一个时间戳);`tmp/ws_check.sh` **45 passed / 0 failed**(`tmp/ws.yaml` 的 `access_log` 加 `slow: 300ms`,让夹具里每条隧道都超过它,断言没有任何 101 进 `slow`;正向那一半「普通慢请求照样告警」本来就在那条 `GET /slow` 上);`cargo test` **237/0**(新增 `the_slow_prefix_leaves_the_time_to_the_line_it_repeats`)、clippy 0、`tmp/m3_check.sh` 同轮 **347/0**。docs/04 的「落地与 `slow`」那节写了为什么除外、以及前缀只剩等级与 target。
 部署:23:27-23:33 上部署机,这一版把 6.44 与 6.45 一起带上去(产物 sha256 前缀 `a8cad07de69aaf5d`,构建 3m48s)。配置顺手加了 `account: "orbweb"`(值就是默认值,写出来是为了让「账号名从哪来」在文件里看得见),`sed -i` 之后补 `chown orbweb:orbweb` + `chmod 640`,`orbweb check` 通过。交接期间探针 **273 次、全部 `301 200`、0 次不寻常**;`MainPID` = pid 文件 = **3179303**,80/443/18080 同一个 pid,`pgrep` 只剩一个。公网实测:`/` → 307 + `location: /ui/`,`-L` 落 `200 / 1304 B`;`PUT /account` → **404**;`/whoami` 的 `name` = `orbweb`;公网 `POST /login` → 200,cookie 之后 `/whoami` 是 `via: session`;启动行 `管理员账号 orbweb,密码来自配置 server.admin.password`。**真 101 的验证**:23:33:52 与 23:34:59 两条 Chrome 的房间 WS(`rt=60.450` / `60.386`,阈值 500ms 的 120 倍)之后,`journalctl -u orbweb | grep -c "WARN  slow"` 仍是交接前的 50 —— 旧二进制上这两条都会是告警。备份 `/usr/local/bin/orbweb.prev-20261226-2330`、`/root/orbweb.yaml.bak-20261226-2330`。
 
+### 6.46 配置页的保存带上 `X-Orbweb-Stage`,那个 409 没了(已执行)
+
+先在预览实例上复现,拿到两边的原文。同一份候选(在 `upstreams:` 里加一个后端):
+
+```text
+不带这个头  409 {"error":"upstream `probe-structural` (added) changed; apply with `orbweb run --upgrade` (a reload applies sites, backend membership and per-upstream options)"}   文件一个字不动
+带 X-Orbweb-Stage: 1  200 {"applied":false,"ok":true,"restart_required":true,"sites_after":6,"sites_before":6,"structural":["upstream `probe-structural` (added)"],"version":2}
+```
+
+配置页编辑的就是**入口文件的原文**,在 `upstreams:` 里加后端是最寻常的编辑之一,而 409 在那里没有出路 —— 页面不能对着用户自己改出来的原文回一句「去编辑文件」。`docs/07` 原来写的是「配置页的保存不带,那里要的是严格契约」,现在改成也带,严格性改由响应保住。
+
+- `web/src/pages/Config.tsx` 的 `save()` 带上 `stage: true`,并补 `applied === false` 那一支:把 `structural` 里后端的原话点名出来 + 说清要 `orbweb run --upgrade`,不含糊成「已生效」。编辑器下面那句「保存 = 整份替换 + 应用」也换成两条腿都说清的写法。附带好处:已经有一个没应用的结构改动时(等待窗口里),这一页还能继续写,不再条条吃 409。
+- **顺带查出一个一直在打的问号**:那条成功消息显示「站点 ? → ?」。不是这次引入的 —— `ApplyResult.sites_before/after` 在 `web/src/api/types.ts` 里声明成 `string[]`,后端发的是**条数**(`src/admin.rs:1315`、`src/reload.rs:259` 都是 `usize`),`.length` 落在数字上是 `undefined`。类型改成 `number`、消息直接用数,docs/07 那两处的 `…` 换成实测原文并写明是条数。
+
+验证(浏览器里三条路各走一遍):加一行注释 → 「已写回并应用:站点 6 → 6」;加一个后端 → 「已写回 tmp/ui-preview.yaml,但这些热加载接不动,要 `orbweb run --upgrade`:upstream `probe-ui` (added)」,并且文件里真多了一项(不带这个头就是 409,一个字都不会写进去)、`GET /sites` 的 `pending_upstreams` 报出 `probe-ui`;再把它删掉 → 「已写回并应用:站点 6 → 6」(删掉之后与已应用那份已无结构差,所以是应用)。`pnpm exec tsc -b`、`pnpm lint` 干净,`pnpm test` 205/0。
+
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净

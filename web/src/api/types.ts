@@ -167,8 +167,9 @@ export interface ApplyResult {
   upstream?: string;
   servers?: unknown[];
   enabled?: boolean;
-  sites_before?: string[];
-  sites_after?: string[];
+  /** 站点**条数**,不是名字表(后端 `accepted_extra` 发的是 `usize`,见 `docs/07` 的 `PUT /config`) */
+  sites_before?: number;
+  sites_after?: number;
 }
 
 /** POST /check 与 POST /check/site 失败时的正文(422) */

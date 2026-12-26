@@ -96,12 +96,26 @@ export default function ConfigPage() {
       // 先校验再写:整份替换没有"只改这一行"的余地,过不了校验就该停在这里,而不是让后端 422
       await checkConfig(text);
       setErrors([]);
-      const result = await putConfig(text, force ? "*" : (query.data?.etag ?? null), { note });
+      // 这一页改的是文件原文,改到哪一行都有可能。不带 `X-Orbweb-Stage: 1` 时结构性那部分直接 409,
+      // 而在这里拿到 409 没有第二条路:这一页本来就写整个文件,连「先写进去、回头再升级」都做不了
+      // (`docs/07`:「写进去但没生效」)。带上它,能应用的照旧应用,应用不了的写进文件并点名。
+      const result = await putConfig(text, force ? "*" : (query.data?.etag ?? null), {
+        stage: true,
+        note,
+      });
       if (result.unchanged) {
         message.info(result.note ?? "文件里已经是这个内容,没有改动");
+      } else if (result.applied === false) {
+        // 文件写好了,进程接不动。点名是哪几项 —— 用后端的原话,不自己另译一套(`ApplyResult.structural`)。
+        message.warning(
+          `已写回 ${status.data?.config ?? "入口文件"},但这些热加载接不动,要 \`orbweb run --upgrade\`:${
+            (result.structural ?? []).join("、") || "见配置"
+          }`,
+          10,
+        );
       } else {
         message.success(
-          `已写回并应用:站点 ${result.sites_before?.length ?? "?"} → ${result.sites_after?.length ?? "?"}`,
+          `已写回并应用:站点 ${result.sites_before ?? "?"} → ${result.sites_after ?? "?"}`,
         );
       }
       setNote("");
@@ -201,7 +215,9 @@ export default function ConfigPage() {
                 aria-label="入口文件"
                 extra={
                   <>
-                    <span>保存 = 整份替换 + 应用,过不了校验不会写</span>
+                    <span>
+                      保存 = 整份替换,过不了校验不会写;能热应用的当场生效,热应用不了的(动 <code>listen:</code>、新增或删除后端)写进文件并点名,要 <code>orbweb run --upgrade</code>
+                    </span>
                   </>
                 }
               />
