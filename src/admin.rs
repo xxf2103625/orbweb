@@ -362,7 +362,10 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/check", post(check))
         .route("/reload", post(reload))
         .route("/sites", get(list_sites))
-        .route("/sites/{name}", get(get_site).put(put_site))
+        .route(
+            "/sites/{name}",
+            get(get_site).put(put_site).delete(delete_site),
+        )
         .route("/sites/{name}/enabled", put(put_site_enabled))
         .route("/check/site", post(check_site))
         .route("/whoami", get(whoami))
@@ -1732,6 +1735,43 @@ async fn put_site(
         &path,
         &edited,
         &format!("PUT /sites/{name}"),
+        &actor(&headers),
+        &[
+            ("site", json!(name)),
+            ("file", json!(path.display().to_string())),
+        ],
+    )
+    .await
+}
+
+/// `DELETE /sites/{name}` — cut one site's entry out of the file that defines it.
+///
+/// The entry's own lines go and nothing else does: the comment above an entry is not the entry's, so
+/// it stays with the file -- deleting a note nobody asked to delete is how a narrow edit turns into a
+/// rewrite. Validation is the ordinary one, so the refusal cases explain themselves: removing the
+/// last site is refused with `no \`sites\` defined` (orbweb serves no site at all is not a state worth
+/// writing), and so is removing an `&anchor` that something else in the file resolves through.
+///
+/// Nothing here is undoable. The page says so before it asks; the only snapshot the process keeps is
+/// the one a failed start falls back to, which is not a way back from a deliberate delete.
+async fn delete_site(
+    State(state): State<Arc<AdminState>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(stale) = precondition(&state, &headers) {
+        return Ok(stale);
+    }
+    let Some((path, text, span)) =
+        locate(&state, "site", &name, defines_site, edit::site_span).await?
+    else {
+        return Err(not_found(&state, "site", &name));
+    };
+    write_file(
+        &state,
+        &path,
+        &edit::splice(&text, &span.span, ""),
+        &format!("DELETE /sites/{name}"),
         &actor(&headers),
         &[
             ("site", json!(name)),
