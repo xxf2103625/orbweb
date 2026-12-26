@@ -48,7 +48,7 @@ server:
 
 `unix:/path` 没有端口也没有来源地址:`allow` 用不上(`check` 会警告),访问控制是 socket 文件自己的权限 —— orbweb 建完就 `chmod 0600`。启动时如果那个名字上还有人在听,新进程**不抢**,记一行 error 走开:抢过来会让旧进程在一个已被 `unlink` 的 inode 上继续服务,而路径上换成了新进程,两台机器一台 API。文件在、没人应答(崩溃留下的)就删掉重建,下次启动不必有人登录来 `rm`。
 
-操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权;没带这个头时,审计记的是账号名 `orbweb` —— 一个 CI 舰队共用这一个密码时,想分清「哪次是谁」就得带这个头,这是唯一的办法。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。cookie 登录的审计记的也是 `orbweb`,不是「某个浏览器」—— session 只是密码的另一种携带方式,审计里不该出现两种身份。
+操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权(写请求另有一个可选的 `X-Orbweb-Note` 头带「为什么」,见「审计」一节);没带这个头时,审计记的是账号名 `orbweb` —— 一个 CI 舰队共用这一个密码时,想分清「哪次是谁」就得带这个头,这是唯一的办法。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。cookie 登录的审计记的也是 `orbweb`,不是「某个浏览器」—— session 只是密码的另一种携带方式,审计里不该出现两种身份。
 
 ## 会话与 CSRF
 
@@ -208,7 +208,13 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
   ```
 
 - 实现是一次全表扫描(键是哈希,反推不回 URL),用与写入同一把锁。一次发布调几次无所谓,不要拿它当每请求的接口。
-- 只清存储,不动配置:不要求 `If-Match`,不产生新版本,不进审计日志(审计记的是配置变更),但会在错误日志里留一行 `admin POST /cache/purge: N purged`。
+- 只清存储,不动配置:不要求 `If-Match`,不产生新版本,不进审计日志(审计记的是配置变更),但会在错误日志里留一行(实测原文;行里那段目标是 `url …`、`prefix …`、`site …` 或 `the whole cache` 四种之一):
+
+  ```
+  admin POST /cache/purge the whole cache: 0 entries purged, 0 bytes freed
+  ```
+
+  带 `X-Orbweb-Note` 时行尾多一段 ` note="…"`(见「审计」一节)—— 这次清理没有审计行可记,错误日志是唯一留下「为什么清」的地方。
 - `server.cache.max_bytes: 0` 时根本没有存储,返回 `409` 而不是 `200 purged:0`,免得脚本以为清干净了。
 
 ## 看日志:`/logs` 与 `/logs/stream`
@@ -250,17 +256,38 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | `Acme::plan()` / `logger::set()` | `acme.rs` / `logger.rs` | `/certs` 的 `planned`(含 `awaiting_first_order`)、`/log/level` |
 | `live::publish(kind, line)` | `live.rs` | 日志进环形缓冲与广播的两条路:`logger.rs` 的 `Log::log`(错误日志,以及没有 `file` 的访问日志)与 `proxy.rs` 写完访问日志文件之后 |
 
-`ReloadService` 现在只剩「等 `SIGHUP`,调 `applier.apply(Source::File, "sighup")`」。把校验与换表抽成 `Applier` 而不是让 API 直接调 `ReloadableTable::replace`(它仍是私有的),是为了「文件是唯一真源」这条不变量只有一条实现路径:API 改配置与 `SIGHUP` 改配置接受同一套配置、拒绝同一套改动、留同一种日志,不存在「内存新、文件旧」的中间状态。开了 `server.watch_config` 也不会因此多跑一次:每次成功应用都会按新配置重取文件指纹,API 自己写的那次文件变化不算带外编辑。
+`ReloadService` 现在只剩「等 `SIGHUP`,调 `applier.apply(Source::File, "sighup", None)`」(第三个参数是 `X-Orbweb-Note` 的备注,信号没有可问的人,所以是 `None`)。把校验与换表抽成 `Applier` 而不是让 API 直接调 `ReloadableTable::replace`(它仍是私有的),是为了「文件是唯一真源」这条不变量只有一条实现路径:API 改配置与 `SIGHUP` 改配置接受同一套配置、拒绝同一套改动、留同一种日志,不存在「内存新、文件旧」的中间状态。开了 `server.watch_config` 也不会因此多跑一次:每次成功应用都会按新配置重取文件指纹,API 自己写的那次文件变化不算带外编辑。
 
 ## 审计
 
-审计是一行一次的 JSONL(`server.admin.audit_log`),只在应用成功后追加:
+审计是一行一次的 JSONL(`server.admin.audit_log`),只在应用成功后追加。键按**字母序**落盘(serde_json 的 Map 是 `BTreeMap`,不是 `json!` 里的书写顺序),下面是实测原文:
 
 ```json
-{"ts":"2026-12-24T03:47:52Z","actor":"alice","version":2,"from_file":false}
+{"actor":"orbweb","from_file":false,"ts":"2026-12-26T10:21:02Z","version":42}
 ```
 
 `from_file` 分的是「谁动的手」:`true` = 从磁盘上看到的(`SIGHUP`、`POST /reload`、watcher 轮询到的外部编辑),`false` = 有人通过 API 写的。`PUT /sites/{name}` 与 `PUT /upstreams/{name}/servers` 虽然也落到文件里,但它们是 API 写的,记 `false`。
+
+带备注的那次写入多一个 `note` 键(同样是实测原文,`tmp/m3_check.sh` 断言的就是它):
+
+```json
+{"actor":"orbweb","from_file":false,"note":"替甲站点换发版","ts":"2026-12-26T10:04:53Z","version":3}
+```
+
+`note` 来自可选的 `X-Orbweb-Note` 头,值是 `encodeURIComponent(文本)`(纯 ASCII 的 percent-encoded UTF-8;`curl -H` 直接发原始 UTF-8 也照收)。后端解码之后:把 `\r` 与 `\n` 换成空格、trim,空串等于没带,超过 **200 个字符**按**字符**截断(按字节切会切坏多字节字符,截出来的那一行就不再是合法 JSON)。中文按原样写进 JSON,不做 `\u` 转义 —— 这一行是给人 `grep` 的。
+
+有备注时,错误日志那一行在**原句末尾**追加 ` note="<文本>"`,原句一个字不动(已有的 grep 靠的就是原句):
+
+```
+admin PUT /sites/one: configuration 3 applied by `orbweb` note="替甲站点换发版"
+admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site: true` to catch unmatched hosts; … note="坏配置"
+```
+
+被拒的改动也带备注:它不进审计(没有变更可记),但「为什么」正是被拒之后最该留下的一句。
+
+认这个头的是十个写端点。改配置的那六个 —— `PUT /config`、`POST /reload`、`PUT /sites/{name}`、`PUT /sites/{name}/enabled`、`DELETE /sites/{name}`、`PUT /upstreams/{name}/servers` —— 备注进审计行,也进错误日志;改运行状态的那四个 —— `POST /cache/purge`、`PUT /log/level`、`POST /certs/issue`、`PUT /account` —— 压根没有审计行(审计只记配置变更),备注只在错误日志里。`POST /login` 不认这个头。
+
+**备注只进日志,不进配置**:入口文件里不会多出 `note:`,所以 `GET /config`、配置 diff、`orbweb.yaml.last-good/` 那份快照都看不见它;想知道某一次变更为什么发生,只有审计行与错误日志两处。键是「有就有、没有就没有」,从不写空串:每行都挂一个 `"note":""` 的审计文件答不出「哪些变更带了理由」这句话。`SIGHUP` 与 watcher 没有可问的人,它们的行不带 `note`(`actor` 已经说明了是谁)。
 
 ## 上一次能用的配置
 
@@ -290,7 +317,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,289 项断言):
+已验的(`tmp/m3_check.sh`,354 项断言):
 
 - 没有 `server.admin` 就没有端口;配了它就一定有密码可查(写的或生成的),没有「不配凭据就匿名可读」这一档。
 - 没写 `password` 时:第一次启动在同目录写出 `admin-account.txt`(0600,两行:账号、密码),console 里有那两行中文;第二次启动沿用并说明;删掉文件再启动就是另一个密码;第一行不像账号或第二行没有密码就换一个新的并覆盖写回并说清哪一行不对;第一行改成别的名字,启动行、`/whoami`、`POST /login`、登录日志都跟着叫那个名;`check` 不写它。`tmp/m3_check.sh` 逐条断言。
@@ -315,6 +342,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - `unix:` 那个实例:socket 是 `0600`,对的密码在上面读得到 `/metrics`、错的密码一样 `401`,第二个进程遇到有人在听的名字不抢、崩溃留下的文件下次启动清掉。
 - `check`:`unix:/path` 通过;`unix:` 后面没路径、`allow` 项不像地址、`password` 写成空串都被拒绝;`password` 短于 12 字符只警告。旧的 `token:`/`tokens:` 现在是 `unknown field \`token\`, expected one of \`listen\`, \`password\`, \`allow\`, \`real_ip_from\`, \`audit_log\`, \`ui\``。
 - 审计的 `actor`:带了 `X-Orbweb-Actor` 取那个值,没带就是账号名 `orbweb`(cookie 登录也是它,不是「某个浏览器」)。
+- 审计的 `note` 与日志行尾的 ` note="…"`(`tmp/m3_check.sh` 逐条断言):中文备注按原样进审计行;备注里的 `%0A` 变成空格,所以一次变更仍只多一行(断言审计行数);不带这个头时那一行里没有 `note` 键;250 字的备注截到 200 字;被拒的写带着备注回 `422`,日志行尾照样有 ` note="…"`,但不多审计行。
 - 日志的两种读法(`tmp/logs_check.sh`,36 项):只进 stderr 的访问行与进文件的访问行出现在同一条流里;`slow` 行归 `error`;`kind=both` 按 `seq` 有序;认不出的 `kind` 是 `400`;密码读得到、错密码与不带都是 `401`;`follow=0` 读完即断;订阅之后写的行自己到达并带数字 id;按 id 续传不重不漏;环形缓冲写满后续传得到 `gap` 并报出丢了几行;超过 8 KiB 的行在流里截断、在文件里完整。
 - 后端集合运行期增删:`GET /status` 里池子跟着 `PUT` 变,新池子立刻接流量。
 - `GET /sites`:文件里定义的每一行都在(`name`/`server_names`/`listen`/`enabled`/`live`/`locations`/`upstreams`/`file`),定义在 fragment 里的那一行点名那个 fragment;有人改了 fragment 还没应用 → 那几行 `live: false`,`POST /reload` 之后回到 `true`。

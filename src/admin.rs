@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Extension, Path, Query, Request, State};
+use axum::extract::{Extension, FromRequestParts, Path, Query, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive};
@@ -63,6 +64,85 @@ fn wants_stage(headers: &HeaderMap) -> bool {
         .get(STAGE_HEADER)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| matches!(value.trim(), "1" | "true"))
+}
+
+/// `X-Orbweb-Note: <encodeURIComponent(text)>` on a write: why the operator made this change. The
+/// page encodes it because a header value cannot carry a newline and can barely carry Chinese, and
+/// the reason for the whole header is that a configuration line says *what* changed and never why.
+/// The note goes into the audit row and the error log, and never into the entry file: `GET /config`,
+/// a diff of the configuration and the last-good snapshot stay byte-for-byte what the operator's own
+/// editor would have written. The four writes that change running state instead of the configuration
+/// (`POST /cache/purge`, `PUT /log/level`, `POST /certs/issue`, `PUT /account`) have no audit row to
+/// put it in, so there it is the error log or nothing.
+const NOTE_HEADER: &str = "x-orbweb-note";
+
+/// How long a note may get, counted in characters. A log line that needs three terminal widths to
+/// read explains nothing; 200 is longer than any sentence worth quoting at 3am and is what the
+/// page's field allows.
+const NOTE_MAX_CHARS: usize = 200;
+
+/// Why a write happened: the cleaned `X-Orbweb-Note` text, which goes into the audit row and onto
+/// the end of the write's log line.
+struct Note(Option<String>);
+
+impl Note {
+    /// The cleaned text, which is what the audit row stores; `None` when the caller sent nothing
+    /// worth logging.
+    fn text(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+
+    /// The tail for a log line a handler writes itself: see [`note_tail`].
+    fn tail(&self) -> String {
+        note_tail(self.text())
+    }
+}
+
+/// The tail a note adds to a log line: ` note="…"` with one space in front, or nothing at all — a
+/// write that sent no note has to log the exact sentence it logged before this header existed, so
+/// the greps people already run keep working.
+fn note_tail(note: Option<&str>) -> String {
+    match note {
+        Some(text) => format!(" note=\"{text}\""),
+        None => String::new(),
+    }
+}
+
+impl<S> FromRequestParts<S> for Note
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Infallible> {
+        Ok(Note(
+            parts
+                .headers
+                .get(NOTE_HEADER)
+                .and_then(|value| note_text(value.as_bytes())),
+        ))
+    }
+}
+
+/// Percent-decode a note, flatten it onto one line, and cut it to [`NOTE_MAX_CHARS`] characters.
+///
+/// Decoding is lossy rather than rejected because the header is a courtesy, not a contract the
+/// caller can fail: a CLI that sends the text raw (`curl -H 'X-Orbweb-Note: 轮换密钥'`) gets its note
+/// logged too. Newlines become spaces rather than being stripped — `note="a\nb"` glued into one
+/// line would otherwise forge a second audit entry, which is the one thing a free-text field in a
+/// log line must not be able to do. Truncation counts characters, so a note cut at the limit
+/// cannot end in half a UTF-8 sequence.
+fn note_text(raw: &[u8]) -> Option<String> {
+    let decoded = percent_encoding::percent_decode(raw).decode_utf8_lossy();
+    let flat: String = decoded
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    let text = flat.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.chars().take(NOTE_MAX_CHARS).collect())
 }
 
 /// The cookie `POST /login` sets: `HttpOnly`, so a script that got injected into the page cannot
@@ -1296,28 +1376,34 @@ enum Write {
 }
 
 /// Run one whole-configuration change past the `Applier` and answer with what it did.
+///
+/// `note` is the caller's `X-Orbweb-Note` text: it goes to [`Applier::apply`] for the audit row, and
+/// its [`note_tail`] onto the log line this function owns.
 async fn apply_config(
     state: &Arc<AdminState>,
     write: Write,
     what: &str,
     actor: &str,
+    note: Option<&str>,
 ) -> Result<Response, ApiError> {
     let applier = state.applier.clone();
     let who = actor.to_string();
+    let why = note.map(str::to_string);
     let outcome = blocking(move || match write {
-        Write::Files => applier.apply(Source::File, &who),
-        Write::Entry(text) => applier.apply(Source::Text(&text), &who),
+        Write::Files => applier.apply(Source::File, &who, why.as_deref()),
+        Write::Entry(text) => applier.apply(Source::Text(&text), &who, why.as_deref()),
     })
     .await
     .map_err(ApiError::Reject);
+    let tail = note_tail(note);
     // Which endpoint the change came from is the half of the log line nobody else knows, so it is
     // logged here rather than where the status is chosen.
     match &outcome {
         Ok(applied) => log::info!(
-            "admin {what}: configuration {} applied by `{actor}`",
+            "admin {what}: configuration {} applied by `{actor}`{tail}",
             applied.version
         ),
-        Err(error) => log::warn!("admin {what} refused: {}", error.message()),
+        Err(error) => log::warn!("admin {what} refused: {}{tail}", error.message()),
     }
     let applied = outcome?;
     Ok(accepted(
@@ -1342,12 +1428,17 @@ enum Written {
 /// decides *how* the change goes in -- the entry file is validated as a whole configuration before a
 /// byte of it moves, a fragment has to be on the disk to be validated at all -- and the answer is
 /// the `{"ok": true, "version": …}` tail with the handler's own fields added to it.
+///
+/// `note` is the caller's `X-Orbweb-Note` text, for the audit row; every line this path writes gets
+/// its [`note_tail`], a refusal most of all -- a change that was said no to is the one whose reason
+/// somebody will go looking for.
 async fn write_file(
     state: &Arc<AdminState>,
     path: &std::path::Path,
     text: &str,
     what: &str,
     actor: &str,
+    note: Option<&str>,
     extra: &[(&str, serde_json::Value)],
 ) -> Result<Response, ApiError> {
     let applier = state.applier.clone();
@@ -1355,27 +1446,28 @@ async fn write_file(
     let path = path.to_path_buf();
     let text = text.to_string();
     let who = actor.to_string();
+    let why = note.map(str::to_string);
     let outcome = blocking(move || {
         if path == entry {
             // A byte-identical write to the entry file is the same nothing a byte-identical write to
             // a fragment is. Without this question the entry-file answer to "I already wrote this"
             // is a new version and a new audit line -- and the `unchanged` field
             // the page branches on means "the entry happens to live in a fragment".
-            if let Some(note) = applier.already_holds(&text) {
-                return Ok(Written::Unchanged(note));
+            if let Some(message) = applier.already_holds(&text) {
+                return Ok(Written::Unchanged(message));
             }
             return applier
-                .apply(Source::Text(&text), &who)
+                .apply(Source::Text(&text), &who, why.as_deref())
                 .map(|applied| Written::Applied(applied.version))
                 .map_err(ApiError::Reject);
         }
-        match applier.apply_file_edit(&path, &text, &who) {
+        match applier.apply_file_edit(&path, &text, &who, why.as_deref()) {
             Ok(applied) => Ok(Written::Applied(applied.version)),
             Err(EditError::Io(message)) => Err(ApiError::Io(message)),
             // Nothing moved and no version was spent; the answer is still `ok`, because the caller
             // asked for the file to say this and it does. Which file already said it is the
             // `Applier`'s to name, and a write that changed nothing is otherwise invisible.
-            Err(EditError::NoChange(note)) => Ok(Written::Unchanged(note)),
+            Err(EditError::NoChange(message)) => Ok(Written::Unchanged(message)),
             Err(EditError::Refused { reject, restored }) => Err(ApiError::Refused {
                 path,
                 reject,
@@ -1384,26 +1476,27 @@ async fn write_file(
         }
     })
     .await;
+    let tail = note_tail(note);
     let mut body = serde_json::Map::new();
     body.insert("ok".to_string(), json!(true));
     match outcome {
         Ok(Written::Applied(version)) => {
-            log::info!("admin {what}: configuration {version} applied by `{actor}`")
+            log::info!("admin {what}: configuration {version} applied by `{actor}`{tail}")
         }
-        Ok(Written::Unchanged(note)) => {
-            log::debug!("admin {what}: {note}");
+        Ok(Written::Unchanged(message)) => {
+            log::debug!("admin {what}: {message}{tail}");
             body.insert("unchanged".to_string(), json!(true));
-            body.insert("note".to_string(), json!(note));
+            body.insert("note".to_string(), json!(message));
         }
         // A disk that would not answer is not a refusal. `refused` in this file means the applier
         // said no to a configuration; a full disk or a deleted fragment has to stay findable
         // without dragging every genuine refusal into the grep with it.
         Err(error @ ApiError::Io(_)) => {
-            log::error!("admin {what}: {}", error.message());
+            log::error!("admin {what}: {}{tail}", error.message());
             return Err(error);
         }
         Err(error) => {
-            log::warn!("admin {what} refused: {}", error.message());
+            log::warn!("admin {what} refused: {}{tail}", error.message());
             return Err(error);
         }
     }
@@ -1497,13 +1590,22 @@ async fn check(State(state): State<Arc<AdminState>>, body: String) -> Result<Res
 async fn put_config(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
+    note: Note,
     body: String,
 ) -> Result<Response, ApiError> {
     if let Some(stale) = precondition(&state, &headers) {
         return Ok(stale);
     }
+    let tail = note_tail(note.text());
     if !wants_stage(&headers) {
-        return apply_config(&state, Write::Entry(body), "PUT /config", &actor(&headers)).await;
+        return apply_config(
+            &state,
+            Write::Entry(body),
+            "PUT /config",
+            &actor(&headers),
+            note.text(),
+        )
+        .await;
     }
     // Staged: the same validation, the same file, and a structural difference that is reported
     // instead of fatal. A change that turns out to be applicable is applied by the same call, so
@@ -1511,18 +1613,19 @@ async fn put_config(
     let applier = state.applier.clone();
     let actor_name = actor(&headers);
     let who = actor_name.clone();
-    let outcome = blocking(move || applier.apply_or_stage(&body, &who)).await;
+    let why = note.text().map(str::to_string);
+    let outcome = blocking(move || applier.apply_or_stage(&body, &who, why.as_deref())).await;
     match &outcome {
         Ok(applied) if applied.staged.is_empty() => log::info!(
-            "admin PUT /config: configuration {} applied by `{actor_name}`",
+            "admin PUT /config: configuration {} applied by `{actor_name}`{tail}",
             applied.version
         ),
         Ok(applied) => log::info!(
-            "admin PUT /config: 版本 {} 写进文件但没应用({}) by `{actor_name}`",
+            "admin PUT /config: 版本 {} 写进文件但没应用({}) by `{actor_name}`{tail}",
             applied.version,
             applied.staged.join("、")
         ),
-        Err(error) => log::warn!("admin PUT /config refused: {}", error.message()),
+        Err(error) => log::warn!("admin PUT /config refused: {}{tail}", error.message()),
     }
     let applied = outcome.map_err(ApiError::Reject)?;
     let extra: Vec<(&str, serde_json::Value)> = if applied.staged.is_empty() {
@@ -1600,6 +1703,7 @@ async fn put_servers(
     State(state): State<Arc<AdminState>>,
     Path(name): Path<String>,
     headers: HeaderMap,
+    note: Note,
     Json(body): Json<ServersBody>,
 ) -> Result<Response, ApiError> {
     if let Some(stale) = precondition(&state, &headers) {
@@ -1632,6 +1736,7 @@ async fn put_servers(
         &edited,
         &format!("PUT /upstreams/{name}/servers"),
         &actor(&headers),
+        note.text(),
         &[
             ("upstream", json!(name)),
             (
@@ -1701,6 +1806,7 @@ async fn put_site(
     State(state): State<Arc<AdminState>>,
     Path(name): Path<String>,
     headers: HeaderMap,
+    note: Note,
     body: String,
 ) -> Result<Response, ApiError> {
     if let Some(stale) = precondition(&state, &headers) {
@@ -1736,6 +1842,7 @@ async fn put_site(
         &edited,
         &format!("PUT /sites/{name}"),
         &actor(&headers),
+        note.text(),
         &[
             ("site", json!(name)),
             ("file", json!(path.display().to_string())),
@@ -1758,6 +1865,7 @@ async fn delete_site(
     State(state): State<Arc<AdminState>>,
     Path(name): Path<String>,
     headers: HeaderMap,
+    note: Note,
 ) -> Result<Response, ApiError> {
     if let Some(stale) = precondition(&state, &headers) {
         return Ok(stale);
@@ -1773,6 +1881,7 @@ async fn delete_site(
         &edit::splice(&text, &span.span, ""),
         &format!("DELETE /sites/{name}"),
         &actor(&headers),
+        note.text(),
         &[
             ("site", json!(name)),
             ("file", json!(path.display().to_string())),
@@ -1977,6 +2086,7 @@ async fn put_site_enabled(
     State(state): State<Arc<AdminState>>,
     Path(name): Path<String>,
     headers: HeaderMap,
+    note: Note,
     Json(body): Json<EnabledBody>,
 ) -> Result<Response, ApiError> {
     if let Some(stale) = precondition(&state, &headers) {
@@ -2015,6 +2125,7 @@ async fn put_site_enabled(
         &edited,
         &format!("PUT /sites/{name}/enabled"),
         &actor(&headers),
+        note.text(),
         &[
             ("site", json!(name)),
             ("enabled", json!(body.enabled)),
@@ -2152,7 +2263,8 @@ async fn get_log_level() -> Response {
 /// is a debugging act, and a process that came back up at debug on its own would be surprising in a
 /// different way. `RUST_LOG` stays the start-up answer, and the access log's own file settings are
 /// configuration — those go through `PUT /config`.
-async fn put_log_level(Json(body): Json<LogLevelBody>) -> Response {
+async fn put_log_level(note: Note, Json(body): Json<LogLevelBody>) -> Response {
+    let tail = note.tail();
     let level = match crate::logger::parse_level(&body.level) {
         Ok(level) => level,
         Err(e) => {
@@ -2167,8 +2279,10 @@ async fn put_log_level(Json(body): Json<LogLevelBody>) -> Response {
     // cannot explain why a stretch of it is empty.
     let level = crate::logger::name(level);
     match &body.target {
-        Some(target) => log::error!("log level for {target} set to {level} over the Admin API"),
-        None => log::error!("log level set to {level} over the Admin API"),
+        Some(target) => {
+            log::error!("log level for {target} set to {level} over the Admin API{tail}")
+        }
+        None => log::error!("log level set to {level} over the Admin API{tail}"),
     }
     Json(crate::logger::report()).into_response()
 }
@@ -2184,7 +2298,8 @@ struct AccountBody {
 /// file next to the configuration is rewritten so the next start agrees with this one. A directory
 /// that will not take the file does not refuse the rename -- the answer says `persisted: false`, and
 /// the name comes back on restart, the same deal a generated password makes at start-up.
-async fn put_account(State(state): State<Arc<AdminState>>, req: Request) -> Response {
+async fn put_account(State(state): State<Arc<AdminState>>, note: Note, req: Request) -> Response {
+    let tail = note.tail();
     // Read the body by hand like `/login` does, so a wrong shape gets this API's `{"error": …}` shape
     // instead of the extractor's plain-text rejection.
     let bytes = match axum::body::to_bytes(req.into_body(), 8 * 1024).await {
@@ -2226,7 +2341,7 @@ async fn put_account(State(state): State<Arc<AdminState>>, req: Request) -> Resp
         }
     }
     state.set_account_name(name);
-    log::info!("admin: account renamed from `{previous}` to `{name}` over the Admin API");
+    log::info!("admin: account renamed from `{previous}` to `{name}` over the Admin API{tail}");
     Json(body).into_response()
 }
 
@@ -2247,6 +2362,8 @@ struct IssueBody {
 /// thirty days.
 async fn issue_cert(
     State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    note: Note,
     Json(body): Json<IssueBody>,
 ) -> Result<Response, ApiError> {
     let Some(acme) = &state.acme else {
@@ -2255,9 +2372,23 @@ async fn issue_cert(
             "server.auto_tls is not configured, so there is no CA to order from".to_string(),
         ));
     };
+    let tail = note.tail();
+    // `acme.rs` logs the order it sends; these two lines are the endpoint's own record of who asked
+    // and who said no, which is what a note has to ride on -- an issuance changes nothing in the
+    // configuration, so the audit row and the version never see it either.
     match acme.issue_now(&body.site, body.force).await {
-        Ok(summary) => Ok(Json(summary).into_response()),
-        Err(e) => Err(ApiError::Issue(e)),
+        Ok(summary) => {
+            log::info!(
+                "admin POST /certs/issue: order for site `{}` sent by `{}`{tail}",
+                body.site,
+                actor(&headers)
+            );
+            Ok(Json(summary).into_response())
+        }
+        Err(e) => {
+            log::warn!("admin POST /certs/issue refused: {e}{tail}");
+            Err(ApiError::Issue(e))
+        }
     }
 }
 
@@ -2306,8 +2437,10 @@ fn looks_like_key(target: &str) -> bool {
 /// zero entries and says so.
 async fn purge_cache(
     State(state): State<Arc<AdminState>>,
+    note: Note,
     Json(body): Json<PurgeBody>,
 ) -> Result<Response, ApiError> {
+    let tail = note.tail();
     let Some(store) = crate::cache::handle() else {
         return Err(ApiError::Status(
             StatusCode::CONFLICT,
@@ -2379,7 +2512,7 @@ async fn purge_cache(
     };
     let (count, freed) = store.purge_matching(&matcher);
     log::info!(
-        "admin POST /cache/purge {what}: {count} entr{} purged, {freed} bytes freed",
+        "admin POST /cache/purge {what}: {count} entr{} purged, {freed} bytes freed{tail}",
         if count == 1 { "y" } else { "ies" }
     );
     Ok(Json(json!({
@@ -2476,15 +2609,49 @@ const HEADER_FILE: HeaderName = HeaderName::from_static("x-orbweb-file");
 async fn reload(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
+    note: Note,
 ) -> Result<Response, ApiError> {
-    apply_config(&state, Write::Files, "POST /reload", &actor(&headers)).await
+    apply_config(
+        &state,
+        Write::Files,
+        "POST /reload",
+        &actor(&headers),
+        note.text(),
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{bind_waiting, forwarded_client, matches_token};
+    use super::{Note, bind_waiting, forwarded_client, matches_token, note_text};
     use ipnet::IpNet;
     use std::time::Duration;
+
+    #[test]
+    fn a_note_is_decoded_flattened_and_cut_to_the_limit() {
+        // What the page sends: `encodeURIComponent(text)`.
+        assert_eq!(
+            note_text(b"%E6%9B%BF%E7%94%B2%E7%AB%99%E7%82%B9%E6%8D%A2%E5%8F%91%E7%89%88")
+                .as_deref(),
+            Some("替甲站点换发版")
+        );
+        // A note that arrives raw, as a `curl -H` would send it, is still a note.
+        assert_eq!(note_text("回滚".as_bytes()).as_deref(), Some("回滚"));
+        // A newline would forge a second audit line out of one write, so it becomes a space.
+        assert_eq!(note_text(b"one%0Atwo").as_deref(), Some("one two"));
+        assert_eq!(note_text(b"one\r\ntwo").as_deref(), Some("one  two"));
+        // Whitespace only is the same as no header at all: nothing gets appended.
+        assert_eq!(note_text(b"%0A%20%09").as_deref(), None);
+        // The limit counts characters, so cutting cannot end the line inside a UTF-8 sequence.
+        let cut = note_text("证".repeat(260).as_bytes()).expect("a long note is still a note");
+        assert_eq!(cut, "证".repeat(200));
+        // And what rides on the log line is the sentence's tail, quoted, with one space in front.
+        assert_eq!(
+            Note(Some(cut)).tail(),
+            format!(" note=\"{}\"", "证".repeat(200))
+        );
+        assert_eq!(Note(None).tail(), "");
+    }
 
     #[tokio::test]
     async fn a_port_held_by_the_retired_process_is_taken_when_it_lets_go() {

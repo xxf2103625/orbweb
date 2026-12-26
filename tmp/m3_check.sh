@@ -17,6 +17,7 @@ ok()   { pass=$((pass+1)); printf 'ok   %s\n' "$1"; }
 bad()  { fails+=("$1"); printf 'FAIL %s\n       got: %s\n' "$1" "$2"; }
 want() { [ "$2" = "$3" ] && ok "$1" || bad "$1" "want $3, got $2"; }
 has()  { case "$2" in *"$3"*) ok "$1";; *) bad "$1" "no '$3' in: $2";; esac; }
+hasnt() { case "$2" in *"$3"*) bad "$1" "found '$3' in: $2";; *) ok "$1";; esac; }
 
 req() { # req HOST PATH -> "<status>\n<body>"
   local code
@@ -456,6 +457,68 @@ has "  naming the file whose contents already said this" "$(printf '%s' "$r" | f
   "tmp/m3-live.yaml already holds this configuration"
 has "the other site is still there" "$(grep -c 'name: gone' $CFG)" "1"
 has "and the file's own comments survived" "$(grep -c '# Nothing listens here' $CFG)" "1"
+
+# --- X-Orbweb-Note: why the change happened -----------------------------------
+# The configuration records *what* changed; the note is the operator's reason, and it belongs in the
+# audit row and the error log -- never in the entry file, which is why these assertions read the
+# audit file and never `GET /config`.
+note_zh='X-Orbweb-Note: %E6%9B%BF%E7%94%B2%E7%AB%99%E7%82%B9%E6%8D%A2%E5%8F%91%E7%89%88' # 替甲站点换发版
+# The sentence this endpoint logged before the header existed, timestamp and version aside: the note
+# has to hang on the end of exactly that sentence, because the greps people already run are the
+# reason the sentence may not move.
+plain=$(grep 'admin PUT /sites/one: configuration' tmp/m3-run.log | tail -1 \
+  | sed -E 's/^\[[^]]*\] //; s/configuration [0-9]+/configuration N/')
+ver=$(api GET /status '' | field .version)
+r=$(api PUT /sites/one "${edited/upstream: app-a/upstream: app-b}" "If-Match: $ver" "$note_zh")
+want "a write with a note is an ordinary write" "$(printf '%s' "$r" | code_of)" "200"
+# Raw UTF-8, not `\u`-escaped: the row is read by `grep` and by a person at 3am.
+has "the audit row carries the note as its own key" "$(tail -1 tmp/m3-audit.log)" \
+  '"note":"替甲站点换发版"'
+want "  with the text exactly as it was typed" "$(tail -1 tmp/m3-audit.log | field .note)" "替甲站点换发版"
+noted=$(grep 'admin PUT /sites/one: configuration' tmp/m3-run.log | tail -1 \
+  | sed -E 's/^\[[^]]*\] //; s/configuration [0-9]+/configuration N/')
+want "  and the error log keeps the old sentence with the note after it" \
+  "$noted" "$plain note=\"替甲站点换发版\""
+
+# `%0A` is what `encodeURIComponent` makes of a newline typed in the box, and both places the note
+# goes are one-line formats: a surviving newline would forge a second audit row out of one change,
+# which is the one thing a free-text field in a log line must not be able to do. So the row count is
+# the assertion -- a newline that came through would have made it two.
+rows=$(wc -l < tmp/m3-audit.log | tr -d ' ')
+r=$(api PUT /sites/one "$edited" "If-Match: *" 'X-Orbweb-Note: a%0Ab')
+want "a note with a newline in it is accepted" "$(printf '%s' "$r" | code_of)" "200"
+want "  and it is one audit row, not two" "$(wc -l < tmp/m3-audit.log | tr -d ' ')" "$((rows + 1))"
+has "  with the newline turned into a space" "$(tail -1 tmp/m3-audit.log)" '"note":"a b"'
+want "  and one error-log line carrying it, not two" "$(grep -c 'note="a b"' tmp/m3-run.log)" "1"
+want "  and nothing after the newline became a line of its own" \
+  "$(grep -c '^b"' tmp/m3-run.log)" "0"
+
+# No header, no key: an audit file whose every row ends `"note":""` cannot answer "which changes came
+# with a reason", and the writes that predate this header have to keep producing the rows they always
+# did. `POST /reload` is the cheapest write that always spends a version.
+want "a write without the header still applies" "$(api POST /reload '' | code_of)" "200"
+hasnt '  and its row has no `note` key at all' "$(tail -1 tmp/m3-audit.log)" '"note"'
+
+# 250 characters in, 200 out, counted as characters: a cut by bytes would land inside a multi-byte
+# character and leave a row that is not valid UTF-8, and a note nobody can finish reading is the
+# reason for a limit in the first place.
+long=$(printf '证%.0s' $(seq 250))
+r=$(api POST /reload '' "X-Orbweb-Note: $(jq -rn --arg s "$long" '$s|@uri')")
+want "a long note is accepted" "$(printf '%s' "$r" | code_of)" "200"
+want "  and the row holds its first 200 characters" "$(tail -1 tmp/m3-audit.log | field .note)" \
+  "$(printf '证%.0s' $(seq 200))"
+
+# A refusal is when the reason matters most -- the change did not happen, and somebody is going to
+# ask why -- so the refusal line carries the note too.
+rows=$(wc -l < tmp/m3-audit.log | tr -d ' ')
+r=$(api PUT /sites/one 'name: one
+listen: [nosuch]
+' 'If-Match: *' 'X-Orbweb-Note: %E5%9D%8F%E9%85%8D%E7%BD%AE')
+want "a refused write answers as it always did" "$(printf '%s' "$r" | code_of)" "422"
+want "  and its log line ends with the note" \
+  "$(grep -c 'admin PUT /sites/one refused:.* note="坏配置"$' tmp/m3-run.log)" "1"
+want "  and the refused change wrote no audit row to carry it" \
+  "$(wc -l < tmp/m3-audit.log | tr -d ' ')" "$rows"
 
 # --- the row-level view the page is built on ----------------------------------
 # `GET /status` counts sites per listener and knows nothing about files. The page needs the row
