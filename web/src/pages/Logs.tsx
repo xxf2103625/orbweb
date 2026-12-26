@@ -51,7 +51,8 @@ function siteOf(line: LogLine): string | null {
  * 日志页:这个进程刚写了什么。
  *
  * 数据来自 `GET /logs/stream`(docs/07-admin-api.md),**不是** tail 文件:访问日志没配 `file`
- * 时那些行只出现在 stderr,错误日志压根没有自己的文件,两种情况都不该在页面上消失。后端在内存
+ * 时那些行只出现在 stderr,系统日志(接口里的 `kind=error`)压根没有自己的文件,两种情况都不该在
+ * 页面上消失。后端在内存
  * 里为每种日志留最近 500 行,这条流从那里开始,然后一行一行推过来。
  *
  * 三件容易做错的事在这里都有明确说法:
@@ -151,11 +152,14 @@ export default function Logs() {
             onChange={(next) => setKind(next as LogKind)}
             options={[
               { value: "access", label: "访问日志" },
-              { value: "error", label: "错误日志" },
+              // 接口里那个 kind 还叫 `error`,但这条流装的是 `logger.rs` 收下的**全部**日志:
+              // info、warn、error 与慢请求的 `slow` 行都在里面,前台就是 stderr。叫「错误日志」会让人
+              // 以为只有出事才有内容,于是出事时才去看
+              { value: "error", label: "系统日志" },
               { value: "both", label: "两者" },
             ]}
           />
-          <Hint title="按访问行尾部的 site= 过滤;错误日志不分站点,所以选站点时只筛访问行">
+          <Hint title="按访问行尾部的 site= 过滤;系统日志不分站点,所以选站点时只筛访问行">
             <Select value={site} onChange={setSite} options={siteOptions} style={{ minWidth: 160 }} disabled={kind === "error"} />
           </Hint>
           <Space size={6}>
@@ -178,7 +182,7 @@ export default function Logs() {
           type="warning"
           showIcon
           title={`断线期间 orbweb 又写了 ${stream.dropped} 行,内存里已经放不下,这几行没补上`}
-          description="完整的在日志文件里:访问日志看 server.access_log.file,错误日志看 stderr(或 daemon 模式下的 server.error_log)。"
+          description="完整的在日志文件里:访问日志看 server.access_log.file,系统日志看 stderr(或 daemon 模式下的 server.error_log)。"
         />
       ) : null}
 
@@ -221,7 +225,7 @@ export default function Logs() {
       <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
         orbweb 在内存里为每种日志留最近 {stream.hello?.capacity ?? 500} 行
         {stream.hello
-          ? `(此刻:访问 ${stream.hello.held.access} 行、错误 ${stream.hello.held.error} 行)。这条流从那里开始,更早的在日志文件里。`
+          ? `(此刻:访问 ${stream.hello.held.access} 行、系统 ${stream.hello.held.error} 行)。这条流从那里开始,更早的在日志文件里。`
           : ";这条流还没报过它手里有多少。"}
       </Typography.Text>
     </Space>

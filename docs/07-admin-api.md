@@ -100,7 +100,7 @@ server:
 | GET | `/log/level` | — | `200 {"level":"info","targets":{"access":"warn"}}` —— `targets` 是当前生效的按 target 覆盖,来源可能是启动时的 `RUST_LOG`,也可能是之前某次 `PUT` 带过 `target` |
 | PUT | `/log/level` | `{"level":"debug"}`,可选 `"target":"access"` | `200` 与 `GET` 同形状(改完立刻读到的就是这个),不需要 `If-Match`(不改配置),非法级别 `422` |
 | GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
-| GET | `/logs` | `?kind=access\|error\|both`(默认 `access`)、`?tail=N`(每种多少行,默认 100,1..500) | `200 {"kinds":[…],"capacity":500,"held":{"access":N,"error":N},"lines":[{"seq","kind","text"}]}`(按 `seq` 升序);`kind` 认不出来 `400` 并点名可写的三个值 |
+| GET | `/logs` | `?kind=access\|error\|both`(默认 `access`;页面上 `error` 那一档叫**系统日志** —— 键名不动,因为那条流装的是 `logger.rs` 收下的全部日志而不只是 error 级)、`?tail=N`(每种多少行,默认 100,1..500) | `200 {"kinds":[…],"capacity":500,"held":{"access":N,"error":N},"lines":[{"seq","kind","text"}]}`(按 `seq` 升序);`kind` 认不出来 `400` 并点名可写的三个值 |
 | GET | `/logs/stream` | 同上,再加 `?follow=0`(只要尾巴,读完就断);重连带 `Last-Event-ID: <seq>` | `200 text/event-stream`:`hello`(JSON:种类、容量、此刻各留多少、是否续传)→ 需要时一个 `gap`(`{"dropped":N,"since":seq}`)→ 每行一个事件,**事件名就是种类**(`access`/`error`),`id:` 是那行的 `seq`;空闲 15s 一个 `: ping` 注释 |
 | POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}`、`{"prefix":"https://one.test/img/"}`、`{"site":"one"}` 或 `{"all":true}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;四个键给多于一或都不给、URL 不像键、站点名没人应答、`all` 写的是 `false` → `422` |
 
