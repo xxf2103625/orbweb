@@ -595,17 +595,17 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 ### text 格式
 
 ```text
-203.0.113.7:52413 - alice [23/Dec/2026:10:11:12 +0800] "GET /a?b=1 HTTP/1.1" 200 1043 "https://ref/" "curl/8.9" listener=web site=app location=/api upstream=app backend=10.0.0.11:8080 rt=0.014 ut=0.011 recv=17 attempts=1
+[2026-12-23 10:11:12 +0800] 203.0.113.7:52413 - alice "GET /a?b=1 HTTP/1.1" 200 1043 "https://ref/" "curl/8.9" listener=web site=app location=/api upstream=app backend=10.0.0.11:8080 rt=0.014 ut=0.011 recv=17 attempts=1
 ```
 
-前段是 nginx `combined` 的形状,后段是 `key=value` 尾巴:
+**时间在最前面,而且写成 `2026-12-23 10:11:12 +0800`**,这两处是这一行偏离 nginx `combined` 的地方:JSON 格式的第一个键也是 `time`(RFC 3339,同样是年月日在前),两种格式同一个口径;而日志文件是按时间读、`tail`、`sort` 的,时间打头之后 `cut -d' ' -f1-3` 和裸 `sort` 都不用先算字段位置,月份名也不用去查那张只有英文的表。其余前段仍是 `combined` 的形状,后段是 `key=value` 尾巴:
 
 | 字段 | 含义 |
 | --- | --- |
+| `[time]` | **请求结束时**取的时间,`2026-12-23 10:11:12 +0800` 这种年月日时分秒的写法(不是 nginx `$time_local` 的 `23/Dec/2026:10:11:12 +0800` —— 月份名只有英文的,而且裸 `sort` 排不了) |
 | `client` | 下游连接的 `ip:port`(IPv4-mapped 已还原,与 ACL/限速看到的地址一致) |
 | `-` | 固定占位 |
 | `user` | Basic Auth 用户名,未认证是 `-` |
-| `[time]` | **请求结束时**取的时间,nginx `$time_local` 格式 |
 | `"METHOD path proto"` | 请求方法、`path?query`(**rewrite 前**)、协议版本 |
 | `status` | 实际发给客户端的状态码 |
 | `sent` | 发给客户端的 body 字节数(不含响应头) |

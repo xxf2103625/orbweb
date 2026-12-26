@@ -7,11 +7,11 @@ import { parseFrame, splitFrames } from "./useLogStream";
  */
 describe("parseFrame", () => {
   it("读出一行日志的事件名、行号与正文", () => {
-    const frame = parseFrame('event: access\nid: 42\ndata: 127.0.0.1 - - [24/Dec/2026:20:21:53 +0800] "GET /x HTTP/1.1" 404 23 "-" "curl/8.7.1"');
+    const frame = parseFrame('event: access\nid: 42\ndata: [2026-12-24 20:21:53 +0800] 127.0.0.1 - - "GET /x HTTP/1.1" 404 23 "-" "curl/8.7.1"');
     expect(frame).toEqual({
       event: "access",
       id: "42",
-      data: '127.0.0.1 - - [24/Dec/2026:20:21:53 +0800] "GET /x HTTP/1.1" 404 23 "-" "curl/8.7.1"',
+      data: '[2026-12-24 20:21:53 +0800] 127.0.0.1 - - "GET /x HTTP/1.1" 404 23 "-" "curl/8.7.1"',
     });
   });
 

@@ -30,8 +30,11 @@ use chrono::Local;
 
 use crate::config::LogFormat;
 
-/// nginx's `$time_local`, e.g. `23/Dec/2026:10:11:12 +0800`.
-const TIME_LOCAL: &str = "%d/%b/%Y:%H:%M:%S %z";
+/// `2026-12-26 22:24:07 +0800` -- year, month, day, then the clock, which is how a date is written
+/// here, and what a log line wants: plain `sort` orders it, and no month name has to be looked up in
+/// a table that only exists in English. nginx's `$time_local` (`26/Dec/2026:22:24:07 +0800`) is what
+/// the rest of the line is shaped after, but its stamp is not what anyone reads first.
+const TIME_STAMP: &str = "%Y-%m-%d %H:%M:%S %z";
 
 /// Bytes buffered per file before its lines are handed to the OS.
 const FLUSH_BYTES: usize = 64 * 1024;
@@ -102,20 +105,25 @@ fn push_kv(dst: &mut String, key: &str, value: &str) {
     push_escaped(dst, value);
 }
 
-/// nginx `combined`: `client - user [time] "METHOD path proto" status sent "referer" "ua"`,
-/// then a `key=value` tail (`listener= site= location= upstream= backend= rt= ut= recv=
-/// attempts=`, plus `err="…"` when the request failed). One line, no trailing newline; the
-/// timestamp is taken here, i.e. when the request finished.
+/// `[time] client - user "METHOD path proto" status sent "referer" "ua"`, then a `key=value`
+/// tail (`listener= site= location= upstream= backend= rt= ut= recv= attempts=`, plus `err="…"`
+/// when the request failed). One line, no trailing newline; the timestamp is taken here, i.e.
+/// when the request finished.
+///
+/// The timestamp leads, which is the one place the line leaves nginx's `combined` order: the
+/// JSON format's `time` is the first key too, and a log file is read, `tail`ed and `sort`ed by
+/// time — leading with it means `cut -d' ' -f1-2` and a plain `sort` need no field arithmetic.
 pub fn format_text(f: &AccessFields<'_>) -> String {
     let mut line = String::with_capacity(192);
+    line.push('[');
+    // The timestamp goes straight into the line: `DelayedFormat` is `Display`, so building the
+    // stamp as its own `String` was one allocation per logged request for nothing.
+    let _ = write!(&mut line, "{}", Local::now().format(TIME_STAMP));
+    line.push_str("] ");
     line.push_str(f.client);
     line.push_str(" - ");
     push_escaped(&mut line, f.user.unwrap_or("-"));
-    line.push_str(" [");
-    // The timestamp goes straight into the line: `DelayedFormat` is `Display`, so building the
-    // stamp as its own `String` was one allocation per logged request for nothing.
-    let _ = write!(&mut line, "{}", Local::now().format(TIME_LOCAL));
-    line.push_str("] ");
+    line.push(' ');
     push_quoted_request(&mut line, f.method, f.path, f.proto);
     let _ = write!(&mut line, " {} {} ", f.status, f.sent);
     push_quoted(&mut line, f.referer.unwrap_or("-"));
@@ -542,19 +550,22 @@ mod tests {
     }
 
     #[test]
-    fn text_line_has_the_nginx_combined_shape() {
+    fn text_line_leads_with_the_timestamp_then_the_combined_tail() {
         let line = line(LogFormat::Text, &fields());
         // The timestamp is the only non-deterministic part: assert around it, exactly.
         let (head, tail) = line.split_once("] ").expect("bracketed timestamp");
         let (identity, stamp) = head.split_once(" [").expect("timestamp is bracketed");
         assert_eq!(identity, "203.0.113.7:52134 - bob");
+        let (stamp, rest) = line
+            .split_once("] ")
+            .expect("the line opens with a bracketed stamp");
         chrono::NaiveDateTime::parse_from_str(stamp, TIME_LOCAL)
             .expect("timestamp parses as nginx $time_local");
         assert_eq!(
-            tail,
-            "\"GET /api/v1/items?page=2 HTTP/1.1\" 200 1234 \"https://example.com/\" \
-             \"curl/8.0\" listener=http site=example.com location=/api upstream=api \
-             backend=10.0.0.2:8080 rt=0.123 ut=0.100 recv=42 attempts=2"
+            rest,
+            "203.0.113.7:52134 - bob \"GET /api/v1/items?page=2 HTTP/1.1\" 200 1234 \
+             \"https://example.com/\" \"curl/8.0\" listener=http site=example.com location=/api \
+             upstream=api backend=10.0.0.2:8080 rt=0.123 ut=0.100 recv=42 attempts=2"
         );
         assert!(!line.ends_with('\n'));
     }
@@ -567,7 +578,8 @@ mod tests {
         f.user_agent = None;
         f.err = Some("upstream timed out");
         let line = format_text(&f);
-        assert!(line.starts_with("203.0.113.7:52134 - - ["));
+        assert!(line.starts_with('['));
+        assert!(line.contains("] 203.0.113.7:52134 - - \""));
         assert!(line.contains("\"-\" \"-\" listener=http"));
         assert!(line.ends_with(" attempts=2 err=\"upstream timed out\""));
     }
@@ -601,7 +613,8 @@ mod tests {
     #[test]
     fn every_format_line_is_one_line_and_well_formed() {
         let text = line(LogFormat::Text, &fields());
-        assert!(text.starts_with("203.0.113.7:52134 - bob ["));
+        assert!(text.starts_with('['));
+        assert!(text.contains("] 203.0.113.7:52134 - bob "));
         let entry: Value =
             serde_json::from_str(&line(LogFormat::Json, &fields())).expect("json line");
         assert_eq!(entry["site"], Value::String("example.com".into()));
