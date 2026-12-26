@@ -1580,6 +1580,32 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 验证:`cargo test` **239/0**(含那条按 `TIME_STAMP` 反解时间戳的断言)、`cargo clippy --all-targets -- -D warnings` 0、`bash tmp/logs_check.sh` **37/0**(上面那行就是它落盘的第一行,`head -1 tmp/logs-access.log` 取的)、`cd web && pnpm test` **205/0**(`useLogStream.test.ts` 的两处样例文本换成新形状);管理页不解析这一行,原样渲染。docs/04 的样例行与字段表按实测改过。
 
 
+### 6.42 部署到部署机:日志的新形状 + 管理口默认上真机(已执行)
+
+22:34-22:36,`b7beffd`(线上前一个是我 22:05 部署的 `0674010`,中间三个提交:访问日志那一行时间打头并改成年月日、补上漏掉的测试行、管理口默认公网 `0.0.0.0:18080` + 公网口必须写 `password`)。流程照 docs/05:`rsync` 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上先 `pnpm build` 过的 `web/dist`)→ 部署机 上 `cargo build --release --locked` **4m06s** → 产物 sha256 前缀 `bb40f12d6e6776fc` → `install -m 0755` + `mv -f` → 改配置 → 新二进制对线上配置 `check`:`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` → docs/05:230-260 的两段交接。
+
+**这次同时改的配置**(`/etc/orbweb/orbweb.yaml` 的 `server.admin`):`listen: 127.0.0.1:8088` → `listen: 0.0.0.0:18080`;新增 `allow: ["all"]`(缺省已经是任何来源,写出来是为了让配置自己说明白);顶上那句注释里的地址跟着改。`password:` 不动 —— 它是 48 位十六进制,新那条「公网口必须写 password」正是为它这种组合准备的。备份四份:`/usr/local/bin/orbweb.prev-20261226-1256`、`.prev-20261226-2205`、`/root/orbweb.yaml.bak-20261226-2205`、`.bak-20261226-2236`。
+
+交接实测(整段期间每 200ms 打一对请求:`http://127.0.0.1/` 带 `Host: www.backrun.cn`,加 `https://www.backrun.cn/` 用 `--resolve` 钉本机):
+
+| 读数 | 结果 |
+| --- | --- |
+| 交接期间的请求 | **142 次,0 次不寻常**(`plain=301` 142 次 = backrun 的 http→https 跳转,寻常;`tls=200` 142 次;`000` 才算不寻常)。日志在部署机 `/tmp/deploy-probe2.log` |
+| 时间线 | 22:34:59 接棒进程起来 → 22:35:03 `systemctl kill -s QUIT` → 22:35:27 交回 systemd → 22:35:32 `admin api on http://0.0.0.0:18080 (account orbweb, bearer password required, password from server.admin.password; sources: 0.0.0.0/0, ::/0; page at /ui/)` |
+| `bind_waiting` | 第四次在真机出现:`admin: 0.0.0.0:18080 is still held (Address already in use); waiting up to 20s`,4 秒后拿到 —— 管理口不在 fd 交接名单里,只能等旧进程松手 |
+| 归位核对 | `MainPID` = pid 文件 = **3173689**;80 / 443 / 18080 同一个 pid;`pgrep -a orbweb` 只剩这一个;drop-in 已删,unit 的 `ExecStart` 回原样 |
+
+线上落盘的访问行(`tail -1 /var/log/orbweb/access.log`):
+
+```text
+[2026-12-26 22:35:37 +0800] 127.0.0.1:33454 - - "GET / HTTP/1.1" 301 12 "-" "curl/8.5.0" listener=web site=backrun-http location=/ upstream=- backend=- rt=0.000 ut=0.000 recv=0 attempts=0
+```
+
+复查:`/status` `version 1`、`uptime 71`、`sites 8`、`fallback: None`;`/certs` 六张、`sni_unmatched 0`、`pending {}`;`/healthz` 200;`/ui/` 200 / 1310 B。
+
+**管理页从公网还进不来,原因不在这台机器。**`0.0.0.0:18080` 确实在听(部署机 本机 `/healthz`、`/status`、`/certs`、`/sites` 全 200),但 `nc -z 203.0.113.145 18080` 从外面不通,而**同一个 IP 的 80 与 443 通** —— `backrun.cn` 就解析到这个地址,所以它是真的公网入口,挡的是云安全组(机器上 `iptables -S INPUT` 是 `-P INPUT ACCEPT` 无规则)。放开 18080 之前用隧道:`ssh -L 18080:127.0.0.1:18080 部署机` 然后开 `http://127.0.0.1:18080/ui/`(实测隧道里页面 200 / 1310 B,带密码打 `/sites` 出数据)。待观察那条不变:`book.rust-doc.com` 约 12-28 进续期窗口。
+
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净
