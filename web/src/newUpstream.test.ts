@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { definedEntries } from "./appendEntry";
-import { appendUpstream, toServers, upstreamBlock } from "./newUpstream";
+import { appendUpstream, setUpstreamH2, toServers, upstreamBlock } from "./newUpstream";
 
 const up = { name: "shop-api", servers: [{ addr: "127.0.0.1:8080" }, { addr: "10.0.0.2:8080" }] };
 
@@ -65,5 +65,45 @@ describe("definedEntries", () => {
   it("没有那一段就是没有,而不是把整份文件的键都捞一遍", () => {
     expect(definedEntries("sites:\n  - name: one\n", "upstreams")).toEqual([]);
     expect(definedEntries("listen:\n  - id: web\n", "upstreams")).toEqual([]);
+  });
+});
+
+describe("setUpstreamH2", () => {
+  const twoUpstreams = [
+    "upstreams:",
+    "  echo:",
+    '    servers: ["127.0.0.1:18090"]',
+    '  "quoted":',
+    '    servers: ["127.0.0.1:18091"]',
+    "    h2: false",
+    "",
+    "sites: []",
+    "",
+  ].join("\n");
+
+  it("已有那一行就换掉它,带引号的名字也认", () => {
+    expect(setUpstreamH2(twoUpstreams, "quoted", true)).toBe(twoUpstreams.replace("    h2: false", "    h2: true"));
+  });
+
+  it("没写过就插在这一个条目的末尾,下一个条目与顶层键不动", () => {
+    expect(setUpstreamH2(twoUpstreams, "echo", false)).toBe(
+      [
+        "upstreams:",
+        "  echo:",
+        '    servers: ["127.0.0.1:18090"]',
+        "    h2: false",
+        '  "quoted":',
+        '    servers: ["127.0.0.1:18091"]',
+        "    h2: false",
+        "",
+        "sites: []",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("名字对不上、或者根本没有那一段,都直说而不是悄悄什么都不改", () => {
+    expect(() => setUpstreamH2(twoUpstreams, "nope", true)).toThrow("`nope`");
+    expect(() => setUpstreamH2("sites: []", "echo", true)).toThrow("upstreams");
   });
 });

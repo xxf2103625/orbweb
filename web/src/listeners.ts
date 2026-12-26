@@ -24,6 +24,13 @@ export interface ListenerDef {
   line: number;
   /** `addr:` 那一行(0 起)。改地址动的就是这一行,页面上要说准是哪一行 */
   addrLine?: number;
+  /**
+   * `listen[].tls.h2`。没写就是默认的 `true`;不是 TLS 口就没有这个键(ALPN 是 TLS 的东西,
+   * 明文口两种客户端都收),所以这里区分不出来的那一种是「明文口」,由 `tls` 说。
+   */
+  h2?: boolean;
+  /** `h2:` 那一行(0 起);文件里没写就没有 */
+  h2Line?: number;
 }
 
 /** 表单要写出去的一条 */
@@ -73,12 +80,24 @@ const parseFlow = (body: string, line: number): ListenerDef => {
     const match = new RegExp(`(?:^|,)\\s*${key}:\\s*([^,]+)`).exec(inner);
     return match ? unquote(match[1]) : undefined;
   };
+  // `tls:` 自己也可能是一段流式 `{cert: …, key: …, h2: false}`(`setListenH2` 就写这种),所以
+  // 证书那几个键要先在里层找一遍 —— 不然页面写完自己就读不出这是个 TLS 口了
+  const nested = /\btls:\s*\{([^{}]*)\}/.exec(inner);
+  const tlsField = (key: string): string | undefined => {
+    if (!nested) return undefined;
+    const match = new RegExp(`(?:^|,)\\s*${key}:\\s*([^,]+)`).exec(nested[1]);
+    return match ? unquote(match[1]) : undefined;
+  };
+  const cert = field("cert") ?? tlsField("cert");
+  const key = field("key") ?? tlsField("key");
+  const h2 = field("h2") ?? tlsField("h2");
   return {
     id: field("id") ?? "",
     addr: field("addr") ?? "",
-    tls: field("cert") !== undefined,
-    cert: field("cert"),
-    key: field("key"),
+    tls: cert !== undefined,
+    cert,
+    key,
+    h2: h2 === undefined ? undefined : h2 === "true",
     line,
     addrLine: line,
   };
@@ -99,6 +118,7 @@ function readField(item: ListenerDef, body: string): boolean {
       const inline = value.startsWith("{") ? parseFlow(value, item.line) : parseFlow(`{${value}}`, item.line);
       item.cert = inline.cert;
       item.key = inline.key;
+      item.h2 = inline.h2;
     }
     return item.tls && value === "";
   } else return false;
@@ -144,8 +164,13 @@ export function parseListeners(text: string): ListenerDef[] {
     if (inTls && indent > tlsIndent) {
       const cert = /^cert:\s*(.*)$/.exec(body);
       const keyLine = /^key:\s*(.*)$/.exec(body);
+      const h2 = /^h2:\s*(.*)$/.exec(body);
       if (cert) current.cert = unquote(cert[1]);
       if (keyLine) current.key = unquote(keyLine[1]);
+      if (h2) {
+        current.h2 = h2[1].trim() === "true";
+        current.h2Line = index;
+      }
       continue;
     }
     if (body.startsWith("addr:")) current.addrLine = index;
@@ -227,6 +252,58 @@ export function setListenAddr(text: string, id: string, addr: string): string {
   }
   throw new Error(`监听口 \`${id}\` 没有 \`addr:\` 那一行`);
 }
+
+/**
+ * 只改那一条的 `tls.h2`,与 [`setListenAddr`] 同一套规矩:邻居、注释、别的路一个字不动。
+ *
+ * 块式在 `tls:` 块里换那一行,没有就在块尾插一行(键序无所谓,插在 `cert`/`key` 之后最不打眼);
+ * `tls: {cert: …, key: …}` 那种单行流式换的是那一段里的 `h2` 字段。明文口没有这个键,所以也不该
+ * 有人来调它 —— 那样直接抛错,让页面上的按钮自己决定出不出。
+ */
+export function setListenH2(text: string, id: string, h2: boolean): string {
+  const lines = text.split("\n");
+  const span = spanOf(lines, id);
+  if (span === null) throw new Error(`文件里没有 id 为 \`${id}\` 的监听口`);
+  const flowAt = lines.findIndex(
+    (raw, index) => index >= span.from && index < span.to && /\btls:\s*\{[^{}]*\}/.test(raw),
+  );
+  if (flowAt >= 0) {
+    lines[flowAt] = lines[flowAt].replace(/\btls:\s*\{([^{}]*)\}/, (_all, innerFields: string) => {
+      const fields = innerFields
+        .split(",")
+        .map((field) => field.trim())
+        .filter((field) => field !== "" && !field.startsWith("h2:"));
+      fields.push(`h2: ${h2}`);
+      return `tls: {${fields.join(", ")}}`;
+    });
+    return lines.join("\n");
+  }
+  const tlsAt = lines.findIndex(
+    (raw, index) => index >= span.from && index < span.to && /^\s*tls:\s*(?:#.*)?$/.test(raw),
+  );
+  if (tlsAt < 0) throw new Error(`监听口 \`${id}\` 没有 \`tls:\` 块,\`tls.h2\` 只在终止 TLS 的口上有意义`);
+  const tlsIndent = lines[tlsAt].length - lines[tlsAt].trimStart().length;
+  const fieldIndent = " ".repeat(tlsIndent + 2);
+  let lastField = tlsAt; // 插在块的最后一行之后,而不是把空行隔在中间
+  for (let index = tlsAt + 1; index < span.to; index++) {
+    const raw = lines[index];
+    if (raw.trim() === "" || raw.trimStart().startsWith("#")) continue;
+    const indent = raw.length - raw.trimStart().length;
+    if (indent <= tlsIndent) break;
+    const existing = /^(\s*h2:\s*)(\S+)(\s*(?:#.*)?)$/.exec(raw);
+    if (existing) {
+      lines[index] = `${existing[1]}${h2}${existing[3]}`;
+      return lines.join("\n");
+    }
+    lastField = index;
+  }
+  lines.splice(lastField + 1, 0, `${fieldIndent}h2: ${h2}`);
+  return lines.join("\n");
+}
+
+/** 那一条对外讲什么协议:明文口两种都收且不可配,TLS 口看 `tls.h2`(没写 = 默认开) */
+export const protocolOf = (source: { tls: boolean; h2?: boolean }): string =>
+  !source.tls ? "h1 + h2c" : (source.h2 ?? true) ? "h2 + h1" : "只有 h1";
 
 /** 文件里写的与此刻在听的对不上的一条 */
 export interface PendingListener {

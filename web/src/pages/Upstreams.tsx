@@ -1,11 +1,32 @@
 import { useEffect, useState } from "react";
-import { App, Alert, Button, Card, Form, Input, InputNumber, Modal, Space, Table, Tag, Typography } from "antd";
+import {
+  App,
+  Alert,
+  Button,
+  Card,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Typography,
+} from "antd";
 import { MinusCircleOutlined, PlusOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { checkConfig, etagOf, getConfig, getSites, putConfig, putServers } from "../api/orbweb";
 import { errorsOf } from "../api/http";
 import { definedEntries } from "../appendEntry";
-import { appendUpstream, toServers, upstreamBlock, type NewUpstream, type NewUpstreamServer } from "../newUpstream";
+import {
+  appendUpstream,
+  setUpstreamH2,
+  toServers,
+  upstreamBlock,
+  type NewUpstream,
+  type NewUpstreamServer,
+} from "../newUpstream";
 import type { BackendRow, UpstreamRow } from "../api/types";
 import { useStatus } from "../hooks/useStatus";
 import { useApiReady } from "../store/session";
@@ -29,6 +50,118 @@ interface ServerRow {
   weight?: number;
 }
 
+/**
+ * 改后端协议:只换 `upstreams.<name>.h2` 那一个布尔。
+ *
+ * 与「编辑后端」是两条路,所以另开一个弹窗:那条走 `PUT /upstreams/{name}/servers`,改的是
+ * `servers:` 那几行(摘除/恢复);这一条走 `PUT /config`,改的是同一个后端组的协议选项。混在一个
+ * 弹窗里就要在一次提交里发两种写,409 与「谁先写」的话都说不清。
+ *
+ * `h2` 是热加载键(改一个已有后端的选项不是结构性改动),所以写完就生效,不像新建后端那样要点
+ * `--upgrade` —— 但 `applied: false` 真出现时仍按原话说,不改口。
+ */
+function UpstreamProtocolModal({
+  row,
+  onClose,
+  configPath,
+  version,
+}: {
+  row: UpstreamRow | null;
+  onClose: () => void;
+  configPath: string;
+  version: number | null;
+}) {
+  const { message } = App.useApp();
+  const client = useQueryClient();
+  const [h2, setH2] = useState(false);
+  const [errors, setErrors] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  // 两次打开共用这一个组件,得显式拨回这一行自己的值(与监听口页同一个坑)
+  useEffect(() => {
+    setH2(row?.h2 ?? false);
+    setErrors([]);
+    setNote("");
+  }, [row?.name, row?.h2]);
+
+  const submit = async () => {
+    if (row === null) return;
+    setBusy(true);
+    setErrors([]);
+    try {
+      const config = await getConfig();
+      const candidate = setUpstreamH2(config.text, row.name, h2);
+      await checkConfig(candidate);
+      const result = await putConfig(candidate, config.etag ?? etagOf(version ?? 0), { stage: true, note });
+      message.success(
+        result.applied === false
+          ? `已把后端「${row.name}」的协议写进 ${configPath};它要 \`orbweb run --upgrade\` 才生效`
+          : h2
+            ? `已让后端「${row.name}」可以走 h2(ALPN \`h2,http/1.1\`)`
+            : `已让后端「${row.name}」只走 h1`,
+      );
+      await client.invalidateQueries({ queryKey: ["status"] });
+      await client.invalidateQueries({ queryKey: ["config"] });
+      setNote("");
+      onClose();
+    } catch (error) {
+      const list = errorsOf(error);
+      setErrors(list ?? [error instanceof Error ? error.message : String(error)]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={row !== null}
+      title={row ? `改后端「${row.name}」的协议` : "改后端协议"}
+      onCancel={onClose}
+      onOk={() => void submit()}
+      okText="校验并写入文件"
+      okButtonProps={{ disabled: version === null || row === null || h2 === (row.h2 ?? false) }}
+      confirmLoading={busy}
+      width={620}
+    >
+      {row ? (
+        <Space direction="vertical" size={10} style={{ width: "100%" }}>
+          {row.tls ? (
+            <Alert
+              type="info"
+              showIcon
+              title="这个后端是 TLS 的,所以 h2 有意义"
+              description="开着时握手 ALPN 给 `h2,http/1.1`:后端接就走 h2(一条连接上多路复用,少几次往返),不接自己退回 h1。关掉就只用 h1。"
+            />
+          ) : (
+            <Alert
+              type="warning"
+              showIcon
+              title="这个后端是明文的,h2 改的是个不改行为的键"
+              description="ALPN 只存在于 TLS 握手里,明文后端没有这一步,写了 `h2: true` 也还是 h1。要真走 h2,先给这个后端开 `tls: true`(通常还要 `sni`)。"
+            />
+          )}
+          <Space size={8}>
+            <Switch checked={h2} onChange={setH2} />
+            <Typography.Text>{"允许对后端讲 HTTP/2(`upstreams.<name>.h2`)"}</Typography.Text>
+          </Space>
+          <Typography.Text type="secondary" style={{ display: "block", maxWidth: 520, fontSize: 12.5 }}>
+            这一改是热加载的:写进 {configPath} 就生效,不用 `orbweb run --upgrade`。已经在跑的旧连接不会
+            被拆,新连接才用新协议。
+          </Typography.Text>
+        </Space>
+      ) : null}
+      <div style={{ marginBottom: 8, marginTop: 12, maxWidth: 360 }}>
+        <NoteInput value={note} onChange={setNote} onEnter={() => void submit()} />
+      </div>
+      {errors.length ? (
+        <div style={{ marginBottom: 8 }}>
+          <ErrorList errors={errors} title="没写进去" />
+        </div>
+      ) : null}
+    </Modal>
+  );
+}
+
 const toRows = (backends: BackendRow[]): ServerRow[] =>
   backends.map((backend) => ({ addr: backend.addr, weight: backend.weight === 1 ? undefined : backend.weight }));
 
@@ -42,6 +175,7 @@ export default function Upstreams() {
   const status = useStatus(hidden, 5_000);
   const [editing, setEditing] = useState<UpstreamRow | null>(null);
   const [creating, setCreating] = useState(false);
+  const [protocol, setProtocol] = useState<UpstreamRow | null>(null);
   // 文件里写了、还没生效的后端:`GET /sites` 是那个把「文件里有什么」与「正在服务什么」摆在一起的
   // 接口(站点的 `live: false` 就是它报的),所以这里也问它,而不是让页面自己解析入口文件。
   const sites = useQuery({
@@ -82,6 +216,27 @@ export default function Upstreams() {
                 { title: "名称", dataIndex: "name" },
                 { title: "算法", dataIndex: "algorithm", width: 140 },
                 {
+                  title: "协议",
+                  width: 150,
+                  render: (_, row) => (
+                    <Hint
+                      title={
+                        !row.tls
+                          ? row.h2
+                            ? "文件里写了 `h2: true`,可这个后端是明文的:ALPN 是 TLS 握手里的东西,明文后端走不了 h2 —— 这个键不改行为"
+                            : "明文后端(`tls` 没开),只能 h1"
+                          : row.h2
+                            ? "与后端握手时 ALPN 给 `h2,http/1.1`,后端接就走 h2(`upstreams.<name>.h2`)"
+                            : "与后端只讲 h1(`h2: false`)"
+                      }
+                    >
+                      <Tag color={!row.tls && row.h2 ? "warning" : row.tls && row.h2 ? "green" : undefined}>
+                        {row.tls && row.h2 ? "h2 + h1(ALPN)" : "只有 h1"}
+                      </Tag>
+                    </Hint>
+                  ),
+                },
+                {
                   title: "后端",
                   dataIndex: "backends",
                   render: (_, row) => {
@@ -107,11 +262,16 @@ export default function Upstreams() {
                 },
                 {
                   title: "",
-                  width: 96,
+                  width: 168,
                   render: (_, row) => (
-                    <Button size="small" type="text" onClick={() => setEditing(row)}>
-                      编辑后端
-                    </Button>
+                    <Space size={0}>
+                      <Button size="small" type="text" onClick={() => setEditing(row)}>
+                        编辑后端
+                      </Button>
+                      <Button size="small" type="text" onClick={() => setProtocol(row)}>
+                        改协议
+                      </Button>
+                    </Space>
                   ),
                 },
               ]}
@@ -134,6 +294,12 @@ export default function Upstreams() {
         open={creating}
         onClose={() => setCreating(false)}
         live={(status.data?.upstreams ?? []).map((row) => row.name)}
+        configPath={status.data?.config ?? "入口文件"}
+        version={status.data?.version ?? null}
+      />
+      <UpstreamProtocolModal
+        row={protocol}
+        onClose={() => setProtocol(null)}
         configPath={status.data?.config ?? "入口文件"}
         version={status.data?.version ?? null}
       />

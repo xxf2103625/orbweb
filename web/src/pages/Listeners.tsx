@@ -9,7 +9,9 @@ import {
   appendListen,
   listenBlock,
   parseListeners,
+  protocolOf,
   setListenAddr,
+  setListenH2,
   type ListenerDef,
   type NewListener,
 } from "../listeners";
@@ -70,6 +72,7 @@ export default function Listeners() {
 
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Row | null>(null);
+  const [protocol, setProtocol] = useState<Row | null>(null);
 
   return (
     <QueryState query={status}>
@@ -140,6 +143,31 @@ export default function Listeners() {
                   },
                 },
                 {
+                  title: "协议",
+                  width: 130,
+                  render: (_, row) => {
+                    const file = row.file;
+                    const liveProto = row.live ? protocolOf({ tls: row.live.tls, h2: row.live.h2 }) : undefined;
+                    if (file === undefined)
+                      return <Tag>{liveProto ?? "—"}</Tag>;
+                    const fileProto = protocolOf({ tls: file.tls, h2: file.h2 });
+                    const stale = liveProto !== undefined && liveProto !== fileProto;
+                    return (
+                      <Hint
+                        title={
+                          stale
+                            ? `在听的是 ${liveProto},文件里写的是 ${fileProto} —— \`tls.h2\` 与 \`listen:\` 一起算结构性,要 \`orbweb run --upgrade\``
+                            : file.tls
+                              ? "ALPN 里给不给 `h2`(`tls.h2`,没写 = 默认给);客户端不接 h2 自己退回 h1"
+                              : "明文口没有 ALPN 可谈:h1 与 h2c(prior knowledge)两种客户端都收,没有开关"
+                        }
+                      >
+                        <Tag color={stale ? "warning" : undefined}>{stale ? liveProto : fileProto}</Tag>
+                      </Hint>
+                    );
+                  },
+                },
+                {
                   title: "挂着的站点",
                   width: 100,
                   render: (_, row) => (row.live ? row.live.sites : <Typography.Text type="secondary">—</Typography.Text>),
@@ -158,11 +186,22 @@ export default function Listeners() {
                 },
                 {
                   title: "",
-                  width: 96,
+                  width: 168,
                   render: (_, row) => (
-                    <Button size="small" type="text" disabled={!row.file} onClick={() => setEditing(row)}>
-                      改地址
-                    </Button>
+                    <Space size={0}>
+                      <Button size="small" type="text" disabled={!row.file} onClick={() => setEditing(row)}>
+                        改地址
+                      </Button>
+                      {/* 明文口没有 ALPN 可谈,所以这个按钮只对 TLS 口出 */}
+                      <Button
+                        size="small"
+                        type="text"
+                        disabled={!row.file?.tls}
+                        onClick={() => setProtocol(row)}
+                      >
+                        改协议
+                      </Button>
+                    </Space>
                   ),
                 },
               ]}
@@ -194,8 +233,8 @@ export default function Listeners() {
               />
             ) : null}
             <Typography.Text type="secondary" style={{ display: "block", marginTop: 12, fontSize: 12.5 }}>
-              这一页只新建与改地址。开关 TLS 要写 <Typography.Text code>tls:</Typography.Text> 块和证书路径,
-              <Link to="/config">在配置页改那几行</Link>。
+              这一页新建、改地址、改协议(ALPN 给不给 <Typography.Text code>h2</Typography.Text>)。开关 TLS 要写{" "}
+              <Typography.Text code>tls:</Typography.Text> 块和证书路径,<Link to="/config">在配置页改那几行</Link>。
             </Typography.Text>
             <NewListenerModal
               open={creating}
@@ -208,6 +247,12 @@ export default function Listeners() {
             <EditAddrModal
               row={editing}
               onClose={() => setEditing(null)}
+              configPath={data.config}
+              version={data.version}
+            />
+            <EditProtocolModal
+              row={protocol}
+              onClose={() => setProtocol(null)}
               configPath={data.config}
               version={data.version}
             />
@@ -244,12 +289,12 @@ function NewListenerModal({
 }) {
   const { notification } = App.useApp();
   const client = useQueryClient();
-  const [form] = Form.useForm<{ id: string; addr: string; tls: boolean; cert?: string; key?: string }>();
+  const [form] = Form.useForm<{ id: string; addr: string; tls: boolean; h2?: boolean; cert?: string; key?: string }>();
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
   const watched = Form.useWatch([], form) as
-    | { id?: string; addr?: string; tls?: boolean; cert?: string; key?: string }
+    | { id?: string; addr?: string; tls?: boolean; h2?: boolean; cert?: string; key?: string }
     | undefined;
 
   const preset = (listener: NewListener) => {
@@ -257,6 +302,7 @@ function NewListenerModal({
       id: listener.id,
       addr: listener.addr,
       tls: listener.tls,
+      h2: listener.h2 ?? true,
       cert: listener.tls ? (template?.cert ?? "") : "",
       key: listener.tls ? (template?.key ?? "") : "",
     });
@@ -270,6 +316,8 @@ function NewListenerModal({
       tls: values.tls,
       cert: values.tls ? values.cert?.trim() : undefined,
       key: values.tls ? values.key?.trim() : undefined,
+      // 只有显式关掉才写 `h2: false`(默认就是 true,写出来是给文件添噪音)
+      h2: values.tls ? values.h2 !== false : undefined,
     };
     setBusy(true);
     setErrors([]);
@@ -353,6 +401,7 @@ function NewListenerModal({
           id: "80端口",
           addr: "0.0.0.0:80",
           tls: false,
+          h2: true,
           cert: template?.cert ?? "",
           key: template?.key ?? "",
         }}
@@ -394,6 +443,14 @@ function NewListenerModal({
             </Form.Item>
             <Form.Item name="key" label="私钥" rules={[{ required: true, message: "TLS 口得有私钥" }]}>
               <Input placeholder="conf/certs/example.key" />
+            </Form.Item>
+            <Form.Item
+              name="h2"
+              label="HTTP/2(ALPN 里给 h2)"
+              valuePropName="checked"
+              extra="关掉就只报 http/1.1。`tls.h2` 与 `listen:` 一起算结构性,改它要 `orbweb run --upgrade`"
+            >
+              <Switch />
             </Form.Item>
           </>
         ) : null}
@@ -541,6 +598,128 @@ function EditAddrModal({
         </Typography.Text>
       ) : null}
       <div style={{ marginBottom: 8, maxWidth: 360 }}>
+        <NoteInput value={note} onChange={setNote} onEnter={() => void submit()} />
+      </div>
+      {errors.length ? (
+        <div style={{ marginBottom: 8 }}>
+          <ErrorList errors={errors} title="没写进去" />
+        </div>
+      ) : null}
+    </Modal>
+  );
+}
+
+/**
+ * 改协议:只换那一条的 `tls.h2` —— ALPN 里给不给 `h2`。
+ *
+ * 为什么这个能改而「开关 TLS」不能:开关 TLS 要写整块 `tls:`,证书是文件路径、页面猜不出来;这个
+ * 键只是块里的一个布尔值,写哪一行、缩进几格都能算准。为什么写完还是要 `--upgrade`:`listen[]` 整段
+ * 在 `reload.rs` 的结构性指纹里,口上的协议自然也在 —— 文件写得进去,ALPN 要新进程才换得过来。
+ */
+function EditProtocolModal({
+  row,
+  onClose,
+  configPath,
+  version,
+}: {
+  row: Row | null;
+  onClose: () => void;
+  configPath: string;
+  version: number | null;
+}) {
+  const { notification } = App.useApp();
+  const client = useQueryClient();
+  const [h2, setH2] = useState(true);
+  const [errors, setErrors] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  // 与改地址同一个道理:两次打开共用这一个组件,得显式把开关拨回这一行自己的值
+  useEffect(() => {
+    setH2(row?.file?.h2 ?? true);
+    setErrors([]);
+    setNote("");
+  }, [row?.id, row?.file?.h2]);
+
+  const from = row?.file ? protocolOf({ tls: row.file.tls, h2: row.file.h2 }) : "";
+  const to = row?.file ? protocolOf({ tls: row.file.tls, h2 }) : "";
+
+  const submit = async () => {
+    if (row === null || row.file === undefined) return;
+    setBusy(true);
+    setErrors([]);
+    try {
+      const config = await getConfig();
+      const candidate = setListenH2(config.text, row.file.id, h2);
+      await checkConfig(candidate);
+      await putConfig(candidate, config.etag ?? etagOf(version ?? 0), { stage: true, note });
+      await client.invalidateQueries({ queryKey: ["status"] });
+      await client.invalidateQueries({ queryKey: ["config"] });
+      setNote("");
+      onClose();
+      notification.success({
+        message: `已把监听口「${row.file.id}」的协议写成 ${to}`,
+        description: (
+          <Space direction="vertical" size={6}>
+            <div>
+              在听的还是 {row.live ? protocolOf({ tls: row.live.tls, h2: row.live.h2 }) : "(没人听)"} ——
+              ALPN 写在 TLS 握手里,要新进程才换。现在跑这条:
+            </div>
+            <Typography.Text copyable code>
+              {`orbweb run --upgrade -c ${configPath}`}
+            </Typography.Text>
+          </Space>
+        ),
+        duration: 0,
+        placement: "bottomRight",
+      });
+    } catch (error) {
+      setErrors(errorsOf(error) ?? [error instanceof Error ? error.message : String(error)]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={row !== null}
+      title={row ? `改监听口「${row.id}」对外讲的协议` : "改协议"}
+      onCancel={onClose}
+      onOk={() => void submit()}
+      okText="校验并写入文件"
+      okButtonProps={{ disabled: version === null || to === from }}
+      confirmLoading={busy}
+      width={620}
+    >
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        title="ALPN 是连接的事,不是站点的事"
+        description="一次 TLS 握手只协商一次协议,而握手发生在按 SNI 找到站点之前:这个口上挂的所有站点共用同一个结果。要让某一个站点只走 h1,给它一个自己的 `tls.h2: false` 的监听口。"
+      />
+      <Space direction="vertical" size={8}>
+        <Space size={8}>
+          <Switch checked={h2} onChange={setH2} />
+          <Typography.Text>ALPN 里给 `h2`(客户端不接就自己退回 h1)</Typography.Text>
+        </Space>
+        <Typography.Text type="secondary" style={{ display: "block", maxWidth: 520, fontSize: 12.5 }}>
+          关掉之后这个口只报 http/1.1:浏览器每条连接只能跑一个请求,同源并发靠多开连接,复用率明显变差 ——
+          只有老客户端或中间设备不认 h2 时才值得关。
+        </Typography.Text>
+        {row?.file ? (
+          <Typography.Text code style={{ display: "block" }}>
+            {row.file.h2Line === undefined
+              ? `在 \`tls:\` 块里加一行 h2: ${h2}`
+              : `只替换文件第 ${row.file.h2Line + 1} 行的 \`h2:\``}
+          </Typography.Text>
+        ) : null}
+        {to !== from ? (
+          <Typography.Text code style={{ display: "block" }}>
+            {from} → {to}
+          </Typography.Text>
+        ) : null}
+      </Space>
+      <div style={{ marginBottom: 8, marginTop: 12, maxWidth: 360 }}>
         <NoteInput value={note} onChange={setNote} onEnter={() => void submit()} />
       </div>
       {errors.length ? (

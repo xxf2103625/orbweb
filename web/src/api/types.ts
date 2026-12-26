@@ -33,6 +33,10 @@ export interface BackendRow {
 export interface UpstreamRow {
   name: string;
   algorithm: string;
+  /** 与后端讲 TLS(`upstreams.<name>.tls`) */
+  tls: boolean;
+  /** 允许对后端讲 HTTP/2(`upstreams.<name>.h2`,ALPN `h2,h1`);`tls:false` 时它不改行为 */
+  h2: boolean;
   backends: BackendRow[];
 }
 
@@ -44,6 +48,11 @@ export interface ListenerRow {
   sites: number;
   /** 这个口是不是 TLS 口(`listen[].tls`);新建站点靠它说「勾 https」是勾哪个口 */
   tls: boolean;
+  /**
+   * 这个口在 ALPN 里给不给 `h2`(`listen[].tls.h2`)。`tls:false` 时没有意义 —— 明文口没有 ALPN
+   * 可谈,h1 与 h2c(prior knowledge)两种客户端都收,而且没有开关
+   */
+  h2: boolean;
 }
 
 export interface CacheStatus {

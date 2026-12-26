@@ -50,6 +50,44 @@ export function appendUpstream(config: string, upstream: NewUpstream): string {
   return appendEntry(config, "upstreams", upstreamBlock(upstream));
 }
 
+/**
+ * 只改那一个后端的 `h2`。`upstreams` 是名字打头的映射,所以条目是 `  <name>:` 那一行,字段在它下面
+ * 缩进四格的那几行里 —— 换已有的 `h2:` 或在该条目末尾插一行,别的一个字不动(与
+ * `listeners.ts` 的 `setListenH2` 同一套规矩)。
+ *
+ * 这个键是**热加载**的(不像 `listen[]` 那样要 `--upgrade`),所以写完就能生效;但它只在
+ * `upstreams.<name>.tls: true` 时改行为:ALPN 是 TLS 的东西,明文后端走不了 h2。
+ */
+export function setUpstreamH2(text: string, name: string, h2: boolean): string {
+  const lines = text.split("\n");
+  const key = lines.findIndex((line) => line.startsWith("upstreams:"));
+  if (key < 0) throw new Error("文件里没有 `upstreams:` 段");
+  const needle = quote(name);
+  const entryAt = lines.findIndex((line, index) => {
+    if (index <= key || /^\s/.test(line) === false) return false;
+    const body = line.trim();
+    return body === `${needle}:` || (needle !== name && body === `${name}:`);
+  });
+  if (entryAt < 0) throw new Error(`文件里没有名为 \`${name}\` 的后端`);
+  const entryIndent = lines[entryAt].length - lines[entryAt].trimStart().length;
+  const fieldIndent = " ".repeat(entryIndent + 2);
+  let lastField = entryAt; // 插在这个条目的最后一行之后,不把空行隔在中间
+  for (let index = entryAt + 1; index < lines.length; index++) {
+    const raw = lines[index];
+    if (raw.trim() === "" || raw.trimStart().startsWith("#")) continue;
+    const indent = raw.length - raw.trimStart().length;
+    if (indent <= entryIndent) break;
+    const existing = /^(\s*h2:\s*)(\S+)(\s*(?:#.*)?)$/.exec(raw);
+    if (existing) {
+      lines[index] = `${existing[1]}${h2}${existing[3]}`;
+      return lines.join("\n");
+    }
+    lastField = index;
+  }
+  lines.splice(lastField + 1, 0, `${fieldIndent}h2: ${h2}`);
+  return lines.join("\n");
+}
+
 /** 表单里的服务器 → 块里的那几行:地址去掉首尾空格,权重只在给了且不是 1 时保留 */
 export function toServers(values: NewUpstreamServer[]): NewUpstreamServer[] {
   return values

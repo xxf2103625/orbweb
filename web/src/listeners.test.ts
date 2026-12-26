@@ -6,6 +6,7 @@ import {
   parseListeners,
   pendingListeners,
   setListenAddr,
+  setListenH2,
 } from "./listeners";
 
 const yaml = (lines: string[]): string => lines.join("\n");
@@ -36,6 +37,8 @@ describe("parseListeners", () => {
         tls: true,
         cert: "../conf/certs/example.crt",
         key: "../conf/certs/example.key",
+        h2: true,
+        h2Line: 9,
         line: 4,
         addrLine: 5,
       },
@@ -162,8 +165,8 @@ describe("setListenAddr", () => {
 
 describe("pendingListeners", () => {
   const live = [
-    { listen: "web", addr: "127.0.0.1:18080", sites: 3, tls: false },
-    { listen: "web-tls", addr: "127.0.0.1:18443", sites: 3, tls: true },
+    { listen: "web", addr: "127.0.0.1:18080", sites: 3, tls: false, h2: false },
+    { listen: "web-tls", addr: "127.0.0.1:18443", sites: 3, tls: true, h2: true },
   ];
 
   it("文件与在听的一样就没有待生效", () => {
@@ -186,5 +189,82 @@ describe("pendingListeners", () => {
     expect(pendingListeners([{ id: "web", addr: "127.0.0.1:18080", tls: false, line: 1 }], live)).toEqual([
       { id: "web-tls", kind: "removed", live: "127.0.0.1:18443" },
     ]);
+  });
+});
+
+describe("parseListeners 的 h2", () => {
+  it("块式里写了 h2 就按写的读,没写就是 undefined(= 默认开)", () => {
+    const [plain, tls] = parseListeners(twoListeners);
+    expect(plain.h2).toBeUndefined();
+    expect(tls.h2).toBe(true);
+    expect(tls.h2Line).toBe(9);
+    expect(parseListeners(twoListeners.replace("      h2: true", "      h2: false"))[1].h2).toBe(false);
+  });
+
+  it("tls 写成单行流式时也读得出 h2", () => {
+    const [item] = parseListeners(
+      yaml(["listen:", "  - {id: web, addr: \":443\", tls: {cert: a.crt, key: a.key, h2: false}}", "sites: []"]),
+    );
+    expect(item.tls).toBe(true);
+    expect(item.h2).toBe(false);
+  });
+});
+
+describe("setListenH2", () => {
+  it("块式已有那一行就换掉它,注释与邻居一个字不动", () => {
+    expect(setListenH2(twoListeners, "web-tls", false)).toBe(twoListeners.replace("      h2: true", "      h2: false"));
+  });
+
+  it("tls 块里没写过就插在块尾,下一条与顶层键不动", () => {
+    const config = yaml([
+      "listen:",
+      "  - id: web",
+      "    addr: 127.0.0.1:18080",
+      "  - id: web-tls",
+      "    addr: 127.0.0.1:18443",
+      "    tls:",
+      "      cert: a.crt",
+      "      key: a.key",
+      "",
+      "sites: []",
+      "",
+    ]);
+    expect(setListenH2(config, "web-tls", false)).toBe(
+      yaml([
+        "listen:",
+        "  - id: web",
+        "    addr: 127.0.0.1:18080",
+        "  - id: web-tls",
+        "    addr: 127.0.0.1:18443",
+        "    tls:",
+        "      cert: a.crt",
+        "      key: a.key",
+        "      h2: false",
+        "",
+        "sites: []",
+        "",
+      ]),
+    );
+  });
+
+  it("tls 的单行流式写法:补一个 h2,已有就换而不是再补一个", () => {
+    const added = setListenH2(
+      yaml(["listen:", "  - {id: web, addr: \":443\", tls: {cert: a, key: b}}", "sites: []"]),
+      "web",
+      false,
+    );
+    expect(added).toContain("tls: {cert: a, key: b, h2: false}");
+    const replaced = setListenH2(
+      yaml(["listen:", "  - {id: web, addr: \":443\", tls: {cert: a, h2: false}}", "sites: []"]),
+      "web",
+      true,
+    );
+    expect(replaced).toContain("tls: {cert: a, h2: true}");
+    expect(replaced.match(/h2:/g)?.length).toBe(1);
+  });
+
+  it("明文口没有 ALPN 可谈,调它就是错;名字打错了也是错", () => {
+    expect(() => setListenH2(twoListeners, "web", false)).toThrow(/tls/);
+    expect(() => setListenH2(twoListeners, "no-such", false)).toThrow(/no-such/);
   });
 });
