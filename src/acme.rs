@@ -82,6 +82,26 @@ fn issued() -> Arc<ArcSwap<BTreeSet<String>>> {
     Arc::clone(ISSUED.get_or_init(|| Arc::new(ArcSwap::from_pointee(BTreeSet::new()))))
 }
 
+/// `ArcSwap` makes a read cheap; it does not make a read-modify-write atomic. Marking a name is one
+/// of those, so it happens under this lock: two orders finishing at the same moment, or a `restore`
+/// racing an order, would otherwise each store a set that lacks the other's name — and the loser
+/// reads as "not ours to renew", which turns its automatic renewal off until the next restart reads
+/// `dir/certs/` again. Readers take no lock; they may see the set one mark behind, which changes
+/// nothing about the answer they give.
+static ISSUED_LOCK: Mutex<()> = Mutex::new(());
+
+/// Record that this process holds a certificate it issued for `primary`.
+fn mark_issued(primary: &str) {
+    let names = issued();
+    let _guard = ISSUED_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut set = (**names.load()).clone();
+    if set.insert(primary.to_string()) {
+        names.store(Arc::new(set));
+    }
+}
+
 /// Why `issue_now` did not order.
 #[derive(Debug)]
 pub enum IssueError {
@@ -321,14 +341,6 @@ impl Acme {
         issued().load().contains(primary)
     }
 
-    fn mark_issued(&self, primary: &str) {
-        let names = issued();
-        let mut set = (**names.load()).clone();
-        if set.insert(primary.to_string()) {
-            names.store(Arc::new(set));
-        }
-    }
-
     /// Take the right to order `primary`, or `None` when somebody already is.
     fn begin(&self, primary: &str) -> Option<OrderGuard<'_>> {
         let mut running = self
@@ -420,7 +432,7 @@ impl Acme {
         for san in pair.names.iter() {
             self.store.insert(san, Arc::clone(&pair));
         }
-        self.mark_issued(primary);
+        mark_issued(primary);
         Some(pair)
     }
 
@@ -1006,7 +1018,7 @@ impl Acme {
         }
         // From now on the sweep owns this name: renewals are automatic, which is exactly what they
         // are not before the first certificate exists.
-        self.mark_issued(primary);
+        mark_issued(primary);
         log::info!(
             "issued {} for {} (expires {}), stored in {}",
             primary,
@@ -1190,7 +1202,7 @@ impl Acme {
                         self.store.insert(san, Arc::clone(&pair));
                     }
                     // Issued by us in an earlier run, so its renewals are ours again.
-                    self.mark_issued(&name);
+                    mark_issued(&name);
                     loaded += 1;
                 }
                 Err(e) => log::warn!("{}: not loaded: {e}", dir.display()),
@@ -1391,7 +1403,7 @@ mod tests {
             "a certificate we did not issue is not ours to renew"
         );
         // Ours now: outside the window it sleeps, inside it renews on its own.
-        acme.mark_issued("first.test");
+        mark_issued("first.test");
         assert_eq!(
             acme.need(&site),
             Need::Satisfied,
@@ -1563,6 +1575,24 @@ mod tests {
         assert_eq!(value["bad.test"]["failures"], 1);
         assert_eq!(value["bad.test"]["error"], "dns problem");
         assert!(value["bad.test"]["retry_in_secs"].as_u64().unwrap() >= 1);
+    }
+
+    /// A name marked by a concurrent mark must still be in the set: the loser of an unlocked
+    /// read-modify-write reads as "not ours to renew", and a certificate nobody renews is a
+    /// certificate that expires quietly.
+    #[test]
+    fn marking_names_at_once_loses_none() {
+        let names: Vec<String> = (0..32).map(|i| format!("rmw-{i}.test")).collect();
+        std::thread::scope(|scope| {
+            for name in &names {
+                let name = name.clone();
+                scope.spawn(move || mark_issued(&name));
+            }
+        });
+        let set = issued().load();
+        for name in &names {
+            assert!(set.contains(name), "{name} was lost by a concurrent mark");
+        }
     }
 
     /// A private key must not be world-readable, and the file must never be seen half-written.
