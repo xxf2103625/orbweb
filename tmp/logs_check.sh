@@ -14,8 +14,7 @@ BIN="${BIN:-target/debug/orbweb}"
 CFG=tmp/logs.yaml
 BASE=http://127.0.0.1:18095
 ADMIN=http://127.0.0.1:18096
-AUTH='Authorization: Bearer logstoken'
-VIEW='Authorization: Bearer logsviewer'
+AUTH='Authorization: Bearer logs-check-pass'
 ACCESS_LOG=tmp/logs-access.log
 RUN_LOG=tmp/logs-run.log
 pass=0
@@ -120,8 +119,9 @@ capped=$(seqs "$(api GET '/logs?kind=access&tail=1' | body_of)")
 want "tail caps how many lines come back" "$(wc -w <<<"$capped" | tr -d ' ')" "1"
 
 # ---- who may read ----------------------------------------------------------------------------
-want "a viewer token can read the tail" "$(api GET '/logs?kind=access' "$VIEW" | code_of)" "200"
-want "no token at all cannot" "$(api GET '/logs' 'Authorization: Bearer nope' | code_of)" "401"
+want "the password reads the tail" "$(api GET '/logs?kind=access' "$AUTH" | code_of)" "200"
+want "a wrong password cannot" "$(api GET '/logs' 'Authorization: Bearer nope' | code_of)" "401"
+want "and neither can no password at all" "$(api GET '/logs' 'Authorization:' | code_of)" "401"
 
 # ---- the stream ------------------------------------------------------------------------------
 s=$(stream '/logs/stream?kind=both&tail=5&follow=0')

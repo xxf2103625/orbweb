@@ -27,6 +27,7 @@ ROOT=$PEBBLE_SRC/test/certs/pebble.minica.pem # signs pebble's own HTTPS API: wh
 ISSUER_ROOT=$D/pebble-root.pem                # signs what it issues: generated at each start-up
 CFG=$D/orbweb.yaml
 STATE=$D/acme-state
+AUTH='Authorization: Bearer acme-check-pass'
 pass=0
 fail=0
 
@@ -129,6 +130,7 @@ server:
   grace_period: 2s
   admin:
     listen: 127.0.0.1:8088
+    password: acme-check-pass
   auto_tls:
     ca: https://127.0.0.1:14000/dir
     contact: ["ops@orbweb.test"]
@@ -207,7 +209,7 @@ waitfor "orbweb serving the site before any certificate exists" 20 \
 }
 
 current_serial() {
-  curl -s http://127.0.0.1:8088/certs |
+  curl -s -H "$AUTH" http://127.0.0.1:8088/certs |
     jq -r '.certificates[] | select(.name == "acme.test") | .serial' 2>/dev/null
 }
 
@@ -247,22 +249,22 @@ echo | openssl s_client -connect 127.0.0.1:8443 -servername fallback.test -tls1_
   grep -q "Cipher is" &&
   ok "TLS 1.2 still handshakes against a certificate-free acceptor" ||
   no "TLS 1.2 still handshakes against a certificate-free acceptor"
-curl -s http://127.0.0.1:8088/certs | jq -e '.sni_unmatched >= 1' >/dev/null &&
+curl -s -H "$AUTH" http://127.0.0.1:8088/certs | jq -e '.sni_unmatched >= 1' >/dev/null &&
   ok "GET /certs counts the handshakes that asked for a name with no certificate" ||
-  no "GET /certs counts the handshakes that asked for a name with no certificate: $(curl -s http://127.0.0.1:8088/certs | jq -r .sni_unmatched)"
+  no "GET /certs counts the handshakes that asked for a name with no certificate: $(curl -s -H "$AUTH" http://127.0.0.1:8088/certs | jq -r .sni_unmatched)"
 
 # --- issuance -----------------------------------------------------------------
 # Nothing orders on its own. The site has been up long enough for the sweep to have been over the
 # plan, and what it should have done is say so, not burn an order against a CA that counts them.
 issue() { # issue <json> -> status code; the body lands in $D/issue
   curl -s -o "$D/issue" -w '%{http_code}' -X POST \
-    -H 'Content-Type: application/json' -d "$1" http://127.0.0.1:8088/certs/issue
+    -H "$AUTH" -H 'Content-Type: application/json' -d "$1" http://127.0.0.1:8088/certs/issue
 }
 
-curl -s http://127.0.0.1:8088/certs |
+curl -s -H "$AUTH" http://127.0.0.1:8088/certs |
   jq -e '.planned[0].issued == false and .planned[0].awaiting_first_order == true' >/dev/null &&
   ok "GET /certs says the site is waiting for its first order" ||
-  no "GET /certs says the site is waiting for its first order: $(curl -s http://127.0.0.1:8088/certs)"
+  no "GET /certs says the site is waiting for its first order: $(curl -s -H "$AUTH" http://127.0.0.1:8088/certs)"
 grep -q "no certificate of their own yet" "$D/orbweb.log" &&
   ok "the sweep reports the site as waiting" ||
   no "the sweep reports the site as waiting"
@@ -296,10 +298,10 @@ code=$(issue '{"site":"acme","force":true}')
 grep -q "www.acme.test" "$D/issue" &&
   ok "and the failure names the identifier the CA refused" ||
   no "and the failure names the identifier the CA refused (got $(cat "$D/issue"))"
-curl -s http://127.0.0.1:8088/certs |
+curl -s -H "$AUTH" http://127.0.0.1:8088/certs |
   jq -e '.pending["acme.test"].error | test("www.acme.test")' >/dev/null &&
   ok "GET /certs keeps the named failure for the next retry" ||
-  no "GET /certs keeps the named failure for the next retry: $(curl -s http://127.0.0.1:8088/certs)"
+  no "GET /certs keeps the named failure for the next retry: $(curl -s -H "$AUTH" http://127.0.0.1:8088/certs)"
 curl -s -o /dev/null -d '{"ip":"127.0.0.1"}' http://127.0.0.1:8055/set-default-ipv4
 curl -s -o /dev/null -d '{"ip":"::1"}' http://127.0.0.1:8055/set-default-ipv6
 curl -s -o /dev/null -d '{"host":"acme.test"}' http://127.0.0.1:8055/clear-a
@@ -316,10 +318,10 @@ jq -e '(.names | sort) == ["acme.test", "www.acme.test"] and .seconds_left > 0' 
 grep -q "first certificate, requested over the API" "$D/orbweb.log" &&
   ok "the log says who started that order" ||
   no "the log says who started that order"
-curl -s http://127.0.0.1:8088/certs |
+curl -s -H "$AUTH" http://127.0.0.1:8088/certs |
   jq -e '.planned[0].issued == true and .planned[0].awaiting_first_order == false' >/dev/null &&
   ok "the site is no longer waiting for anything" ||
-  no "the site is no longer waiting for anything: $(curl -s http://127.0.0.1:8088/certs)"
+  no "the site is no longer waiting for anything: $(curl -s -H "$AUTH" http://127.0.0.1:8088/certs)"
 
 [ "$(issue '{"site":"acme"}')" = "409" ] &&
   ok "ordering again before it is due is refused" ||
@@ -405,7 +407,7 @@ served_san fallback.test -sigalgs "$RSA_BIASED" | grep -q "DNS:fallback.test" &&
 [ -z "$(served_cn nosuch.test)" ] &&
   ok "a name nobody has a certificate for is refused after issuance too" ||
   no "a name nobody has a certificate for is refused after issuance too (got $(served_cn nosuch.test))"
-curl -s http://127.0.0.1:8088/certs |
+curl -s -H "$AUTH" http://127.0.0.1:8088/certs |
   jq -e '.certificates[] | select(.name == "acme.test") | .seconds_left < 130' >/dev/null &&
   ok "GET /certs reports the pebble certificate and its countdown" ||
   no "GET /certs reports the pebble certificate and its countdown"
@@ -476,11 +478,11 @@ waitfor "the second instance is up on its own admin port" 25 \
 
 issue_b() { # issue_b <json> -> status code; the body lands in $D/issue-b
   curl -s -o "$D/issue-b" -w '%{http_code}' -X POST \
-    -H 'Content-Type: application/json' -d "$1" http://127.0.0.1:8089/certs/issue
+    -H "$AUTH" -H 'Content-Type: application/json' -d "$1" http://127.0.0.1:8089/certs/issue
 }
 
 serial_of() { # serial_of <port> <name>
-  curl -s "http://127.0.0.1:$1/certs" |
+  curl -s -H "$AUTH" "http://127.0.0.1:$1/certs" |
     jq -r --arg n "$2" '.certificates[] | select(.name == $n) | .serial' 2>/dev/null
 }
 
@@ -548,6 +550,7 @@ server:
   grace_period: 2s
   admin:
     listen: 127.0.0.1:8088
+    password: acme-check-pass
   auto_tls:
     ca: https://127.0.0.1:14000/dir
     contact: ["ops@orbweb.test"]
@@ -588,7 +591,7 @@ for _ in $(seq 20); do
 done
 start "$D/orbweb-alpn.log" "$BIN" run -c "$D/orbweb-alpn.yaml"
 waitfor "the alpn01 site is in the issuance plan" 20 \
-  bash -c "curl -s http://127.0.0.1:8088/certs |
+  bash -c "curl -s -H 'Authorization: Bearer acme-check-pass' http://127.0.0.1:8088/certs |
     jq -e '.planned[] | select(.site == \"alpn\" and .awaiting_first_order == true)' >/dev/null" || {
   tail -30 "$D/orbweb-alpn.log"
   exit 1

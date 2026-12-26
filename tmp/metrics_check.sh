@@ -13,7 +13,7 @@ DIR=tmp/metrics-run
 CFG=$DIR/orbweb.yaml
 BASE=http://127.0.0.1:18091
 ADMIN=http://127.0.0.1:18092
-AUTH='Authorization: Bearer mtokens'
+AUTH='Authorization: Bearer metrics-check-pass'
 LOG=$DIR/run.log
 pass=0
 fails=()
@@ -58,7 +58,7 @@ server:
     max_object_size: 64k
   admin:
     listen: 127.0.0.1:18092
-    token: mtokens
+    password: metrics-check-pass
 
 listen:
   - id: web
@@ -124,7 +124,7 @@ want "the site serves" "$(req one.test /)" "200"
 want "GET /healthz is open" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/healthz")" "200"
 want "GET /readyz is open" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/readyz")" "200"
 want "GET /readyz says so" "$(curl -sS -m 5 "$ADMIN/readyz")" "ready"
-want "GET /metrics without the token is 401" \
+want "GET /metrics without the password is 401" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/metrics")" "401"
 want "GET /metrics is text" \
   "$(curl -sS -m 5 -D - -o /dev/null -H "$AUTH" "$ADMIN/metrics" | tr -d '\r' | grep -i '^content-type:' | tr -d '\r\n')" \
