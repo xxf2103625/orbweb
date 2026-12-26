@@ -16,6 +16,7 @@ const Overview = lazy(() => import("../pages/Overview"));
 const Sites = lazy(() => import("../pages/Sites"));
 const SiteEditor = lazy(() => import("../pages/SiteEditor"));
 const Upstreams = lazy(() => import("../pages/Upstreams"));
+const Listeners = lazy(() => import("../pages/Listeners"));
 const Certs = lazy(() => import("../pages/Certs"));
 const ConfigPage = lazy(() => import("../pages/Config"));
 const Logs = lazy(() => import("../pages/Logs"));
@@ -47,6 +48,7 @@ export const router = createBrowserRouter(
         { path: "sites", element: page(<Sites />) },
         { path: "site/:name", element: page(<SiteEditor />) },
         { path: "upstreams", element: page(<Upstreams />) },
+        { path: "listeners", element: page(<Listeners />) },
         { path: "certs", element: page(<Certs />) },
         { path: "config", element: page(<ConfigPage />) },
         { path: "logs", element: page(<Logs />) },

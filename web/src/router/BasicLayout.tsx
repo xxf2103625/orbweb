@@ -24,6 +24,7 @@ import {
   MenuOutlined,
   ProfileOutlined,
   SettingOutlined,
+  WifiOutlined,
 } from "@ant-design/icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useLocation, useNavigate } from "react-router";
@@ -90,6 +91,7 @@ const MENU: MenuProps["items"] = [
   { key: "/overview", icon: <DashboardOutlined />, label: "概览" },
   { key: "/sites", icon: <ProfileOutlined />, label: "站点" },
   { key: "/upstreams", icon: <CloudServerOutlined />, label: "后端" },
+  { key: "/listeners", icon: <WifiOutlined />, label: "监听口" },
   { key: "/certs", icon: <KeyOutlined />, label: "证书" },
   { key: "/config", icon: <SettingOutlined />, label: "配置" },
   { key: "/logs", icon: <FileSearchOutlined />, label: "日志" },
