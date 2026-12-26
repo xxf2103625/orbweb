@@ -33,7 +33,7 @@ GET  /logs/stream      → SSE(日志页的数据源)
 | 概览 | 需要人看的事(入口文件坏了、正靠上一次能用的配置顶着;未生效的文件;快到期与待签发的证书;被摘除的后端)在最前,其后是运行时长/站点/监听口/缓存与后端健康、证书摘要 | `GET /status`、`GET /sites`、`GET /certs` | 已实现 |
 | 站点列表 | 每行一个 `sites:` 条目:Host、监听口、路由数、后端、证书剩余、定义它的文件、启停开关;「新建站点」能选这一条拿什么回(后端 / 静态目录 / 先回 404)、location 的路径前缀、以及要不要一并挂到 HTTPS 监听口上 | `GET /sites`、`PUT /sites/{name}/enabled` | 已实现 |
 | 站点编辑器 | 该条目在文件里的那几行,YAML 直接编辑;校验、diff 预览、写回;412 给两条出路 | `GET/PUT /sites/{name}`、`POST /check/site` | 已实现 |
-| 后端视图 | 每个后端的可用性、被动摘除的剩余冷却、失败计数;整组替换 `servers:`(摘除与恢复) | `GET /status`、`PUT /upstreams/{name}/servers` | 已实现 |
+| 后端视图 | 每个后端的可用性、被动摘除的剩余冷却、失败计数;整组替换 `servers:`(摘除与恢复);「新建后端」写 `upstreams:`(带 `X-Orbweb-Stage`,写完黄条列出还没生效的那几个,并说要 `orbweb run --upgrade`) | `GET /status`、`GET /sites`、`PUT /upstreams/{name}/servers`、`PUT /config` | 已实现 |
 | 证书页 | 已签发(到期、剩余、来源、强制续签)、`planned`(首次签发按钮)、`pending`(失败原因与下次重试) | `GET /certs`、`POST /certs/issue` | 已实现 |
 | 配置页 | 入口文件原文编辑 + 校验 + diff 写回、应用磁盘上的改动、日志级别、清响应缓存;入口文件坏到来不及启动时,顶部挂一条「正用上一次能用的配置顶着」的警告 | `GET/PUT /config`、`POST /reload`、`GET/PUT /log/level`、`POST /cache/purge` | 已实现 |
 | 日志页 | 访问/错误两种日志的实时流:种类切换、按站点筛、跟随开关、重连、清空,断线补不上时说明丢了几行 | `GET /logs/stream` | 已实现 |
@@ -111,6 +111,7 @@ cargo test                             # 含 ui.rs 对资源的解析测试
 ## 验收标准
 
 - 浏览器完成「新建站点 → 填名字/Host/监听口(HTTPS 口标出来了,勾一下一并挂上)/路径前缀/回什么 → 看到要写进文件的几行 → 校验并创建 → 立刻出现在列表里」,不发信号不重启。静态目录那一支写出来是 `root:`(默认 `index` 就是 `index.html`,所以不写第二行),HTTPS 那一支要求 `/status` 报的那个口真的是 TLS 口 —— 不靠监听口的名字猜。已验。
+- 后端页点「新建后端」→ 看到要写进文件的 `upstreams:` 那几行 → 校验并写入 → 文件里多一个条目、后端表底下黄条点名它、`/status` 里还没有它、`GET /sites` 把它列在 `pending_upstreams`;重启(`orbweb run --upgrade`,Linux 之外它直接拒绝并说明原因,普通重启等效)之后它进表、黄条消失、新建站点能选它。已验。
 - 站点编辑器里加一行注释再保存,`git diff` 只有那一行;同一条目里别人写的注释与紧凑写法原样保留。已验(注释与 `server_names: [docs.test]` 都在)。
 - 两个人同时打开同一站点,后保存者看到 412 说明与「重新拉取 / 明确覆盖」,谁的改动都不丢。已验。
 - 启停开关只改 `enabled:` 那一行;文件里本来就是这个值时页面说「文件里已经是这个内容,没有改动」。已验。

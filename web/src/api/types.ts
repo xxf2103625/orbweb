@@ -94,6 +94,8 @@ export interface SiteRow {
 
 export interface SitesList {
   sites: SiteRow[];
+  /** 文件里写了、但还没有池在服务它们的后端:新建的后端要 `orbweb run --upgrade` 才接流量 */
+  pending_upstreams: string[];
 }
 
 export interface Certificate {
@@ -163,6 +165,11 @@ export interface ApplyResult {
   version: number;
   /** 文件里已经是这个内容:什么都没写、版本也没动,页面必须说出来而不是报「已生效」 */
   unchanged?: boolean;
+  /** 只有带 `X-Orbweb-Stage: 1` 的 `PUT /config` 会给。`false` = 文件写进去了但没生效,要重启 */
+  applied?: boolean;
+  restart_required?: boolean;
+  /** 那些要 `--upgrade` 的东西,后端原话(`upstream \`shop-api\` (added)`),页面上照抄给用户看 */
+  structural?: string[];
   note?: string;
   site?: string;
   file?: string;
