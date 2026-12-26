@@ -84,7 +84,7 @@ server:
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
 | PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;文件本来就是这段文字(不管条目定义在入口文件还是 fragment 里)→ 同一个 `200` 但 `"unchanged":true`、多带 `"note"`,版本不动、不写文件、不重应用 |
 | PUT | `/upstreams/{name}/servers` | `{"servers":["127.0.0.1:9001",{"addr":"…","weight":2}]}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"upstream":…,"servers":[…]}`;列表一个字没改 → 同上,`"unchanged":true` + `"note"`,版本不动,条目定义在入口文件里还是 fragment 里都一样 |
-| GET | `/sites` | — | `200 {"sites":[{"name","server_names","listen","default_site","enabled","live","locations","upstreams","auto_tls","max_body_size","file"}]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件 |
+| GET | `/sites` | — | `200 {"sites":[…同上…],"pending_upstreams":["probe"]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件;`pending_upstreams` 是文件里写了、但还没有池在服务它们的后端(新建的后端在 `--upgrade` 之前一直停在这里) |
 | PUT | `/sites/{name}/enabled` | `{"enabled":true}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"enabled":true,"file":…}`;文件里本来就是这个值 → 同一个 `200` 但 `"unchanged":true`、版本不动 | 只把那一行的 `enabled:` 键指过去,注释与其余字段原样(`edit::set_enabled`);写成单行 flow 的条目(`- {name: …}`)没有那一行可改 → `422` |
 | POST | `/check/site` | `{"name":"…","text":"<一个站点的 YAML>"}` | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` | 把这块拼回**运行中的那份配置**再校验(站点定义在 fragment 里时,候选是在内存里替换那个文件的内容去走整份配置的,**盘上什么都不写**——文件的字节与 mtime 都不动),所以 `upstream:` 指不存在的后端、`listen:` 写了没有的监听口都会被抓住;正文里的 `name` 与路径不一致 → `422` |
 | GET | `/whoami` | — | `200 {"name","address","via"}`,`name` 是这一进程的账号名(默认 `orbweb`,`admin-account.txt` 第一行改的就是它),`via` 是 `password`/`session` —— 这次是 header 还是 cookie 说服的中间件;`unix:` 监听没有来源地址,`address` 是 `null` | 页面据此决定顶栏挂不挂「退出」,以及整个门:没有效会话时只有登录屏。它答的是鉴权中间件已经做出的判断,不是对密码的猜测 |
@@ -92,7 +92,7 @@ server:
 | POST | `/login` | `{"password":"…"}`(≤8 KiB) | `200 {"ok":true,"name":"orbweb","via":"session","csrf","expires_in":86400}` + 两个 `Set-Cookie`;body 不是那个形状 → `422`(`expected \`{"password":"<the admin password>"}\``);密码不对 → `401`(`that is not the admin password`,并计入这个地址的失败数);进程手上没密码 → `503`;一分钟内失败满 10 次 → `429` 带 `Retry-After` | 见「会话与 CSRF」 |
 | POST | `/logout` | — | `200 {"ok":true,"revoked":true\|false}`,两个 cookie 都被清掉(`Max-Age=0`) | `revoked:false` 只是「这次带来的 cookie 本来就不认识」(过期,或进程换过),对正要关标签的浏览器不必争论 |
 | POST | `/check` | 候选 YAML 全文 | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` |
-| PUT | `/config` | 候选 YAML 全文,`If-Match` 必填 | `200 {"ok":true,"version":N,"sites_before":…,"sites_after":…}` |
+| PUT | `/config` | 候选 YAML 全文,`If-Match` 必填 | `200 {"ok":true,"version":N,"sites_before":…,"sites_after":…}`;带 `X-Orbweb-Stage: 1` 时结构性改动不再 409,见「写进去但没生效」 |
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
 | GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left","source"}]}`(`source` = `acme` / `config` / `listener`:谁供的这张证,也就决定谁会换掉它 —— `acme` 归续期扫描,`config` 归 reload,`listener` 要 `--upgrade`),开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued","awaiting_first_order","renewing"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
 | POST | `/certs/issue` | `{"site":"site-a"}`,可选 `"force":true` | `200` 那张证书的 names 与倒计时(与 `/certs` 里 `certificates` 的元素同形状);站点不存在 → `404`,没配 `server.auto_tls`(根本没有 CA 可下单)→ `422`,名字没解析到本机 listener → `422`,已经有一张证且没给 `force` → `409`,同一个名字正有一单在跑 → `409`,共用 `server.auto_tls.dir` 的另一个 orbweb 正拿着下单锁(等 15 秒仍未拿到)→ `409`,消息点名 `acme.lock` | **首次签发只能从这里下单**,续期由后台自动做,见 [08-tls-acme.md](08-tls-acme.md) |
@@ -122,12 +122,32 @@ server:
 
 1. 重开日志文件(先于一切,理由见 [05-operations.md](05-operations.md) 的轮转一节)。
 2. 候选文本写进入口文件旁边的探针文件,`Config::load` 它 —— include 是相对所在文件解析的,所以必须在同一个目录;报错里的探针文件名会换回真文件名,操作员看到的是自己编辑的那个路径。
-3. 结构指纹比对(见下),不同 → `409`。
+3. 结构指纹比对(见下),不同 → `409`(带 `X-Orbweb-Stage: 1` 的 `PUT /config` 在这里改为继续往下走,见「写进去但没生效」)。
 4. 为每个 listener 编译新 `SiteTable`,任一失败 → `422`。
 5. 原子写入口文件:同目录临时文件 + `rename`,`fsync` 之后才换名(崩溃后文件里不会是半个版本);入口文件是符号链接就**穿过链接写目标**(Salt/nix 把入口链到它管的树上,换名会把链接甩断,配置管理器继续写目标而 orbweb 读自己那份);写目标时保留原来的 mode 与 owner(带 admin 密码的配置常是 `0600`,换名会把权限洗成 0644),取不到原属性就用 `0600` 而不是 umask 默认的 0644。缺尾换行则补一个。`admin-account.txt` 走的是同一套(按进程命名的临时文件 + `open` 上带 mode + `sync_all` + rename + 目录补一次),只是没有原属性可抄,固定 `0600`。
 6. 换表、推进版本、记审计。
 
 `POST /check` 只跑 2 和 4,不写不换 —— Web UI 的「预览」用的就是它。
+
+## 写进去但没生效:`X-Orbweb-Stage: 1`
+
+`PUT /config` 的默认契约是「写进去的就已经生效」:结构性改动(动 `listen:`、`server:` 里那些一次性的键、新增或删除 `upstreams.<name>`)热应用不上,于是 `409` 点名拒绝,**文件一个字都不动**。
+
+新增一个后端正好落在这个死角里:一个后端是一个独立服务(池 + 它自己的健康检查),热加载建不出它来 —— 写入也被拒的话,页面就永远建不出后端,只能让人去编辑文件。所以 `PUT /config` 认 `X-Orbweb-Stage: 1`:
+
+- 校验(上面 1–4 步)一个字没放松,不过还是 `422`,文件不动;
+- 校验过了、而且能热应用 → 与不带这个头完全一样,响应里也不多字段;
+- 校验过了、但差的是结构性的东西 → 只走 5(原子写入口文件)+ 版本 +1 + 审计一行,然后回 `200 {"ok":true,"version":N,"sites_before":…,"sites_after":…,"applied":false,"restart_required":true,"structural":["upstream \`probe\` (added)"]}`。
+
+三条要紧的取舍:
+
+- **版本会走。**`GET /config` 的 `ETag` 是**那份文件**的代数,不是「已应用」的代数:文件的字节确实动了,标签不动就等于让客户端拿旧标签匹配到新内容。
+- **结构指纹、站点表、后端池都不动**,`<入口文件>.last-good/` 也不刷新 —— 这份配置从没被应用过,不能成为下次启动回退的目标。
+- **watcher 的基准跟着文件挪。**不挪的话这次写入在 `If-Match` 眼里就成了「盘上有一处没应用的改动」,之后每个写请求都吃 `412`,直到有人重启 —— 那比 409 更难解释。
+
+`applied:false` 不是失败,也不该被页面写成失败:后端页据此说「已写进 <文件>,要 `orbweb run --upgrade` 才接流量」,并把 `GET /sites` 的 `pending_upstreams` 那几个名字挂出来。不带这个头的调用方(脚本、配置页的保存)看到的还是原来的 409。
+
+**等待期内其余的写入怎么办。**指纹记的是**已应用**的那份,所以在 `probe` 真的生效之前,任何想「应用」的写入都还是 409(点名 `upstream \`probe\` (added)`),`If-Match` 反倒不会挡 —— 版本跟着文件走了,watcher 的基准也挪了,不会退化成一句「盘上有处没应用的改动」。这不是 bug:热应用不上的东西不该被假装应用。它的实际后果是「建了个等重启的后端之后,页面上别的写也做不了」,所以页面的两个「新建」(站点、后端)都带这个头:文件继续是唯一真源,改动一条条写进去,`--upgrade` 一次全带上。配置页的保存不带,那里要的是严格契约。
 
 错误码:
 
@@ -136,7 +156,7 @@ server:
 | 400 | JSON 请求体语法错(`/upstreams/{name}/servers` 这类接口收 JSON,要带 `Content-Type: application/json`) |
 | 401 | 没带密码、scheme 不是 `Bearer`、密码不符 |
 | 404 | `/sites/{name}`、`/upstreams/{name}/…` 在运行配置读的那些文件里找不到这个名字(正文把找过的文件列出来) |
-| 409 | 变更是结构性的,需要 `orbweb run --upgrade`;正文点名是哪一项 |
+| 409 | 变更是结构性的,需要 `orbweb run --upgrade`;正文点名是哪一项(带 `X-Orbweb-Stage: 1` 的 `PUT /config` 不走这条,见下一节) |
 | 412 | `If-Match` 缺失或与当前版本不符 |
 | 422 | 配置解析或校验有 error,`error` 字段是 `orbweb check` 同源的那几句话 |
 | 500 | 入口文件读不出来;或配置来源文件在 `locate` 期间消失/读不出 |

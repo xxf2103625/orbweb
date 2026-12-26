@@ -247,6 +247,10 @@ pub struct Applied {
     pub version: u64,
     pub sites_before: usize,
     pub sites_after: usize,
+    /// What was written to the file but could not be applied, in [`Self::version`]'s name: the
+    /// `changed_parts` names (`upstream \`probe\` (added)`). Empty means the write was applied,
+    /// which is what every path except [`Applier::apply_or_stage`] does.
+    pub staged: Vec<String>,
 }
 
 /// Where a change comes from: the file on disk, or text the Admin API is about to write to it.
@@ -729,7 +733,7 @@ impl Applier {
         if let Err(e) = write_atomic(path, text) {
             return Err(EditError::Io(e));
         }
-        match self.apply_locked(Source::ApiEdit, actor) {
+        match self.apply_locked(Source::ApiEdit, actor, false) {
             Ok(applied) => Ok(applied),
             Err(reject) => {
                 // Back to what was there: the running configuration never moved, so the file
@@ -764,7 +768,28 @@ impl Applier {
 
     /// Apply a change. Nothing is touched until the new configuration is known to be good.
     pub fn apply(&self, source: Source<'_>, actor: &str) -> Result<Applied, Reject> {
-        let outcome = self.apply_inner(source, actor);
+        let outcome = self.apply_inner(source, actor, false);
+        self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
+        outcome
+    }
+
+    /// Write the entry file and apply what can be applied; when the only thing standing in the way
+    /// is structural, keep the file and say what needs `--upgrade` instead of refusing the write.
+    ///
+    /// The reason this exists is the ordinary one: a new `upstreams:` entry needs a new service
+    /// (every backend pool has its own, with its own health probe), so no reload can bring it up --
+    /// and a page that cannot write one cannot create a backend at all, because `409` means the
+    /// file was never touched. Writing it is not a risk: nothing is pretended to be applied
+    /// (`Applied::staged` names what is not), the running configuration keeps serving, and "the
+    /// file leads the process, a restart settles it" is the state an out-of-band edit has always
+    /// been able to create.
+    ///
+    /// The version moves -- the file's bytes did, and `GET /config`'s `ETag` is the file's
+    /// generation, not the applied one -- while the structural fingerprint, the site tables, the
+    /// pools and the `last-good` snapshot do not: this configuration has not been applied, so it
+    /// must not become the thing a bad start falls back to.
+    pub fn apply_or_stage(&self, text: &str, actor: &str) -> Result<Applied, Reject> {
+        let outcome = self.apply_inner(Source::Text(text), actor, true);
         self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
         outcome
     }
@@ -787,12 +812,12 @@ impl Applier {
         if !self.config_changed() {
             return Ok(None);
         }
-        let outcome = self.apply_locked(Source::File, actor);
+        let outcome = self.apply_locked(Source::File, actor, false);
         self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
         outcome.map(Some)
     }
 
-    fn apply_inner(&self, source: Source<'_>, actor: &str) -> Result<Applied, Reject> {
+    fn apply_inner(&self, source: Source<'_>, actor: &str, stage: bool) -> Result<Applied, Reject> {
         // Reopen the log files first, before anything can bail out: logrotate's `postrotate`
         // step only sends `orbweb reload`, and the moved-away file keeps the old fd until this
         // runs. A refused change or a broken configuration must not stop the rotation.
@@ -803,11 +828,17 @@ impl Applier {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        self.apply_locked(source, actor)
+        self.apply_locked(source, actor, stage)
     }
 
-    /// The apply itself. The caller holds `apply_lock`.
-    fn apply_locked(&self, source: Source<'_>, actor: &str) -> Result<Applied, Reject> {
+    /// The apply itself. The caller holds `apply_lock`. `stage` is [`Applier::apply_or_stage`]'s
+    /// answer to a structural difference: write the file instead of refusing.
+    fn apply_locked(
+        &self,
+        source: Source<'_>,
+        actor: &str,
+        stage: bool,
+    ) -> Result<Applied, Reject> {
         let mut text = match source {
             // An `ApiEdit` already put its text in the file, so from here it is a file read like
             // any other; what it is stored in the audit log as differs, not what gets applied.
@@ -827,10 +858,11 @@ impl Applier {
             .map(|guard| guard.clone())
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
         if next_key != previous_key {
-            return Err(self.rejected(
-                Reject::Structural(changed_parts(&previous_key, &next_key)),
-                &source,
-            ));
+            let changed = changed_parts(&previous_key, &next_key);
+            if !stage {
+                return Err(self.rejected(Reject::Structural(changed), &source));
+            }
+            return self.staged_write(&mut text, &cfg, &source, actor, changed);
         }
         let built = match SiteTable::build_all(&cfg) {
             Ok(built) => built,
@@ -950,6 +982,45 @@ impl Applier {
             version,
             sites_before,
             sites_after,
+            staged: Vec::new(),
+        })
+    }
+
+    /// The write half of [`Applier::apply_or_stage`], with nothing applied: the file moves, the
+    /// watcher's baseline moves with it (so this does not look like an out-of-band edit a moment
+    /// later), one version and one audit line are spent, and the structural names come back for the
+    /// response. The last-good snapshot is deliberately not refreshed -- a configuration that was
+    /// never applied must not become the thing a bad start falls back to.
+    fn staged_write(
+        &self,
+        text: &mut String,
+        cfg: &Config,
+        source: &Source<'_>,
+        actor: &str,
+        changed: Vec<String>,
+    ) -> Result<Applied, Reject> {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if let Err(e) = write_atomic(&self.path, text) {
+            return Err(Reject::Invalid(vec![e]));
+        }
+        let paths = config_paths(cfg, &self.path);
+        let key = stat_key(&paths);
+        self.set_watch_state(WatchState { paths, key });
+        let version = self.version.fetch_add(1, Ordering::AcqRel) + 1;
+        self.record(actor, version, source);
+        let count = self.tables.iter().map(|t| t.site_count()).sum();
+        log::info!(
+            "配置写进 {}(版本 {version}),但 {} 要 `orbweb run --upgrade` 才生效",
+            self.path.display(),
+            changed.join("、")
+        );
+        Ok(Applied {
+            version,
+            sites_before: count,
+            sites_after: count,
+            staged: changed,
         })
     }
 
@@ -1441,6 +1512,89 @@ sites:
             &cfg,
             None,
         )
+    }
+
+    /// A new `upstreams:` entry needs a service of its own, so no reload can bring it up -- and if
+    /// the write is refused too, a page cannot create a backend at all. Staging writes the file,
+    /// applies nothing, and names what waits for `--upgrade`.
+    #[test]
+    fn a_staged_write_keeps_the_file_and_names_what_waits_for_upgrade() {
+        let dir = Dir::new("stage");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        let applier = applier(&path);
+        let before = applier.version();
+        let with_backend =
+            format!("{BASE}\nupstreams:\n  staged:\n    servers: [\"127.0.0.1:19999\"]\n");
+
+        let applied = applier
+            .apply_or_stage(&with_backend, "tester")
+            .expect("a change that only needs a restart is written, not refused");
+        assert_eq!(
+            applied.staged,
+            vec!["upstream `staged` (added)".to_string()],
+            "the response has to name what waits for --upgrade"
+        );
+        assert_eq!(
+            applied.version,
+            before + 1,
+            "the file moved, so its ETag moves"
+        );
+        assert_eq!(applier.version(), applied.version);
+        let on_disk = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            on_disk.contains("  staged:\n    servers: [\"127.0.0.1:19999\"]"),
+            "the whole point is that the file says it now: {on_disk}"
+        );
+
+        // Nothing was pretended: the same text through the ordinary path is still refused, and the
+        // running configuration still serves the one site it had.
+        assert!(
+            matches!(
+                applier.apply(Source::File, "tester"),
+                Err(Reject::Structural(_))
+            ),
+            "a staged configuration must not become applicable by asking twice"
+        );
+        assert_eq!(applier.live_site_count(), 1);
+        // The watcher's baseline moved with the file, so this does not look like an out-of-band edit
+        // a moment later -- which is what would make every client's next write a 412.
+        assert!(
+            !applier.config_changed(),
+            "a staged write has to leave no phantom un-applied edit"
+        );
+        // And it must not become the snapshot a bad start falls back to: it was never applied.
+        assert!(
+            !last_good_dir(&path).exists(),
+            "a staged configuration cannot be the last good one"
+        );
+    }
+
+    /// Staging is not "write without applying": when the text turns out to be applicable, the same
+    /// call applies it, so the caller never has to know which kind of write it sent.
+    #[test]
+    fn a_staged_write_applies_what_it_can() {
+        let dir = Dir::new("stage-applied");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        let applier = applier(&path);
+        let applied = applier
+            .apply_or_stage(&body("staged-but-live"), "tester")
+            .expect("an applicable text is applied, staged or not");
+        assert!(
+            applied.staged.is_empty(),
+            "nothing is waiting for a restart"
+        );
+        assert!(
+            std::fs::read_to_string(&path)
+                .expect("read")
+                .contains("staged-but-live"),
+            "the applied text is the file's text"
+        );
+        assert!(
+            last_good_dir(&path).exists(),
+            "an applied configuration is the fallback target"
+        );
     }
 
     #[test]

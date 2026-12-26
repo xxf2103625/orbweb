@@ -867,6 +867,41 @@ want "the 0600 mode of a token-bearing config survives the write" \
 rm -f "$CFG"
 mv tmp/m3-live-target.yaml "$CFG"
 
+# --- X-Orbweb-Stage: what needs --upgrade is written, not refused -------------
+# A new `upstreams:` entry is a new service (a pool plus its health probe), so no reload can bring
+# it up -- and if the write were refused too, a page could never create a backend at all, because
+# 409 leaves the file exactly as it was. Staging writes it, applies nothing, and says what waits.
+ver=$(api GET /status '' | field .version)
+staged=$(awk '/^upstreams:$/{print; print "  probe:"; print "    servers: [\"127.0.0.1:19198\"]"; next} {print}' "$CFG")
+r=$(api PUT /config "$staged" "If-Match: \"$ver\"" 'X-Orbweb-Stage: 1' 'X-Orbweb-Actor: carol')
+want "a staged write of a new upstream is 200" "$(printf '%s' "$r" | code_of)" "200"
+want "  it says the change is not applied" "$(printf '%s' "$r" | field .applied)" "false"
+want "  and names what waits for --upgrade" \
+  "$(printf '%s' "$r" | field '.structural[0]')" 'upstream `probe` (added)'
+has "  the file defines the backend now" "$(cat $CFG)" '  probe:'
+want "  the running pools still do not have it" \
+  "$(api GET /status '' | field '[.upstreams[].name] | index("probe")')" "null"
+want "  GET /sites lists it as pending" \
+  "$(api GET /sites '' | field '.pending_upstreams | index("probe")')" "0"
+has "  the sites still serve (nothing was pretended)" "$(req one.test /)" '"backend": "a1"'
+want "  the same text without the header is still refused" \
+  "$(api PUT /config "$staged" "If-Match: \"$((ver + 1))\"" | code_of)" "409"
+# The watcher's baseline moved with the file, so a later write is not met with a 412 about an
+# un-applied edit: `If-Match` passes and the caller is told the truth about *this* change. Applying
+# anything still refuses while `probe` waits -- that is what the stage header is for, and why the
+# page sends it on its own writes.
+later=$(printf '%s\n# 暂存之后照常写得进去\n' "$staged")
+r=$(api PUT /config "$later" "If-Match: \"$((ver + 1))\"")
+want "  a plain write after it is refused for the pending change, not for a stale ETag" \
+  "$(printf '%s' "$r" | code_of)" "409"
+has "  and the refusal still names the pending backend" "$(printf '%s' "$r" | body_of)" 'upstream `probe` (added)'
+r=$(api PUT /config "$later" "If-Match: \"$((ver + 1))\"" 'X-Orbweb-Stage: 1')
+want "  a staged write after it lands" "$(printf '%s' "$r" | code_of)" "200"
+want "  and still says nothing was applied" "$(printf '%s' "$r" | field .applied)" "false"
+has "  the comment is in the file" "$(cat $CFG)" '# 暂存之后照常写得进去'
+want "  the staged backend is still only in the file" \
+  "$(api GET /status '' | field '[.upstreams[].name] | index("probe")')" "null"
+
 kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
 grep -q 'admin api on http://127.0.0.1:18088' tmp/m3-run.log \
   && ok "start-up logs the admin address" || bad "start-up logs the admin address" "$(grep -c admin tmp/m3-run.log)"
