@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { App, Button, Card, Space, Spin, Switch, Tag, Typography } from "antd";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
@@ -7,7 +7,7 @@ import { errorsOf, isConflict } from "../api/http";
 import { useApiReady } from "../store/session";
 import QueryState from "../components/QueryState";
 import ErrorList from "../components/ErrorList";
-import YamlEditor from "../components/YamlEditor";
+import YamlEditor, { type YamlEditorHandle } from "../components/YamlEditor";
 import { diffLines } from "../components/diff";
 import DiffPreview from "../components/DiffPreview";
 
@@ -39,6 +39,7 @@ export default function SiteEditor() {
   const [busy, setBusy] = useState<"check" | "save" | "toggle" | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
+  const editor = useRef<YamlEditorHandle>(null);
 
   const original = query.data?.text ?? "";
   const text = draft ?? original;
@@ -142,7 +143,15 @@ export default function SiteEditor() {
                       aria-label="启用这个站点"
                     />
                   </Space>
-                  <Button size="small" disabled={!dirty || busy !== null} onClick={() => setDraft(null)}>
+                  <Button
+                    size="small"
+                    disabled={!dirty || busy !== null}
+                    onClick={() => {
+                      // 错误列表说的是那份草稿,草稿丢了它就没有读者了 —— 留着会给一份干净的正文挂红框
+                      setDraft(null);
+                      setErrors([]);
+                    }}
+                  >
                     放弃修改
                   </Button>
                   <Button size="small" loading={busy === "check"} disabled={busy !== null} onClick={() => void runCheck()}>
@@ -163,6 +172,7 @@ export default function SiteEditor() {
               }
             >
               <YamlEditor
+                ref={editor}
                 value={text}
                 onChange={setDraft}
                 onSubmit={dirty ? () => void save(false) : undefined}
@@ -176,7 +186,7 @@ export default function SiteEditor() {
                 }
               />
             </Card>
-            {errors.length ? <ErrorList errors={errors} /> : null}
+            {errors.length ? <ErrorList errors={errors} text={text} onLocate={(line) => editor.current?.reveal(line)} /> : null}
             {diffOpen ? (
               <DiffPreview
                 rows={view.rows}

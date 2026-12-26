@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   App,
   Alert,
@@ -30,7 +30,7 @@ import { useStatus } from "../hooks/useStatus";
 import FallbackNotice from "../components/FallbackNotice";
 import QueryState from "../components/QueryState";
 import ErrorList from "../components/ErrorList";
-import YamlEditor from "../components/YamlEditor";
+import YamlEditor, { type YamlEditorHandle } from "../components/YamlEditor";
 import DiffPreview from "../components/DiffPreview";
 import { diffLines } from "../components/diff";
 import { bytes } from "../format";
@@ -56,6 +56,7 @@ export default function ConfigPage() {
   const [busy, setBusy] = useState<"check" | "save" | "reload" | null>(null);
   const [showDiff, setShowDiff] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
+  const editor = useRef<YamlEditorHandle>(null);
 
   const original = query.data?.text ?? "";
   const text = draft ?? original;
@@ -150,7 +151,15 @@ export default function ConfigPage() {
           }
           extra={
             <Space size={8}>
-              <Button size="small" disabled={!dirty || busy !== null} onClick={() => setDraft(null)}>
+              <Button
+                size="small"
+                disabled={!dirty || busy !== null}
+                onClick={() => {
+                  // 同上:错误说的是被丢掉的那份草稿,留着会给一份干净的正文挂红框
+                  setDraft(null);
+                  setErrors([]);
+                }}
+              >
                 放弃修改
               </Button>
               <Button size="small" loading={busy === "check"} disabled={busy !== null} onClick={() => void runCheck()}>
@@ -180,6 +189,7 @@ export default function ConfigPage() {
           >
             {() => (
               <YamlEditor
+                ref={editor}
                 value={text}
                 onChange={setDraft}
                 onSubmit={dirty ? () => void save(false) : undefined}
@@ -196,7 +206,7 @@ export default function ConfigPage() {
           </QueryState>
         </Card>
         <div style={{ marginTop: 12 }}>
-          {errors.length ? <ErrorList errors={errors} /> : null}
+          {errors.length ? <ErrorList errors={errors} text={text} onLocate={(line) => editor.current?.reveal(line)} /> : null}
         </div>
         {showDiff ? (
           <div style={{ marginTop: 12 }}>

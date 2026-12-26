@@ -1252,11 +1252,59 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 | `pnpm test` / `tsc -b` / `lint` / `build` | **149 passed**(+18:块式与单行流式、跨行写的 `server_names:`、`&anchor` 要摘、引号风格跟着原文、缩进平移两个方向、`copyInto` 给的是整份文件)/ 0 / 0 / 通过 |
 | 浏览器 | 复制 → 命中 → 删除 → 404 → 文件回到原样,全程在页面上完成;顺带抓出上面那两个坑 |
 
+### 6.31 校验错误要在编辑器里定位(已执行)
+
+一个口径:422 的错误列表只说「哪里不对」,不说「在哪一行」,十几行正文里得用户自己找。用户原话是「接着做2,校验错误要在编辑器里定位」。
+
+先量了四类真实错误,它们决定能做到什么程度:
+
+| 实测的 422 | 里面有什么 |
+| --- | --- |
+| `the body is not a YAML document: could not find expected ':' at line 9 column 9, while scanning a simple key at line 8 column 9` | 行号,而且是**相对提交的那份正文**的(不是拼回去那份) |
+| `site \`preview-app\` location #1: unknown upstream \`nosuch\`` | 序号 + 出错的值,没有行号 |
+| `site \`demo-shop\`: needs \`server_names\`, or \`default_site: true\` to catch unmatched hosts` | 键名 |
+| `tmp/ui-preview.yaml: sites[2]: duplicate field \`server_names\` at line 91 column 5` | 文件名 + 序号 + 行号(相对被检的那份文本) |
+
+**后端零改动**,这不是偷懒:语义错误的行号后端给不出来 —— `Config` 是 serde 解析出来的结构,不保留 span,它知道「第 1 条 location 的 upstream 不存在」,不知道那行写在第几行。所以定位必然要在正文里找行;既然要写一个找行的东西,行号也一起在这里解析,`errors: string[]` 与每一句文案一个字不动(页面、`tmp/*_check.sh`、docs 都靠它们)。
+
+**前端**三处:`locateError.ts`(`locateError(正文, 句子) → {line, column?, via} | null`,优先级 `at line` → 值/键 → 序号 → 条目开头 → 不指)、`YamlEditor` 多一个 `reveal(line)`(选中那一行、滚到中间、行号标红;标红连着「标它时那一行的内容」,正文一改就失效)、`ErrorList` 多 `text` + `onLocate`(解析得出来的那条前面挂「第 N 行」,悬停说依据)。站点编辑器与配置页各接一行,表单弹窗(新建站点、新建后端、复制)没有正文可指,不挂。
+
+四个不那么显然的决定:
+
+- **不上 CodeMirror。** textarea 画不出行背景,但「整行选中」既是高亮也是「直接能改」的起点,零新依赖 —— `YamlEditor.tsx` 的注释里早就写过不上它的理由,一行背景不值得多一坨依赖。
+- **`while scanning …` 那个数字优先。** libyaml 一句话给两个数:`could not find expected ':' at line 9` 的 9 是它放弃的地方(下一行),`while scanning a simple key at line 8` 的 8 才是没写冒号的那个键。取第一个数会稳定地指到错误位置的下一行 —— 差一行比差十行更难发现。
+- **值命中优先于 `location #K`。** 序号是 validator 数出来的条目边界:`location #1` 说的是第 2 条 location 的开头,而写坏的是它里面那行 `upstream:`。序号只在值与键都不在正文里时兜底。
+- **认不出来就不挂按钮。** 指错行比不指更糟:用户会照着错的行去改。同理悬停写清依据 —— 按值找到的那一类可能命中第一处而不是唯一一处(报「重复的 `server_names`」时,第一处是原来那条)。
+
+两个只有端到端才看得见:
+
+- 值匹配一开始按「像不像字段名」分成两批找,于是 `echo` 这种回源池的名字被当成键去找 `echo:` 行,漏掉了 `upstream: echo` 那一行 —— 单测里我用的是 `nosuch`(它恰好不在正文里,走了兜底),没暴露。页面上一点指到条目开头才发现,改成每个 token 先当值找、再当键找。
+- 「放弃修改」只清草稿,错误列表与红框留着,给一份**干净的**正文挂红框。现在两个一起撤。
+
+实测(预览实例 `tmp/ui-preview.yaml`,浏览器里点出来的):
+
+| 情形 | 实测 |
+| --- | --- |
+| 语义错 | 第 8 行 `upstream: echo` → `nosuch` → 保存 → 确认写回 → 列表里那条前面是「第 8 行」(不是 `location #1` 的条目开头);点它 → 整行选中 `        upstream: nosuch`、焦点回编辑器、行号 8 变红加粗 `rgb(190,48,62)` 而隔壁 7 还是灰的;悬停 `按错误里点名的值找到,可能是第一次出现的那一处`;改一个字标红自己失效 |
+| 语法错 | 把那一行的冒号删掉 → 按钮「第 8 行」,对应 `while scanning a simple key at line 8 column 9`,不是扫描器放弃的第 9 行 |
+| 整份文件 | 配置页插一个重复的 `server_names` → `sites[2]: duplicate field \`server_names\` at line 91 column 5` → 按钮「第 91 行」→ 选中 `  - name: "demo-shop"` 并滚过去(scrollTop 60) |
+| 放弃修改 | 之前:错误列表 1 个、边框 `rgb(190,48,62)`;之后:列表 0 个、边框回到 `rgba(255,255,255,0.15)` |
+
+验证:
+
+| 检查 | 结果 |
+| --- | --- |
+| `pnpm exec tsc -b` / `pnpm lint` / `pnpm build` | 0 / 干净 / 通过 |
+| `pnpm test` | **166 passed / 0 failed**(+17:后端行号直接用、越界就不认、`while scanning` 优先、值成词才命中(`echo` 不命中 `echo-api`)、引号与方括号里的值也算、键名指键行而注释行不算、序号兜底、认不出来返回 `null`) |
+| `tmp/m3_check.sh` | **338 passed / 0 failed**(+2:钉住地基 —— 正文解析不了的行号是**正文自己**的行号、语义错误带 `location #K` 这样的序号) |
+| `cargo build` | 通过(后端代码没动;`cargo test` 与 `clippy` 因此没重跑) |
+| 浏览器 | 语义错、语法错、整份文件、放弃修改四种都在页面上走了一遍;顺带抓出上面那两个坑 |
+
 ## 7. 验证方案
 
-- [x] 前端:`cd web && pnpm test` 149 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
+- [x] 前端:`cd web && pnpm test` 166 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入),`pnpm lint` 与 `pnpm build` 干净
 - [x] 单元:`cargo test` 238 项(Linux 上 239;管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 309 项 + `tmp/m3_check.sh` 336 项 + `tmp/cache_check.sh` 170 项 + `tmp/watch_check.sh` 27 项)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 309 项 + `tmp/m3_check.sh` 338 项 + `tmp/cache_check.sh` 170 项 + `tmp/watch_check.sh` 27 项)
 - [x] WebSocket 往返:`tmp/ws_check.sh` 43 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 后端 HTTP/2:`tmp/h2_check.sh` 20 项。一个 orbweb 回源到自己(一个站点当前端、另一个当后端),前端只听明文,所以后端日志里的 `HTTP/2.0` 只可能来自回源那一跳;`h2: true` 与 `h2: false` 各断言一次,证明这个字段接在 ALPN 上,另外断言请求头、`Host`、80 KB 请求体(五个 h2 帧)原样到达与后端 500 原样回来
 - [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
