@@ -4,8 +4,9 @@
 #   python3 tmp/echo.py 18090 app &
 #   $BIN run -c tmp/ui-preview.yaml
 #
-# 页面 http://127.0.0.1:18088/ui/。这里故意不写 `server.admin.password`,所以密码是启动时生成的:
-# 打到 console 的那两行中文里有它,同目录的 `tmp/admin-account.txt`(0600)里也有它。
+# 页面 http://127.0.0.1:18088/ui/。这里故意不写 `server.admin.password`,所以密码是启动时生成的,
+# 只在这一份 console 里(`grep 管理员 <启动输出>` 找那一行),重启就是另一个 —— orbweb 不写凭据文件。
+# 想让它固定就在 `server.admin:` 下补一行 `password: "……"`。
 #
 # 要在浏览器里打这三个 Host,得先让名字解析到本机 —— `*.demo.local` 不在 DNS 里,直接敲会吃
 # DNS_PROBE_FINISHED_NXDOMAIN:

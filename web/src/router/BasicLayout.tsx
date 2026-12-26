@@ -1,18 +1,14 @@
 import { useEffect, useState } from "react";
 import {
-  Alert,
-  App,
   Breadcrumb,
   Button,
   Drawer,
-  Input,
   Layout,
   Menu,
-  Popover,
   Space,
   Spin,
   Tag,
-  Typography,
+  Tooltip,
   type MenuProps,
 } from "antd";
 import {
@@ -28,8 +24,6 @@ import {
 } from "@ant-design/icons";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useLocation, useNavigate } from "react-router";
-import { ApiError } from "../api/http";
-import { putAccount } from "../api/orbweb";
 import { useSession } from "../store/session";
 import { useResolvedTheme } from "../store/theme";
 import useHiddenTab from "../hooks/useHiddenTab";
@@ -126,82 +120,15 @@ function LogoutButton() {
 }
 
 /**
- * 顶栏的账号,点一下改名(`PUT /account`)。名字只是「这个后台叫什么」——启动行、审计、`/whoami`
- * 跟着它,登录本身只认密码,所以改名不用重启,下一个请求就是新名字。服务端同时把它写回配置目录的
- * `admin-account.txt` 第一行;写不进去(目录只读)时 `persisted: false`,那句话原样显示,重启回到旧名。
+ * 顶栏的账号名。它来自配置的 `server.admin.account`(不写就是 `orbweb`),是「这个后台叫什么」——
+ * 启动行、审计日志、`/whoami` 跟着它,登录本身只认密码。所以这里只是个标签:改名要改那一行配置再重启,
+ * 与改密码同一件事(`server.admin` 是结构性键,页面上改不了配置)。
  */
 function AccountTag({ name }: { name: string }) {
-  const probe = useSession((state) => state.probe);
-  const { message } = App.useApp();
-  const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState(name);
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  const next = draft.trim();
-  const save = async () => {
-    setBusy(true);
-    setProblem(null);
-    try {
-      const result = await putAccount(next);
-      // 名字是 `/whoami` 报的,问一次让顶栏与后面每个页面的显示跟上。
-      await probe();
-      if (result.persisted) {
-        message.success(`账号改成「${result.name}」,已写进 ${result.file}`);
-        setOpen(false);
-      } else {
-        setProblem(
-          `这个后台现在叫「${result.name}」,但没写进 ${result.file}(${result.reason ?? "写不进去"});重启就回到「${result.previous}」。`,
-        );
-      }
-    } catch (e) {
-      setProblem(e instanceof ApiError ? e.message : "改不了这个名字");
-    } finally {
-      setBusy(false);
-    }
-  };
   return (
-    <Popover
-      open={open}
-      trigger="click"
-      title="改这个后台的账号名"
-      onOpenChange={(opened) => {
-        setOpen(opened);
-        if (opened) {
-          setDraft(name);
-          setProblem(null);
-        }
-      }}
-      content={
-        <Space direction="vertical" size={8} style={{ width: 300 }}>
-          <Input
-            size="small"
-            value={draft}
-            autoFocus
-            onChange={(e) => setDraft(e.target.value)}
-            onPressEnter={() => void save()}
-            aria-label="账号名"
-          />
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            1-64 个 <Typography.Text code>A-Za-z0-9._+-@</Typography.Text>,不能有空格。登录只输密码,
-            这个名字是启动行、审计日志与顶栏怎么称呼它。
-          </Typography.Text>
-          <Button
-            size="small"
-            type="primary"
-            loading={busy}
-            disabled={!next || next === name}
-            onClick={() => void save()}
-          >
-            保存
-          </Button>
-          {problem ? <Alert type="warning" showIcon title={problem} /> : null}
-        </Space>
-      }
-    >
-      <Tag color="green" style={{ cursor: "pointer" }}>
-        {name}
-      </Tag>
-    </Popover>
+    <Tooltip title="账号名来自配置的 server.admin.account;改名是改那一行再重启">
+      <Tag color="green">{name}</Tag>
+    </Tooltip>
   );
 }
 

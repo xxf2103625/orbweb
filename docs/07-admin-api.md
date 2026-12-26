@@ -17,39 +17,39 @@
 server:
   admin:
     listen: 0.0.0.0:18080         # 数字 IP:port(与 listen.addr 同形),默认就是它;或 unix:/var/run/orbweb-admin.sock
-    # password 省略 = 启动时随机生成一个 24 位密码,打到 console,并写进「这个配置文件所在目录」的
-    # admin-account.txt(0600,两行:第一行账号、第二行密码)。写在这里就以它为准,那个文件整个不读也不写。
-    # 但 listen 不是回环地址时省略它是 error:公网口不能拿一个没人写过的密码去挡。
+    account: orbweb               # 账号名,不写就是 orbweb;它是标签不是凭据,登录只输密码
+    # password 省略 = 启动时随机生成一个 24 位密码,打到 console,只活到这个进程重启:orbweb 不写任何
+    # 凭据文件,下次启动就是另一个。但 listen 不是回环地址时省略它是 error:公网口不能拿一个没人写过的
+    # 密码去挡。
     password: "s3cret-enough"
     allow: ["10.0.0.0/8"]         # 来源白名单;省略 = 任何来源(与默认的公网绑定是一对)。注意加引号:裸 `::1/128` 在 YAML 里是隐式键
     audit_log: /var/log/orbweb/audit.jsonl   # 省略则不记审计
 ```
 
-只有一个账号 **`orbweb`**,只有一样东西要记:它的密码。没有角色、没有第二把能读的 key —— 鉴权两道,顺序固定:**来源地址 → 密码**。
+只有一个账号,名字来自 `server.admin.account`(不写就是 **`orbweb`**),只有一样东西要记:它的密码。没有角色、没有第二把能读的 key —— 鉴权两道,顺序固定:**来源地址 → 密码**。
 
 - **地址**:TCP 上每个连接先看来源在不在 `allow` 里(写法与 `access:` 同源:IP、CIDR 或 `all`)。不在就是 `403`,回答里点名那个地址。这一步排在比对密码之前,所以一台没被列出的机器既问不出这里有没有 API,也试不出密码。`/healthz` 不吃这道闸,监控不必被列进来。`allow: []` 就是「端口开着,但只有健康检查回答」。
 - **密码**:除 `/healthz` 外每个请求都要 `Authorization: Bearer <密码>`;比对不做提前退出,错的密码只泄露长度;没带或不对 → `401`。浏览器带不动这个头(它要的是「输一次口令,之后自动带上」),所以它先 `POST /login` 换一对 cookie,见下面「会话与 CSRF」。两种凭据同时在场时 header 说话:把密码粘进页面的人要的就是那个密码,它错了就该报错,不该悄悄退回一个还能用的 cookie。
 
-密码从哪来:
+密码与账号名都只来自配置,盘上没有第二份:
 
 | 情形 | 密码 | console 里那一行(逐字) |
 | --- | --- | --- |
-| 配置里写了 `password` | 就是它,`admin-account.txt` 整个跳过(账号名也就回到 `orbweb`) | `orbweb: 管理员账号 orbweb,密码来自配置 server.admin.password(不写文件)` |
-| 没写,目录里有 `admin-account.txt` | 第二行那一个;账号名用第一行 | `orbweb: 管理员账号 <第一行那个名字>,密码沿用 <路径>` + `orbweb: 删掉这个文件再重启就是换一个新密码` |
-| 没写,也没有那个文件 | 新生成的 24 位(32 字母表,不含 `0`/`o`/`1`/`l`/`i`,120 bit),写进 `<入口配置所在目录>/admin-account.txt`(0600,先写 `.admin-account.txt.<pid>.tmp` 再 rename,写完 `sync_all`,目录也补一次)。内容就两行纯文本,`cat` 就能看:第一行 `orbweb`,第二行密码 | `orbweb: 管理员账号 orbweb,密码 <密码>(随机的,24 位)` + `orbweb: 已写入 <路径>(权限 600);删掉这个文件再重启就是换一个新密码` |
-| 第一行是个格式对的别的名字(比如 `deploy-bot`) | 第二行那一个,**账号就改叫这个名字**:启动行、`/whoami` 的 `name`、`POST /login` 的 `name`、登录日志与审计全跟着改。登录本身不输账号名,密码就是全部凭据 | `orbweb: 管理员账号 deploy-bot,密码沿用 <路径>`;启动行 `account deploy-bot, bearer password required, password read from <路径>`;登录日志 `admin: \`deploy-bot\` logged in from <地址> (session for <N>s)` |
-| 第一行不像账号(空、带空格、非 ASCII、超过 64)或第二行没有密码、或者整份不是文本 | 换一个新的并覆盖写回,账号名回到 `orbweb`,启动照常 | `<路径> 读不出来(第一行不是账号(要 1-64 个 \`A-Za-z0-9._+-@\`)、第二行没有密码、或不是文本),这次换了一个新密码并覆盖写回`;写也写不回去时换成 `<路径> 读不出来(… ),新密码也没能写回去`,后面紧跟下一行那句 |
-| 目录写不进去(`ProtectSystem=strict`、目录属主是 root 而进程降权跑) | 本次进程有效,不让启动失败;盘上不留文件 | `orbweb: 管理员账号 orbweb,密码 <密码>(随机的,24 位)` + `orbweb: 密码写不进 <路径>(写临时文件失败:Permission denied (os error 13));它只在这次进程里有效`,启动行那半句是 `password generated, not written down (写临时文件失败:…)` |
+| 配置里写了 `password` | 就是它 | `orbweb: 管理员账号 <account>,密码来自配置 server.admin.password` |
+| 没写 | 新生成的 24 位(32 字母表,不含 `0`/`o`/`1`/`l`/`i`,120 bit),**只活到这个进程重启**:不写文件,下次启动是另一个,浏览器的会话也随之作废 | `orbweb: 管理员账号 <account>,密码 <密码>(随机的 24 位,只活到这个进程重启;要固定就写 server.admin.password)` |
+| 没写,而系统随机数不可用 | 没有密码,每个请求都拒(不裸奔) | `orbweb: 管理员账号 <account> 起不出来:系统随机数不可用,这个进程的管理接口没有密码可用;写 server.admin.password 就能用`,启动行那半句是 `account <account> has no password, every request is refused` |
 
-`orbweb check` 不生成也不写这个文件 —— 校验配置不该在盘上留东西。启动行里凭据那半句会说是哪来的:`admin api on http://127.0.0.1:8088 (account orbweb, bearer password required, password from server.admin.password; sources: …; page at /ui/)`,生成的那种是 `password generated, written to <路径>`,复用是 `password read from <路径>`。
+账号名进四个地方:启动行、`/whoami` 的 `name`、`POST /login` 的 `name`(登录本身不输账号名)、以及登录日志与审计行 —— `account: deploy-bot` 时它们分别长成 `管理员账号 deploy-bot,…`、`account deploy-bot, bearer password required, …`、`admin: \`deploy-bot\` logged in from <地址> (session for <N>s)`。
 
-`server.admin` 是结构性键(见 [03-config-reference.md](03-config-reference.md)),所以这个文件一个进程只写一次:**换密码 = 删掉 `admin-account.txt` 再重启**(`--upgrade` 也算重启,但删掉文件再 `--upgrade` 才会换;不删就是同一个)。**改账号名**有三条路,落点都是那个文件的第一行:页面上点顶栏那个绿色名字(`PUT /account`)、直接 `PUT /account`、或者改文件第一行再重启。前两条**不用重启**:名字只是称呼,登录只认密码,所以下一个请求就是新名字,同时把文件第一行改掉。格式要像账号(1-64 个 `A-Za-z0-9._+-@`);不像就整份按「读不出」处理,换密码并说清是哪一行不对。配置里写了 `password` 时改名也会写出那个文件,第二行是**记录**当前生效的密码(下次启动仍以配置为准)。
+`orbweb check` 不生成密码,也不在盘上留东西。启动行里凭据那半句会说是哪来的:`admin api on http://127.0.0.1:18080 (account orbweb, bearer password required, password from server.admin.password; sources: …; page at /ui/)`,生成的那种是 `password generated for this process, not written down`。
 
-`listen` 与某个 `listen.addr` 撞口、`allow` 里一项不像地址、`password` 写成空串(`server.admin: \`password\` is empty; drop the key to have a random one generated at start-up`),都在 `check` 阶段拒绝;`password` 短于 12 字符只警告(`server.admin: \`password\` is only 8 characters; a generated one is 24`)。监听失败只记 `error`,不把代理带下水。
+`server.admin` 是结构性键(见 [03-config-reference.md](03-config-reference.md)),所以**换密码与改账号名都是改那两行再重启**(`--upgrade` 交接也算重启)。没有改名的接口:从前那个 `PUT /account` 与它写的 `admin-account.txt` 一起删了 —— 名字与密码同为配置,不留「运行时改了、重启又回去」的第三种状态。
+
+`listen` 与某个 `listen.addr` 撞口、`allow` 里一项不像地址、`account` 不像账号(`server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`,空串同样)、`password` 写成空串(`server.admin: \`password\` is empty; drop the key to have a random one generated at start-up`),都在 `check` 阶段拒绝;`password` 短于 12 字符只警告(`server.admin: \`password\` is only 8 characters; a generated one is 24`)。监听失败只记 `error`,不把代理带下水。
 
 `unix:/path` 没有端口也没有来源地址:`allow` 用不上(`check` 会警告),访问控制是 socket 文件自己的权限 —— orbweb 建完就 `chmod 0600`。启动时如果那个名字上还有人在听,新进程**不抢**,记一行 error 走开:抢过来会让旧进程在一个已被 `unlink` 的 inode 上继续服务,而路径上换成了新进程,两台机器一台 API。文件在、没人应答(崩溃留下的)就删掉重建,下次启动不必有人登录来 `rm`。
 
-操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权(写请求另有一个可选的 `X-Orbweb-Note` 头带「为什么」,见「审计」一节);没带这个头时,审计记的是账号名 `orbweb` —— 一个 CI 舰队共用这一个密码时,想分清「哪次是谁」就得带这个头,这是唯一的办法。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。cookie 登录的审计记的也是 `orbweb`,不是「某个浏览器」—— session 只是密码的另一种携带方式,审计里不该出现两种身份。
+操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权(写请求另有一个可选的 `X-Orbweb-Note` 头带「为什么」,见「审计」一节);没带这个头时,审计记的是配置里那个账号名(`server.admin.account`,默认 `orbweb`)—— 一个 CI 舰队共用这一个密码时,想分清「哪次是谁」就得带这个头,这是唯一的办法。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。cookie 登录的审计记的也是 `orbweb`,不是「某个浏览器」—— session 只是密码的另一种携带方式,审计里不该出现两种身份。
 
 ## 会话与 CSRF
 
@@ -66,7 +66,7 @@ server:
 - 带着 cookie 的写请求(`GET`/`HEAD` 之外)必须有 `X-CSRF-Token`,值等于 `orbweb_csrf`;缺了或不对 → `403`,回答点名那个头。带 `Authorization` 的请求不吃这条:头不会被跨站请求自动带上,这道闸本来就不适用。
 - cookie 不认识或已过期 → 与「没带密码」同一个 `401`,页面那一套反应(清掉本地状态、只留登录屏)覆盖两种情况。
 - 会话表上限 1024 条(大约一个开着的标签一条),超了先请最早到期的那条让位,所以一个脚本登录一万次也撑不爆它。
-- 会话只活在这个进程里:重启(包括 `--upgrade` 的 exec)之后所有 cookie 失效,页面会重新要一次密码。这是不做落盘的代价,也是不用回答「那把签名密钥存在哪、谁有权读、怎么轮换」的代价 —— 密码本身是落盘的(`admin-account.txt`),会话不是。
+- 会话只活在这个进程里:重启(包括 `--upgrade` 的 exec)之后所有 cookie 失效,页面会重新要一次密码。这是不做落盘的代价,也是不用回答「那把签名密钥存在哪、谁有权读、怎么轮换」的代价 —— 密码要么就是配置里那一行,要么是本次进程随机生成的,会话两样都不沾。
 
 `/login` 自己两件事先于比对:
 
@@ -89,8 +89,7 @@ server:
 | GET | `/sites` | — | `200 {"sites":[…同上…],"pending_upstreams":["probe"]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件;`pending_upstreams` 是文件里写了、但还没有池在服务它们的后端(新建的后端在 `--upgrade` 之前一直停在这里) |
 | PUT | `/sites/{name}/enabled` | `{"enabled":true}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"enabled":true,"file":…}`;文件里本来就是这个值 → 同一个 `200` 但 `"unchanged":true`、版本不动 | 只把那一行的 `enabled:` 键指过去,注释与其余字段原样(`edit::set_enabled`);写成单行 flow 的条目(`- {name: …}`)没有那一行可改 → `422` |
 | POST | `/check/site` | `{"name":"…","text":"<一个站点的 YAML>"}` | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` | 把这块拼回**运行中的那份配置**再校验(站点定义在 fragment 里时,候选是在内存里替换那个文件的内容去走整份配置的,**盘上什么都不写**——文件的字节与 mtime 都不动),所以 `upstream:` 指不存在的后端、`listen:` 写了没有的监听口都会被抓住;正文里的 `name` 与路径不一致 → `422`。正文自己解析不了时是 `{"error":"the body is not a YAML document: …"}`,里面的 `at line N` 是**正文的第 N 行**(不是拼回去那份的行),页面靠它做「第 N 行」跳转;语义错误没有行号,只有 `location #K` 这样的序号(`config.rs` 数出来的第几条) |
-| GET | `/whoami` | — | `200 {"name","address","via"}`,`name` 是这一进程的账号名(默认 `orbweb`,`admin-account.txt` 第一行改的就是它),`via` 是 `password`/`session` —— 这次是 header 还是 cookie 说服的中间件;`unix:` 监听没有来源地址,`address` 是 `null` | 页面据此决定顶栏挂不挂「退出」,以及整个门:没有效会话时只有登录屏。它答的是鉴权中间件已经做出的判断,不是对密码的猜测 |
-| PUT | `/account` | `{"name":"…"}`(≤8 KiB) | `200 {"ok":true,"name","previous","file","persisted":true}`;名字不像账号 → `422`(`\`name\` has to be 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`);正文不是那个形状 → `422`(`expected \`{"name":"<the account name>"}\``) | 改账号名:下一个请求就是新名字,不用重启(登录只认密码,名字是启动行、`/whoami`、审计与页面对这个后台的称呼)。同时把 `admin-account.txt` 第一行改掉;目录写不进去时 `persisted:false` 带 `reason`,名字只活到这个进程 |
+| GET | `/whoami` | — | `200 {"name","address","via"}`,`name` 是这一进程的账号名(`server.admin.account`,默认 `orbweb`),`via` 是 `password`/`session` —— 这次是 header 还是 cookie 说服的中间件;`unix:` 监听没有来源地址,`address` 是 `null` | 页面据此决定顶栏挂不挂「退出」,以及整个门:没有效会话时只有登录屏。它答的是鉴权中间件已经做出的判断,不是对密码的猜测 |
 | POST | `/login` | `{"password":"…"}`(≤8 KiB) | `200 {"ok":true,"name":"orbweb","via":"session","csrf","expires_in":86400}` + 两个 `Set-Cookie`;body 不是那个形状 → `422`(`expected \`{"password":"<the admin password>"}\``);密码不对 → `401`(`that is not the admin password`,并计入这个地址的失败数);进程手上没密码 → `503`;一分钟内失败满 10 次 → `429` 带 `Retry-After` | 见「会话与 CSRF」 |
 | POST | `/logout` | — | `200 {"ok":true,"revoked":true\|false}`,两个 cookie 都被清掉(`Max-Age=0`) | `revoked:false` 只是「这次带来的 cookie 本来就不认识」(过期,或进程换过),对正要关标签的浏览器不必争论 |
 | POST | `/check` | 候选 YAML 全文 | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` |
@@ -286,7 +285,7 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 
 被拒的改动也带备注:它不进审计(没有变更可记),但「为什么」正是被拒之后最该留下的一句。
 
-认这个头的是十个写端点。改配置的那六个 —— `PUT /config`、`POST /reload`、`PUT /sites/{name}`、`PUT /sites/{name}/enabled`、`DELETE /sites/{name}`、`PUT /upstreams/{name}/servers` —— 备注进审计行,也进错误日志;改运行状态的那四个 —— `POST /cache/purge`、`PUT /log/level`、`POST /certs/issue`、`PUT /account` —— 压根没有审计行(审计只记配置变更),备注只在错误日志里。`POST /login` 不认这个头。
+认这个头的是九个写端点。改配置的那六个 —— `PUT /config`、`POST /reload`、`PUT /sites/{name}`、`PUT /sites/{name}/enabled`、`DELETE /sites/{name}`、`PUT /upstreams/{name}/servers` —— 备注进审计行,也进错误日志;改运行状态的那三个 —— `POST /cache/purge`、`PUT /log/level`、`POST /certs/issue` —— 压根没有审计行(审计只记配置变更),备注只在错误日志里。`POST /login` 不认这个头。
 
 **备注只进日志,不进配置**:入口文件里不会多出 `note:`,所以 `GET /config`、配置 diff、`orbweb.yaml.last-good/` 那份快照都看不见它;想知道某一次变更为什么发生,只有审计行与错误日志两处。键是「有就有、没有就没有」,从不写空串:每行都挂一个 `"note":""` 的审计文件答不出「哪些变更带了理由」这句话。`SIGHUP` 与 watcher 没有可问的人,它们的行不带 `note`(`actor` 已经说明了是谁)。
 
@@ -311,7 +310,7 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 | 能力 | 状态 | 缺什么 |
 | --- | --- | --- |
 | 新增 upstream | 未实现 | 改**已有** upstream 的后端集合是 `PUT /upstreams/{name}/servers`,已实现;加一个新 upstream 是结构性变更(`Backends` 池与健康检查服务在建表时创建),`reload` 会 409,要 `orbweb run --upgrade`。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里对应 `LoadBalancer::update()` 回调 |
-| 多个账号 | 未实现 | 登录、cookie、CSRF、限速都已就位,但只有一个账号 `orbweb` —— 能登录的人 == 能改配置的人,审计里分不清「谁」(要分清就带 `X-Orbweb-Actor`)。要变成每人一个账号,得先回答口令存哪(bcrypt 散列 + 一个不能跟明文一起丢的账号文件)、怎么改口令、谁来建号;`src/account.rs` 现在写的是那本账的第一页,不是一个用户表 |
+| 多个账号 | 未实现 | 登录、cookie、CSRF、限速都已就位,但只有一个账号(`server.admin.account`,默认 `orbweb`)—— 能登录的人 == 能改配置的人,审计里分不清「谁」(要分清就带 `X-Orbweb-Actor`)。要变成每人一个账号,得先回答口令存哪(bcrypt 散列 + 一个不能跟明文一起丢的账号文件)、怎么改口令、谁来建号;`src/account.rs` 现在只管一个名字与一个密码,不是一个用户表 |
 | unix socket 的对端身份 | 未实现 | 现在靠文件权限(`0600`)。要区分「哪个用户」得读 `LOCAL_PEERCRED`(macOS)/ `SO_PEERCRED`(Linux)再决定放行,并回答「同一个 uid 里的哪个进程」这种没人问的问题 |
 | 文件事件驱动的 watcher | Linux 已实现 | `server.watch_config` 还是那套 size+mtime 轮询(见 [05-operations.md](05-operations.md)),Linux 上另外用 `inotify` 盯着配置所在的目录,事件一到立刻去比一次 —— 周期只兜底,所以 `watch_config: 30s` 也是毫秒级生效,行为不变。其它平台仍是纯轮询:那些平台上 tokio 的驱动本身就是 kqueue,把 kqueue 描述符注册进去返回 `EINVAL`(实测),要接得再加一根管道与一个阻塞线程,而省下的只是开发机的延迟 |
 | diff 预览 | 前端已实现 | `POST /check` 只回错误;「改了哪几行」由页面自己按原文算(`web/src/components/diff.ts`,行级 LCS + 上下文折叠),后端不需要知道。要后端给 diff 的话得在这里加,目前没有调用方 |
@@ -321,7 +320,7 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 已验的(`tmp/m3_check.sh`,354 项断言):
 
 - 没有 `server.admin` 就没有端口;配了它就一定有密码可查(写的或生成的),没有「不配凭据就匿名可读」这一档。
-- 没写 `password` 时:第一次启动在同目录写出 `admin-account.txt`(0600,两行:账号、密码),console 里有那两行中文;第二次启动沿用并说明;删掉文件再启动就是另一个密码;第一行不像账号或第二行没有密码就换一个新的并覆盖写回并说清哪一行不对;第一行改成别的名字,启动行、`/whoami`、`POST /login`、登录日志都跟着叫那个名;`check` 不写它。`tmp/m3_check.sh` 逐条断言。
+- 没写 `password` 时:启动打印一个生成的 24 位并说明它只活到这个进程;重启就是另一个(新的能进、旧的 `401`);配置目录里不出现任何凭据文件,`check` 也不留东西;写了 `account: deploy-bot` 时启动行、`/whoami`、`POST /login`、登录日志都跟着叫那个名;`account` 带空格或写成空串 → `check` error;`PUT /account` 随那个文件一起没了 → `404`。`tmp/m3_check.sh` 逐条断言。
 - 没带密码 / 密码不对 / 少了 `Bearer ` 前缀都 401;`/healthz` 不要密码。
 - `POST /login` 换到两个 cookie:session 那条 `HttpOnly`、CSRF 那条读得到,两条都 `SameSite=Lax`;cookie 能读、`/whoami` 报 `via:session`;写请求少了 `X-CSRF-Token` → `403` 且点名该头,补上就 `200`;错的 CSRF 值等同没带;`/logout` 之后同一个 cookie 变 `401`;带 `Authorization` 的调用全程不受影响(它也不吃 CSRF)。
 - 一分钟内第 11 次失败登录 `429`,`Retry-After` 在 1–60 之间,窗口没走完之前**对的**密码也等着;`allow: []` 时 `/login` 与其余 API 一样 `403`,而 `/healthz` 照旧 `200`。
@@ -341,8 +340,8 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 - 一个密码读写通吃:`GET /status`、`/metrics`、`PUT /config` 用的是同一个 `Authorization` 头;不带与不对都是 `401`(`403` 只留给来源地址与 CSRF 两件事)。
 - `allow: []` 的那个实例:API 回 `403` 并点名这条设置,`/healthz` 仍 `200`,启动日志写明「没有来源地址被允许」。
 - `unix:` 那个实例:socket 是 `0600`,对的密码在上面读得到 `/metrics`、错的密码一样 `401`,第二个进程遇到有人在听的名字不抢、崩溃留下的文件下次启动清掉。
-- `check`:`unix:/path` 通过;`unix:` 后面没路径、`allow` 项不像地址、`password` 写成空串都被拒绝;`password` 短于 12 字符只警告。旧的 `token:`/`tokens:` 现在是 `unknown field \`token\`, expected one of \`listen\`, \`password\`, \`allow\`, \`real_ip_from\`, \`audit_log\`, \`ui\``。
-- 审计的 `actor`:带了 `X-Orbweb-Actor` 取那个值,没带就是账号名 `orbweb`(cookie 登录也是它,不是「某个浏览器」)。
+- `check`:`unix:/path` 通过;`unix:` 后面没路径、`allow` 项不像地址、`password` 写成空串都被拒绝;`password` 短于 12 字符只警告。旧的 `token:`/`tokens:` 现在是 `unknown field \`token\`, expected one of \`listen\`, \`account\`, \`password\`, \`allow\`, \`real_ip_from\`, \`audit_log\`, \`ui\``。
+- 审计的 `actor`:带了 `X-Orbweb-Actor` 取那个值,没带就是配置里那个账号名(默认 `orbweb`;cookie 登录也是它,不是「某个浏览器」)。
 - 审计的 `note` 与日志行尾的 ` note="…"`(`tmp/m3_check.sh` 逐条断言):中文备注按原样进审计行;备注里的 `%0A` 变成空格,所以一次变更仍只多一行(断言审计行数);不带这个头时那一行里没有 `note` 键;250 字的备注截到 200 字;被拒的写带着备注回 `422`,日志行尾照样有 ` note="…"`,但不多审计行。
 - 日志的两种读法(`tmp/logs_check.sh`,36 项):只进 stderr 的访问行与进文件的访问行出现在同一条流里;`slow` 行归 `error`;`kind=both` 按 `seq` 有序;认不出的 `kind` 是 `400`;密码读得到、错密码与不带都是 `401`;`follow=0` 读完即断;订阅之后写的行自己到达并带数字 id;按 id 续传不重不漏;环形缓冲写满后续传得到 `gap` 并报出丢了几行;超过 8 KiB 的行在流里截断、在文件里完整。
 - 后端集合运行期增删:`GET /status` 里池子跟着 `PUT` 变,新池子立刻接流量。

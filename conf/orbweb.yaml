@@ -30,9 +30,13 @@ server:
   # admin:
   #   listen: 0.0.0.0:18080               # or 127.0.0.1:18080, or unix:/var/run/orbweb-admin.sock
   #                                       # (mode 0600, no port, `allow` does not apply)
+  #   account: orbweb                     # the one account's name; a label, not a credential — the
+  #                                       # password below is the whole credential. 1-64 of
+  #                                       # `A-Za-z0-9._+-@`, no spaces; renaming means a restart
   #   password: "change-me"               # unset = a 24-character one is generated at start-up and
-  #                                       # kept next to this file in admin-account.txt (0600) — but
-  #                                       # a non-loopback `listen` requires it to be written here
+  #                                       # printed, for that process only — nothing is written down,
+  #                                       # so the next start has another one. A non-loopback
+  #                                       # `listen` requires this key to be written here
   #   allow: ["all"]                      # who may connect; unset means every address, because the
   #                                       # default bind is public — name one net to narrow it
   #   # real_ip_from: ["127.0.0.1"]      # a front whose X-Forwarded-For names the browser: the login

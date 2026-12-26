@@ -237,15 +237,21 @@ pub struct AdminConfig {
     /// Numeric `IP:port` to bind, same form as a `listen` address (`0.0.0.0:18080` by default), or
     /// `unix:/path` for a socket only this machine can reach.
     pub listen: String,
+    /// The name of the one admin account: `orbweb` unless written. It is a label, not a credential --
+    /// it shows up in the start-up line, in `/whoami`, in the page's top bar, and in every audit row,
+    /// and it is what the login screen implies when it asks for "the password of `deploy-bot`".
+    /// 1-64 characters of `A-Za-z0-9._+-@`, no spaces: a name with a space in it would survive into a
+    /// log line and a JSON string and read as two names.
+    pub account: String,
     /// The password for the one admin account. Every request must carry it, as
     /// `Authorization: Bearer <password>` for a script or as the session cookie the page gets from
-    /// `POST /login`. The account's *name* is not configured here: it is the first line of
-    /// `admin-account.txt`, `orbweb` unless that line is edited.
+    /// `POST /login`.
     ///
-    /// Left out -- the default -- this process generates one at start-up, prints it in the console,
-    /// and keeps it in `<the directory this file lives in>/admin-account.txt` at mode 600, so the
-    /// next start (and a `--upgrade`) reads the same one back. Deleting that file and restarting is
-    /// how a password is rotated. Writing one here wins over the file, and nothing is written.
+    /// Left out -- the default -- this process generates a 24-character one at start-up and prints it
+    /// in the console, and that is all: nothing writes it down, so the next start generates another
+    /// and the browser session ends with the process. Which is why a bind that is not loopback has to
+    /// write one (see the `listen` rule above) -- a password nobody owns is what every address in
+    /// `allow` gets to guess at, and a `--upgrade` would change it under the operator's fingers.
     #[serde(default)]
     pub password: Option<String>,
     /// Which source addresses may talk to the API: `127.0.0.0/8`, `10.0.3.7`, `all`. Unset means
@@ -279,6 +285,7 @@ impl Default for AdminConfig {
     fn default() -> Self {
         AdminConfig {
             listen: "0.0.0.0:18080".into(),
+            account: crate::account::ACCOUNT.into(),
             password: None,
             allow: None,
             real_ip_from: Vec::new(),
@@ -2465,6 +2472,16 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             ));
         }
 
+        // The name goes into a start-up line, a `/whoami` string, and every audit row, and a login is
+        // typed against it, so the shape is checked rather than tidied: a name with a space in it
+        // reads as two names the moment it reaches a log.
+        if !crate::account::valid_account(&admin.account) {
+            errors.push(format!(
+                "server.admin: `account` `{}` is not an account name; use 1-64 characters of \
+                 `A-Za-z0-9._+-@`, no spaces",
+                admin.account
+            ));
+        }
         if admin.password.as_deref().is_some_and(str::is_empty) {
             errors.push(
                 "server.admin: `password` is empty; drop the key to have a random one generated at \

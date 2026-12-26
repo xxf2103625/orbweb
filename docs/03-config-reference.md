@@ -365,7 +365,8 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
 | `listen` | `IP:port` 或 `unix:/path` | `0.0.0.0:18080` | 前者必须解析成 `SocketAddr`,与任一 `listen[].addr` 相同 → error;后者 `unix:` 后面必须有路径 → 否则 error。socket 建好就 `0600`;名字上还有人在听就不抢(记 error 走开),没人应答的残留文件删掉重建 | 启动 |
-| `password` | 字符串 | 未配 = 启动时随机生成 24 位 | **`listen` 不是回环地址而这一项没写 → error**(`allow` 收窄了也一样要写:它只管谁拿得到答话,不管密码是谁定的):`server.admin: \`listen\` 0.0.0.0:18080 is not a loopback address and no \`password\` is written here, so this process would generate one; write \`password\`, or bind \`127.0.0.1:18080\` or a \`unix:\` socket` —— 公网口 + 没人写过的密码 + 谁都能试的 `allow`,三样凑齐就是拿生成的密码去赌;回环口与 unix socket 不受这条限制,照旧自动生成。空串(`""`)→ error(`drop the key to have a random one generated at start-up`);短于 12 字符 → warn(生成的那个是 24)。**未配时密码落在入口配置同目录的 `admin-account.txt`(0600)**,启动时打到 console,读不回来就换一个新的并覆盖写回,目录写不进去就只在本次进程有效(不让启动失败);`check` 不生成也不写它。换密码 = 删文件再重启。**账号名就是那个文件的第一行**(默认 `orbweb`;改成 1-64 个 `A-Za-z0-9._+-@` 里的名字就是换账号,启动行、`/whoami`、审计都跟着改;不像账号就整份按读不出处理) | 启动 |
+| `account` | 字符串 | `orbweb` | 那个唯一账号的名字。`check` 查形状:1-64 个 `A-Za-z0-9._+-@`、不能有空格,不对 → error(`server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`),空串也一样(否则登录屏就在对一个空名字要密码)。它是**标签不是凭据**:登录只输密码,这个名字进启动行、`/whoami` 的 `name`、`POST /login` 的 `name`、审计行与页面顶栏。改名 = 改这一行再重启(结构性键),没有改名的接口 | 启动 |
+| `password` | 字符串 | 未配 = 启动时随机生成 24 位 | **`listen` 不是回环地址而这一项没写 → error**(`allow` 收窄了也一样要写:它只管谁拿得到答话,不管密码是谁定的):`server.admin: \`listen\` 0.0.0.0:18080 is not a loopback address and no \`password\` is written here, so this process would generate one; write \`password\`, or bind \`127.0.0.1:18080\` or a \`unix:\` socket` —— 公网口 + 没人写过的密码 + 谁都能试的 `allow`,三样凑齐就是拿生成的密码去赌;回环口与 unix socket 不受这条限制,照旧自动生成。空串(`""`)→ error(`drop the key to have a random one generated at start-up`);短于 12 字符 → warn(生成的那个是 24)。**生成的那一个只活到这个进程重启**:打到 console 就结束了,orbweb 不写任何凭据文件(`check` 也不生成),下次启动是另一个密码,所以 `--upgrade` 之前要么把它写在这一行,要么接受浏览器重新登录一次。换密码 = 改这一行再重启 | 启动 |
 | `allow` | 字符串列表 | 未配 = 任何来源(与默认的公网绑定是一对;只想给本机就用 `listen: 127.0.0.1:18080` 或把网段列进来) | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。空列表 = 谁都拒,`/healthz` 除外(warn)。`listen` 是 unix 时 warn:socket 没有来源地址可查,访问控制是文件权限 | 启动 |
 | `real_ip_from` | 字符串列表 | 空 = 对端地址就是客户端 | 写法与 `allow` 相同(IP、CIDR、`all`),含义是「这些对端转来的 `X-Forwarded-For` 可以信」:从右往左第一个不属于本表的地址就是客户端。只改两件事 —— `POST /login` 的失败计数按哪个地址记、登录日志写哪个地址;`allow` 与凭据校验照旧看对端地址,那是客户端唯一伪造不了的东西。把页面与 API 挂在自己的站点后面(见 [09-web-ui.md](09-web-ui.md))时要把那个站点的地址写进来,否则全公司的浏览器共用一个失败额度,十次输错口令就一起被锁一分钟 | 启动 |
 | `audit_log` | 路径 | 未配 = 不记 | 不校验存在性;追加写,交给日志轮转归档 | 启动 |
@@ -655,9 +656,10 @@ server:
 
   admin:
     listen: 127.0.0.1:8088
-    # 不写 `password` 就是「启动时生成一个 24 位密码」:打到 console,并写进这个文件同目录的
-    # admin-account.txt(0600,两行:第一行账号、第二行密码;改第一行就是改账号名)。
-    # 要自己定密码就写在这里,那样那个文件整个不读也不写,账号名也就是默认的 orbweb。
+    # 账号名与密码都写在这里,别处没有第二份:
+    #   account:  deploy-bot      # 不写就是 orbweb;登录只输密码,这个名字是启动行/审计/顶栏怎么称呼它
+    #   password: "……"            # 不写就是启动时生成一个 24 位、打到 console,只活到这个进程重启
+    # 要固定密码就写 password —— 否则每次重启(含 --upgrade)都是另一个,页面会重新要一次。
     audit_log: /var/log/orbweb/audit.jsonl
 
 include:

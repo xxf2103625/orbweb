@@ -1,6 +1,5 @@
 import { api } from "./http";
 import type {
-  AccountResult,
   ApplyResult,
   CertsStatus,
   Certificate,
@@ -96,12 +95,6 @@ export const issueCert = (site: string, force = false) =>
 
 export const setLogLevel = (level: string, target?: string) =>
   api.put<LogLevel>("/log/level", target ? { level, target } : { level });
-
-/**
- * 改账号名(下一个请求就是新名字,不用重启;服务端同时把它写回配置目录的 `admin-account.txt` 第一行)。
- * 登录本身只认密码,这个名字只是启动行、审计与顶栏怎么称呼这个后台。
- */
-export const putAccount = (name: string) => api.put<AccountResult>("/account", { name });
 
 export const purge = (
   body: { url: string } | { prefix: string } | { site: string } | { all: true },

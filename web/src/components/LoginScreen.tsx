@@ -9,8 +9,8 @@ import { useSession } from "../store/session";
  * 没有有效会话时整个页面就是这一屏(门在 `router/BasicLayout.tsx`):菜单、面包屑、别的页面都不
  * 渲染,所以「没登录只能看登录页」不靠每个页面自己判断(docs/07-admin-api.md 的「认证」)。
  *
- * 只有一个密码框,屏上没有别的字,也没有账号框:登录不要账号名(密码就是全部凭据),账号叫什么是
- * `admin-account.txt` 第一行的事,登录后顶栏上就是它。密码从哪来、怎么换、会话活多久是文档的事(docs/07-admin-api.md
+ * 只有一个密码框,屏上没有别的字,也没有账号框:登录不要账号名(密码就是全部凭据),账号叫什么是配置里
+ * `server.admin.account` 那一行的事,登录后顶栏上就是它。密码从哪来、怎么换、会话活多久是文档的事(docs/07-admin-api.md
  * 的「认证」、docs/05-operations.md 的「密码从哪来,怎么换」),这一屏只负责把密码要到手。密码只出现
  * 在 `POST /login` 这一次请求里,之后靠 HttpOnly 的会话 cookie,浏览器存储里不留凭据。
  */

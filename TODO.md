@@ -1628,6 +1628,33 @@ server: orbweb
 部署:22:56-22:57 上部署机(产物 sha256 前缀 `e63ad34197f5c770`,构建 3m46s),交接期间探针 **147 次、0 次不寻常**,`MainPID` = pid 文件 = **3176459**,80/443/18080 同一个 pid,`pgrep` 只剩一个。公网实测:`/` → `307` + `location: /ui/`,`curl -L` 最终 `200 / 1310 B` 落在 `/ui/`;`/ui/` 200、`/healthz` 200、`/status` 无密码 401 / 带密码 200;`www.backrun.cn`、`backrun.cn` 都 200。浏览器直接敲 `http://203.0.113.145:18080/` 落在登录屏(进程刚重启,内存里的会话没了,正是该有的样子)。
 
 
+### 6.44 删掉 `admin-account.txt`,账号名进配置(已执行)
+
+先量:用户问「部署机 中的密码存放到了哪里」。查清是**一处**——`/etc/orbweb/orbweb.yaml` 第 36 行 `password: "<前缀隐去>"`,`-rw-r----- orbweb:orbweb`;快照 `orbweb.yaml.last-good/orbweb.yaml` 同样 0640(目录 755 但文件挡住了读),`conf.d/` 里没有口令;`journalctl -u orbweb -b | grep -c <口令前缀>` = **0**,明文从不进日志。而 `admin-account.txt` 在部署机 上**根本不存在**——口令是写死的,那个文件只在「没写 `password` 且真跑起来」时才生成。于是用户拍板:「那就移除admin-account.txt这个功能」「直接放入配置文件就行,管理员用户名也加入配置文件」。
+
+- **新键 `server.admin.account`**(默认 `orbweb`):`check` 查形状(1-64 个 `A-Za-z0-9._+-@`、不许空格),不对 → error `server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`,空串同样(否则登录屏就在对一个空名字要密码)。它是标签不是凭据:进启动行、`/whoami` 的 `name`、`POST /login` 的 `name`、登录日志与审计。
+- **`src/account.rs` 从 512 行删到 216 行**:`read`/`store`/`write`(临时名 + `create_new` + `0600` + rename + 目录 `sync_all`)、`Origin::Reused`/`Created`、`Resolved.account` 全去;`resolve(account, pinned)` 只剩 `Config` / `Generated` / `Ephemeral{系统随机数不可用}`。生成的口令那句换成 `管理员账号 <account>,密码 <口令>(随机的 24 位,只活到这个进程重启;要固定就写 server.admin.password)`,启动行那半句换成 `password generated for this process, not written down`。
+- **`PUT /account` 一起删**(路由、`put_account`、`AccountBody`):名字与密码同为配置,不留「运行时改了、重启又回去」的第三种状态;认 `X-Orbweb-Note` 的写端点从十个变九个。前端 `putAccount`/`AccountResult` 删掉,顶栏那个绿标签变只读 + tooltip(改名 = 改那一行再重启)。
+- **代价**:没写 `password` 的机器每次重启(含 `--upgrade`)换一个口令,浏览器每次重新登录;改名要重启。6.40 那条 error 已经逼着非回环绑定写 `password`,所以受影响的只有回环口与 unix socket。
+
+验证:`tmp/m3_check.sh` **347 passed / 0 failed** —— 那段整个重写成 18 项:`check` 之后目录里只有 `orbweb.yaml`、控制台整词打印生成的口令、启动行说「not written down」、目录里不出现凭据文件、打印的那个能进而猜的 401、**重启后新口令进得来而旧口令 401**(持久化没了的直接后果)、`PUT /account` → 404、`account: deploy-bot` 时启动行/`/whoami`/`POST /login`/登录日志全跟着叫那个名、带空格与空串 → error、`ops.admin` 接受。`cargo test` **237/0**(账号那 8 项换成 6 项:生成的口令整词进控制台、两次 `resolve` 不同、配置里的口令赢、`password: ""` 按生成处理、控制台叫配置里的名字、字母表形状)、clippy 0、`pnpm exec tsc -b` + `pnpm lint` + `pnpm test` **205/0** 全绿。文档:docs/03 新增 `account` 行并重写 `password` 行与样例注释、docs/05 那一节整段重写(标题改成「密码与账号名从哪来,怎么换」)、docs/07 鉴权段重写(来源表从 6 行收到 3 行、`/account` 行删掉、`unknown field` 那串加上 `account`)、docs/09 顶栏只读、docs/11、`conf/orbweb.yaml`。
+
+
+### 6.45 `101` 不再进 `slow`,那一行也只剩一个时间戳(已执行)
+
+用户贴了两行线上日志要分析。
+
+**握手失败那行不是故障**:有人对 443 说明文 HTTP,pingora 用 `tlsany_meth` 探第一个记录头,读到的是 HTTP 方法名 → OpenSSL `0A00009C … tls_validate_record_header:http request`,连接死在还没有任何 HTTP 请求之前(所以访问日志没有行、没有 4xx、`/metrics` 也没有对应计数)。今天 0 点起 443 上共 **716 条**,按原因:`unexpected eof` 228(连上就关)、`no shared cipher` 69、`no suitable signature algorithm` 46、**`http request` 43**(贴出来的那种)、`unsupported protocol` 36、`wrong version number` 28。来源集中在几台扫描机(`212.19.29.105` 一家反复来,而它在访问日志里还有 135 行正常 HTTP;当天访问日志共 5869 行)。结论:公网 443 的背景辐射,别当告警(它是 pingora 的 `pingora_core::services::listening` target);要数它得加握手失败计数器,现在没有。
+
+**`slow` 那行是真问题**:`"GET /api/room/join/…" 101 … rt=1.025 ut=0.000 attempts=1` —— 101 是 WebSocket 握手成功,`rt` 量的是**升级后连接的寿命**不是延迟。判定在 `src/proxy.rs:1137` 只比 `total_ms >= server.access_log.slow`(线上 `slow: 500ms`),分不清「这笔慢」与「这条活得久」。当天**全部 3 条 `slow` 都是 101**(rt=1.025 / 116.288 / 148.872),真慢请求 0 条,信噪比为零;而指标那边早就把它单独归类了(`StatusClass::Upgrade` → `status_class="upgrade"`,`src/metrics.rs:95`)。
+
+- `src/proxy.rs:1142` 的判定加上 `&& status != 101`。
+- 顺带修掉今天换时间格式留下的重复:那一行原来长这样 `[2026-12-26T23:09:27+08:00 WARN  slow] [2026-12-26 23:09:27 +0800] …`,同一秒两种形状写两遍。前缀在 `src/logger.rs`(不是 pingora 写的),现在抽成 `prefix(target, level)`,`slow` 这个 target 不带前缀时钟,只剩 `[WARN  slow]`,时间由被复读的那一行自己带;别的目标照旧 `[时间 等级 target]`,`tmp/*.sh` 里那些 grep 不受影响。
+- 没动的:流式 200(`text/event-stream` 的 `rt` 同样是寿命)—— 要先有「这次是流式」的信号,不像 101 一眼可判。
+
+验证:`tmp/logs_check.sh` **39 passed / 0 failed**(新增两条:`slow` 行的前缀是 `[WARN  slow] [20…`、整行只有一个时间戳);`tmp/ws_check.sh` **45 passed / 0 failed**(`tmp/ws.yaml` 的 `access_log` 加 `slow: 300ms`,让夹具里每条隧道都超过它,断言没有任何 101 进 `slow`;正向那一半「普通慢请求照样告警」本来就在那条 `GET /slow` 上);`cargo test` **237/0**(新增 `the_slow_prefix_leaves_the_time_to_the_line_it_repeats`)、clippy 0、`tmp/m3_check.sh` 同轮 **347/0**。docs/04 的「落地与 `slow`」那节写了为什么除外、以及前缀只剩等级与 target。
+
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 187 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址与「文件里写的 vs 在听的」差值),`pnpm lint` 与 `pnpm build` 干净
