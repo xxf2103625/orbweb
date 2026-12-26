@@ -35,8 +35,9 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::account::{self, ACCOUNT};
 use crate::acme::{Acme, IssueError};
-use crate::config::{AdminConfig, AdminRole, Config, ServerEntry};
+use crate::config::{AdminConfig, Config, ServerEntry};
 use crate::edit;
 use crate::limits::Limiters;
 use crate::live;
@@ -62,14 +63,6 @@ const CSRF_HEADER: &str = "x-csrf-token";
 /// interface the box has.
 const DEFAULT_ALLOW: [&str; 2] = ["127.0.0.0/8", "::1/128"];
 
-/// One configured credential.
-struct Credential {
-    token: String,
-    role: AdminRole,
-    /// The audit-log name when the caller brings no `X-Orbweb-Actor`.
-    name: String,
-}
-
 struct AdminState {
     applier: Arc<Applier>,
     pools: Arc<Pools>,
@@ -79,9 +72,15 @@ struct AdminState {
     acme: Option<Arc<Acme>>,
     /// The limiter tables, so a scrape can report how many keys they are tracking.
     limits: Arc<Limiters>,
-    /// Who may talk to this API at all. Empty means the API is unauthenticated: every request is
-    /// then an anonymous `admin`, which is what a configuration with no `token` asks for.
-    creds: Vec<Credential>,
+    /// The one account's password: `server.admin.password` when written, otherwise what
+    /// [`crate::account`] generated -- or read back from the file next to the configuration -- at
+    /// start-up. Empty only when the machine had no randomness, and that refuses every request rather
+    /// than answering unauthenticated.
+    password: String,
+    /// Which half of the design supplied it -- the configuration, the file next to it, or this
+    /// process -- which is what the start-up line names, because "there is no password in the
+    /// configuration" is a thing operators forget they set up.
+    password_from: account::Origin,
     /// Source addresses the API answers to. Empty when the listener has no address to check
     /// (a unix socket), or when `allow` was written empty, which refuses everything.
     allow: Vec<IpNet>,
@@ -119,27 +118,17 @@ impl AdminService {
         limits: Arc<Limiters>,
         bind_wait: Duration,
     ) -> Self {
-        let mut creds: Vec<Credential> = cfg
-            .tokens
-            .iter()
-            .enumerate()
-            .map(|(i, entry)| Credential {
-                // An unnamed entry still has to be attributable in the audit log, and the position
-                // in the list is the one thing about it that is not a secret.
-                name: entry
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("tokens#{}", i + 1)),
-                role: entry.role,
-                token: entry.token.clone(),
-            })
-            .collect();
-        if let Some(token) = &cfg.token {
-            creds.push(Credential {
-                token: token.clone(),
-                role: AdminRole::Admin,
-                name: "token".into(),
-            });
+        // One account, one password. Resolving it can write `<config dir>/admin-account.json`, so it
+        // happens here -- once per process, and `server.admin` is a structural key, so not on reload
+        // -- and the Chinese lines are the operator's only sight of a password nobody wrote.
+        let dir = applier
+            .path()
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        let account = account::resolve(&dir, cfg.password.as_deref());
+        for line in &account.lines {
+            println!("orbweb: {line}");
         }
         // `check` has already rejected anything that does not parse, so a failure here is a
         // configuration that arrived by some other route: keep the networks that did parse.
@@ -167,7 +156,8 @@ impl AdminService {
                 certs,
                 acme,
                 limits,
-                creds,
+                password: account.password,
+                password_from: account.origin,
                 allow,
                 trusted,
                 socket: cfg.listen.starts_with("unix:"),
@@ -178,18 +168,22 @@ impl AdminService {
         }
     }
 
-    /// The credentials half of the start-up line: how many secrets answer, and whether any of them
-    /// is read-only, because a scrape that cannot write is a thing operators forget they set up.
-    fn creds_note(&self) -> String {
-        let creds = &self.state.creds;
-        match creds.len() {
-            0 => "no credentials configured".into(),
-            1 => format!("bearer token required, role {}", creds[0].role.name()),
-            len => format!(
-                "{len} bearer tokens, {} of them read-only",
-                creds.iter().filter(|c| c.role == AdminRole::Viewer).count()
-            ),
+    /// The credential half of the start-up line: which account answers, and that it has a password at
+    /// all -- a process that could not generate one refuses everything, and the console has already
+    /// said why.
+    fn account_note(&self) -> String {
+        if self.state.password.is_empty() {
+            return format!("account {ACCOUNT} has no password, every request is refused");
         }
+        let from = match &self.state.password_from {
+            account::Origin::Config => "from server.admin.password".to_string(),
+            account::Origin::Reused(path) => format!("read from {}", path.display()),
+            account::Origin::Created(path) => format!("generated, written to {}", path.display()),
+            account::Origin::Ephemeral { reason } => {
+                format!("generated, not written down ({reason})")
+            }
+        };
+        format!("account {ACCOUNT}, bearer password required, password {from}")
     }
 
     /// The page half of the start-up line. `ui: true` in a binary built without assets is a switch
@@ -240,7 +234,7 @@ impl AdminService {
         log::info!(
             "admin api on http://{} ({}; sources: {}; {})",
             self.listen,
-            self.creds_note(),
+            self.account_note(),
             self.allow_note(),
             self.page_note()
         );
@@ -300,7 +294,7 @@ impl AdminService {
         log::info!(
             "admin api on unix:{} (0600; {})",
             path.display(),
-            self.creds_note()
+            self.account_note()
         );
         let app = router(self.state.clone());
         if let Err(e) = axum::serve(listener, app)
@@ -893,15 +887,14 @@ async fn gate(State(state): State<Arc<AdminState>>, req: Request, next: Next) ->
 /// session cookie -- the CSRF value a mutation has to carry back.
 struct Caller {
     name: String,
-    role: AdminRole,
-    /// `token`, `session`, or `anonymous`: reported by `/whoami` so the page knows whether it has a
-    /// session of its own to end.
+    /// `password` or `session`: reported by `/whoami` so the page knows whether it has a session of
+    /// its own to end.
     via: &'static str,
     csrf: Option<String>,
 }
 
-/// Credential, then whether that credential may write, then -- for a cookie -- whether the request
-/// proved it came from the page.
+/// The password or the session cookie, then -- for a cookie -- whether the request proved it came
+/// from the page.
 async fn authenticate(
     State(state): State<Arc<AdminState>>,
     mut req: Request,
@@ -912,7 +905,6 @@ async fn authenticate(
         Err(refusal) => return refusal.into_response(),
     };
     let who = caller.name.clone();
-    let role = caller.role;
     // A cookie leaves the browser on its own, so a page under someone else's origin can get the
     // browser to send it along with a write. The header is the part that page cannot set, which is
     // why a mutation has to carry the session's CSRF value in it. Reads change nothing, so they do
@@ -933,20 +925,6 @@ async fn authenticate(
              send `X-CSRF-Token` with the value in the `orbweb_csrf` cookie",
         );
     }
-    // A read-only credential is authenticated, so the answer is 403 and not 401: what it lacks is
-    // permission, not proof.
-    if role == AdminRole::Viewer && !reads_only(req.method()) {
-        return err(
-            StatusCode::FORBIDDEN,
-            &format!(
-                "`{who}` is a read-only credential (role: viewer); this needs a token whose role is \
-                 admin"
-            ),
-        );
-    }
-    // The same answer, for the one caller that has to know it before it renders anything: the Web
-    // UI asks `/whoami` once and hides the write controls for a `viewer` instead of letting someone
-    // press a button and read a 403.
     // The address the API believes the caller has, which with `real_ip_from` set is the browser
     // behind the front rather than the front -- the same rule the login throttle follows, so
     // `/whoami` is how an operator sees whether that setting is configured the way they meant.
@@ -956,12 +934,11 @@ async fn authenticate(
         .map(|_| client_address(&req, &state.trusted).to_string());
     req.extensions_mut().insert(Whoami {
         name: who.clone(),
-        role: role.name(),
         via: caller.via,
         address,
     });
-    // What the audit log records when the caller does not say who it is: the credential's configured
-    // `name`, so a shared CI token's writes are still attributable to the job that holds it.
+    // What the audit log records when the caller does not say who it is: the account, so a write is
+    // attributable even when nobody brought an actor header.
     if !req.headers().contains_key(ACTOR_HEADER) {
         if let Ok(value) = HeaderValue::from_str(&who) {
             req.headers_mut().insert(ACTOR_HEADER, value);
@@ -970,48 +947,37 @@ async fn authenticate(
     next.run(req).await
 }
 
-/// Who this request says it is: a bearer header the caller put there, a session cookie the browser
-/// sent, or -- when no credentials are configured at all -- the anonymous admin that the port itself
-/// is the access control for.
+/// Who this request says it is: the password in a bearer header the caller put there, or a session
+/// cookie the browser sent. There is no anonymous caller -- a port with no password is a port that
+/// answers nothing, which is the opposite of the old "no token configured" mode.
 ///
-/// The header wins when both are present: someone who pasted a token into the page means that token
-/// to be the credential, and a wrong one should say so rather than quietly fall back to a cookie.
+/// The header wins when both are present: someone who pasted a password into the page means that
+/// password to be the credential, and a wrong one should say so rather than quietly fall back to a
+/// cookie.
 fn who_calls(state: &AdminState, req: &Request) -> Result<Caller, ApiError> {
-    if state.creds.is_empty() {
-        return Ok(Caller {
-            name: "anonymous".to_string(),
-            role: AdminRole::Admin,
-            via: "anonymous",
-            csrf: None,
-        });
-    }
     let given = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
     if let Some(given) = given.filter(|value| value.starts_with("Bearer ")) {
-        return match state
-            .creds
-            .iter()
-            .find(|cred| matches_token(given, &cred.token))
-        {
-            Some(cred) => Ok(Caller {
-                name: cred.name.clone(),
-                role: cred.role,
-                via: "token",
-                csrf: None,
-            }),
-            None => Err(ApiError::Unauthorized),
-        };
+        // An empty password matches nothing, not even the empty bearer header it would otherwise
+        // answer to: no password means nothing gets in.
+        if state.password.is_empty() || !matches_token(given, &state.password) {
+            return Err(ApiError::Unauthorized);
+        }
+        return Ok(Caller {
+            name: ACCOUNT.to_string(),
+            via: "password",
+            csrf: None,
+        });
     }
     match cookie_value(req, SESSION_COOKIE).and_then(|id| state.sessions.resolve(&id)) {
         Some(session) => Ok(Caller {
             name: session.cred,
-            role: session.role,
             via: "session",
             csrf: Some(session.csrf),
         }),
-        // No header and no live cookie: the same 401 a missing token gets, so the page's one
+        // No header and no live cookie: the same 401 a wrong password gets, so the page's one
         // reaction -- clear what it thinks it knows and show the form -- covers both.
         None => Err(ApiError::Unauthorized),
     }
@@ -1105,9 +1071,9 @@ fn secret_matches(given: &str, want: &str) -> bool {
 
 #[derive(Deserialize)]
 struct LoginBody {
-    /// Verbatim from `server.admin.token` or one `tokens[].token`. There is no username: the
-    /// credential's configured `name` says who this is, and its `role` comes with it.
-    token: String,
+    /// The admin account's password, verbatim. There is no username field: the account is
+    /// [`ACCOUNT`], and this is the half that changes per box.
+    password: String,
 }
 
 /// `POST /login`: trade a token for a session cookie, so a browser can hold the page open without
@@ -1129,11 +1095,11 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
         )
             .into_response();
     }
-    if state.creds.is_empty() {
+    if state.password.is_empty() {
         return err(
-            StatusCode::CONFLICT,
-            "no credentials are configured (`server.admin.token` and `tokens` are both absent): the \
-             port itself is the access control, so there is nothing to log in with",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this process has no admin password to check against: it could not generate one and \
+             `server.admin.password` is not set",
         );
     }
     // Read the body by hand rather than through an extractor: the counter is checked first, so a
@@ -1150,23 +1116,16 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
     let Ok(body) = serde_json::from_slice::<LoginBody>(&bytes) else {
         return err(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "expected `{\"token\":\"<one of server.admin's tokens>\"}`",
+            "expected `{\"password\":\"<the admin password>\"}`",
         );
     };
-    let Some(cred) = state
-        .creds
-        .iter()
-        .find(|cred| secret_matches(&body.token, &cred.token))
-    else {
+    if !secret_matches(&body.password, &state.password) {
         state.sessions.failure(address);
         log::warn!("admin: login refused for {address}");
-        return err(
-            StatusCode::UNAUTHORIZED,
-            "that is not one of the tokens in `server.admin`",
-        );
-    };
+        return err(StatusCode::UNAUTHORIZED, "that is not the admin password");
+    }
     state.sessions.success(address);
-    let Some(issued) = state.sessions.issue(&cred.name, cred.role) else {
+    let Some(issued) = state.sessions.issue(ACCOUNT) else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "no randomness for a session id",
@@ -1183,12 +1142,7 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
         "{CSRF_COOKIE}={}; Path=/; SameSite=Lax; Max-Age={max_age}",
         issued.csrf
     );
-    log::info!(
-        "admin: `{}` logged in from {address} (role {}, session for {}s)",
-        cred.name,
-        cred.role.name(),
-        max_age
-    );
+    log::info!("admin: `{ACCOUNT}` logged in from {address} (session for {max_age}s)");
     (
         StatusCode::OK,
         // `AppendHeaders`, not a plain tuple: two cookies share one header name, and the tuple form
@@ -1199,8 +1153,7 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
         ]),
         Json(json!({
             "ok": true,
-            "name": cred.name,
-            "role": cred.role.name(),
+            "name": ACCOUNT,
             "via": "session",
             // Also in the body: the page can read the cookie too, but this way it does not have to
             // parse `document.cookie` to send the header on its first write.
@@ -1742,19 +1695,17 @@ fn one_site_yaml(body: &str) -> Result<Yaml, ApiError> {
 #[derive(Clone)]
 struct Whoami {
     name: String,
-    role: &'static str,
-    /// How this caller authenticated: `token`, `session`, or `anonymous`. The page shows a 退出
-    /// button for the first of those only when it is `session` -- there is nothing to end otherwise.
+    /// How this caller authenticated: `password` or `session`. The page shows a 退出 button only for
+    /// the second -- there is nothing to end otherwise.
     via: &'static str,
     address: Option<String>,
 }
 
-/// `GET /whoami`: the credential that just authenticated, and nothing else. Deliberately not a
-/// guess from the token -- it is what the middleware already decided.
+/// `GET /whoami`: the account that just authenticated, and nothing else. Deliberately not a guess
+/// from the password -- it is what the middleware already decided.
 async fn whoami(Extension(who): Extension<Whoami>) -> Response {
     Json(json!({
         "name": who.name,
-        "role": who.role,
         "via": who.via,
         "address": who.address,
     }))
@@ -2404,7 +2355,7 @@ mod tests {
     }
 
     #[test]
-    fn bearer_token_must_match_exactly() {
+    fn bearer_password_must_match_exactly() {
         assert!(matches_token("Bearer secret", "secret"));
         assert!(!matches_token("Bearer secret", "secret2"));
         assert!(!matches_token("Bearer ecret", "secret"));

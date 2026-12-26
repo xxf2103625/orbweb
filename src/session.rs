@@ -1,8 +1,8 @@
 //! Browser sessions for the admin API.
 //!
-//! A bearer token is what a script uses; a browser cannot be told to keep one out of its own
-//! storage, so `POST /login` trades a token for a cookie instead. What that cookie is worth, which
-//! requests have to prove they came from the page that got it, and how many wrong passwords one
+//! A bearer password is what a script uses; a browser cannot be told to keep one out of its own
+//! storage, so `POST /login` trades the password for a cookie instead. What that cookie is worth,
+//! which requests have to prove they came from the page that got it, and how many wrong passwords one
 //! address may try all live here — the HTTP shape stays in `admin.rs`.
 //!
 //! Sessions live in this process and nowhere else. A restart logs every browser out, which is the
@@ -12,8 +12,6 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-use crate::config::AdminRole;
 
 /// A session goes idle this long after the last request that used it. Long enough to survive a
 /// lunch break and a restart-free deploy, short enough that a left-open tab on a shared machine is
@@ -38,16 +36,15 @@ pub struct Issued {
     pub max_age_in: Duration,
 }
 
-/// Who a presented cookie belongs to.
+/// Who a presented cookie belongs to. There is one account, so this says which name the session was
+/// issued for -- the audit log and `/whoami` are the two readers that care.
 pub struct Resolved {
     pub cred: String,
-    pub role: AdminRole,
     pub csrf: String,
 }
 
 struct Entry {
     cred: String,
-    role: AdminRole,
     csrf: String,
     idle: Instant,
     expires: Instant,
@@ -74,13 +71,13 @@ struct Inner {
 }
 
 impl Sessions {
-    /// Mint a session for the credential the password matched. `None` only if the system's
-    /// randomness failed, which the caller turns into a 500 rather than a silent 401.
-    pub fn issue(&self, cred: &str, role: AdminRole) -> Option<Issued> {
-        self.issue_at(cred, role, Instant::now())
+    /// Mint a session for the account the password matched. `None` only if the system's randomness
+    /// failed, which the caller turns into a 500 rather than a silent 401.
+    pub fn issue(&self, cred: &str) -> Option<Issued> {
+        self.issue_at(cred, Instant::now())
     }
 
-    fn issue_at(&self, cred: &str, role: AdminRole, now: Instant) -> Option<Issued> {
+    fn issue_at(&self, cred: &str, now: Instant) -> Option<Issued> {
         let id = random_hex(32)?;
         let csrf = random_hex(16)?;
         let mut inner = self.inner.lock().ok()?;
@@ -103,7 +100,6 @@ impl Sessions {
             id.clone(),
             Entry {
                 cred: cred.to_string(),
-                role,
                 csrf: csrf.clone(),
                 idle: now + IDLE,
                 expires: now + MAX_AGE,
@@ -132,7 +128,6 @@ impl Sessions {
         entry.idle = now + IDLE;
         Some(Resolved {
             cred: entry.cred.clone(),
-            role: entry.role,
             csrf: entry.csrf.clone(),
         })
     }
@@ -227,18 +222,15 @@ mod tests {
     use super::*;
 
     fn issue(sessions: &Sessions, now: Instant) -> Issued {
-        sessions
-            .issue_at("ci", AdminRole::Admin, now)
-            .expect("randomness")
+        sessions.issue_at("ci", now).expect("randomness")
     }
 
     #[test]
-    fn a_session_resolves_and_is_the_right_credential() {
+    fn a_session_resolves_and_names_who_it_was_issued_for() {
         let sessions = Sessions::default();
         let issued = issue(&sessions, Instant::now());
         let resolved = sessions.resolve(&issued.id).expect("just issued");
         assert_eq!(resolved.cred, "ci");
-        assert_eq!(resolved.role, AdminRole::Admin);
         assert_eq!(resolved.csrf, issued.csrf);
         // The id is what the cookie carries; the CSRF value is a separate secret.
         assert_ne!(resolved.csrf, issued.id);

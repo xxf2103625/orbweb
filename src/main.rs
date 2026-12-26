@@ -3,6 +3,7 @@
 //! `orbweb check` validates a configuration, `orbweb run` serves it.
 
 mod access;
+mod account;
 mod acme;
 mod admin;
 mod cache;
