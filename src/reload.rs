@@ -29,6 +29,12 @@ use crate::router::SiteTable;
 pub struct ReloadableTable {
     swap: ArcSwap<SiteTable>,
     listen_id: String,
+    /// What this table is actually listening on. Like [`ReloadableTable::tls`] it is carried rather
+    /// than looked up, and for the same reason: `listen[].addr` is in [`structural_parts`], so the
+    /// socket cannot move under this table. The status view needs it to tell "the file says :8080"
+    /// apart from "the socket on :80 is what is answering" -- which is the difference between an
+    /// applied edit and one waiting for `orbweb run --upgrade`.
+    addr: String,
     /// Whether this listener terminates TLS (`listen[].tls` is set). Carried on the table rather
     /// than looked up from a configuration, because the only reader is a status view; and it stays
     /// correct without refreshing, because `listen[].tls` is in [`structural_parts`] -- turning TLS
@@ -37,10 +43,11 @@ pub struct ReloadableTable {
 }
 
 impl ReloadableTable {
-    pub fn new(listen_id: String, table: SiteTable, tls: bool) -> Self {
+    pub fn new(listen_id: String, addr: String, table: SiteTable, tls: bool) -> Self {
         ReloadableTable {
             swap: ArcSwap::from_pointee(table),
             listen_id,
+            addr,
             tls,
         }
     }
@@ -60,6 +67,10 @@ impl ReloadableTable {
 
     pub fn listen_id(&self) -> &str {
         &self.listen_id
+    }
+
+    pub fn addr(&self) -> &str {
+        &self.addr
     }
 
     pub fn tls(&self) -> bool {
@@ -568,13 +579,23 @@ impl Applier {
         &self.path
     }
 
-    /// One entry per listener: id, how many sites it routes, whether it terminates TLS. The page's
-    /// 「新建站点」 needs the TLS flag to say which listener a site has to be added to for `https://`
-    /// to work at all -- and it must not be guessed from the listener's name.
-    pub fn listeners(&self) -> Vec<(String, usize, bool)> {
+    /// `(id, addr, sites, tls)` for every socket this process is holding open.
+    ///
+    /// The page's 「新建站点」 needs the TLS flag to say which listener a site has to be added to for
+    /// `https://` to work at all -- and it must not be guessed from the listener's name. The address
+    /// is here because the file cannot answer it: the file says what *should* be listening, this
+    /// says what is, and the gap between the two is an edit waiting for `--upgrade`.
+    pub fn listeners(&self) -> Vec<(String, String, usize, bool)> {
         self.tables
             .iter()
-            .map(|t| (t.listen_id().to_string(), t.site_count(), t.tls()))
+            .map(|t| {
+                (
+                    t.listen_id().to_string(),
+                    t.addr().to_string(),
+                    t.site_count(),
+                    t.tls(),
+                )
+            })
             .collect()
     }
 
@@ -1540,7 +1561,14 @@ sites:
         let built = SiteTable::build_all(&cfg).expect("the tables build");
         let tables = built
             .into_iter()
-            .map(|table| Arc::new(ReloadableTable::new("web".to_string(), table, false)))
+            .map(|table| {
+                Arc::new(ReloadableTable::new(
+                    "web".to_string(),
+                    "127.0.0.1:8080".to_string(),
+                    table,
+                    false,
+                ))
+            })
             .collect();
         Applier::new(
             path.to_path_buf(),

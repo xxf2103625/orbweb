@@ -79,7 +79,7 @@ server:
 | 方法 | 路径 | 请求 | 响应 |
 | --- | --- | --- | --- |
 | GET | `/healthz` | — | `200 ok`,不鉴权 |
-| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、`fallback`(正常是 `null`;非 `null` 时是那个缓存目录的路径,意思是**盘上那份入口文件起不来,现在跑的是上一次能正常启动的那份**)、`sites`(**去重后**的站点数)、`listeners`(每个 listener 的站点数与 `tls` —— 这个口是不是 TLS 口,页面上的「同时挂 HTTPS」靠它,不靠监听口的名字猜;站点数是一个站点点在两个口上就算两次,别拿来当站点总数)、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
+| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、`fallback`(正常是 `null`;非 `null` 时是那个缓存目录的路径,意思是**盘上那份入口文件起不来,现在跑的是上一次能正常启动的那份**)、`sites`(**去重后**的站点数)、`listeners`(每个 listener 的 `listen`、`addr`、站点数与 `tls` —— `addr` 是**这个进程正握着的那个 socket**,不是盘上写的那个:监听口是结构性项,改了地址之后文件与 socket 会一段时间不一致,监听口页靠这对差值说「等 `orbweb run --upgrade`」;`tls` 是这个口是不是 TLS 口,页面上的「同时挂 HTTPS」靠它,不靠监听口的名字猜;站点数是一个站点点在两个口上就算两次,别拿来当站点总数)、每个 upstream 的后端列表与 `marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`) |
 | GET | `/config` | — | `200` 入口文件原文,`ETag: "<version>"` |
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
 | DELETE | `/sites/{name}` | `If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;把定义它的那个文件里那一个条目的几行剪掉,别的一个字不动。`422` 见下面「删掉一个条目」 |

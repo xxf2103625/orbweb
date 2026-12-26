@@ -50,6 +50,9 @@ export interface UpstreamRow {
 
 export interface ListenerRow {
   listen: string;
+  /** 这个服务**正在听**的地址。监听口页靠它把「文件里写的 :8080」和「在听的是 :80」分开 ——
+   *  差的那一截就是等 `orbweb run --upgrade` 的那部分 */
+  addr: string;
   sites: number;
   /** 这个口是不是 TLS 口(`listen[].tls`);新建站点靠它说「勾 https」是勾哪个口 */
   tls: boolean;

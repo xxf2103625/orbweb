@@ -260,6 +260,25 @@ want "and every plain listener says it is not TLS" \
   "$(echo "$two" | jq -r '[.listeners[].tls]|@csv')" "false,false"
 want "  and once in \`sites\`, which is what the page shows" \
   "$(echo "$two" | jq -r .sites)" "1"
+
+# The address a listener reports is the socket its own service holds, not what the file says right
+# now. The listener page shows both and calls the difference "waiting for --upgrade", so the two have
+# to be able to disagree -- staging an address move is the only way to make them do that here.
+sed 's/127\.0\.0\.1:18095/127.0.0.1:18094/' tmp/m3-twolist/orbweb.yaml > tmp/m3-twolist/moved.yaml
+tw=$(curl -sS -m 5 -D - -o /dev/null -H "Authorization: Bearer two-listener-pass-1" \
+  http://127.0.0.1:18096/config 2>/dev/null | grep -i '^etag' | tr -d '\r' | awk '{print $2}')
+moved=$(curl -sS -m 5 -X PUT -H "Authorization: Bearer two-listener-pass-1" -H "If-Match: $tw" \
+  -H 'X-Orbweb-Stage: 1' -H 'Content-Type: application/yaml' \
+  --data-binary @tmp/m3-twolist/moved.yaml http://127.0.0.1:18096/config 2>/dev/null)
+want "a staged address move is written but not applied" "$(echo "$moved" | jq -r .applied)" "false"
+has "  and names the listener it refuses to move" "$(echo "$moved" | jq -r '.structural|@tsv')" 'listen `web`'
+two=$(curl -sS -m 5 -H "Authorization: Bearer two-listener-pass-1" http://127.0.0.1:18096/status 2>/dev/null)
+want "so /status still reports the socket that is actually open" \
+  "$(echo "$two" | jq -r '[.listeners[]|"\(.listen)=\(.addr)"]|join(",")')" \
+  "web=127.0.0.1:18095,web2=127.0.0.1:18093"
+has "  while the file already says the new address" \
+  "$(curl -sS -m 5 -H "Authorization: Bearer two-listener-pass-1" http://127.0.0.1:18096/config 2>/dev/null)" \
+  "127.0.0.1:18094"
 kill "$AC" 2>/dev/null; wait "$AC" 2>/dev/null
 rm -rf tmp/m3-twolist
 
