@@ -959,16 +959,17 @@ impl ProxyHttp for Orbweb {
             Some(policy) => cache::variant_key(&req.headers, &policy.vary),
             None => String::new(),
         };
-        // A compressing location stores one coding's bytes, not the response, so which coding the
-        // client will get is part of what identifies them. Without this dimension the first gzip
-        // client would store compressed bytes that the next reader, who asked for something else,
-        // would be handed back with a `Content-Encoding` it never accepted.
+        // A compressing location stores one coding's bytes, not the response, and a hit never
+        // reaches the compressor -- so what identifies those bytes is what this client can decode.
+        // Keyed on the coding orbweb would produce instead, a body whose coding a backend chose for
+        // a wider `Accept-Encoding` lands in front of a client that cannot decode it, and the same
+        // request on a MISS is fine: see `cache::encoding_class`.
         if let Some(class) = cache::encoding_class(
             &req.headers,
             self.location(ctx).map(|l| l.codings).unwrap_or_default(),
         ) {
             tag.push_str("accept-encoding=");
-            tag.push_str(class);
+            tag.push_str(&class);
             tag.push('\u{1}');
         }
         Ok(CacheKey::new(key, tag))

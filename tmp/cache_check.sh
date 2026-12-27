@@ -443,6 +443,15 @@ want "the same ask is a hit" "$(cache_state "$BE" 'Accept-Encoding: br')" "HIT"
 want "and a client that named no coding is not the next reader of it" \
   "$(cache_state "$BE" 'Accept-Encoding: ')" "MISS"
 want "which is then its own entry" "$(cache_state "$BE" 'Accept-Encoding: ')" "HIT"
+# 键的这一维是「这个客户端能解哪些编码」,不是「orbweb 会给它压成哪一档」:命中不过压缩器,
+# 后端自己压的 gzip 存在 `br, gzip` 那一档,只写 `br` 的客户端要是也落在这一档,拿到的就是一身
+# 解不开的 gzip —— 而它 MISS 的时候是好的。
+BEG="/coded?cc=max-age=60&slot=backendce2&ce=gzip"
+want "a backend's gzip is stored for the pair that asked for it" \
+  "$(cache_state "$BEG" 'Accept-Encoding: br, gzip')" "MISS"
+has "and it really is the backend's gzip" "$(hdrs "$BEG" 'Accept-Encoding: br, gzip')" "content-encoding: gzip"
+want "a client that can only decode brotli is not the next reader of it" \
+  "$(cache_state "$BEG" 'Accept-Encoding: br')" "MISS"
 hasnt "and neither is a client that names no coding at all" "$(hdrs "$GZ")" "content-encoding:"
 has "naming gzip after a coding the compressor does not know still asks for gzip" \
   "$(hdrs "$GZ" 'Accept-Encoding: deflate, gzip;q=1.0')" "content-encoding: gzip"

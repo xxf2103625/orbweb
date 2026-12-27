@@ -205,36 +205,64 @@ impl Codings {
     }
 }
 
-/// Which body a compressing location will hand this client, spelled the way [`variant_key`] spells
-/// its dimensions: the coding orbweb would produce for it, the coding it named but orbweb was not
-/// told to produce (the backend's answer goes out as it came, and that body is still a variant),
-/// `"identity"` when nothing in `Accept-Encoding` is a coding at all, and `None` when the location
-/// does not compress and the key needs no new dimension.
-///
-/// The rule is copied from the compressor rather than asked of it, because the key is built before
-/// the response exists. `deflate` and `identity` are not codings the compressor knows at all, so
-/// they are passed over like the whitespace around them: `deflate, gzip` asks for gzip and gets it.
-///
-/// Each coding keeps its own class instead of everything-but-gzip collapsing into `identity`,
-/// because the body is not only orbweb's to decide: a backend that negotiates codings itself answers
-/// `zstd, br, gzip` with zstd bytes, and one class shared with the client that sent no
-/// `Accept-Encoding` at all would hand those bytes to it -- undecodable, and self-consistent enough
-/// that nothing downstream would notice. The class is a function of the request header, and so is
-/// the body a well-behaved backend returns for it, which is what makes the entry safe to replay.
-pub fn encoding_class(headers: &http::HeaderMap, codings: Codings) -> Option<&'static str> {
-    if codings.none() {
-        return None;
+/// The codings this client will accept, spelled for a cache key: every token `Accept-Encoding`
+/// names, lowercased with its `q=` suffix dropped, deduplicated and sorted, joined with `+`. So
+/// `gzip, br` and `br, gzip` are one shelf while `gzip` and `gzip, br` are two. A header that names
+/// nothing, no header at all, and anything containing `*` all mean "this client will take whatever
+/// comes back" and are `"any"`; a header whose bytes are not text is `"unknown"`, which shares a
+/// shelf with nothing.
+fn accepted_codings(headers: &http::HeaderMap) -> String {
+    let Some(raw) = headers.get(http::header::ACCEPT_ENCODING) else {
+        return "any".to_string();
+    };
+    let Some(raw) = raw.to_str().ok() else {
+        return "unknown".to_string();
+    };
+    let mut named: Vec<String> = raw
+        .split(',')
+        .map(|item| {
+            item.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    if named.iter().any(|token| token == "*") {
+        return "any".to_string();
     }
-    if let Some(coding) = codings.produced(headers) {
-        return Some(coding);
+    named.sort();
+    named.dedup();
+    match named.is_empty() {
+        true => "any".to_string(),
+        false => named.join("+"),
     }
-    // Nothing to produce for. The body is whatever the backend sends for this header, which is
-    // still per-coding: `*` says "anything", which is not a coding anyone asked for, and nothing
-    // named is the same answer as something named.
-    Some(match offered_codings(headers).first().copied() {
-        Some("*") | None => "identity",
-        Some(other) => other,
-    })
+}
+
+/// The `Accept-Encoding` dimension of a compressing location's key: which codings this client can
+/// decode, spelled the way [`variant_key`] spells its dimensions ([`accepted_codings`]). `None` when
+/// the location does not compress and the key needs no new dimension.
+///
+/// The dimension is the set the client accepts, not the coding orbweb would produce for it, because
+/// a hit never reaches the compressor: what comes back is whatever coding the entry holds, and that
+/// coding is not always orbweb's choice. A backend that negotiates codings itself answers
+/// `br, gzip` with whichever of the two it prefers, and those bytes are filed under the key of the
+/// client that happened to ask first. Keying on the produced coding filed that body under a shelf
+/// the client that named only `br` also lands on, and handed it gzip bytes it cannot decode -- while
+/// the same request on a MISS was fine. The accepted set is what makes the replay safe: everyone on
+/// the shelf can decode everything on it, as long as the backend does not send a coding nobody
+/// named, which RFC 9110 §12.5.3 forbids.
+///
+/// Which body the shelf actually holds on a MISS is still [`Codings::produced`]'s answer, copied
+/// from the compressor rather than asked of it, because the key is built before the response exists.
+/// Codings orbweb has no encoder for (`deflate`, `compress`) stay in the set: they are the backend's
+/// to answer, and a client that named one must not share a shelf with a client that did not.
+pub fn encoding_class(headers: &http::HeaderMap, codings: Codings) -> Option<String> {
+    match codings.none() {
+        true => None,
+        false => Some(accepted_codings(headers)),
+    }
 }
 
 /// The host a stored key was built from: the text between `//` and the next `/`, `?` or `#`, with
@@ -1820,63 +1848,85 @@ mod tests {
         let headers = |ae: &str| request_headers(&[("accept-encoding", ae)]);
         let class = |ae: &str, codings: Codings| encoding_class(&headers(ae), codings);
         // A location that does not compress adds nothing to the key: its stored bytes are the
-        // response, whoever asked for it.
+        // response, whoever asked for it, and the `Vary` gate then refuses anything that says it
+        // varies by encoding at all.
         assert_eq!(class("gzip", Codings::default()), None);
-        assert_eq!(class("gzip", gzip_only), Some("gzip"));
+        assert_eq!(class("zstd, br, gzip", Codings::default()), None);
+        assert_eq!(class("gzip", gzip_only), Some("gzip".to_string()));
         // The client's order is a capability list, not a preference -- every browser writes `gzip`
-        // first whatever it would rather have -- so with brotli on that client gets brotli, and the
-        // key has to say which body it is holding.
-        assert_eq!(class("gzip, br", gzip_only), Some("gzip"));
+        // first whatever it would rather have -- so it does not split the shelf. Which of the
+        // accepted codings the body uses is `Codings::produced`'s business, not the key's.
         assert_eq!(
             class("gzip, br", every),
-            Some("br"),
-            "orbweb's preference decides, not the order on the wire"
+            class("br, gzip", every),
+            "one set of codings is one shelf"
+        );
+        // What does split it is a coding one of two clients cannot decode. The entry a backend
+        // filled for `br, gzip` holds whichever of the two the backend preferred; the client that
+        // named only `br` must not be handed the gzip one on a hit.
+        assert_ne!(
+            class("br", every),
+            class("br, gzip", every),
+            "a body chosen for a wider set is not this client's answer"
         );
         assert_eq!(
             class("gzip, deflate, br, zstd", every),
-            Some("br"),
-            "what a browser actually sends"
-        );
-        assert_eq!(
-            class("gzip, zstd", every),
-            Some("zstd"),
-            "brotli was not offered"
+            Some("br+deflate+gzip+zstd".to_string()),
+            "what a browser actually sends -- one shelf for the whole population"
         );
         assert_eq!(
             class("br, gzip", gzip_only),
-            Some("gzip"),
-            "a client that prefers brotli still gets the one coding this location produces"
+            Some("br+gzip".to_string()),
+            "the coding this location cannot produce still belongs to the client's set: the \
+             backend answers it with bytes of its own"
         );
-        // A coding the client named that orbweb was not told to produce keeps a shelf of its own:
-        // the backend answers it with bytes of its own choosing. `identity` is the client that
-        // asked for nothing at all.
-        assert_eq!(class("br", gzip_only), Some("br"));
-        assert_eq!(class("zstd, br, gzip", Codings::default()), None);
-        assert_eq!(class("dcb", every), Some("dcb"));
-        assert_eq!(class("dcz;q=0.9", every), Some("dcz"));
+        // Codings orbweb has no encoder for are the backend's to answer, and they keep the shelf
+        // apart all the same. q-values are ignored exactly as the compressor ignores them.
+        assert_eq!(class("dcb", every), Some("dcb".to_string()));
+        assert_eq!(class("dcz;q=0.9", every), Some("dcz".to_string()));
         assert_eq!(
-            class("dcz;q=0.9, gzip", every),
-            Some("gzip"),
-            "the coding it can produce wins over the one it cannot"
+            class("deflate, gzip;q=1.0", gzip_only),
+            Some("deflate+gzip".to_string())
         );
         assert_ne!(
             class("zstd, br, gzip", gzip_only),
             class("identity", gzip_only),
-            "a zstd answer must not be the answer for a client that named no coding"
+            "a zstd answer must not be the answer for a client that named only `identity`"
         );
-        assert_eq!(
-            class("deflate, gzip;q=1.0", gzip_only),
-            Some("gzip"),
-            "`deflate` is not a coding the compressor has a name for, so it is passed over, and \
-             q-values are ignored exactly as the compressor ignores them"
-        );
-        for ae in ["*", "compress", "", "identity"] {
+        // "anything" is one shelf: no header, an empty one, and anything with `*` in it all mean a
+        // client that will take whatever comes back.
+        for ae in ["*", "", "gzip, *"] {
             assert_eq!(
                 class(ae, every),
-                Some("identity"),
-                "`{ae}` asks for nothing the compressor would produce"
+                Some("any".to_string()),
+                "`{ae}` accepts anything"
             );
         }
+        assert_eq!(
+            class("compress", every),
+            Some("compress".to_string()),
+            "`compress` is a coding the backend may answer with, not a blank cheque"
+        );
+        assert_eq!(
+            encoding_class(&request_headers(&[]), every),
+            Some("any".to_string()),
+            "no `Accept-Encoding` at all is also \"anything\""
+        );
+        assert_ne!(
+            class("identity", every),
+            class("*", every),
+            "a client that named `identity` cannot take what an `*` client can"
+        );
+        // A header whose bytes are not text cannot be read, so it shares a shelf with nothing.
+        let mut unreadable = http::HeaderMap::new();
+        unreadable.insert(
+            http::header::ACCEPT_ENCODING,
+            http::HeaderValue::from_bytes(&[b'g', b'z', 0xff]).expect("header bytes"),
+        );
+        assert_eq!(
+            encoding_class(&unreadable, every),
+            Some("unknown".to_string())
+        );
     }
 
     #[test]

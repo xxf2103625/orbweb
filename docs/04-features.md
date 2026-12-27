@@ -618,7 +618,9 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 ## 响应压缩
 
-`locations[].gzip` / `brotli` / `zstd` 打开后,响应在发给客户端之前被压 —— 回源的响应与静态文件都算。压缩发生在**写缓存之前**,所以存进去的就是第一个读者拿到的那份字节:第二个同档客户端拿到已经压好的 body,不会再压一遍,也不会把压缩体塞给没要它的客户端 -- 缓存键里多了一个 `accept-encoding` 维度,而且**按编码分档**:`gzip`、`br`、`zstd`、`dcb`、`dcz`、不编码各占一档。分档不能粗成「gzip / 不是 gzip」两档,因为体不只是 orbweb 选的:后端自己也会协商编码,`Accept-Encoding: zstd, br, gzip` 拿到的 zstd 体要是和一个连编码都没提的客户端共用一条,后者就收到一身解不开的东西。
+`locations[].gzip` / `brotli` / `zstd` 打开后,响应在发给客户端之前被压 —— 回源的响应与静态文件都算。压缩发生在**写缓存之前**,所以存进去的就是第一个读者拿到的那份字节:第二个同档客户端拿到已经压好的 body,不会再压一遍,也不会把压缩体塞给没要它的客户端 -- 缓存键里多了一个 `accept-encoding` 维度,这一维写的是**这个客户端能解哪些编码**:`Accept-Encoding` 点名的那串,小写、去掉 `q=`、排序去重(`gzip, br` 与 `br, gzip` 是同一条,`gzip` 与 `br, gzip` 是两条),没提编码、空头、带 `*` 的都算 `any`,字节读不出来的算 `unknown`,谁也不与谁共用。
+
+分档按客户端**能解的集合**,不按「orbweb 会给它压成哪一档」:命中根本不过压缩器,回来的就是条目里存着的那份体,而那份体的编码未必是 orbweb 挑的 —— 后端自己协商编码时,`Accept-Encoding: br, gzip` 可能拿回后端挑的 gzip,存进「orbweb 会压成 br」那一档;只写 `br` 的客户端命中同一条,就收到一身解不开的 gzip,而它 MISS 的时候是好的。按能解的集合分档,同一条上所有人都解得开(前提是后端不发送没人点名的编码,RFC 9110 §12.5.3 禁止)。orbweb 自己压的那一份仍按下一段的偏好挑,与键无关。
 
 **给某个客户端用哪一档由 orbweb 定**,不是客户端写下的顺序:`br` > `zstd` > `gzip`,取客户端也认的第一档。这条不是审美 —— 压缩器(pingora 的)拿的是 `Accept-Encoding` 里它认识的**第一个**编码,而浏览器一律写 `gzip, deflate, br, zstd`:照客户端顺序,`brotli: true` 永远轮不到。所以 orbweb 在把请求头交给压缩器之前把这一档挪到最前(只挪给它看的那份,发给后端的 `Accept-Encoding` 原样不动,后端该看见什么还是什么)。客户端只写了 `gzip` 就拿 gzip;开了 `brotli:` 而客户端只认 `br` 之外的东西,也拿 gzip 而不是「压不出来索性不压」。
 
@@ -639,6 +641,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 - `Accept-Encoding: gzip` 拿到 `Content-Encoding: gzip`、`Vary: Accept-Encoding`、`Transfer-Encoding: chunked`,没有 `Content-Length`;`curl --compressed` 解出来就是后端写的 JSON(页脚没写完的 gzip 流 curl 会直接报错)。
 - 同一 URL 第二次带 gzip 请求 → `X-Cache: HIT`,后端计数不动,解出来还是那份 body。
 - `Accept-Encoding: br` → 没有 `Content-Encoding`,而且 `X-Cache: MISS`(它有自己的条目)。
+- 后端自己压成 gzip 的那一份被 `Accept-Encoding: br, gzip` 存下之后,只写 `br` 的客户端仍 `MISS`(键的这一维是能解的集合,不是 orbweb 会产的那一档);而 `gzip, br` 与 `br, gzip` 共用一条。
 - `deflate, gzip;q=1.0` → `Content-Encoding: gzip`。
 - 上游给强 `ETag` → 压缩响应里是 `etag: W/"..."`。
 - `gzip: {level: 0}` → `check` error;`return` location 上写 `gzip: true` → warn。
