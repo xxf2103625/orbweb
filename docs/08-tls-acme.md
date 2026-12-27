@@ -101,7 +101,7 @@ sites:
 - 前缀后带第二段的(`…/<token>/x`)不算 challenge 请求 —— RFC 8555 在前后缀之间只放一段 —— 原样交回站点,避免我们的路径空间与站点的相撞。
 - `server.auto_tls` 没配时这个分支整个不走,`/.well-known/acme-challenge/*` 又属于站点。
 
-HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会 warn「验证 listener 在 8080,CA 连的是 80」。TLS-ALPN-01 需要握手期提供一张 `acme-tls/1` 的一次性自签证书,正好能复用上面那套 SNI 回调,但还没做。
+HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会 warn「验证 listener 在 8080,CA 连的是 80」。TLS-ALPN-01 需要握手期提供一张 `acme-tls/1` 的一次性自签证书,复用的正是上面这套 SNI 回调,见下面「TLS-ALPN-01」。
 
 ## 签发与续期的实际行为
 
@@ -177,8 +177,8 @@ orbweb 不认识任何 DNS provider。它只跑一个程序,契约全在环境�
 
 握手侧要改两处,都不在 ACME 模块里(`src/tls.rs`):
 
-- **发证**:证书回调先问 `Answers` 有没有这个名的待验证答案,有就发那张自签证,没有才走正常的 SNI 查表。「名字没有证 → 握手失败」那条规则在这里必须让一步:验证进行中的名字此刻确实还没有证,但它必须能握手。
-- **谈 ALPN**:pingora 的回调只认 `h2`/`http/1.1`,orbweb 整个换掉它(`AlpnPicker`):有待验证答案的名字优先 `acme-tls/1`,否则回到原来的偏好顺序。这条路径从此是 orbweb 的代码,所以 `h2`、`http/1.1` 照常协商,以及「order 结束就不再提供 `acme-tls/1`」,在 `tmp/acme_check.sh` 里各有一项断言。
+- **发证**:证书回调先问 `Answers` 有没有这个名的待验证答案,有、且这条握手已经谈定的 ALPN 没有指向别处,才发那张自签证;否则走正常的 SNI 查表。「名字没有证 → 握手失败」那条规则在这里必须让一步:验证进行中的名字此刻确实还没有证,但它必须能握手。为什么多了半个条件:openssl 在 TLS 1.2 及以下是**先**证书回调、**后**谈 ALPN,在 TLS 1.3 恰好相反 —— ClientHello 的扩展一次性处理完就谈定了 ALPN,证书回调在其后(`ssl/statem/statem_srvr.c` 里那句 "In TLSv1.3 we already did this")。所以 TLS 1.3 上回调看得见「已谈成 `h2`/`http/1.1`」= 来的是浏览器不是 CA,发挑战证就是一次证书名不匹配;TLS 1.2 上此刻什么都还没谈,只能先按名字发出去、由下一条的 ALPN 回调换回来。两条回调问的是同一个 `Answers`,不会各说各话。这个先后不是推测:`src/tls.rs` 里有一条握手测试把两个版本里两个回调的顺序钉住了,openssl 改了顺序就得跟着改这里。
+- **谈 ALPN**:pingora 的回调只认 `h2`/`http/1.1`,orbweb 整个换掉它(`AlpnPicker`):有待验证答案的名字优先 `acme-tls/1`,否则回到原来的偏好顺序。TLS 1.2 及以下它还负责收尾:上一条按名字发出去的自签挑战证,来者不是 CA 就要换回这个名该有的真证(TLS 1.3 不用,上一条已经判过)。这条路径从此是 orbweb 的代码,所以 `h2`、`http/1.1` 照常协商,以及「order 结束就不再提供 `acme-tls/1`」,在 `tmp/acme_check.sh` 里各有一项断言。
 
 `check` 跟着改:alpn01 的站点要的是 **TLS listener**(CA 拨的是 443),只有明文口 → error;HTTP-01 那条「验证 listener 不在 80」的 warn 在 alpn01 下不再说。
 

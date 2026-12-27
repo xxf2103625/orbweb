@@ -56,6 +56,11 @@ time = "0.3"
 brotli = "3.5"
 flate2 = "1"
 zstd = "0.14"
+# The TLS hook-order test registers the certificate callback the way pingora does -- `SSL_set_cert_cb`
+# on a raw pointer -- because the `openssl` wrapper has no safe binding for it. Both of these are
+# already in the tree through `openssl`.
+foreign-types = "0.3"
+openssl-sys = "0.9"
 
 [profile.release]
 lto = "thin"

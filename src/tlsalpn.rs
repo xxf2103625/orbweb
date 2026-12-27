@@ -10,8 +10,11 @@
 //! name, and it is worthless the moment the order ends, which is why none of it is ever written to
 //! disk. [`Answers`] holds the ones a live order is waiting on; [`crate::tls::SniSelector`]
 //! installs one and [`crate::tls::AlpnPicker`] negotiates the token that tells the CA it may read
-//! it. The two hooks run in that order inside one ClientHello, and a browser -- which offers `h2`
-//! and `http/1.1`, never `acme-tls/1` -- is put back on the name's real certificate by the picker.
+//! it. A browser -- which offers `h2` and `http/1.1`, never `acme-tls/1` -- must end up with the
+//! name's real certificate instead, and which hook has to arrange that depends on the protocol
+//! version: openssl runs the certificate callback before ALPN is negotiated on TLS 1.2 and below
+//! (so the picker undoes the mistake there), and after it on TLS 1.3 (so the selector never makes
+//! it there). Both hooks therefore ask the same question of the same pending answer.
 //!
 //! The key is generated per order and used twice, for the challenge certificate *and* for the CSR:
 //! RFC 8737 §3 requires the certificate presented to the CA to be signed with the key the
@@ -34,6 +37,11 @@ use crate::router::normalize_host;
 /// `acme-tls/1` in the wire form ALPN uses: one length-prefixed name, which is also a legal
 /// preference list of one.
 pub const ACME_TLS_ALPN: &[u8] = b"\x0aacme-tls/1";
+
+/// The same token without its length prefix -- the spelling `SslRef::selected_alpn_protocol()`
+/// reports once it has been negotiated, which is what [`crate::tls::SniSelector`] compares against
+/// to tell the CA's handshake from a browser's.
+pub const ACME_TLS_ALPN_NAME: &[u8] = b"acme-tls/1";
 
 /// One name's answer: the certificate to present and the key to sign the handshake with.
 pub struct Answer {

@@ -544,12 +544,22 @@ impl TlsAccept for SniSelector {
             .map(str::to_ascii_lowercase);
         // A name under TLS-ALPN-01 validation answers with its challenge certificate, whatever the
         // store holds for it: the CA dialled this name right now to read that certificate, and a
-        // renewal has a perfectly good real certificate to be mistaken for it. This callback cannot
-        // see the client's ALPN list (openssl has not looked at it yet), so it decides by name
-        // alone; [`AlpnPicker`], which runs next in the same ClientHello, puts back the real
-        // certificate for the clients that turn out not to be the CA.
+        // renewal has a perfectly good real certificate to be mistaken for it.
+        //
+        // Whether this callback can tell the CA from a browser is a protocol-version question,
+        // because openssl orders the two hooks the other way round in TLS 1.3. It processes the
+        // ClientHello extensions in one go and negotiates ALPN there (`statem_srvr.c` skips its own
+        // `tls_handle_alpn` with "In TLSv1.3 we already did this"), and reaches the certificate
+        // callback afterwards, while choosing its parameters; on TLS 1.2 and below the certificate
+        // callback comes first and `alpn_select_cb` runs after it. So on TLS 1.3 an ALPN that is
+        // already settled and is not the token is a browser, and the challenge certificate would be
+        // the wrong thing to send it -- the store's answer for the name is right. On TLS 1.2 and
+        // below nothing is negotiated yet, which is the case this branch was written for: install
+        // the answer by name and let [`AlpnPicker`], which runs next, put the real certificate back
+        // for whoever did not offer the token.
         if let Some(name) = sni.as_deref()
             && let Some(answer) = self.alpn.lookup(name)
+            && !alpn_says_not_the_ca(ssl)
         {
             if let Err(e) = answer.install(ssl) {
                 log::error!(
@@ -590,6 +600,14 @@ impl TlsAccept for SniSelector {
     }
 }
 
+/// Whether ALPN has already settled on something other than the TLS-ALPN-01 token. See
+/// [`SniSelector::certificate_callback`]: it is the CA-vs-browser question on TLS 1.3, and always
+/// `false` on TLS 1.2 and below, where nothing is negotiated at this point.
+fn alpn_says_not_the_ca(ssl: &TlsRef) -> bool {
+    ssl.selected_alpn_protocol()
+        .is_some_and(|protocol| protocol != tlsalpn::ACME_TLS_ALPN_NAME)
+}
+
 /// pingora's preference lists, in the wire form ALPN uses. `ALPN::to_wire_preference` is crate
 /// private, and these are the two pingora itself would negotiate.
 const H2H1: &[u8] = b"\x02h2\x08http/1.1";
@@ -602,10 +620,12 @@ const H1: &[u8] = b"\x08http/1.1";
 /// token being negotiated. So orbweb sets this in its place -- the same choice for everyone else,
 /// plus the token for a name with a pending answer.
 ///
-/// It also undoes what [`SniSelector`] did: that callback runs first, sees only the name, and so
-/// hands the challenge certificate to anything that asks for a name under validation. By the time
-/// this runs the client's ALPN list is in hand, and a browser is put back on the name's real
-/// certificate instead of being shown a self-signed one for the seconds an order is open.
+/// It also undoes what [`SniSelector`] did on TLS 1.2 and below: there that callback runs first,
+/// sees only the name, and so hands the challenge certificate to anything that asks for a name under
+/// validation. By the time this runs the client's ALPN list is in hand, and a browser is put back on
+/// the name's real certificate instead of being shown a self-signed one for the seconds an order is
+/// open. TLS 1.3 negotiates ALPN before the certificate is chosen, so the selector never makes that
+/// mistake to undo -- it takes the same branch on the already-negotiated protocol instead.
 pub struct AlpnPicker {
     answers: Arc<Answers>,
     store: Arc<CertStore>,
@@ -641,7 +661,10 @@ impl AlpnPicker {
         if pending.is_some()
             && let Some(token) = select_next_proto(tlsalpn::ACME_TLS_ALPN, offered)
         {
-            // The certificate is already the answer: the SNI callback installed it above.
+            // The answer is on the connection already: the SNI callback installed it above on
+            // TLS 1.2 and below, and installs it right after this on TLS 1.3 -- either way the
+            // token and the challenge certificate are chosen by the same pending answer, so they
+            // cannot disagree about who this client is.
             return Ok(token);
         }
         let preference = if h2 { H2H1 } else { H1 };
@@ -695,6 +718,7 @@ fn summarize(e: &ErrorStack) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openssl::ssl::SslVersion;
     use std::path::PathBuf;
 
     /// A throwaway self-signed pair, as ACME would have filed it.
@@ -1116,5 +1140,103 @@ mod tests {
         // The old entry stays readable while something still holds it, which is what lets a
         // handshake in flight finish with the certificate it started with.
         assert!(before.seconds_left() < after.seconds_left());
+    }
+
+    /// The premise TLS-ALPN-01 selection rests on, measured against the openssl this binary links
+    /// instead of assumed: openssl negotiates ALPN while it works through the ClientHello and reaches
+    /// the certificate callback afterwards on TLS 1.3, and runs the callback first on TLS 1.2.
+    /// [`SniSelector::certificate_callback`] reads the already-negotiated protocol to tell the CA from
+    /// a browser, which holds only in the first order; the second is why [`AlpnPicker::select`] has
+    /// to keep putting the real certificate back. An openssl that changes this order changes the gate
+    /// with it -- which is the whole reason this is a test and not just a comment.
+    #[test]
+    fn alpn_is_settled_before_the_certificate_on_tls_1_3_and_after_it_on_tls_1_2() {
+        assert_eq!(
+            hook_order(SslVersion::TLS1_3),
+            ["alpn", "certificate"],
+            "TLS 1.3: the selector has to decide by the negotiated protocol"
+        );
+        assert_eq!(
+            hook_order(SslVersion::TLS1_2),
+            ["certificate", "alpn"],
+            "TLS 1.2: nothing is negotiated yet, so the picker has to undo it"
+        );
+    }
+
+    /// One handshake, both hooks recording into one list, in the order openssl fired them. The ALPN
+    /// hook goes on the context through the safe setter and the certificate hook on the connection
+    /// through `SSL_set_cert_cb` -- which is exactly how pingora runs [`SniSelector`] in production.
+    fn hook_order(version: SslVersion) -> Vec<&'static str> {
+        use foreign_types::ForeignType;
+        use openssl::ssl::{Ssl, SslContext, SslMethod, SslVerifyMode};
+        use std::ffi::c_void;
+        use std::net::TcpStream;
+        use std::os::raw::c_int;
+
+        // One list for the process: an `extern "C"` callback carries no capture, and the two
+        // handshakes above run one after the other from one test.
+        static FIRED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        // Declared here because `openssl-sys` does not bind it and the `openssl` wrapper has no safe
+        // setter for it -- pingora declares the same symbol itself to run [`SniSelector`].
+        unsafe extern "C" {
+            fn SSL_set_cert_cb(
+                ssl: *mut openssl_sys::SSL,
+                cb: Option<unsafe extern "C" fn(*mut openssl_sys::SSL, *mut c_void) -> c_int>,
+                arg: *mut c_void,
+            );
+        }
+
+        unsafe extern "C" fn note_certificate(
+            _ssl: *mut openssl_sys::SSL,
+            _arg: *mut c_void,
+        ) -> c_int {
+            FIRED.lock().unwrap().push("certificate");
+            // 1 = the certificate on the connection is good enough to go on with.
+            1
+        }
+        fn note_alpn<'a>(_ssl: &mut TlsRef, offered: &'a [u8]) -> Result<&'a [u8], AlpnError> {
+            FIRED.lock().unwrap().push("alpn");
+            select_next_proto(H1, offered).ok_or(AlpnError::NOACK)
+        }
+
+        FIRED.lock().unwrap().clear();
+        let pair = pair("hook-order.test", 30);
+        let mut builder = SslContext::builder(SslMethod::tls()).expect("a server context");
+        builder.set_certificate(&pair.leaf).expect("the leaf");
+        builder.set_private_key(&pair.key).expect("its key");
+        builder.set_alpn_select_callback(note_alpn);
+        builder
+            .set_min_proto_version(Some(version))
+            .expect("one version");
+        builder
+            .set_max_proto_version(Some(version))
+            .expect("and only that one");
+        let ctx = builder.build();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let addr = listener.local_addr().expect("its address");
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("one connection");
+            let ssl = Ssl::new(&ctx).expect("a server connection");
+            unsafe {
+                SSL_set_cert_cb(ssl.as_ptr(), Some(note_certificate), std::ptr::null_mut());
+            }
+            // The two hooks are the measurement; whether the client ends up trusting this
+            // self-signed certificate is not, so the answer is dropped.
+            let _ = ssl.accept(socket);
+        });
+        let mut client = SslContext::builder(SslMethod::tls()).expect("a client context");
+        client.set_verify(SslVerifyMode::NONE);
+        client.set_alpn_protos(H1).expect("an offer");
+        client
+            .set_min_proto_version(Some(version))
+            .expect("one version");
+        client
+            .set_max_proto_version(Some(version))
+            .expect("and only that one");
+        let client = Ssl::new(&client.build()).expect("a client connection");
+        let _ = client.connect(TcpStream::connect(addr).expect("the server"));
+        server.join().expect("the handshake thread");
+        FIRED.lock().unwrap().clone()
     }
 }
