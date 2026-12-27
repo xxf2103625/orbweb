@@ -673,6 +673,17 @@ want "and it is the only HttpOnly one, so the page can still read its CSRF value
   "httponly/readable"
 want "both cookies are SameSite=Lax, so a cross-site subrequest brings no session" \
   "$(tr -d '\r' <"$login_h" | tr '[:upper:]' '[:lower:]' | grep -c '^set-cookie: orbweb_.*samesite=lax')" "2"
+# `Secure` is a claim about the transport, and this admin port has no TLS and no trusted front
+# (`server.admin.real_ip_from` is unset here): a cookie marked Secure here would be one the browser
+# refuses to send back over http, so the plain port must not claim it -- not even when asked to.
+want "and neither is Secure on the plain port" \
+  "$(tr -d '\r' <"$login_h" | tr '[:upper:]' '[:lower:]' | grep -c '^set-cookie: orbweb_.*secure')" "0"
+forged_h=/tmp/m3_login_forged_h
+curl -sS -m 5 -o /dev/null -D "$forged_h" -X POST \
+  -H 'X-Forwarded-Proto: https' -H 'Content-Type: application/json' \
+  -d "{\"password\":\"$PW\"}" "$ADMIN/login" 2>/dev/null
+want "and a client cannot write that claim itself to the plain port" \
+  "$(tr -d '\r' <"$forged_h" | tr '[:upper:]' '[:lower:]' | grep -c '^set-cookie: orbweb_.*secure')" "0"
 csrf=$(jq -r .csrf "$login_b")
 
 want "the cookie authenticates a read" \
@@ -1248,6 +1259,11 @@ login_headers=$(curl -sk -m 10 $RES -o /dev/null -D - -X POST \
   -H 'Content-Type: application/json' -d '{"password":"front-token-pass"}' "$FRONT/login" 2>/dev/null | tr -d '\r')
 has "a login through the front sets the session cookie" "$login_headers" "set-cookie: orbweb_session="
 has "and the CSRF cookie next to it" "$login_headers" "set-cookie: orbweb_csrf="
+# The front is orbweb's own TLS site, which writes `X-Forwarded-Proto: https`, and it is in
+# `real_ip_from` -- together that is what earns `Secure`, so the cookie cannot be lifted off the
+# disk by a request that never went through TLS.
+want "both cookies are Secure when they came in over TLS" \
+  "$(printf '%s' "$login_headers" | tr '[:upper:]' '[:lower:]' | grep -c '^set-cookie: orbweb_.*secure')" "2"
 curl -sk -m 10 $RES -c /tmp/m3_front_jar -o /dev/null -X POST \
   -H 'Content-Type: application/json' -d '{"password":"front-token-pass"}' "$FRONT/login" 2>/dev/null
 csrf=$(awk '/orbweb_csrf/ {print $NF}' /tmp/m3_front_jar)

@@ -60,6 +60,8 @@ server:
 - `orbweb_session` —— 凭据本身:`Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`。`HttpOnly` 让页面脚本读不到它,XSS 于是拿不走凭据;值是 32 字节系统随机数的 hex。
 - `orbweb_csrf` —— 少了 `HttpOnly`,因为页面要把它读出来放回 `X-CSRF-Token` 头。它不是秘密,作用是「必须同时出现在 cookie 和头里」:跨站的页面能让浏览器带上 cookie(那是 `SameSite=Lax` 已经挡住的 GET 之外的情况),却造不出一个匹配的头。
 
+两条都可能在末尾多一个 `Secure`:请求是从 `server.admin.real_ip_from` 里的对端转来、且那个对端在 `X-Forwarded-Proto` 的**最后一位**写了 `https` 时才加(admin 口自己不发 TLS,唯一可能的 TLS 就是前面那个站点,而 orbweb 自己的站点会写这个头)。不在 `real_ip_from` 里的对端写了也不算——明文口上客户端想写什么就写什么,而一个 `Secure` cookie 浏览器在 http 上既不收也不回送,白得一个「登录不上」的谜。`/logout` 清 cookie 时带同样的属性。
+
 判定与有效期:
 
 - 空闲 8 小时过期(每个用上它的请求都往后推,所以开着页面用不会把自己用超时),但无论多活跃,24 小时一到就作废 —— 滑动使用不该造出一把永生的 cookie。`Max-Age` 只写绝对那一条,空闲窗口是服务端记的。
@@ -328,7 +330,7 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 - 没有 `server.admin` 就没有端口;配了它就一定有密码可查(写的或生成的),没有「不配凭据就匿名可读」这一档。
 - 没写 `password` 时:启动打印一个生成的 24 位并说明它只活到这个进程;重启就是另一个(新的能进、旧的 `401`);配置目录里不出现任何凭据文件,`check` 也不留东西;写了 `account: deploy-bot` 时启动行、`/whoami`、`POST /login`、登录日志都跟着叫那个名;`account` 带空格或写成空串 → `check` error;`PUT /account` 随那个文件一起没了 → `404`。`tmp/m3_check.sh` 逐条断言。
 - 没带密码 / 密码不对 / 少了 `Bearer ` 前缀都 401;`/healthz` 不要密码。
-- `POST /login` 换到两个 cookie:session 那条 `HttpOnly`、CSRF 那条读得到,两条都 `SameSite=Lax`;cookie 能读、`/whoami` 报 `via:session`;写请求少了 `X-CSRF-Token` → `403` 且点名该头,补上就 `200`;错的 CSRF 值等同没带;`/logout` 之后同一个 cookie 变 `401`;带 `Authorization` 的调用全程不受影响(它也不吃 CSRF)。
+- `POST /login` 换到两个 cookie:session 那条 `HttpOnly`、CSRF 那条读得到,两条都 `SameSite=Lax`,经过 `real_ip_from` 里的 TLS 前置时两条都带 `Secure`(明文口上直连、以及明文口上收到伪造的 `X-Forwarded-Proto: https` 都不带);cookie 能读、`/whoami` 报 `via:session`;写请求少了 `X-CSRF-Token` → `403` 且点名该头,补上就 `200`;错的 CSRF 值等同没带;`/logout` 之后同一个 cookie 变 `401`;带 `Authorization` 的调用全程不受影响(它也不吃 CSRF)。
 - 一分钟内第 11 次失败登录 `429`,`Retry-After` 在 1–60 之间,窗口没走完之前**对的**密码也等着;`allow: []` 时 `/login` 与其余 API 一样 `403`,而 `/healthz` 照旧 `200`。
 - `GET /config` 带 `ETag`;`PUT` 不带 `If-Match` 或版本旧 → 412;版本对 → 200,新站点立刻可访问,文件已落盘,`ETag` 推进。
 - `POST /check` 通过与否都不动文件、不动运行状态;坏站点被点名。

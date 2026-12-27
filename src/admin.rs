@@ -1161,6 +1161,47 @@ fn forwarded_client(
         .unwrap_or(peer)
 }
 
+/// Whether the client spoke TLS to a front the configuration trusts (`server.admin.real_ip_from`).
+/// The admin port itself is plain HTTP or a unix socket, so a TLS session in front of it is the only
+/// way this page is ever served over https -- and the front is the only one who knows: the
+/// recommended setup (`docs/09`) points a site of orbweb's own at this port, and that site writes
+/// `X-Forwarded-Proto: https` for a request it took over TLS.
+///
+/// The claim is read only from a peer in `trusted`, and only the value that peer wrote -- the last
+/// one, since a front appends its own. Anyone else can write that header to the plain port, and the
+/// cookie it would earn is one the browser refuses to send back over http: "login does not stick".
+fn served_over_https(req: &Request, trusted: &[IpNet]) -> bool {
+    let peer = peer_address(req);
+    if trusted.is_empty() || !trusted.iter().any(|net| net.contains(&peer)) {
+        return false;
+    }
+    let Some(scheme) = req
+        .headers()
+        .get_all("X-Forwarded-Proto")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .rev()
+        .map(str::trim)
+        .find(|scheme| !scheme.is_empty())
+    else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("https")
+}
+
+/// The `Secure` attribute, or nothing: a browser drops a `Secure` cookie it was handed over http and
+/// refuses to send one it has over http, so the attribute is only free when the transport really was
+/// TLS. Both cookies carry it together -- the CSRF value is read back into a header by the page, and
+/// a page loaded over https cannot read an http-only cookie either.
+fn secure_attr(req: &Request, trusted: &[IpNet]) -> &'static str {
+    if served_over_https(req, trusted) {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
 /// Compare without a short-circuiting byte loop: a wrong token then leaks only its length.
 fn matches_token(header_value: &str, token: &str) -> bool {
     let Some(given) = header_value.strip_prefix("Bearer ") else {
@@ -1194,6 +1235,9 @@ struct LoginBody {
 /// where it would outlive the tab.
 async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
     let address = client_address(&req, &state.trusted);
+    // Read before the body takes the request: the transport claim is a header, and the cookie that
+    // carries it goes out only if the password turns out to be right.
+    let secure = secure_attr(&req, &state.trusted);
     if let Some(wait) = state.sessions.retry_after(address) {
         let secs = wait.as_secs().max(1).to_string();
         return (
@@ -1248,11 +1292,11 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
     // `Lax`, not `Strict`: a link to the page from a chat message should still be the page you are
     // logged into, and a cross-site *sub*request (the CSRF case) is what Lax already refuses.
     let session_cookie = format!(
-        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax{secure}; Max-Age={max_age}",
         issued.id
     );
     let csrf_cookie = format!(
-        "{CSRF_COOKIE}={}; Path=/; SameSite=Lax; Max-Age={max_age}",
+        "{CSRF_COOKIE}={}; Path=/; SameSite=Lax{secure}; Max-Age={max_age}",
         issued.csrf
     );
     let name = state.account.clone();
@@ -1286,16 +1330,19 @@ async fn logout(State(state): State<Arc<AdminState>>, req: Request) -> Response 
         Some(id) => state.sessions.revoke(&id),
         None => false,
     };
+    // The attributes have to match the ones the cookie was set with: a `Secure` cookie is cleared by
+    // a `Secure` deletion, and the front that said https at login says it at logout too.
+    let secure = secure_attr(&req, &state.trusted);
     (
         StatusCode::OK,
         axum::response::AppendHeaders([
             (
                 header::SET_COOKIE,
-                format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+                format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax{secure}; Max-Age=0"),
             ),
             (
                 header::SET_COOKIE,
-                format!("{CSRF_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0"),
+                format!("{CSRF_COOKIE}=; Path=/; SameSite=Lax{secure}; Max-Age=0"),
             ),
         ]),
         Json(json!({ "ok": true, "revoked": revoked })),
@@ -2576,7 +2623,11 @@ async fn reload(
 
 #[cfg(test)]
 mod tests {
-    use super::{Note, bind_waiting, forwarded_client, matches_token, note_text};
+    use super::{
+        Note, bind_waiting, forwarded_client, matches_token, note_text, served_over_https,
+    };
+    use axum::extract::Request;
+    use axum::extract::connect_info::ConnectInfo;
     use ipnet::IpNet;
     use std::time::Duration;
 
@@ -2677,6 +2728,49 @@ mod tests {
 
     fn ips(entries: &[&str]) -> Vec<std::net::IpAddr> {
         entries.iter().map(|e| e.parse().unwrap()).collect()
+    }
+
+    /// `Secure` is a claim about the transport, so only a front in `real_ip_from` may make it: the
+    /// plain admin port takes `X-Forwarded-Proto` from whoever connects, and a cookie the browser
+    /// will not send back over http is worse than no attribute at all.
+    #[test]
+    fn only_a_trusted_front_can_make_the_cookie_secure() {
+        use axum::body::Body;
+        use std::net::SocketAddr;
+
+        fn request(peer: &str, forwarded: Option<&str>) -> Request {
+            let peer: SocketAddr = format!("{peer}:43210").parse().unwrap();
+            let mut builder = Request::builder().extension(ConnectInfo(peer));
+            if let Some(value) = forwarded {
+                builder = builder.header("x-forwarded-proto", value);
+            }
+            builder.body(Body::empty()).unwrap()
+        }
+
+        let trusted = nets(&["127.0.0.0/8"]);
+        assert!(served_over_https(
+            &request("127.0.0.1", Some("https")),
+            &trusted
+        ));
+        assert!(!served_over_https(
+            &request("127.0.0.1", Some("HTTP")),
+            &trusted
+        ));
+        assert!(!served_over_https(&request("127.0.0.1", None), &trusted));
+        assert!(
+            !served_over_https(&request("203.0.113.9", Some("https")), &trusted),
+            "an address outside `real_ip_from` does not get to write the transport"
+        );
+        // A chain: each proxy appends what it saw, so the last value is the front nearest the
+        // client's browser -- which for a front that is orbweb's own site is the TLS hop.
+        assert!(served_over_https(
+            &request("127.0.0.1", Some("http, https")),
+            &trusted
+        ));
+        assert!(!served_over_https(
+            &request("127.0.0.1", Some("https, http")),
+            &trusted
+        ));
     }
 
     /// The front's own address is not the client: the browser behind it is, which is the whole

@@ -22,7 +22,7 @@ GET  /logs/stream      → SSE(日志页的数据源)
 
 页面挂在 admin listener 的 **`/ui/`** 上,根路径 `/` 在 `ui: true` 时 307 到 `/ui/`(有人敲完主机名什么都不加,这是最常撞的那一下;`ui: false` 时根路径仍是 404,因为没有页面可送)。所以它跟着 `server.admin.allow` 与 `password` 走:默认监听 `0.0.0.0:18080`,而 `allow` 不写就是任何来源 —— 装完就能从别的机器打开,拦事的是密码 —— 而公网口不许省略它:`listen` 不是回环地址又没写 `password`,`check` 直接 error(回环口与 unix socket 才允许自动生成 24 位)。只想给本机就写 `listen: 127.0.0.1:18080`。管理页面自己不需要证书,但默认那一半是**明文的公网端口**:从别的机器打开时,密码与页面上的每一行配置都在明文 HTTP 上走 —— 要么把 `allow` 收成自己的网段,要么照下面把它挂到一个 TLS 站点后面。
 
-要让它走 HTTPS,就写一个指回这个端口的站点 —— orbweb 代理自己和代理别人是同一条代码路径,没有什么「内置站点」的特殊形态:一个 TLS listener(证书走 `sites[].tls` 或 `auto_tls: true`),一个 `upstreams` 条目指向 `127.0.0.1:18080`,站点把所有路径转过去。`tmp/m3_check.sh` 最后一段就是这么跑的,过口的每一样都单独断言过:页面本体、带 `immutable` 的资源、h2、`POST /login` 发的两个 cookie、会话 + CSRF 的写请求(少了 CSRF 头照样 403)、Bearer 密码的调用、日志实时流的第一帧在三秒内到(代理缓冲响应会让这条变红)。只有一件事要另外配:`server.admin.real_ip_from` 写上这个站点的地址,否则登录失败计数按代理记,十次输错口令全公司一起被锁一分钟 —— `/whoami` 的 `address` 显示的是谁,就是这个设置配对没配对。
+要让它走 HTTPS,就写一个指回这个端口的站点 —— orbweb 代理自己和代理别人是同一条代码路径,没有什么「内置站点」的特殊形态:一个 TLS listener(证书走 `sites[].tls` 或 `auto_tls: true`),一个 `upstreams` 条目指向 `127.0.0.1:18080`,站点把所有路径转过去。`tmp/m3_check.sh` 最后一段就是这么跑的,过口的每一样都单独断言过:页面本体、带 `immutable` 的资源、h2、`POST /login` 发的两个 cookie(前置说客户端说的是 TLS,于是两条都带 `Secure`)、会话 + CSRF 的写请求(少了 CSRF 头照样 403)、Bearer 密码的调用、日志实时流的第一帧在三秒内到(代理缓冲响应会让这条变红)。只有一件事要另外配:`server.admin.real_ip_from` 写上这个站点的地址,否则登录失败计数按代理记,十次输错口令全公司一起被锁一分钟 —— `/whoami` 的 `address` 显示的是谁,就是这个设置配对没配对。
 
 响应头:`index.html` 与资源都带 CSP(`script-src 'self'`,样式允许 `unsafe-inline` 因为 vite 把关键 CSS 内联进 HTML)、`X-Content-Type-Options: nosniff`;`/assets/` 下一年的 `immutable`,`index.html` 是 `no-store` —— 缓存错了就等于升级之后还在跑旧页面。
 
