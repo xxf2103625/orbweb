@@ -173,7 +173,10 @@ export default function Upstreams() {
   const hidden = useHiddenTab();
   const ready = useApiReady();
   const status = useStatus(hidden, 5_000);
-  const [editing, setEditing] = useState<UpstreamRow | null>(null);
+  // 「编辑后端」是一张整表的编辑:表单灌的是点开那一刻的那一行,`If-Match` 就得是那一刻的版本号
+  // (同一份 `GET /status` 给的)。配一个每次渲染现取的活版本,乐观锁永不触发 —— 别人在点开之后改了
+  // 后端,写入照样带着最新版本号成功,把别人的改动悄悄写回去。
+  const [editing, setEditing] = useState<{ row: UpstreamRow; etag: string | null } | null>(null);
   const [creating, setCreating] = useState(false);
   const [protocol, setProtocol] = useState<UpstreamRow | null>(null);
   // 文件里写了、还没生效的后端:`GET /sites` 是那个把「文件里有什么」与「正在服务什么」摆在一起的
@@ -265,7 +268,12 @@ export default function Upstreams() {
                   width: 168,
                   render: (_, row) => (
                     <Space size={0}>
-                      <Button size="small" type="text" onClick={() => setEditing(row)}>
+                      <Button
+                        size="small"
+                        type="text"
+                        // 行与版本号来自同一份 `GET /status`,一起取下
+                        onClick={() => setEditing({ row, etag: etagOf(data.version) })}
+                      >
                         编辑后端
                       </Button>
                       <Button size="small" type="text" onClick={() => setProtocol(row)}>
@@ -288,8 +296,12 @@ export default function Upstreams() {
           </Card>
         )}
       </QueryState>
-      {/* 版本号只来自 `GET /status`:没读到就先把写按钮关着,发 `If-Match: "0"` 注定是 412 */}
-      <EditServers row={editing} onClose={() => setEditing(null)} etag={status.data ? etagOf(status.data.version) : null} />
+      {/* 这一对是点开那一刻一起取下的:版本号没读到就先把写按钮关着,发 `If-Match: "0"` 注定是 412 */}
+      <EditServers
+        row={editing?.row ?? null}
+        onClose={() => setEditing(null)}
+        etag={editing?.etag ?? null}
+      />
       <NewUpstreamModal
         open={creating}
         onClose={() => setCreating(false)}
@@ -510,7 +522,7 @@ function EditServers({
 }: {
   row: UpstreamRow | null;
   onClose: () => void;
-  /** 当前配置版本的 `ETag`;null = 还没读到版本,写按钮先关着 */
+  /** 表单里那份快照所属的配置版本;null = 点开时还没读到版本,写按钮先关着 */
   etag: string | null;
 }) {
   const { message } = App.useApp();
@@ -522,8 +534,8 @@ function EditServers({
   const [note, setNote] = useState("");
 
   const open = row !== null;
-  // 每次打开都从最新快照灌一遍:轮询可能已经把后端列表换掉了(别人刚摘了一台),
-  // 用打开瞬间的那份会把它写回去
+  // 灌进来的是点开那一刻的那一行,配的也是那一刻的版本号:别人在这期间摘了一台,这次写入就带着
+  // 旧版本号撞上 412,而不是把别人摘掉的那台悄悄写回去
   useEffect(() => {
     if (row) {
       form.setFieldsValue({ servers: toRows(row.backends) });
