@@ -104,7 +104,7 @@ curl -s -X PUT -H "$H" -H 'Content-Type: application/json' \
 
 后端池不换服务对象。`pool.rs::BackendSet` 是 orbweb 自己的服务发现(pingora 的 `Static` 建好即冻结,`set`/`add`/`remove` 是 crate 私有),`Pools::apply` 换掉它持有的后端集合与逐请求选项(超时、`tls`/`sni`、`retries`、`next_upstream`、`passive`),随后 `Pools::refresh` 让每个 `LoadBalancer` 立刻重跑一次 discovery。留下的后端保住健康状态与保活连接,被换掉的下一次 `select` 就不再出现。
 
-同一个 `apply` 也是 Admin API 的写入口(见下节),所以「改文件再 reload」与「从 API 推一份配置」接受同一套配置、拒绝同一套改动。
+同一个 `apply` 也是 Admin API 的写入口(见下节),所以「改文件再 reload」与「从 API 推一份配置」接受同一套配置、拒绝同一套改动。被拒的写入也不留半个文件:校验没过根本没写;写进去之后才被后端池或站点证书拒下的,写入之前的那份原文会被写回去,文件还是那次写入之前的样子 —— 磁盘上不留一份这个进程拒绝运行的配置,否则下一次启动要么直接起不来、要么从 last-good 快照起来,两个都不是拒绝时告诉你的那件事。只有退回原样自己也失败时(目录写不下去),正文才会点名「这个文件现在留着被拒的文本」。
 
 ### 让文件自己触发(可选)
 

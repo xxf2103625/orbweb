@@ -875,6 +875,50 @@ impl Applier {
         reject
     }
 
+    /// A refusal that arrived after the entry file had already been written: put the text it held
+    /// before back, so the disk never ends up holding a configuration this process refused to run.
+    /// Returns the rejection to hand back, with the file named in it when the text could not be put
+    /// back -- the one mess the caller cannot see from the status code, and the reason the refusal is
+    /// not simply swallowed on that path.
+    fn undo_entry_write(
+        &self,
+        previous: Option<&str>,
+        reject: Reject,
+        source: &Source<'_>,
+    ) -> Reject {
+        if !matches!(source, Source::Text(_)) {
+            // A fragment edit: the file that moved is the one [`Self::apply_file_edit`] writes back,
+            // and it re-baselines the watcher itself.
+            return self.rejected(reject, source);
+        }
+        let Reject::Invalid(errors) = reject else {
+            return reject;
+        };
+        let mut errors = errors;
+        match previous {
+            Some(text) => match write_atomic(&self.path, text) {
+                Ok(()) => {
+                    // The refused text is off the disk again, but the file's mtime is fresh and the
+                    // watcher reads that as somebody's edit: it would apply the restored text as a
+                    // brand-new version, invalidate every `ETag` out there, and log a change nobody
+                    // made. The running configuration never moved, so neither does the baseline.
+                    self.forgive_change();
+                }
+                Err(why) => errors.push(format!(
+                    "{} still holds the text that was refused: putting the previous text back failed \
+                     ({why})",
+                    self.path.display()
+                )),
+            },
+            None => errors.push(format!(
+                "{} now holds the text that was refused: the text it held before could not be read \
+                 back to be put there",
+                self.path.display()
+            )),
+        }
+        Reject::Invalid(errors)
+    }
+
     /// Apply a change. Nothing is touched until the new configuration is known to be good.
     ///
     /// `note` is the `X-Orbweb-Note` of the request behind the change, kept for the audit row.
@@ -1013,13 +1057,18 @@ impl Applier {
         }
 
         // The file goes first: what is on disk must not lag behind what is serving, or the next
-        // start-up would silently roll the change back.
+        // start-up would silently roll the change back. And it keeps what was there, because the two
+        // steps after the write can still refuse: an entry file left holding a configuration this
+        // process refused to run is a restart that either fails outright or comes up from the
+        // last-good snapshot, and neither is what the caller was told when the write was refused.
+        let mut previous: Option<String> = None;
         if matches!(source, Source::Text(_)) {
             // A request body is not obliged to end in a newline; without one the file we write
             // would glue the next appended line onto the last one.
             if !text.ends_with('\n') {
                 text.push('\n');
             }
+            previous = std::fs::read_to_string(&self.path).ok();
             if let Err(e) = write_atomic(&self.path, &text) {
                 return Err(Reject::Invalid(vec![e]));
             }
@@ -1027,18 +1076,26 @@ impl Applier {
 
         // Backends and per-upstream options move in place, and `Pools::apply` refuses before it
         // touches anything, so a configuration it dislikes still leaves this one intact. It runs
-        // after the write: a pool that refuses would otherwise leave the live pools serving the
-        // new `servers:` while the file still names the old ones, which no accepted configuration
-        // ever described. A file that leads the running configuration is the state an out-of-band
-        // edit already puts it in, and the next reload or watcher poll settles it.
-        self.pools
-            .apply(&cfg)
-            .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
-        // `sites[].tls` moves with the same rule as the pools: it can refuse, and it runs after the
-        // file write for the same reason -- one unreadable certificate has to leave the store holding
-        // what it held, with the old configuration still serving.
+        // after the write, and the write is put back when it refuses: the pools and the entry file
+        // move together or not at all, which is the same rule a refused fragment edit already
+        // follows. A file that leads the running configuration is what an out-of-band edit and a
+        // staged write (`X-Orbweb-Stage`) create on purpose; a refused write is not that.
+        if let Err(errors) = self.pools.apply(&cfg) {
+            return Err(self.undo_entry_write(
+                previous.as_deref(),
+                Reject::Invalid(errors),
+                &source,
+            ));
+        }
+        // `sites[].tls` moves with the same rule as the pools: it can refuse, one unreadable
+        // certificate leaves the store holding exactly what it held, and the file goes back to
+        // whatever the store is actually serving.
         if let Err(errors) = crate::tls::install_site_certs(&cfg, &self.certs) {
-            return Err(self.rejected(Reject::Invalid(errors), &source));
+            return Err(self.undo_entry_write(
+                previous.as_deref(),
+                Reject::Invalid(errors),
+                &source,
+            ));
         }
 
         let mut sites_before = 0;
@@ -2202,6 +2259,47 @@ sites:
         assert!(
             applier.apply(Source::File, "watch", None).is_ok(),
             "so the edit is still there to be applied"
+        );
+    }
+
+    /// `Pools::apply` and `install_site_certs` run after the entry file has moved, so they are the two
+    /// steps that can refuse a `PUT /config` whose text is already on the disk. Leaving it there means
+    /// the next start loads a configuration this process refused to run -- it either fails outright or
+    /// comes up from the last-good snapshot, and the operator was told neither of those when the write
+    /// was refused. The write is put back, the same way a refused fragment edit is.
+    #[test]
+    fn a_refused_write_puts_the_entry_file_back() {
+        let dir = Dir::new("undowrite");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        let applier = applier(&path);
+        let before = applier.file_text().expect("entry file");
+
+        // A certificate this process cannot read. Neither the parse nor the site tables open those
+        // files, so the refusal arrives after the write -- which is the path under test.
+        let candidate = BASE.replace(
+            "    listen: [web]\n",
+            "    listen: [web]\n    tls:\n      cert: missing.crt\n      key: missing.key\n",
+        );
+        assert_ne!(candidate, BASE, "the candidate has to be a change");
+        let error = applier
+            .apply(Source::Text(&candidate), "admin", None)
+            .expect_err("an unreadable certificate is refused");
+        assert!(
+            error.message().contains("site `one`: tls"),
+            "the refusal has to be the certificate, not the parse: {}",
+            error.message()
+        );
+        assert_eq!(
+            applier.file_text().expect("entry file"),
+            before,
+            "the refused text is not left in the entry file"
+        );
+        // Putting it back moves the file's mtime. Read as an edit, the watcher would apply the text
+        // it just refused a second time -- as a version of its own, invalidating every `ETag`.
+        assert!(
+            !applier.config_changed(),
+            "and the restore is not a pending change"
         );
     }
 
