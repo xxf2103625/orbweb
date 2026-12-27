@@ -937,6 +937,16 @@ pub fn range_for(meta: &FileMeta, req: &RequestInfo) -> RangeOutcome {
     if !unit.eq_ignore_ascii_case("bytes") || items.trim().is_empty() {
         return RangeOutcome::Full;
     }
+    // How many range instances one header may ask for. RFC 9110 14.2 names "a set of many small
+    // ranges" as the mark of a broken or deliberate client and lets the server ignore the header,
+    // and every part of the multipart body costs its own framing (~80 bytes) plus its own read --
+    // uncapped, a few KiB of request header becomes megabytes of response. 512 is nginx's
+    // `max_ranges` rule of thumb; past it the header is ignored and the whole file goes out, which
+    // is what nginx does too.
+    const MAX_RANGE_INSTANCES: usize = 512;
+    if items.split(',').count() > MAX_RANGE_INSTANCES {
+        return RangeOutcome::Full;
+    }
     // A list is a list: every item has to parse or the whole header is meaningless (RFC 9110
     // 14.2), but an item that parses and simply lies past the end is dropped, and only a list
     // with nothing satisfiable left in it is a 416.
@@ -2107,6 +2117,21 @@ mod tests {
                 Range { start: 0, end: 9 },
                 Range { start: 5, end: 14 },
             ])
+        );
+        // The list is capped: past 512 instances the header is ignored and the whole file goes out,
+        // which is RFC 9110 14.2's answer to "a set of many small ranges" and nginx's `max_ranges`.
+        // Uncapped, a few KiB of header buys megabytes of multipart framing and one read per part.
+        let at_the_cap = format!("bytes={}", "0-0,".repeat(511) + "0-1");
+        let mut at_the_cap_wanted = vec![Range { start: 0, end: 0 }; 511];
+        at_the_cap_wanted.push(Range { start: 0, end: 1 });
+        assert_eq!(
+            outcome(&at_the_cap),
+            RangeOutcome::Multiple(at_the_cap_wanted)
+        );
+        assert_eq!(
+            outcome(&format!("bytes={}", "0-0,".repeat(512) + "0-1")),
+            RangeOutcome::Full,
+            "one instance past the cap and the header is not acted on at all"
         );
         // An item past the end is dropped and the rest still goes out; a list where nothing is
         // left is the 416.

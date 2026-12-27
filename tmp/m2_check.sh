@@ -524,6 +524,14 @@ has "multi-range names the multipart envelope" \
 want "the envelope's Content-Length is the body's real size" \
   "$(tr -d '\r' < /tmp/orb_mr.h | tr '[:upper:]' '[:lower:]' | sed -n 's/^content-length: //p' | tr -d '[:space:]')" \
   "$(wc -c < /tmp/orb_mr.body | tr -d ' ')"
+# 区间个数封顶 512:超过就整个不理这个 Range,发整份文件。每段信封都有自己的开销与一次读,
+# 不设上限就是拿几 KiB 的请求头换几 MiB 的响应(RFC 9110 14.2 允许这么做,nginx 的 max_ranges 同理)。
+over_ranges=$(python3 -c "print('0-0,' * 512 + '0-1')")
+want "513 range instances are ignored and the whole file goes out" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H "Range: bytes=$over_ranges" "$BASE/data.txt")" \
+  "200 $(wc -c < tmp/web/data.txt | tr -d ' ')"
+want "while 512 of them still get an envelope" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "Range: bytes=$(python3 -c "print('0-0,' * 511 + '0-1')")" "$BASE/data.txt")" "206"
 md5_of() { python3 -c "import hashlib,sys;print(hashlib.md5(sys.stdin.buffer.read()).hexdigest())"; }
 multipart_md5() { # 按头里的 boundary 重算一份应有的 body,和实际收到的比
   python3 - "$1" "$2" "$3" "$4" <<'PY'
