@@ -31,6 +31,7 @@ STATE=$D/acme-state
 HOOK=$D/hook.sh
 HOOKLOG=$D/hook.log
 ADMIN=8089
+AUTH='Authorization: Bearer dns01-check-pass'
 TLS=8444
 pass=0
 fail=0
@@ -153,6 +154,7 @@ server:
   grace_period: 2s
   admin:
     listen: 127.0.0.1:$ADMIN
+    password: dns01-check-pass
   auto_tls:
     ca: https://127.0.0.1:14001/dir
     contact: ["ops@orbweb.test"]
@@ -261,7 +263,8 @@ check_says "check refuses a wildcard-only site under http01 and names dns01" "$D
 
 # --- orbweb -------------------------------------------------------------------
 start "$D/orbweb.log" "$BIN" run -c "$CFG"
-waitfor "orbweb's admin port answering" 20 curl -sf "http://127.0.0.1:$ADMIN/certs" || {
+waitfor "orbweb's admin port answering" 20 \
+  curl -sf -H "$AUTH" "http://127.0.0.1:$ADMIN/certs" || {
   tail -30 "$D/orbweb.log"
   exit 1
 }
@@ -281,15 +284,15 @@ verifies() { # verifies <sni>
     -servername "$1" 2>/dev/null | grep -q "Verify return code: 0"
 }
 issue() { # issue <site> -> the response body
-  curl -s -X POST -H "content-type: application/json" -d "{\"site\":\"$1\"}" \
+  curl -s -X POST -H "$AUTH" -H "content-type: application/json" -d "{\"site\":\"$1\"}" \
     "http://127.0.0.1:$ADMIN/certs/issue"
 }
 
-curl -s "http://127.0.0.1:$ADMIN/certs" |
+curl -s -H "$AUTH" "http://127.0.0.1:$ADMIN/certs" |
   jq -e '.planned[] | select(.site == "wild") | .names == ["*.dns01.test"]' >/dev/null &&
   ok "the plan for a dns01 site carries its wildcard name" ||
   no "the plan for a dns01 site carries its wildcard name: $(
-    curl -s "http://127.0.0.1:$ADMIN/certs" | jq -c '.planned'
+    curl -s -H "$AUTH" "http://127.0.0.1:$ADMIN/certs" | jq -c '.planned'
   )"
 
 # --- the wildcard order -------------------------------------------------------
@@ -297,7 +300,7 @@ issue wild | jq -e '.names | index("*.dns01.test")' >/dev/null &&
   ok "POST /certs/issue takes the wildcard site's order" ||
   no "POST /certs/issue takes the wildcard site's order: $(issue wild)"
 waitfor "the wildcard certificate is issued" 60 \
-  bash -c "curl -s http://127.0.0.1:$ADMIN/certs |
+  bash -c "curl -s -H \"$AUTH\" http://127.0.0.1:$ADMIN/certs |
     jq -e '.certificates[] | select(.name == \"*.dns01.test\")' >/dev/null" || {
   tail -20 "$D/orbweb.log"
   exit 1
@@ -332,7 +335,7 @@ body=$(curl -sk --resolve a.dns01.test:$TLS:127.0.0.1 "https://a.dns01.test:$TLS
 # --- the exact-name order -----------------------------------------------------
 issue plain >/dev/null
 waitfor "the exact-name certificate is issued" 60 \
-  bash -c "curl -s http://127.0.0.1:$ADMIN/certs |
+  bash -c "curl -s -H \"$AUTH\" http://127.0.0.1:$ADMIN/certs |
     jq -e '.certificates[] | select(.name == \"dns01.test\")' >/dev/null" ||
   tail -20 "$D/orbweb.log"
 served_san dns01.test | grep -q "DNS:dns01.test" &&
@@ -364,11 +367,11 @@ echo "$err" | grep -q "provider refused: quota exceeded" &&
 echo "$err" | grep -q "authenticating to the provider" &&
   no "only the hook's last line is quoted, not its whole log" ||
   ok "only the hook's last line is quoted, not its whole log"
-curl -s "http://127.0.0.1:$ADMIN/certs" |
+curl -s -H "$AUTH" "http://127.0.0.1:$ADMIN/certs" |
   jq -e '.pending["fails.dns01.test"].error | contains("quota exceeded")' >/dev/null &&
   ok "GET /certs keeps the hook's reason for the next retry" ||
   no "GET /certs keeps the hook's reason for the next retry: $(
-    curl -s "http://127.0.0.1:$ADMIN/certs" | jq -c '.pending'
+    curl -s -H "$AUTH" "http://127.0.0.1:$ADMIN/certs" | jq -c '.pending'
   )"
 rm -f "$D/hook-fails"
 # The refused `present` means nothing went into the zone and nothing is retracted for it: the order
@@ -379,7 +382,7 @@ rm -f "$D/hook-fails"
 
 issue fails >/dev/null
 waitfor "the order succeeds once the hook works again" 60 \
-  bash -c "curl -s http://127.0.0.1:$ADMIN/certs |
+  bash -c "curl -s -H \"$AUTH\" http://127.0.0.1:$ADMIN/certs |
     jq -e '.certificates[] | select(.name == \"fails.dns01.test\")' >/dev/null" ||
   tail -20 "$D/orbweb.log"
 
