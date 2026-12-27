@@ -1128,8 +1128,17 @@ fn html_escape(text: &str) -> Cow<'_, str> {
 /// the link.
 fn href_encode(name: &[u8]) -> String {
     let mut out = String::with_capacity(name.len() + 8);
+    // A colon before the first slash turns the href into a scheme: a document root holding
+    // `http:bugreport.txt` would otherwise list a link that leaves the site. RFC 3986 4.2 allows a
+    // literal colon anywhere after the first slash, so only the part in front of it is escaped --
+    // and `%3A` comes back through the request path's percent-decoding as the same name on disk.
+    let mut before_first_slash = true;
     for byte in name {
-        if href_safe(*byte) {
+        if *byte == b'/' {
+            before_first_slash = false;
+        }
+        let keep = href_safe(*byte) || (*byte == b':' && !before_first_slash);
+        if keep {
             out.push(*byte as char);
         } else {
             out.push_str(&format!("%{byte:02X}"));
@@ -1169,7 +1178,6 @@ fn href_safe(byte: u8) -> bool {
                 | b';'
                 | b'='
                 | b'@'
-                | b':'
         )
 }
 
@@ -1285,6 +1293,10 @@ mod tests {
         // `/` goes too: a link segment must stay one path element.
         assert_eq!(href_encode(b"sub dir/a#b"), "sub%20dir%2Fa%23b");
         assert_eq!(href_encode(b"plain.css"), "plain.css");
+        // A colon in the first segment is a scheme to the browser: `http:bugreport.txt` has to be
+        // escaped or the listing's own link leaves the site. After a slash it is just a byte.
+        assert_eq!(href_encode(b"http:bugreport.txt"), "http%3Abugreport.txt");
+        assert_eq!(href_encode(b"sub/a:b.txt"), "sub%2Fa:b.txt");
     }
 
     /// A resumed `Range` is honoured only while `If-Range` still describes the file: the bytes the
