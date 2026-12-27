@@ -1,6 +1,6 @@
 # 部署与运维
 
-本文覆盖:命令行与退出码、前台/daemon、日志与轮转、热加载、零停机升级、systemd 与 Docker、排障、调优。字段全表见 [03-config-reference.md](03-config-reference.md),请求语义见 [04-features.md](04-features.md),进度与验证记录见 [TODO.md](../TODO.md)。
+本文覆盖:命令行与退出码、前台/daemon、日志与轮转、热加载、零停机升级、systemd 与 Docker、排障、调优。字段全表见 [03-config-reference.md](03-config-reference.md),请求语义见 [04-features.md](04-features.md),进度见 [TODO.md](../TODO.md),逐轮验证记录见 [WORKLOG.md](../WORKLOG.md)。
 
 ## 命令与退出码
 

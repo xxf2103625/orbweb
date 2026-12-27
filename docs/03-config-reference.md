@@ -79,7 +79,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | `--upgrade` |
 | `access_log` | 映射 | 见下 | 见下 | **热加载** |
 | `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` / `dir: ""` | 见 `server.cache` | `--upgrade` |
-| `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [TODO.md](../TODO.md) 的 6.18) | `--upgrade` |
+| `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [WORKLOG.md](../WORKLOG.md) 的 6.18) | `--upgrade` |
 | `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 启动 |
 | `auto_tls` | 映射 | 未配 = 不自动签发 | 见 `server.auto_tls` | 启动 |
 
@@ -136,7 +136,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls.key` | 路径 | 未配 = error | 同上 | `--upgrade` |
 | `tls.h2` | bool | `true` | 这个 TLS 口在 ALPN 里给不给 `h2`。给了而客户端不接,自己退回 `http/1.1`;关掉就是只报 `http/1.1`。ALPN 在 ClientHello 里就定了,早于按 SNI 找站点,所以它只能是口上的属性:同一个口上所有站点共用一次协商结果,想让某个站点只走 h1 就给它一个自己的 `tls.h2: false` 的口。明文口没有这个键(没有 ALPN 可谈,h1 与 h2c 都收)。监听口页的「协议」列与「改协议」按钮写的就是它 | `--upgrade` |
 | `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。列在这里的对端可以用 `X-Forwarded-For` 替客户端报名;`all` → warn。语义与它影响哪几处判定见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
-| `connection_read_buffer` | 字节数 | `16k` | 写法同 `parse_byte_size`(`16k`/`64k`/`1m`);`< 1024` 字节 → error;TLS 口上 `< 16k` → warn(一个 TLS 记录就是 16 KiB,比它小就把每条记录拆成几次读)。这是**每条连接**的读缓冲,连接一被 accept 就分配、空闲也占着:pingora 自己的默认 64 KiB 在这里量出来是每条空闲连接 91.3 KiB,16 KiB 是 43.2 KiB,而静态 keepalive 的吞吐在噪声里没动(见 [TODO.md](../TODO.md) 的 6.17)。请求头特别大(几 KiB 的 cookie)或者嫌大缓冲碍事的,都可以在这儿改 | `--upgrade` |
+| `connection_read_buffer` | 字节数 | `16k` | 写法同 `parse_byte_size`(`16k`/`64k`/`1m`);`< 1024` 字节 → error;TLS 口上 `< 16k` → warn(一个 TLS 记录就是 16 KiB,比它小就把每条记录拆成几次读)。这是**每条连接**的读缓冲,连接一被 accept 就分配、空闲也占着:pingora 自己的默认 64 KiB 在这里量出来是每条空闲连接 91.3 KiB,16 KiB 是 43.2 KiB,而静态 keepalive 的吞吐在噪声里没动(见 [WORKLOG.md](../WORKLOG.md) 的 6.17)。请求头特别大(几 KiB 的 cookie)或者嫌大缓冲碍事的,都可以在这儿改 | `--upgrade` |
 
 `tls.cert/key` 回答两类连接:不带 SNI 的(IP 直连、老客户端、扫描器),以及 SNI 正好落在它自己 SAN 里的。除此之外**没有兜底** —— 同一 `addr` 上一个没被仓库覆盖的名字直接握手失败,而不是拿这张证去冒充(它属于另一个站点,浏览器只会报「证书来自别处」)。站点级**没有** TLS 字段;按名字换证由 `CertStore` 完成,里面的条目来自 ACME(`server.auto_tls` + `sites[].auto_tls`)与按目录形态预置的证书,机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
 

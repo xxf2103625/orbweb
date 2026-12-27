@@ -86,4 +86,4 @@
 - ✓ `PUT /log/level` 调到 debug 后 debug 行立刻出现、调回 info 后停止,改动本身记进日志;非法级别 422
 :::
 
-没做的:`promtool check metrics` 的机器校验(本机未装 promtool),格式约定靠上面的断言与 `src/metrics.rs` 的单元测试守着。与 nginx 的同机基准在 [TODO.md](../TODO.md) 第 7 节。
+没做的:`promtool check metrics` 的机器校验(本机未装 promtool),格式约定靠上面的断言与 `src/metrics.rs` 的单元测试守着。与 nginx 的同机基准在 [WORKLOG.md](../WORKLOG.md) 的 6.2。
