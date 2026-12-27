@@ -91,7 +91,9 @@ server:
   # One line per finished request. `format: text` is the nginx `combined`-style line,
   # `format: json` one JSON object. `file` writes to that path instead of the log target
   # `access`; `slow` writes the same line again at warn level under the target `slow`.
-  # `access_log: false` turns it off. A site may override every field here.
+  # `enabled: false` turns it off here -- the server level takes a mapping only; the bare
+  # `access_log: false` is the site-level spelling (`sites[].access_log`, where `true` means
+  # "inherit everything from here"). A site may override every field above.
   access_log:
     format: text
     slow: 500ms
