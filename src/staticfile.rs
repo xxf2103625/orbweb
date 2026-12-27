@@ -346,9 +346,20 @@ impl StaticSite {
         // `alias` drops the matched location prefix, `root` keeps the whole path. A request the
         // router did not match by prefix keeps its whole path, which is nginx's behaviour too.
         let tail = if self.alias.is_some() {
-            decoded
-                .strip_prefix(location_path.as_bytes())
-                .unwrap_or(decoded.as_slice())
+            // The request path is decoded, so the prefix has to be compared decoded: a location
+            // written `/my%20dir/` strips nothing against a request that arrived as `/my dir/…`,
+            // and the whole path -- prefix included -- is then looked up under the alias base. That
+            // is a 200 with the wrong file rather than a 404, and the resolve cache keeps the wrong
+            // answer for the rest of its window. Only a prefix that actually carries escapes pays
+            // for the decode.
+            let decoded_prefix;
+            let prefix: &[u8] = if location_path.contains('%') {
+                decoded_prefix = decode_path(location_path);
+                &decoded_prefix
+            } else {
+                location_path.as_bytes()
+            };
+            decoded.strip_prefix(prefix).unwrap_or(decoded.as_slice())
         } else {
             decoded.as_slice()
         };
@@ -1353,6 +1364,33 @@ mod tests {
             alias.decide("/", &request("/a.txt", &none)),
             Decision::Serve { .. }
         ));
+    }
+
+    /// An `alias` location whose own path carries percent-escapes has to be stripped in its decoded
+    /// form, because the request path arrives decoded. Undecoded, the strip fails and the whole path
+    /// -- prefix included -- is looked up under the base, which serves the wrong file (200, not 404)
+    /// and caches that answer under the tail it did manage to name.
+    #[test]
+    fn an_escaped_alias_prefix_is_stripped_decoded() {
+        let sandbox = Sandbox::new("alias-escape");
+        sandbox.write("a.txt", "what the location names");
+        sandbox.write("my dir/a.txt", "what the undecoded strip finds");
+        let none = HeaderMap::new();
+        let alias = StaticSite {
+            root: None,
+            alias: Some(sandbox.dir.clone()),
+            autoindex: false,
+            index: Vec::new(),
+            fallback: Vec::new(),
+            base_canon: OnceLock::new(),
+            resolve_cache: ResolveCache::default(),
+            header_cache: Default::default(),
+        };
+        let decision = alias.decide("/my%20dir", &request("/my%20dir/a.txt", &none));
+        assert!(
+            matches!(&decision, Decision::Serve { path } if *path == sandbox.dir.join("a.txt")),
+            "{decision:?}"
+        );
     }
 
     /// A path that walks out of the base is refused, not resolved: `decide` never has to learn where
