@@ -718,7 +718,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 字段 | 含义 |
 | --- | --- |
 | `[time]` | **请求结束时**取的时间,`2026-12-23 10:11:12 +0800` 这种年月日时分秒的写法(不是 nginx `$time_local` 的 `23/Dec/2026:10:11:12 +0800` —— 月份名只有英文的,而且裸 `sort` 排不了) |
-| `client` | 下游连接的 `ip:port`(IPv4-mapped 已还原,与 ACL/限速看到的地址一致) |
+| `client` | 客户端地址,与 ACL/限速看到的地址一致(IPv4-mapped 已还原)。直连时带端口(`ip:port`);`real_ip_from` 报来的地址**不带端口** —— 那个端口是前置自己那条连接的源端口,跟报来的地址配不成一对 |
 | `-` | 固定占位 |
 | `user` | Basic Auth 用户名,未认证是 `-` |
 | `"METHOD path proto"` | 请求方法、`path?query`(**rewrite 前**)、协议版本 |
@@ -746,7 +746,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | --- | --- | --- |
 | `time` | string | 请求结束时间,RFC 3339 带本地时区偏移 |
 | `listener` | string | listener `id` |
-| `client` | string | 下游 `ip:port` |
+| `client` | string | 客户端地址;直连带端口,前置报来的地址不带(见上面的文本格式那一表) |
 | `site` | string | 站点名或 `-` |
 | `location` | string | 生效 location 的 `path` 或 `-` |
 | `method` | string | 请求方法 |

@@ -1222,8 +1222,10 @@ for name in X-Forwarded-For X-Forwarded-Proto X-Forwarded-Host; do
 done
 # The log is buffered; give the maintenance service a beat to hand the lines over.
 sleep 1.3
-grep -q '"client":"203.0.113.7:' tmp/access.log \
-  && ok "the access log names the resolved client" || bad "the access log names the resolved client" "$(grep -o '"client":"[^"]*"' tmp/access.log | tail -1)"
+# The port a proxy's socket happens to use is not part of the address it reported, so the resolved
+# client is logged bare; a directly-connected client keeps `ip:port`.
+grep -q '"client":"203.0.113.7"' tmp/access.log \
+  && ok "the access log names the resolved client, with no borrowed port" || bad "the access log names the resolved client, with no borrowed port" "$(grep -o '"client":"[^"]*"' tmp/access.log | tail -1)"
 # One bucket per visitor. `rate: 1, burst: 3`: six rapid requests drain a bucket and leave less
 # than one token behind, so what follows is refused whatever the timing of the loop.
 for _ in 1 2 3 4 5 6; do real realrl.test / 'X-Forwarded-For: 203.0.113.7' >/dev/null; done

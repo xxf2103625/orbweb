@@ -1440,10 +1440,17 @@ fn client_addr(session: &Session, real: Option<IpAddr>) -> String {
     };
     // The same unwrapping as `client_ip`, so the log names the address the rules matched on.
     match (addr, real) {
+        // A forwarded address gets no port: the socket's port belongs to the proxy that reported
+        // it, so pairing the two would log an endpoint that never existed -- one that changes with
+        // every connection the proxy opens while the address stays put.
+        (SocketAddr::Inet(addr), Some(ip)) if crate::access::normalize(addr.ip()) != ip => {
+            ip.to_string()
+        }
         // `SocketAddr::new` rather than `set_ip`: the family changes, and `set_ip` panics on
-        // exactly that.
-        (SocketAddr::Inet(addr), Some(ip)) => {
-            std::net::SocketAddr::new(ip, addr.port()).to_string()
+        // exactly that. No site matched, so nothing resolved anything, and a client arriving at a
+        // dual-stack listener still must not be logged under a spelling nothing else uses.
+        (SocketAddr::Inet(addr), _) => {
+            std::net::SocketAddr::new(crate::access::normalize(addr.ip()), addr.port()).to_string()
         }
         (addr, _) => addr.to_string(),
     }
