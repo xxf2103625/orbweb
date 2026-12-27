@@ -1463,5 +1463,20 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 
 部署:01:41-01:46 上部署机,产物 sha256 前缀 `497ee66ea42a6400`(部署机 上 `cargo build --release --locked` 3m59s),备份 `/usr/local/bin/orbweb.prev-20261227-0145`。新二进制先对线上配置跑 `check`(8 站点 / 3 后端组 / 2 监听口,valid)再换。归位三核对通过:`MainPID` = pid 文件 = **3189261**,80/443/18080 同一个 pid,最后只剩这一个进程(接棒的手工进程 01:46:10 排空退出,交接后约 20 秒),drop-in 已删。交接期间公网探针:80 **114 次全 301**、443 **113 次全 200**、18080 111 次 401 + **2 次 `000`** —— 管理口的交接空窗第二次复现(6.47 那次是 1 次),业务口两次都是零掉。公网复验:80 → `301 https://backrun.cn/`、443 → 200、`/status` 登录后 200 并报出 `web tls:false h2:false` / `web-tls tls:true h2:true` 与三个后端组的 `tls/h2`,页面 bundle 与本机 dist 同为 `orbweb-B63xrWKi.js`。**线上没有任何站点配 `max_body_size`**,所以这次的行为变化面是零(今天的 413 基线也是 0)。
 
-**记一笔待查**:`tmp/m2.yaml` 的 `tls` 监听口自己带了证,但 SNI 写 `body.test`(一个没有自己证书、却和带证站点共用这个口的名字)握手直接失败(`sslv3 alert handshake failure`),写 `tls.test` 正常;本机预览实例(整个配置里没有一张站点证)同样的口服务 `demo.local` 正常。看起来是「证库里一旦有按名字的证,没证的名字就不落到监听口那张默认证上」。与本次改动无关,没动代码,回头单独看。
+**记一笔待查**:`tmp/m2.yaml` 的 `tls` 监听口自己带了证,但 SNI 写 `body.test`(一个没有自己证书、却和带证站点共用这个口的名字)握手直接失败(`sslv3 alert handshake failure`),写 `tls.test` 正常;本机预览实例(整个配置里没有一张站点证)同样的口服务 `demo.local` 正常。看起来是「证库里一旦有按名字的证,没证的名字就不落到监听口那张默认证上」。与本次改动无关,没动代码,回头单独看。(**2026-12-28 查清:不是 bug,这句猜测把触发条件说错了,见 6.50**。)
+
+### 6.50 查清 6.49 那条「SNI 不落监听口默认证」(已查清:不是 bug,是设计如此)
+
+**结论:规则一直是「有 SNI 就必须由覆盖这个名字的证应答」,与仓库里有没有别的证无关;文档、启动告警、两处断言早就都在。**
+
+- 复现(2026-12-28,`target/debug/orbweb`,临时夹具 `tmp/sni_repro.yaml`,跑完已删):一个 TLS 监听口 `127.0.0.1:18999` 带 `tmp/tls/tls.test.crt`,两个站点共用这个口 —— `tls.test`(名字印在那张证的 SAN 上)与 `body.test`(没有自己的证)。
+  - SNI `tls.test` → `CN=tls.test`,HTTP 200;
+  - SNI `body.test` → 握手失败,客户端 `tlsv1 alert handshake failure`(alert 40);服务端那句是 `TLS accept() failed: error:0A000076:SSL routines:tls_choose_sigalg:no suitable signature algorithm` —— openssl 3 在「走到选签名算法时手上还没有任何证」时报的就是这一句,不是「no certificate set」,别被措辞带去查签名算法;
+  - SNI `nosuch.test`(根本没配的名字)→ 同样失败;
+  - 不带 SNI → `CN=tls.test`,握手成 ✓;SNI 带尾点 `tls.test.` → 照样拿对证(入库键与查询都过 `router::normalize_host`)。
+- **6.49 的猜测错在哪**:它以为触发条件是「证库里出现了按名字的证」。实际没有这个条件,规则只有一条(`tls::pick` 的 `Pick::Unmatched`,`src/tls.rs:497`,理由写在它上面的注释;口径在 `docs/08-tls-acme.md:32` 与 `:38`)。监听口那张证也在仓库里,键是**它 SAN 上印着的 DNS 名**(`src/tls.rs:226` 取 SAN,`src/main.rs:911-917` 逐名 `store.insert`,已有键不覆盖),所以它从来不是「兜底证」,只是一张恰好覆盖某些名字的证;没有 SNI 时才走 `Pick::NoSni` 直接发它。
+- 复现里看得最清楚的那一幕:`tmp/tls/tls.test.crt` 的 SAN 是 `DNS:tls.test, DNS:redirect.test, DNS:part.test`(m2 的夹具一张证印三个名),于是复现配置里**根本没有** `redirect.test` 这个站点,SNI 它却握手成功并拿到 `CN=tls.test`,HTTP 404。反过来 `body.test` 站点配得好好的、也挂在这个口上,但没有证的 SAN 覆盖它,就在握手那一步到不了 —— **TLS 层只问「有没有一张证的 SAN 覆盖你」,不问「有没有这个站点」**。
+- 三道覆盖本来就在:①启动时每个 TLS 监听口 warn 出哪些站点名字还没有证(本次日志:`listen tls: no certificate for body.test -- a handshake for those names fails until one is issued (POST /certs/issue)`,`src/main.rs:649`);②`GET /certs` 的 `sni_unmatched` 计数;③断言 `src/tls.rs:1116`(单测 `Pick::Unmatched`)与 `tmp/m2_check.sh:1320`「没配证的名字握手失败」—— 后一条的注释就指着 docs/08。
+- 顺手把运维口径补进 `docs/11` 的已知限制表(原先只在 `docs/08` 的设计叙述里):站点挂在 TLS 监听口上,就要有一张证的 SAN 覆盖它的名字,三条出路任选(站点自己 `tls:`、`auto_tls` 自己签、或把名字印在监听口那张证的 SAN 上)。拿默认证「凑数」是刻意不做的:那会把一次干净的失败变成一句「服务器证明不了它是这个名字」的浏览器报错,把人指向错的地方。
+- 没动代码。
 
