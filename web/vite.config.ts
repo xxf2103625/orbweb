@@ -21,6 +21,11 @@ const API_PATHS = [
   "metrics",
   "cache",
   "whoami",
+  // 登录与退出:漏了它们,开发时输密码那一下是 vite 的 404,而不是 admin 的答复。
+  // 这份名单要跟 src/admin.rs 的路由表对齐:每加一条根路径的接口就得在这里加一个名字,
+  // 少一个只在 `pnpm dev` 下暴露(线上页面与接口同源,不经这个代理)。
+  "login",
+  "logout",
   "healthz",
   "readyz",
 ];
@@ -31,8 +36,10 @@ export default defineConfig(({ mode }) => ({
   server: {
     proxy: {
       // orbweb 不发 CORS 头,所以开发期必须同源代理;默认端口是 server.admin.listen 的 8088,
-      // 换端口写进 web/.env 的 ORBWEB_ADMIN
-      [`^(?:/${API_PATHS.join("|")})(?:/|\\?|$)`]: {
+      // 换端口写进 web/.env 的 ORBWEB_ADMIN。那个 `/` 必须在括号**外面**:写成
+      // `/(?:a|b|c)` 才对,写成 `/(?:a|b)|c` 只有第一项带斜杠,而 vite 拿它去比的是以 `/`
+      // 开头的路径 —— 除第一项外整份名单静默不匹配,页面表现为一片 404。
+      [`^(?:/(?:${API_PATHS.join("|")}))(?:/|\\?|$)`]: {
         target: loadEnv(mode, ".").ORBWEB_ADMIN ?? "http://127.0.0.1:8088",
         changeOrigin: true,
       },

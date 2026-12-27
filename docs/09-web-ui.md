@@ -137,6 +137,8 @@ cargo build                            # 产物编进二进制;改过 dist 会�
 cargo test                             # 含 ui.rs 对资源的解析测试
 ```
 
+`pnpm dev` 的页面在 `/ui/` 下,接口仍挂在根路径,所以 `web/vite.config.ts` 里有一份**根路径名单**(`API_PATHS`)按前缀代理到 admin 监听口:orbweb 不发 CORS 头,开发期必须同源。`src/admin.rs` 每加一条根路径接口,这里就得同步一个名字;名单漏一个不会报错,那个接口只会在开发期拿到 vite 的 404(线上页面与接口同一个进程同一个口,不经这个代理),所以这类错只在 `pnpm dev` 里暴露。
+
 `web/vite.config.ts` 的 `base` 与 `web/src/router/index.tsx` 的 `basename` 都是 `/ui`,两处必须一致。开发期代理不能整段转发 `/ui`,否则页面自己被代理走。
 
 ## 验收标准
