@@ -771,7 +771,7 @@ impl Applier {
             std::process::id(),
             PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let written = std::fs::write(&probe, text).map_err(|e| {
+        let written = write_probe(&probe, text).map_err(|e| {
             vec![format!(
                 "cannot write {}: {e}",
                 self.path.with_extension("probe").display()
@@ -1264,6 +1264,47 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         && let Ok(handle) = std::fs::File::open(dir)
     {
         let _ = handle.sync_all();
+    }
+    Ok(())
+}
+
+/// Write the validation probe: the whole entry file, admin password included, for the length of one
+/// parse. `fs::write` creates it at 0666 & ~umask -- 0644 under a normal umask -- which leaves the
+/// secret readable by every local account while the parse runs, the same reason [`write_atomic`]
+/// carries a mode over and the last-good snapshot is kept at 0600.
+///
+/// `O_EXCL` because the name is only unique per process: a pid reused after a crash that left its
+/// probe behind must not find that file opened and re-chmod-ed, and a symlink planted at the name in
+/// a world-writable configuration directory must not be written through. One stale name is removed
+/// and the create retried once. Nothing is fsynced: the reader is this same process, and the file is
+/// deleted when the parse is done.
+fn write_probe(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt as _};
+
+    let open = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    };
+    let mut file = match open() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            open()?
+        }
+        other => other?,
+    };
+    // `mode` above is masked by the umask, so it is set again explicitly: 0600 is the point of the
+    // call, not a preference.
+    if let Err(e) = file
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(text.as_bytes()))
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
     }
     Ok(())
 }
@@ -1898,6 +1939,23 @@ sites:
             !applier.config_changed(),
             "so validating a configuration is not a pending change"
         );
+    }
+
+    /// The probe holds the whole entry file -- `server.admin.password` included -- while it is being
+    /// parsed, so its mode is the contract: `fs::write` would have left it world-readable for the
+    /// length of the parse, and a name left by an earlier process must not be reused as it is.
+    #[test]
+    fn the_validation_probe_is_readable_only_by_the_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Dir::new("probemode");
+        let path = dir.0.join("orbweb.probe.1.1");
+        std::fs::write(&path, "left behind by a crash, and 0644\n").expect("stale probe");
+        super::write_probe(&path, "server:\n  admin:\n    password: hunter2\n").expect("probe");
+        let mode = std::fs::metadata(&path)
+            .expect("probe")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{}", path.display());
     }
 
     /// A file the parser dislikes is refused once and then left alone: the running configuration

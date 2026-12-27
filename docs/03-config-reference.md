@@ -116,7 +116,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 `challenge: alpn01` 只改掉一条:站点要的是 **TLS listener**(CA 拨的是 443),只有明文口 → error,那条「验证 listener 不在 80」的 warn 同样不再说。通配名照旧签不出来 —— 握手里的答案是按主机名给的。
 
-`check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe、`PUT /config` 要写回这里(`server.admin` 配了而没写 `password` 时,这个目录还要能放下 `admin-account.txt` —— 写不下去不报错,只是密码只在本次进程有效,见 [07-admin-api.md](07-admin-api.md));`fallback` 指的那个入口文件不在 → warn `is not a file, every miss here will still 404`(写成一条链时,只有每一环都不在才 warn,句子改成 `no \`fallback\` file exists, …` 并列出缺的是哪几个)。这些都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
+`check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe(内容是整份入口文件,含 admin 密码,所以它以 0600 落盘、校验完立刻删)、`PUT /config` 要写回这里(`server.admin` 配了而没写 `password` 时,这个目录还要能放下 `admin-account.txt` —— 写不下去不报错,只是密码只在本次进程有效,见 [07-admin-api.md](07-admin-api.md));`fallback` 指的那个入口文件不在 → warn `is not a file, every miss here will still 404`(写成一条链时,只有每一环都不在才 warn,句子改成 `no \`fallback\` file exists, …` 并列出缺的是哪几个)。这些都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
 
 两件 `check` 看不出来的事:
 
