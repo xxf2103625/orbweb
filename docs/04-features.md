@@ -503,7 +503,7 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 
 从右往左而不是从左往右:最左那一格是客户端自己写的,谁都能往上填一个白名单里的地址来冒充。名单里写 `all` = 任何对端都能报名(合法配置,`check` 会 warn)。
 
-一次判定,五处共用同一个地址:`sites[].access` 的 `allow`/`deny`、`limits` 的 `key: client_ip` 桶、`ip_hash` 的一致性哈希键、追加给后端的 `X-Forwarded-For`(原链保留,末尾追加这个地址)、访问日志的 `client` 字段。`server.admin.allow` 不看它 —— 控制口的来源白名单管的是连上控制口的那个进程。
+一次判定,六处共用同一个地址:`sites[].access` 的 `allow`/`deny`、`limits` 的 `key: client_ip` 桶、`ip_hash` 的一致性哈希键、追加给后端的 `X-Forwarded-For`(原链保留,末尾追加这个地址)、访问日志的 `client` 字段、控制口的 `POST /login` 失败计数与登录日志(还有会话 cookie 的 `Secure`,它看的是同一个对端在 `X-Forwarded-Proto` 最后一位写的话)。后两处用的是 `server.admin.real_ip_from` —— 那是**连到控制口**的代理名单,与 `listen[].real_ip_from` 是两份名单、同一份实现(同一个编译器、同一套取值口径,包括上面那张表的整条链都在名单里时取最左那个)。`server.admin.allow` 不看它 —— 控制口的来源白名单管的是连上控制口的那个进程。
 
 写法与 `access:` 完全一致(IP、CIDR、`all`,裸 IP 是 `/32` 或 `/128`);`::ffff:1.2.3.4` 与 `1.2.3.4` 算同一个地址,双栈 listener 上两种拼法都会出现。链里不是地址的条目跳过,`X-Forwarded-For: me, 1.2.3.4` 不会把真那一格挤掉。改这个字段是热加载。
 

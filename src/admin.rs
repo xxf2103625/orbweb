@@ -186,8 +186,11 @@ struct AdminState {
     /// (a unix socket), or when `allow` was written empty, which refuses everything.
     allow: Vec<IpNet>,
     /// `server.admin.real_ip_from`: proxies whose `X-Forwarded-For` may name the client. Only the
-    /// login throttle and the log line follow it; `allow` above is the gate, and it reads the peer.
-    trusted: Vec<IpNet>,
+    /// login throttle, the log line and the cookie's `Secure` attribute follow it; `allow` above is
+    /// the gate, and it reads the peer. Same compiler and same walk as the listener's
+    /// `real_ip_from` ([`crate::access::RealIp`]), so one request cannot be two different clients
+    /// depending on which table is asked.
+    real_ip: crate::access::RealIp,
     /// True when the listener is a unix socket: there is no peer address, so `allow` is not
     /// consulted and the socket's own mode is the access control.
     socket: bool,
@@ -237,12 +240,10 @@ impl AdminService {
             .filter_map(|entry| crate::access::parse_networks(entry))
             .flatten()
             .collect();
-        let trusted = cfg
-            .real_ip_from
-            .iter()
-            .filter_map(|entry| crate::access::parse_networks(entry))
-            .flatten()
-            .collect();
+        // The same compiler the listener uses: unparseable entries are configuration errors, so
+        // reaching here with one means the two paths disagree about what parses.
+        let real_ip = crate::access::RealIp::compile(&cfg.real_ip_from)
+            .expect("server.admin.real_ip_from was validated when the configuration was read");
         AdminService {
             listen: cfg.listen.clone(),
             bind_wait,
@@ -256,7 +257,7 @@ impl AdminService {
                 password: account.password,
                 password_from: account.origin,
                 allow,
-                trusted,
+                real_ip,
                 socket: cfg.listen.starts_with("unix:"),
                 ui: cfg.ui,
                 sessions: Arc::new(Sessions::default()),
@@ -1044,7 +1045,7 @@ async fn authenticate(
     let address = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|_| client_address(&req, &state.trusted).to_string());
+        .map(|_| client_address(&req, &state.real_ip).to_string());
     req.extensions_mut().insert(Whoami {
         name: who.clone(),
         via: caller.via,
@@ -1121,44 +1122,16 @@ fn peer_address(req: &Request) -> std::net::IpAddr {
         .map(|info| info.0.ip())
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }
-/// The address to throttle and to name in the log. The peer unless a proxy the configuration trusts
-/// says otherwise: `X-Forwarded-For` is read from the right, and the first address that is not
-/// itself trusted is the client as that proxy saw it. Everything trusted gets skipped, so a front
-/// that appends to a chain it did not write cannot make an unrelated address look like the client.
+/// The address to throttle and to name in the log: [`crate::access::RealIp`]'s answer, which is the
+/// walk the `access:` rules, the rate-limit keys and the proxy's own `X-Forwarded-For` all make --
+/// including the `::ffff:` un-mapping a dual-stack listener hands out, without which a front behind
+/// `[::]:443` is not inside `127.0.0.1/32` and every browser on the team lands in one login bucket.
 ///
 /// Nothing that *authorises* a request goes through here -- `allow` and the tokens read the peer,
 /// which is the one thing a client cannot put in a header.
-fn client_address(req: &Request, trusted: &[IpNet]) -> std::net::IpAddr {
+fn client_address(req: &Request, real_ip: &crate::access::RealIp) -> std::net::IpAddr {
     let peer = peer_address(req);
-    if trusted.is_empty() || !trusted.iter().any(|net| net.contains(&peer)) {
-        return peer;
-    }
-    let chain = req
-        .headers()
-        .get_all("X-Forwarded-For")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|hop| hop.trim().parse::<std::net::IpAddr>().ok())
-        .collect::<Vec<_>>();
-    forwarded_client(&chain, trusted, peer)
-}
-
-/// The same walk without a request in the way: the chain as it arrived, right to left, first
-/// address the trusted set does not cover. A chain that is nothing but trusted addresses (a front
-/// that appended its own loopback to a header the client forged) says nothing about the client, so
-/// the peer it came from is the honest answer.
-fn forwarded_client(
-    chain: &[std::net::IpAddr],
-    trusted: &[IpNet],
-    peer: std::net::IpAddr,
-) -> std::net::IpAddr {
-    chain
-        .iter()
-        .rev()
-        .find(|ip| !trusted.iter().any(|net| net.contains(*ip)))
-        .copied()
-        .unwrap_or(peer)
+    real_ip.resolve(Some(peer), req.headers()).unwrap_or(peer)
 }
 
 /// Whether the client spoke TLS to a front the configuration trusts (`server.admin.real_ip_from`).
@@ -1170,9 +1143,8 @@ fn forwarded_client(
 /// The claim is read only from a peer in `trusted`, and only the value that peer wrote -- the last
 /// one, since a front appends its own. Anyone else can write that header to the plain port, and the
 /// cookie it would earn is one the browser refuses to send back over http: "login does not stick".
-fn served_over_https(req: &Request, trusted: &[IpNet]) -> bool {
-    let peer = peer_address(req);
-    if trusted.is_empty() || !trusted.iter().any(|net| net.contains(&peer)) {
+fn served_over_https(req: &Request, real_ip: &crate::access::RealIp) -> bool {
+    if !real_ip.trusted(peer_address(req)) {
         return false;
     }
     let Some(scheme) = req
@@ -1194,8 +1166,8 @@ fn served_over_https(req: &Request, trusted: &[IpNet]) -> bool {
 /// refuses to send one it has over http, so the attribute is only free when the transport really was
 /// TLS. Both cookies carry it together -- the CSRF value is read back into a header by the page, and
 /// a page loaded over https cannot read an http-only cookie either.
-fn secure_attr(req: &Request, trusted: &[IpNet]) -> &'static str {
-    if served_over_https(req, trusted) {
+fn secure_attr(req: &Request, real_ip: &crate::access::RealIp) -> &'static str {
+    if served_over_https(req, real_ip) {
         "; Secure"
     } else {
         ""
@@ -1234,10 +1206,10 @@ struct LoginBody {
 /// keeping the credential in its own storage -- where every script on the origin could read it, and
 /// where it would outlive the tab.
 async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
-    let address = client_address(&req, &state.trusted);
+    let address = client_address(&req, &state.real_ip);
     // Read before the body takes the request: the transport claim is a header, and the cookie that
     // carries it goes out only if the password turns out to be right.
-    let secure = secure_attr(&req, &state.trusted);
+    let secure = secure_attr(&req, &state.real_ip);
     if let Some(wait) = state.sessions.retry_after(address) {
         let secs = wait.as_secs().max(1).to_string();
         return (
@@ -1332,7 +1304,7 @@ async fn logout(State(state): State<Arc<AdminState>>, req: Request) -> Response 
     };
     // The attributes have to match the ones the cookie was set with: a `Secure` cookie is cleared by
     // a `Secure` deletion, and the front that said https at login says it at logout too.
-    let secure = secure_attr(&req, &state.trusted);
+    let secure = secure_attr(&req, &state.real_ip);
     (
         StatusCode::OK,
         axum::response::AppendHeaders([
@@ -2623,12 +2595,9 @@ async fn reload(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Note, bind_waiting, forwarded_client, matches_token, note_text, served_over_https,
-    };
+    use super::{Note, bind_waiting, client_address, matches_token, note_text, served_over_https};
     use axum::extract::Request;
     use axum::extract::connect_info::ConnectInfo;
-    use ipnet::IpNet;
     use std::time::Duration;
 
     #[test]
@@ -2719,15 +2688,28 @@ mod tests {
         assert!(!matches_token("Basic secret", "secret"));
     }
 
-    fn nets(entries: &[&str]) -> Vec<IpNet> {
-        entries
-            .iter()
-            .flat_map(|entry| crate::access::parse_networks(entry).unwrap())
-            .collect()
+    fn real_ip(entries: &[&str]) -> crate::access::RealIp {
+        crate::access::RealIp::compile(
+            &entries
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
     }
 
-    fn ips(entries: &[&str]) -> Vec<std::net::IpAddr> {
-        entries.iter().map(|e| e.parse().unwrap()).collect()
+    /// One request as it arrives from `peer`, with whatever headers a proxy in front of us wrote.
+    fn request(peer: &str, headers: &[(&str, &str)]) -> Request {
+        use axum::body::Body;
+        // Not `format!("{peer}:43210")`: an IPv6 peer needs brackets, and `::ffff:127.0.0.1:43210`
+        // is not an address.
+        let peer: std::net::IpAddr = peer.parse().unwrap();
+        let peer = std::net::SocketAddr::new(peer, 43210);
+        let mut builder = Request::builder().extension(ConnectInfo(peer));
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::empty()).unwrap()
     }
 
     /// `Secure` is a claim about the transport, so only a front in `real_ip_from` may make it: the
@@ -2735,75 +2717,80 @@ mod tests {
     /// will not send back over http is worse than no attribute at all.
     #[test]
     fn only_a_trusted_front_can_make_the_cookie_secure() {
-        use axum::body::Body;
-        use std::net::SocketAddr;
-
-        fn request(peer: &str, forwarded: Option<&str>) -> Request {
-            let peer: SocketAddr = format!("{peer}:43210").parse().unwrap();
-            let mut builder = Request::builder().extension(ConnectInfo(peer));
-            if let Some(value) = forwarded {
-                builder = builder.header("x-forwarded-proto", value);
-            }
-            builder.body(Body::empty()).unwrap()
-        }
-
-        let trusted = nets(&["127.0.0.0/8"]);
-        assert!(served_over_https(
-            &request("127.0.0.1", Some("https")),
-            &trusted
-        ));
+        let real_ip = real_ip(&["127.0.0.0/8"]);
+        let https = [("x-forwarded-proto", "https")];
+        assert!(served_over_https(&request("127.0.0.1", &https), &real_ip));
         assert!(!served_over_https(
-            &request("127.0.0.1", Some("HTTP")),
-            &trusted
+            &request("127.0.0.1", &[("x-forwarded-proto", "HTTP")]),
+            &real_ip
         ));
-        assert!(!served_over_https(&request("127.0.0.1", None), &trusted));
+        assert!(!served_over_https(&request("127.0.0.1", &[]), &real_ip));
         assert!(
-            !served_over_https(&request("203.0.113.9", Some("https")), &trusted),
+            !served_over_https(&request("203.0.113.9", &https), &real_ip),
             "an address outside `real_ip_from` does not get to write the transport"
         );
+        // A dual-stack listener hands the front's IPv4 connection over as `::ffff:127.0.0.1`, and
+        // that is the same peer as far as `real_ip_from` is concerned.
+        assert!(served_over_https(
+            &request("::ffff:127.0.0.1", &https),
+            &real_ip
+        ));
         // A chain: each proxy appends what it saw, so the last value is the front nearest the
         // client's browser -- which for a front that is orbweb's own site is the TLS hop.
         assert!(served_over_https(
-            &request("127.0.0.1", Some("http, https")),
-            &trusted
+            &request("127.0.0.1", &[("x-forwarded-proto", "http, https")]),
+            &real_ip
         ));
         assert!(!served_over_https(
-            &request("127.0.0.1", Some("https, http")),
-            &trusted
+            &request("127.0.0.1", &[("x-forwarded-proto", "https, http")]),
+            &real_ip
         ));
     }
 
-    /// The front's own address is not the client: the browser behind it is, which is the whole
-    /// reason the setting exists -- otherwise one person mistyping a token throttles everyone
-    /// arriving through the same proxy.
+    /// The login throttle and the log line ask the same question the `access:` rules and the
+    /// rate-limit keys ask, so they get the same answer -- including the `::ffff:` un-mapping, which
+    /// is how a front that is orbweb's own TLS site on `[::]:443` arrives. Getting this wrong puts
+    /// every browser in the company in one login-failure bucket.
     #[test]
-    fn a_trusted_front_names_the_client() {
-        let trusted = nets(&["127.0.0.0/8"]);
-        let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    fn the_client_is_the_one_the_shared_walk_names() {
+        let real_ip = real_ip(&["127.0.0.0/8"]);
         assert_eq!(
-            forwarded_client(&ips(&["203.0.113.9"]), &trusted, peer),
-            "203.0.113.9".parse::<std::net::IpAddr>().unwrap()
-        );
-        // The rightmost untrusted hop: the front appended itself (or a second proxy did), and
-        // anything to the left of an untrusted address is a claim nobody verified.
-        assert_eq!(
-            forwarded_client(
-                &ips(&["198.51.100.7", "203.0.113.9", "127.0.0.1"]),
-                &trusted,
-                peer
+            client_address(
+                &request("127.0.0.1", &[("x-forwarded-for", "203.0.113.9")]),
+                &real_ip
             ),
             "203.0.113.9".parse::<std::net::IpAddr>().unwrap()
         );
-    }
-
-    /// A chain made only of addresses this API already trusts says nothing about who the client
-    /// is, so the answer is the peer it arrived from rather than the leftmost claim.
-    #[test]
-    fn a_chain_of_trusted_hops_names_nobody() {
-        let trusted = nets(&["127.0.0.0/8", "10.0.0.0/8"]);
-        let peer: std::net::IpAddr = "10.0.0.5".parse().unwrap();
-        for chain in [Vec::new(), ips(&["10.0.0.9", "127.0.0.1"])] {
-            assert_eq!(forwarded_client(&chain, &trusted, peer), peer);
-        }
+        // The rightmost untrusted hop: a front appends itself, and anything to the left of an
+        // untrusted address is a claim nobody verified.
+        assert_eq!(
+            client_address(
+                &request(
+                    "127.0.0.1",
+                    &[("x-forwarded-for", "198.51.100.7, 203.0.113.9, 127.0.0.1")]
+                ),
+                &real_ip
+            ),
+            "203.0.113.9".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(
+            client_address(
+                &request(
+                    "::ffff:127.0.0.1",
+                    &[("x-forwarded-for", "::ffff:203.0.113.9")]
+                ),
+                &real_ip
+            ),
+            "203.0.113.9".parse::<std::net::IpAddr>().unwrap(),
+            "a front behind a dual-stack listener still names its client"
+        );
+        // Nobody trusted in the way: the peer is the client, header or no header.
+        assert_eq!(
+            client_address(
+                &request("203.0.113.7", &[("x-forwarded-for", "10.0.0.9")]),
+                &real_ip
+            ),
+            "203.0.113.7".parse::<std::net::IpAddr>().unwrap()
+        );
     }
 }
