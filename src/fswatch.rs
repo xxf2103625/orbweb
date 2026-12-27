@@ -37,12 +37,17 @@ pub struct FileEvents {
 }
 
 impl FileEvents {
-    /// Watch the directories holding `paths`. Never fails: a kernel that refuses (out of
-    /// descriptors, out of watches, a directory that cannot be opened) leaves the caller with no
-    /// events, which is the polling behaviour it had before.
-    pub fn for_paths(paths: &[PathBuf]) -> Self {
+    /// Watch exactly these directories. Never fails: a kernel that refuses (out of descriptors, out
+    /// of watches, a directory that cannot be opened) leaves the caller with no events, which is the
+    /// polling behaviour it had before.
+    ///
+    /// The caller names directories rather than files because the two sets differ: the parents of
+    /// the files a configuration reads, and the `include:` entries themselves, which are directories
+    /// and would be watched one level too high if their parents were taken.
+    /// [`crate::reload::Applier::watch_dirs`] puts both halves together.
+    pub fn for_dirs(dirs: &[PathBuf]) -> Self {
         FileEvents {
-            backend: Backend::new(&directories(paths)),
+            backend: Backend::new(dirs),
         }
     }
 
@@ -62,8 +67,9 @@ impl FileEvents {
     }
 }
 
-/// The directories a set of configuration files lives in -- exported because the watcher compares
-/// this against what it armed last, which is how it notices that the file list itself grew.
+/// The directories a set of configuration files lives in -- one step of what
+/// [`crate::reload::Applier::watch_dirs`] assembles, which it compares against what it armed last to
+/// notice that the file list itself grew.
 pub fn directories(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     let mut dirs = Vec::new();
@@ -242,7 +248,7 @@ mod tests {
             .build()
             .expect("runtime");
         runtime.block_on(async {
-            let events = FileEvents::for_paths(std::slice::from_ref(&missing));
+            let events = FileEvents::for_dirs(std::slice::from_ref(&missing));
             assert!(!events.watching());
             let asleep =
                 tokio::time::timeout(std::time::Duration::from_millis(50), events.changed())

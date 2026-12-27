@@ -40,6 +40,7 @@ settled() { sleep 2.5; }
 cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
   [ -n "${ORB_SLOW:-}" ] && kill "$ORB_SLOW" 2>/dev/null
+  rm -f tmp/watch.d/20-second.yaml tmp/watch.d/notes.txt
   site "first"
   wait 2>/dev/null
 }
@@ -134,6 +135,33 @@ PY
 settled
 want "an entry-file edit is applied too" "$(served)" "third"
 has "as a new version" "$(logs)" 'applied version 4'
+
+# --- a fragment nobody has read yet ------------------------------------------
+# A new file changes no size and no mtime of anything the watcher already stats, and its own file
+# list cannot name a file it has never read. Re-expanding the `include:` entries is what sees it.
+served_two() { curl -sS -m 10 -H 'Host: two.test' "$BASE/" 2>/dev/null; }
+want "a host no fragment has declared is a 404" "$(served_two)" ""
+cat > tmp/watch.d/20-second.yaml <<'YAML'
+sites:
+  - name: two
+    server_names: [two.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "two\n"
+YAML
+settled
+want "a fragment that just appeared is applied without a signal" "$(served_two)" "two"
+has "and the log says it came from the watcher" "$(logs)" 'configuration changed on disk, applied version 5'
+# A file no `include:` reads must not look like a change: `PUT /config` answers 412 on this signal,
+# so a false positive would block every write until somebody thought to reload.
+touch tmp/watch.d/notes.txt
+settled
+want "a file no include reads is not a pending change" \
+  "$(logs | grep -c 'configuration changed on disk, applied version')" "4"
+rm -f tmp/watch.d/20-second.yaml tmp/watch.d/notes.txt
 
 kill "$ORB" 2>/dev/null; wait "$ORB" 2>/dev/null
 python3 - <<'PY'

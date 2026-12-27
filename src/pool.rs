@@ -1096,6 +1096,7 @@ mod tests {
                 .collect(),
             sites: Vec::new(),
             files: Vec::new(),
+            includes: Vec::new(),
         }
     }
 

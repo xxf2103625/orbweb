@@ -1227,9 +1227,14 @@ pub struct Config {
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     pub sites: Vec<SiteConfig>,
     /// Every file that contributed, entry file first, then includes in the order they were
-    /// merged. The configuration watcher polls exactly these, so a fragment nobody included
+    /// merged. The configuration watcher fingerprints exactly these, so a fragment nobody included
     /// cannot look like a pending change.
     pub files: Vec<PathBuf>,
+    /// Every `include:` entry as written, resolved against the file that named it, sorted and
+    /// deduplicated. [`Self::files`] cannot answer "has a fragment appeared?" -- a file nobody has
+    /// read yet has no entry there to differ from -- so the watcher re-expands these against the
+    /// disk on every poll.
+    pub includes: Vec<PathBuf>,
 }
 
 /// Validation output.
@@ -1266,6 +1271,7 @@ impl Config {
             upstreams: BTreeMap::new(),
             sites: Vec::new(),
             files: Vec::new(),
+            includes: Vec::new(),
         };
 
         // FIFO so that files are merged in include order: `conf.d/10-a.yaml` before
@@ -1301,6 +1307,9 @@ impl Config {
             let dir = entry_dir(&file);
             for inc in parsed.include {
                 let target = absolutize(&inc, Some(&dir));
+                // Recorded whether or not it expands: an `include:` that names a directory nobody has
+                // created yet is exactly the entry whose appearance has to be noticed.
+                out.includes.push(target.clone());
                 match expand_include(&target) {
                     Ok(files) => queue.extend(files),
                     Err(e) => {
@@ -1390,6 +1399,12 @@ impl Config {
                 path.display()
             ));
         }
+        // Sorted and deduplicated: the watcher compares the expansion of this list against the disk
+        // every poll, and a list that reads the same on two loads is what makes that comparison
+        // mean "the files changed" rather than "the files were listed in another order".
+        out.includes.sort();
+        out.includes.dedup();
+
         // Merge problems (duplicate names) and semantic problems are reported together: one
         // `check` run should surface everything that is wrong.
         let Report {
@@ -2699,8 +2714,9 @@ fn absolutize(path: &Path, base: Option<&Path>) -> PathBuf {
 }
 
 /// Expand an `include` entry: a directory contributes its `*.yaml`/`*.yml` files in
-/// sorted order, a file contributes itself.
-fn expand_include(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+/// sorted order, a file contributes itself. The watcher expands the same entries for the same
+/// answer: what appears here is what a reload would pick up, extension filter included.
+pub(crate) fn expand_include(path: &Path) -> std::io::Result<Vec<PathBuf>> {
     let meta = fs::metadata(path)?;
     if !meta.is_dir() {
         return Ok(vec![path.to_path_buf()]);

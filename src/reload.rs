@@ -191,10 +191,63 @@ pub(crate) fn config_paths(cfg: &Config, entry: &Path) -> Vec<PathBuf> {
 
 /// What the watcher compares against: the files the running configuration was built from, and the
 /// key taken from them at the moment it was applied.
+///
+/// The second half is what makes a fragment that has never been read a change at all. Size and mtime
+/// see an edited file, and a deleted one (the sentinel key), but a new fragment has no entry in
+/// `paths` to differ from, and `paths` itself only learns about it from an apply -- the very thing
+/// that is waiting to happen. Re-expanding the `include:` entries is one `read_dir` per directory
+/// per poll, and it sees the name appear.
 #[derive(Debug)]
 struct WatchState {
     paths: Vec<PathBuf>,
     key: Vec<(PathBuf, u64, i64)>,
+    /// The `include:` entries as the running configuration spells them, sorted.
+    includes: Vec<PathBuf>,
+    /// Each of those expanded against the disk as it looked when `key` was taken.
+    listing: Vec<(PathBuf, Vec<PathBuf>)>,
+}
+
+impl WatchState {
+    /// Take the disk as it stands: the fingerprint of every file this configuration came from, and
+    /// the fragment list every `include:` entry currently reaches.
+    fn taken(cfg: &Config, entry: &Path) -> WatchState {
+        let paths = config_paths(cfg, entry);
+        let includes = cfg.includes.clone();
+        let listing = expand_includes(&includes);
+        WatchState {
+            key: stat_key(&paths),
+            paths,
+            includes,
+            listing,
+        }
+    }
+
+    /// The same question asked again of the same set: what to reset to when a change is forgiven or
+    /// a rejected write moves a file under the state. The include entries carry over -- a
+    /// configuration that was refused never brought new ones with it.
+    fn retaken(&self) -> WatchState {
+        WatchState {
+            paths: self.paths.clone(),
+            key: stat_key(&self.paths),
+            includes: self.includes.clone(),
+            listing: expand_includes(&self.includes),
+        }
+    }
+}
+
+/// Expand every `include:` entry against the disk: what each one contributes right now. A directory
+/// that is not there yet expands to nothing, and to a list the moment it is -- which is the change
+/// worth seeing.
+fn expand_includes(includes: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    includes
+        .iter()
+        .map(|entry| {
+            (
+                entry.clone(),
+                crate::config::expand_include(entry).unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 /// A write to a configuration file that is not the entry file.
@@ -446,8 +499,7 @@ impl Applier {
         cfg: &Config,
         audit: Option<PathBuf>,
     ) -> Arc<Self> {
-        let watched = config_paths(cfg, &path);
-        let key = stat_key(&watched);
+        let seen = WatchState::taken(cfg, &path);
         Arc::new(Applier {
             path,
             tables,
@@ -458,10 +510,7 @@ impl Applier {
             version: AtomicU64::new(1),
             fallback: Mutex::new(None),
             audit,
-            watch: Mutex::new(WatchState {
-                paths: watched,
-                key,
-            }),
+            watch: Mutex::new(seen),
             apply_lock: Mutex::new(()),
             // The configuration that is running applied successfully, or the process would not
             // have started.
@@ -477,6 +526,8 @@ impl Applier {
         WatchState {
             paths: state.paths.clone(),
             key: state.key.clone(),
+            includes: state.includes.clone(),
+            listing: state.listing.clone(),
         }
     }
 
@@ -494,10 +545,35 @@ impl Applier {
         self.watch_state().paths
     }
 
-    /// Has anything the running configuration came from changed on disk since it was applied?
+    /// Has anything the running configuration came from changed on disk since it was applied? An
+    /// edited file answers through the fingerprint; a fragment that just appeared, through the
+    /// expansion of the `include:` entries, which is the only thing that can see a file no load has
+    /// ever read.
     pub fn config_changed(&self) -> bool {
         let state = self.watch_state();
-        stat_key(&state.paths) != state.key
+        stat_key(&state.paths) != state.key || expand_includes(&state.includes) != state.listing
+    }
+
+    /// The directories the watch has to see into: the ones holding the files this configuration came
+    /// from, and the directories an `include:` names. A fragment nobody has read yet has no entry in
+    /// [`Self::files`] to name the directory it arrived in, which is why the second half is here.
+    pub fn watch_dirs(&self) -> Vec<PathBuf> {
+        let state = self.watch_state();
+        let mut dirs = crate::fswatch::directories(&state.paths);
+        dirs.extend(
+            state
+                .includes
+                .iter()
+                .filter(|entry| entry.is_dir())
+                .cloned(),
+        );
+        // An `include:` entry is absolute while the file list is spelled the way `-c` was given, so
+        // the usual relative invocation names one directory twice in two spellings. Arming it twice
+        // is harmless to the kernel but wrong in the line that tells the operator how many
+        // directories are watched, and this list is compared against what is armed on every poll.
+        let mut seen = std::collections::HashSet::new();
+        dirs.retain(|dir| seen.insert(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())));
+        dirs
     }
 
     /// Which of those files changed, named individually. `GET /sites` answers with this per site:
@@ -564,9 +640,8 @@ impl Applier {
     /// Take what is on disk as seen, without applying it. A file the parser dislikes is not worth
     /// another error every poll: it will be picked up again when it changes next.
     pub fn forgive_change(&self) {
-        let paths = self.watch_state().paths;
-        let key = stat_key(&paths);
-        self.set_watch_state(WatchState { paths, key });
+        let next = self.watch_state().retaken();
+        self.set_watch_state(next);
     }
 
     /// The `ETag` value of the configuration now live.
@@ -1031,9 +1106,7 @@ impl Applier {
         // What is on disk now is what is serving, so the watcher starts from here: an Admin API
         // write must not look like an out-of-band edit a moment later. Doing it after the swap
         // also picks up fragments a new `include:` brought in.
-        let paths = config_paths(&cfg, &self.path);
-        let key = stat_key(&paths);
-        self.set_watch_state(WatchState { paths, key });
+        self.set_watch_state(WatchState::taken(&cfg, &self.path));
         self.record(actor, version, &source, note);
         Ok(Applied {
             version,
@@ -1063,9 +1136,7 @@ impl Applier {
         if let Err(e) = write_atomic(&self.path, text) {
             return Err(Reject::Invalid(vec![e]));
         }
-        let paths = config_paths(cfg, &self.path);
-        let key = stat_key(&paths);
-        self.set_watch_state(WatchState { paths, key });
+        self.set_watch_state(WatchState::taken(cfg, &self.path));
         let version = self.version.fetch_add(1, Ordering::AcqRel) + 1;
         self.record(actor, version, source, note);
         let count = self.tables.iter().map(|t| t.site_count()).sum();
@@ -1316,15 +1387,15 @@ impl BackgroundService for ConfigWatcher {
                     self.check_and_apply().await;
                     // Re-arm whenever the directories behind the configuration are not the ones the
                     // watch covers. Three ways that happens, and the first is the common one: a
-                    // process that starts has not applied anything yet, so `files()` is empty and
-                    // the watch can only go up after the first poll has recorded the list. The
-                    // others are a fragment that arrived from a directory nobody was watching (its
-                    // apply put it in `files()`), and a watch the kernel dropped -- an overflowed
-                    // queue or a replaced directory returns from `changed()` instead of sleeping.
-                    let dirs = crate::fswatch::directories(&self.applier.files());
+                    // process that starts has not applied anything yet, so the list is empty and the
+                    // watch can only go up after the first poll has taken the state. The others are a
+                    // fragment that arrived from a directory nobody was watching (its apply put it in
+                    // `watch_dirs()`), and a watch the kernel dropped -- an overflowed queue or a
+                    // replaced directory returns from `changed()` instead of sleeping.
+                    let dirs = self.applier.watch_dirs();
                     if dirs != armed {
                         armed = dirs;
-                        events = crate::fswatch::FileEvents::for_paths(&self.applier.files());
+                        events = crate::fswatch::FileEvents::for_dirs(&armed);
                         // Only when it actually went up: on a platform with no event source the
                         // right message is the poll interval printed above, not a claim.
                         if events.watching() {
@@ -1905,6 +1976,73 @@ sites:
         assert!(
             applier.config_changed(),
             "the fragment is watched, not just the entry file"
+        );
+    }
+
+    /// A fragment nobody has read yet: no size and no mtime of a known file changes when it arrives,
+    /// and the file list the watcher holds cannot contain a file it has never seen. The expansion of
+    /// the `include:` entries is the only thing that can see it land.
+    #[test]
+    fn a_new_fragment_is_a_pending_change() {
+        let dir = Dir::new("newfrag");
+        let frag_dir = dir.0.join("conf.d");
+        std::fs::create_dir_all(&frag_dir).expect("conf.d");
+        std::fs::write(
+            frag_dir.join("10-site.yaml"),
+            r#"
+sites:
+  - name: one
+    server_names: [one.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "one\n"
+"#,
+        )
+        .expect("write");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(
+            &path,
+            "server:\n  threads: 1\n  daemon: false\ninclude: [conf.d]\nlisten:\n  - id: web\n    addr: 127.0.0.1:18099\n",
+        )
+        .expect("write");
+        let applier = applier(&path);
+        assert!(!applier.config_changed());
+
+        std::fs::write(
+            frag_dir.join("20-site.yaml"),
+            r#"
+sites:
+  - name: two
+    server_names: [two.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "two\n"
+"#,
+        )
+        .expect("write");
+        assert!(
+            applier.config_changed(),
+            "a fragment that just appeared is a pending change"
+        );
+
+        // An editor's backup in the same directory is not a fragment and must not look like one:
+        // `PUT /config` answers 412 on this signal, and a false positive would block every write
+        // until somebody thought to reload.
+        applier.forgive_change();
+        assert!(
+            !applier.config_changed(),
+            "and it is seen once, not forever"
+        );
+        std::fs::write(frag_dir.join("20-site.yaml~"), "half a file\n").expect("write");
+        assert!(
+            !applier.config_changed(),
+            "a file no `include:` reads is not a change"
         );
     }
 
