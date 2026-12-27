@@ -1198,7 +1198,7 @@ fn secret_matches(given: &str, want: &str) -> bool {
 #[derive(Deserialize)]
 struct LoginBody {
     /// The admin account's password, verbatim. There is no username field: there is one account per
-    /// process, named by its `admin-account.txt`, and the password is the half that changes per box.
+    /// process, named by `server.admin.account`, and the password is the half that changes per box.
     password: String,
 }
 
