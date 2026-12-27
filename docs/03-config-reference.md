@@ -346,7 +346,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `status` | 整数 | `429` | `400..=599` | 热加载 |
 | `retry_after` | 时长 | 未配 = 按「还差多少令牌 ÷ rate」向上取整秒,最少 1s | 无校验 | 热加载 |
 
-`rate` 与 `concurrent` 必须至少给一个,否则 error。被拒响应的 body 与 `Retry-After` 规则见 [04-features.md](04-features.md)。
+`rate` 与 `concurrent` 必须至少给一个,否则 error。被拒响应的 body 与 `Retry-After` 规则见 [04-features.md](04-features.md)。桶表有条数上限(每分片 4096 条、全进程 262144 条),到顶后新键挤掉本分片最久没被碰的那个 —— 不是旋钮,没有对应的键,原因与后果见 [04-features.md](04-features.md) 的「限速与并发」。
 
 ## `server.cache`
 

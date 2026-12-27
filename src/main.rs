@@ -61,7 +61,7 @@ use crate::config::{
     Config, DEFAULT_CONNECTION_READ_BUFFER, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, TlsConfig,
     byte_size,
 };
-use crate::limits::Limiters;
+use crate::limits::{Limiters, MAX_BUCKETS};
 use crate::pool::{Pools, build_pools};
 use crate::proxy::Orbweb;
 use crate::reload::{
@@ -802,10 +802,21 @@ impl BackgroundService for Maintenance {
                 _ = flush.tick() => self.logs.flush(),
                 _ = sweep.tick() => {
                     let dropped = self.limits.rate.evict_idle(Duration::from_secs(600));
-                    if dropped > 0 {
+                    let at_cap = self.limits.rate.at_cap();
+                    if dropped > 0 || at_cap {
+                        // The count alone cannot tell a table full of invented keys from a merely
+                        // busy one -- it sticks at the cap -- so say which it is.
+                        let cap = if at_cap {
+                            format!(
+                                ", at the bucket cap of {MAX_BUCKETS} (new keys are evicting cold ones)"
+                            )
+                        } else {
+                            String::new()
+                        };
                         log::debug!(
-                            "limits: forgot {dropped} idle bucket(s), {} left, {} log file(s) open",
+                            "limits: forgot {dropped} idle bucket(s), {} left{}, {} log file(s) open",
                             self.limits.rate.len(),
+                            cap,
                             self.logs.len(),
                         );
                     }

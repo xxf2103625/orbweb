@@ -21,6 +21,18 @@ use crate::config::LimitKey;
 const SHARDS: usize = 64;
 const _: () = assert!(SHARDS.is_power_of_two());
 
+/// Buckets one shard may hold, and the table's total. A limit keyed by a client address the client
+/// chooses (`key: client_ip` behind a permissive `real_ip_from`) makes every request a new bucket,
+/// and the idle sweep will not take those back -- a bucket that spent a token still owes refill time,
+/// and [`RateTable::evict_idle`] deliberately keeps those -- so between two sweeps an invented-key
+/// flood needs a bound that does not depend on the clock. The cap is per shard so the check is one
+/// `len()` on a map already locked; at roughly a hundred bytes a bucket (key string, bucket, map
+/// overhead) the total is tens of megabytes in the worst case, and reaching it means the limit is
+/// being paid for by evicting cold buckets rather than by memory.
+const SHARD_BUCKETS: usize = 1 << 12;
+/// The total the maintenance log quotes when the table is at the cap.
+pub(crate) const MAX_BUCKETS: usize = SHARD_BUCKETS * SHARDS;
+
 /// Elapsed time is clamped to this before refilling a bucket: a bucket untouched for a day is
 /// full anyway, and the clamp keeps a huge gap from swamping the fractional part of `tokens`.
 const MAX_ELAPSED: Duration = Duration::from_secs(24 * 60 * 60);
@@ -101,7 +113,9 @@ impl RateTable {
     /// Refill `key` at `rate` tokens/second up to `burst`, then take one token.
     ///
     /// Returns whether the request may proceed. A key seen for the first time starts with a full
-    /// `burst`, so `burst` requests go through back to back before the rate kicks in.
+    /// `burst`, so `burst` requests go through back to back before the rate kicks in. A new key past
+    /// the table's cap ([`MAX_BUCKETS`], spread over the shards) evicts the coldest bucket in its
+    /// shard rather than growing the table; the request itself is always judged on its own bucket.
     pub fn check(&self, key: &str, rate: u32, burst: u32) -> bool {
         self.check_at(key, rate, burst, Instant::now())
     }
@@ -120,12 +134,27 @@ impl RateTable {
                 bucket.last = now;
                 bucket
             }
-            None => shard.entry(key.to_owned()).or_insert(Bucket {
-                tokens: burst,
-                burst,
-                rate,
-                last: now,
-            }),
+            None => {
+                if shard.len() >= SHARD_BUCKETS {
+                    // Make room the way an LRU cache does: the bucket untouched for the longest goes.
+                    // The clients being served are the ones touched recently, so a flood of invented
+                    // keys churns its own entries; losing a bucket early only hands its owner a full
+                    // one on the next request, which is what an idle sweep does anyway.
+                    let coldest = shard
+                        .iter()
+                        .min_by_key(|(_, bucket)| bucket.last)
+                        .map(|(key, _)| key.clone());
+                    if let Some(coldest) = coldest {
+                        shard.remove(&coldest);
+                    }
+                }
+                shard.entry(key.to_owned()).or_insert(Bucket {
+                    tokens: burst,
+                    burst,
+                    rate,
+                    last: now,
+                })
+            }
         };
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
@@ -151,7 +180,8 @@ impl RateTable {
     }
 
     /// Forget buckets that are both idle for longer than `idle` and already back to full,
-    /// returning how many went away.
+    /// returning how many went away. This is the clock-driven bound; the count-driven one is the cap
+    /// in [`RateTable::check`], which is what survives a flood of keys that never go idle.
     ///
     /// A scan of every key that ever showed up is cheap but pointless on the request path, so
     /// this is meant for a periodic background task; it stops a stream of distinct client
@@ -183,6 +213,19 @@ impl RateTable {
                 before - shard.len()
             })
             .sum()
+    }
+
+    /// Whether any shard is at its cap, i.e. a new key is now evicting a cold one. The count alone
+    /// cannot tell a table full of invented keys from a merely busy one -- it sticks at the cap -- so
+    /// the maintenance service reports this next to it.
+    pub fn at_cap(&self) -> bool {
+        self.shards.iter().any(|shard| {
+            shard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len()
+                >= SHARD_BUCKETS
+        })
     }
 
     /// Buckets currently tracked. Nothing on the request path reads it; the maintenance
@@ -295,6 +338,23 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The first `n` keys that hash into shard 0, collected in one pass -- a key lands in a given
+    /// shard one time in `SHARDS`, so asking for them one at a time would re-scan the whole space
+    /// each time. Enough to fill exactly one shard.
+    fn shard_keys(n: usize) -> Vec<String> {
+        let mut out = Vec::with_capacity(n);
+        for i in 0.. {
+            let key = format!("site:{i}");
+            if shard_of(&key) == 0 {
+                out.push(key);
+                if out.len() == n {
+                    return out;
+                }
+            }
+        }
+        unreachable!()
+    }
 
     #[test]
     fn limit_key_picks_the_configured_dimension() {
@@ -418,6 +478,58 @@ mod tests {
         assert!(table.retry_after("fresh").is_some());
         assert_eq!(table.evict_idle(Duration::from_secs(3600)), 0);
         assert!(!table.is_empty());
+    }
+
+    /// A limit keyed on the client address the client chooses (`key: client_ip` behind a permissive
+    /// `real_ip_from`) turns every request into a new bucket, and the idle sweep does not take those
+    /// back: a bucket that spent a token still owes refill time, and [`RateTable::evict_idle`]
+    /// deliberately keeps those. Between two sweeps the table has to bound itself.
+    #[test]
+    fn the_table_bounds_itself_when_the_keys_are_invented() {
+        let table = RateTable::new();
+        let now = Instant::now();
+        for n in 0..MAX_BUCKETS + 8 * SHARDS {
+            assert!(
+                table.check_at(&format!("site:{n}"), 1_000_000, 2, now),
+                "the point here is the table's size, not the flood's rate"
+            );
+        }
+        assert!(
+            table.len() <= MAX_BUCKETS,
+            "{} buckets tracked, the cap is {MAX_BUCKETS}",
+            table.len()
+        );
+        assert!(table.at_cap(), "a table that filled up says so");
+    }
+
+    /// Room for a new key is made by dropping the coldest bucket in the shard, not the newest: a flood
+    /// of invented keys has to churn its own entries, not the ones the clients being served depend on.
+    #[test]
+    fn a_full_shard_makes_room_by_dropping_the_coldest() {
+        let table = RateTable::new();
+        let t0 = Instant::now();
+        let keys = shard_keys(SHARD_BUCKETS + 1);
+        for (n, key) in keys.iter().enumerate() {
+            assert!(
+                table.check_at(key, 1, 1, t0 + Duration::from_secs(n as u64)),
+                "every key is new, so every key gets its one token"
+            );
+        }
+        assert_eq!(
+            table.len(),
+            SHARD_BUCKETS,
+            "one shard cannot hold more than its share of the cap"
+        );
+        // `retry_after` answers for a tracked bucket that is out of tokens and for nothing else, so
+        // it says which of the two survived.
+        assert!(
+            table.retry_after(&keys[0]).is_none(),
+            "the coldest bucket is the one that made room"
+        );
+        assert!(
+            table.retry_after(&keys[keys.len() - 1]).is_some(),
+            "the bucket touched last has to survive"
+        );
     }
 
     #[test]
