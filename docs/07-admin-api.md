@@ -323,7 +323,7 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,354 项断言):
+已验的(`tmp/m3_check.sh`,350 项断言):
 
 - 没有 `server.admin` 就没有端口;配了它就一定有密码可查(写的或生成的),没有「不配凭据就匿名可读」这一档。
 - 没写 `password` 时:启动打印一个生成的 24 位并说明它只活到这个进程;重启就是另一个(新的能进、旧的 `401`);配置目录里不出现任何凭据文件,`check` 也不留东西;写了 `account: deploy-bot` 时启动行、`/whoami`、`POST /login`、登录日志都跟着叫那个名;`account` 带空格或写成空串 → `check` error;`PUT /account` 随那个文件一起没了 → `404`。`tmp/m3_check.sh` 逐条断言。
@@ -337,8 +337,9 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 - `GET /config/history` 与 `POST /config/rollback` 已经删掉,两个路径都是 `404`;缓存目录里那份副本与盘上正在服务的一致。
 - 入口文件改坏之后重启:console 说清为什么起不来、改用了哪份缓存,站点照样回得来(缓存里的相对 `root` 仍解析到配置目录),`/status` 的 `fallback` 指向缓存目录,`GET /config` 给的是那份坏文件;修好后 `POST /reload` 通过,`fallback` 回到 `null`,缓存刷成新那份。没有缓存时同样一份坏文件就是启动失败,原因里说明没有可用的上一次配置;`check` 不写缓存。
 - `GET /status` 里死掉的后端 `marked_down: true`,活着的 `false`。
-- 被拒绝的 `PUT` 不留半成品:文件里没有那段文本,代理照常服务。
+- 被拒绝的 `PUT` 不留半成品:校验阶段拒的根本没写;写进去之后才被后端池或站点证书拒下的,写入之前的原文被写回去(`ETag` 也不动),文件里没有那段文本,代理照常服务 —— 后一种在 `cargo test` 的 `a_refused_write_puts_the_entry_file_back` 里钉住,m3 覆盖的是前一种。
 - 版本号对得上但磁盘上还有一次没应用的手工改动 → `412` 并说明原因,那次改动仍在文件里;`POST /reload` 之后同一笔写入就通了。
+- 写入排到 apply 锁之后版本被别的变更推走 → `412`,一个字没写进去(锁内那次复查由 `cargo test` 的 `a_version_that_moved_while_the_write_queued_refuses_it`、`an_unapplied_edit_on_disk_refuses_a_write_that_expected_the_current_version`、`a_fragment_edit_that_queued_behind_another_change_writes_nothing` 钉住)。
 - 换行写的 flow 序列 `servers:` 能被 `PUT /upstreams/{name}/servers` 整段替换,文件仍解析,池子就是写进去的那一个。
 - 入口文件是符号链接时写入穿过链接落到目标,链接没被甩断;目标原本的 `0600` 没被洗成 `0644`。
 - 定义在 fragment 里的站点:`GET/PUT /sites/{name}` 点名那个 fragment(`X-Orbweb-File`)、入口文件一个字节不动、被拒的编辑把原文放回(不留被拒文本、站点继续服务),六轮「fragment 写入与 `SIGHUP` 同时打」之后文件仍然解析、只有一份定义 —— 这条覆盖的是 fragment 写与 reload 共用一把锁(`apply_inner`)那件事。

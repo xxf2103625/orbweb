@@ -16,7 +16,7 @@ cd web && pnpm lint              # oxlint
 ./tmp/m2_check.sh                # 端到端:323 项 curl 断言,约 90 秒
 ./tmp/cache_check.sh             # 响应缓存:170 项断言,约 70 秒
 ./tmp/watch_check.sh             # 配置 watcher:31 项断言(Linux 与 macOS 各 31),约 70 秒
-./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点增删改与启停、页面挂在自己的站点后面:354 项断言,约 3 分钟
+./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点增删改与启停、页面挂在自己的站点后面:350 项断言,约 3 分钟
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/ws_check.sh                # WebSocket 隧道:44 项断言,约 40 秒
 ./tmp/h2_check.sh                # 后端 HTTP/2:回源这一跳的 ALPN 与透传,20 项断言,约 20 秒
