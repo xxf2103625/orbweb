@@ -156,6 +156,14 @@ pub struct DiskCache {
     root: PathBuf,
 }
 
+/// Every writer of a temporary file numbers it with this, so no two writes -- two misses, two
+/// revalidations, or one of each -- can ever name the same file. `DiskCache::open` sweeps `tmp/` at
+/// startup, so a number that outlives its process costs nothing.
+fn next_tmp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 impl DiskCache {
     /// Open (creating if missing) the directory `server.cache.dir` names and rebuild the index from
     /// whatever is already in it.
@@ -300,6 +308,26 @@ impl DiskCache {
             .join(format!("{name}-{:016x}", tag_hash(tag.as_bytes())))
     }
 
+    /// Forget `key` -- and usually unlink its file -- only while the index still holds the entry the
+    /// caller is looking at. A re-admission renames a new file into place and replaces the index entry
+    /// between the caller's `peek` and here, and a repair decided from the *old* entry would then
+    /// forget the fresh entry and delete the fresh file: the good object disappears and the key is a
+    /// miss until somebody fetches it again. `true` means the entry really was ours to drop.
+    fn forget(&self, key: &MapKey, entry: &Arc<super::Entry>, unlink: bool) -> bool {
+        if self
+            .index
+            .peek(key)
+            .is_some_and(|current| !Arc::ptr_eq(&current, entry))
+        {
+            return false;
+        }
+        self.index.remove(key);
+        if unlink {
+            self.drop_file(key);
+        }
+        true
+    }
+
     fn drop_file(&self, key: &MapKey) {
         let path = self.path_of(key);
         if let Err(e) = fs::remove_file(&path)
@@ -330,7 +358,7 @@ impl DiskCache {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     log::warn!("cannot read {}: {e}", path.display());
                 }
-                self.index.remove(key);
+                self.forget(key, entry, false);
                 return None;
             }
         };
@@ -346,13 +374,13 @@ impl DiskCache {
         // so a disagreement about size means the file is not the one the index is describing: cut
         // short by a crash, replaced by something else, or the other half of a name collision.
         if size != entry.bytes as u64 || size < off {
-            log::warn!(
-                "dropping cached {}: file holds {size} bytes, the index expected {}",
-                path.display(),
-                entry.bytes
-            );
-            self.index.remove(key);
-            let _ = fs::remove_file(&path);
+            if self.forget(key, entry, true) {
+                log::warn!(
+                    "dropping cached {}: file holds {size} bytes, the index expected {}",
+                    path.display(),
+                    entry.bytes
+                );
+            }
             return None;
         }
         Some((file, off, size - off))
@@ -443,15 +471,14 @@ impl Storage for DiskCache {
         }
         // One temporary file per write, so two concurrent misses for the same key cannot write into
         // each other's file: the last one to finish renames its own file over the other's.
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "object".into());
-        let tmp = self.root.join("tmp").join(format!(
-            "{name}.{:08x}",
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let tmp = self
+            .root
+            .join("tmp")
+            .join(format!("{name}.{:08x}", next_tmp_seq()));
         let mut file = tokio::fs::File::create(&tmp)
             .await
             .map_err(|e| Error::because(ErrorType::InternalError, "cannot create cache file", e))?;
@@ -511,28 +538,34 @@ impl Storage for DiskCache {
             Ok(data) => data,
             Err(e) => {
                 log::warn!("cannot read {} for revalidation: {e}", path.display());
-                self.index.remove(&key);
+                self.forget(&key, &entry, false);
                 return Ok(false);
             }
         };
         if data.len() < off {
-            log::warn!(
-                "dropping cached {}: {} bytes, the frame needs {off}",
-                path.display(),
-                data.len()
-            );
-            self.index.remove(&key);
-            let _ = tokio::fs::remove_file(&path).await;
+            if self.forget(&key, &entry, true) {
+                log::warn!(
+                    "dropping cached {}: {} bytes, the frame needs {off}",
+                    path.display(),
+                    data.len()
+                );
+                let _ = tokio::fs::remove_file(&path).await;
+            }
             return Ok(false);
         }
         let body = data.len() - off;
         let mut out = frame(&entry.primary, key.1.as_ref(), &new_meta);
         out.extend_from_slice(&data[off..]);
-        let tmp = self.root.join("tmp").join(
+        // The same uniquifier as a miss write: a revalidation racing another revalidation -- or a
+        // miss, or a purge -- of the same key must not rename away the file the other is still
+        // writing, or the loser ends up pricing the index entry for a frame it never wrote.
+        let tmp = self.root.join("tmp").join(format!(
+            "{}.{:08x}",
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "object".into()),
-        );
+            next_tmp_seq()
+        ));
         let written = tokio::fs::write(&tmp, &out).await.is_ok()
             && tokio::fs::rename(&tmp, &path).await.is_ok();
         if !written {
@@ -1096,6 +1129,96 @@ mod tests {
                 .await
                 .expect("update_meta")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Two revalidations of one key must not fill the same temporary file: `update_meta` rewrites the
+    /// whole file, so a shared name means one of them renames a file the other is still writing -- and
+    /// then prices the index entry for the meta it *meant* to write, leaving a file whose size the next
+    /// reader calls bogus and drops.
+    #[tokio::test]
+    async fn overlapping_revalidations_do_not_share_a_temporary_file() {
+        let root = dir("revalidate-twice");
+        let cache: &'static DiskCache = Box::leak(Box::new(
+            DiskCache::open(&root, 1 << 20, 1 << 20).expect("open"),
+        ));
+        let url = "https://a.test/revalidated-twice";
+        store(cache, url, "", b"the body stays")
+            .await
+            .expect("store");
+        let key = CacheKey::new(url.as_bytes().to_vec(), "");
+        // Two metas of very different sizes: a frame written for one and priced as the other is a
+        // size disagreement the store reads as a broken file.
+        let long = "l".repeat(4000);
+        let small = meta_with(200, 600, &[("x-t", "1")]);
+        let large = meta_with(200, 600, &[("x-long", long.as_str())]);
+        let trace = span();
+        for round in 0..64 {
+            let (a, b) = tokio::join!(
+                cache.update_meta(&key, &small, &trace),
+                cache.update_meta(&key, &large, &trace),
+            );
+            assert!(
+                a.expect("small") && b.expect("large"),
+                "round {round}: both revalidations have to succeed, one of them found its temporary \
+                 file renamed away by the other"
+            );
+            // Whatever won the race, the file has to be the frame the index is pricing.
+            let map = map_key(&key);
+            let entry = cache.index.peek(&map).expect("still indexed");
+            let on_disk = fs::metadata(cache.path_of(&map)).expect("the file").len();
+            assert_eq!(
+                on_disk, entry.bytes as u64,
+                "round {round}: the file holds {on_disk} bytes, the index prices {}",
+                entry.bytes
+            );
+        }
+        assert_eq!(
+            fs::read_dir(root.join("tmp")).expect("tmp").count(),
+            0,
+            "every temporary file was renamed or removed"
+        );
+        let (_, body) = read_back(cache, url, "").await.expect("still a hit");
+        assert_eq!(body, b"the body stays".to_vec());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A size disagreement has to be settled against the index as it is *now*. A re-admission renames
+    /// a new file into place and replaces the index entry; a reader that captured the entry before
+    /// that sees a file that does not match it, and deleting on the strength of *its* entry would
+    /// unlink the fresh file and forget the fresh entry -- the good object goes away and the next
+    /// reader finds a missing file until the key is fetched again.
+    #[tokio::test]
+    async fn a_stale_read_does_not_delete_the_entry_that_replaced_it() {
+        let root = dir("stale-read");
+        let cache: &'static DiskCache = Box::leak(Box::new(
+            DiskCache::open(&root, 1 << 20, 1 << 20).expect("open"),
+        ));
+        let url = "https://a.test/resized";
+        store(cache, url, "", b"ten bytes.").await.expect("store");
+        let map = map_key(&CacheKey::new(url.as_bytes().to_vec(), ""));
+        let stale = cache.index.peek(&map).expect("indexed").clone();
+        let body = b"a much longer body than the first one, by a good deal";
+        store(cache, url, "", body).await.expect("re-store");
+        let fresh = cache.index.peek(&map).expect("re-indexed").clone();
+        assert_ne!(stale.bytes, fresh.bytes, "the two entries must differ");
+        assert!(
+            cache.open_for_read(&map, &stale).is_none(),
+            "the stale view cannot describe the new file"
+        );
+        assert!(
+            cache.index.peek(&map).is_some(),
+            "a read through an old entry cannot forget the entry that replaced it"
+        );
+        let on_disk = fs::metadata(cache.path_of(&map))
+            .expect("the fresh file survives a stale read")
+            .len();
+        assert_eq!(on_disk, fresh.bytes as u64);
+        // And the fresh entry still reads back, which is the whole point of not deleting it.
+        let (_, read) = read_back(cache, url, "")
+            .await
+            .expect("hit after the stale read");
+        assert_eq!(read, body.to_vec());
         let _ = fs::remove_dir_all(&root);
     }
 
