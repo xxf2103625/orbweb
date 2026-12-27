@@ -311,6 +311,7 @@
 | 配置格式 | YAML / TOML | YAML(延续既有 `conf.yaml` 习惯,注释友好) |
 | 缓存后端 | 仅内存 / 内存+磁盘 | 首版内存(带字节预算 + LRU),磁盘列为后续 |
 | 默认限速 | 关(现状)/ 默认 `rate: 50/s, burst: 100, key: client_ip` | **已定:关**。`limits` 未配就是没有 per-IP 防御,这是选择不是漏:默认值会误伤合法重客户端(打包机、健康检查打点),而误伤的表现是 503,比被攻击更难查;nginx 的 `limit_req`/`limit_conn` 默认也关。对外站点按站点显式配,见 [WORKLOG.md](WORKLOG.md) 6.48 |
+| 路径匹配与归一化的边界 | 维持「归一化 + 解码后匹配」/ 再往 nginx 的那套靠 | **待专门处理**(2026-12-28 记)。先把 h2 上归一化丢 `:authority` 这一条修掉(见 [WORKLOG.md](WORKLOG.md) 6.51),其余「哪些写法算同一条路径、兜底站点该不该接住它们」等线上攒到真实样本再定,不预先加规则 |
 | OCSP stapling | 做 / 不做 | **已定:不做**。Let's Encrypt 2025-08-06 关掉了 OCSP 服务,2025-05-07 起签发的证书里连 OCSP URL 都不写了 —— 本机那张 `backrun.cn` 的 AIA 只剩 `CA Issuers - URI:http://ye2.i.lencr.org/`,没有 OCSP URL,叶子也没有 CRL DP。没有可取的答案,也就没有可 stapling 的东西;Web PKI 的撤销信息现在由客户端取 CRL,不是服务端握手层的事 |
 
 ## 里程碑

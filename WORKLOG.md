@@ -1480,3 +1480,18 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 顺手把运维口径补进 `docs/11` 的已知限制表(原先只在 `docs/08` 的设计叙述里):站点挂在 TLS 监听口上,就要有一张证的 SAN 覆盖它的名字,三条出路任选(站点自己 `tls:`、`auto_tls` 自己签、或把名字印在监听口那张证的 SAN 上)。拿默认证「凑数」是刻意不做的:那会把一次干净的失败变成一句「服务器证明不了它是这个名字」的浏览器报错,把人指向错的地方。
 - 没动代码。
 
+### 6.51 攒了 34 个提交的部署上部署机,顺带逮到 h2 上归一化丢 `:authority`(已部署;修复在本地待验)
+
+**部署(2026-12-28 03:35-03:37)**:线上从 `8da3547`(sha `497ee66ea42a6400`,12-27 01:45 上机)换到 `d93ffa9`(sha `01bf182e8590c0c9`),中间 34 个提交、19 条动 `src/`(16 文件 `+2006 −422`)。流程照 `docs/05`:本地 `pnpm build` → rsync 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机 上 `cargo build --release --locked` 3m47s → 新二进制对线上配置 `check`(`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid`)→ 备份 `orbweb.prev-20261228-0337` → `install` + `mv -f` → 带 `--upgrade` 的 drop-in 两段交接。归位三核对:`MainPID` = pid 文件 = **3245947**,80/443/18080 同一个 pid,只剩这一个进程,drop-in 已删。公网探针(`tmp/deploy_probe.sh`,本地脚本,`tmp/` 不入库;80/443/18080 三条独立循环,每 0.3 秒一轮共 150 轮):80 **150/150 全 404**(裸 IP 的 Host 落兜底站点,与交接前一致)、443 **150/150 全 200**(不带 `-k`,证书链一起验过)、18080 `/healthz` 148 次 200 + **2 次 `000`**(03:36:51、03:37:12,两段交接各一次 —— 管理口交接空窗第三次复现,业务口照旧零掉)。`/ui/` 发的 bundle 与本机 `web/dist` 同为 `orbweb-B63xrWKi.js`。日志 client 字段的新写法在线上直接看得见:直连的行是 `ip:port`,穿 Cloudflare 的行是真实客户 IP 且**不再带前置的源端口**(`2b9ba14` 要修的就是这个)。
+
+**线上顺手验出来的 bug:h2 上归一化改写 URI 会把 `:authority` 一起丢掉,请求落到监听口的默认站点。**
+
+- 症状:部署后 `https://www.backrun.cn//` 回 404、日志写 `site=catchall`,而 `/` 回 200、`site=backrun`;`//index.html` 一样。本地最小夹具(TLS 监听口 + 一个 `default_site: true` 的兜底站点)对照:h2 下 `//` 与 `//index.html` 404,h1 下都 200 —— **只有 h2 中招**。
+- 根因:`replace_path` 用 `target.parse::<Uri>()` 重建 URI,纯路径形式不带 authority;h2 请求不发 `Host` 头,主机名只在 `uri.authority()` 里(`host_header` 的第二个分支),重写之后 `host_of` 得到空串,`table.find("")` 只能命中监听口的默认站点。h1 有 `Host` 头兜着,所以 `//admin` 那批断言全绿也看不见它。
+- 后果:凡是路径需要归一化的 h2 请求(`//`、`%2f`、`%2e` 这类)都会走错站点 —— 守卫、内容、日志与指标里的 `site=` 全换了人家那一格。兜底站点若有 `fallback: /index.html` 这种 SPA 回落,`//admin/x` 会拿 200 的回落页顶掉真站点的 401,等于 6.4x 那道归一化在 h2 上白做了一半。
+- 修复(本地已改,`src/proxy.rs`):`replace_path` 改走新的 `rebuilt_uri(current, target)`,只换 `path?query`,scheme 与 authority 原样带上。单测 `normalising_the_path_keeps_the_authority_that_carries_the_h2_host` 先证红(旧实现下 `left: None, right: Some("www.example.com")`)再证绿;`cargo test --all-features` 256/0、`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features` 无告警。
+- 端到端那条断言**没立起来**:先在 `tmp/m2.yaml` 加了个 `server_names: [part.test]`、`listen: [tls]` 的站点想区分「自己的站点」与「默认站点」,但 `part.test` 在这个监听口上已被 `redirect-part` 认领,配置直接不合法(`server name \`part.test\` is claimed by both \`redirect-part\` and \`tls-host\``),整套 m2 起不来(90 过 238 败)。夹具与断言都已还原(m2 回到 325 项那一版)。下次要补这条:给夹具证书加一个新 SAN(脚本生成 `tls.test` 那张时 `-addext subjectAltName` 多写一个名),或换一个在这个监听口上没被认领的名字。
+- 线上现状:部署机 跑的是**会丢 authority 的那一版**。今天线上带 `//` 的请求只有 1 条,还是扫描器的 `/boaform/adminformLogout//boaform/admin/login.asp`,落兜底站点回 404,没有内容错发,风险低;但带修复的二进制要尽快跟上(rsync + build + 交接约 6 分钟)。
+- 文档不用改:`docs/04:34` 说的是「location 匹配读归一化之后的路径」,这条一直成立,坏的是站点查找;实现约束写在 `rebuilt_uri` 的注释里。
+
+
