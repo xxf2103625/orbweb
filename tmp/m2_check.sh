@@ -568,7 +568,7 @@ want "redirect keeps the query" "$(hdrs static.test '/sub?a=1' | grep '^location
 want "redirected directory serves index" "$(req static.test /sub/ | tail -n +2)" '<h1>sub index</h1><a href="rel.txt">rel</a>'
 has "autoindex lists entries" "$(req static.test /listing/ | tail -n +2)" 'nofile.txt'
 want "missing file -> 404" "$(status static.test /nope.txt)" "404"
-want "traversal -> 404" "$(status static.test /%2e%2e%2f%2e%2e%2f%2e%2e%2fetc/passwd)" "404"
+want "traversal does not escape the root -> 404" "$(status static.test /%2e%2e%2f%2e%2e%2f%2e%2e%2fetc/passwd)" "404"
 want "POST to static -> 405" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Host: static.test' "$BASE/data.txt")" "405"
 has "static location applies its header map" "$(hdrs static.test /data.txt)" 'x-static: yes'
 want "unreadable file -> 403" "$(status static.test /unreadable.txt)" "403"
@@ -984,7 +984,14 @@ want "a fallback chain hands over to the link that exists" \
 want "a chain whose links are all missing is still a 404" "$(status spa.test /nochain/deep)" "404"
 want "fallback does not swallow POST" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Host: spa.test' "$BASE/deep/route")" "405"
-want "fallback does not swallow a refused path" "$(status spa.test /%2e%2e%2fetc/passwd)" "404"
+# `..` is resolved before the location is matched, the way nginx does it before find-config, so this
+# is now just `/etc/passwd`: no such file under the root, and the fallback answers the miss -- which
+# is what nginx's `try_files` does with the same request. What the fallback still must not swallow is
+# a path that is refused outright: a NUL never names a file, and a dot segment that reaches `decide`
+# without having been resolved is refused before any fallback is tried.
+want "a resolved dot segment is a miss the fallback answers" \
+  "$(req spa.test /%2e%2e%2fetc/passwd | tail -n +2)" '<h1>root index</h1>'
+want "fallback does not swallow a path with a NUL in it" "$(status spa.test /a%00.txt)" "404"
 want "a directory without its slash still redirects" \
   "$(hdrs spa.test /sub | grep '^location:')" 'location: /sub/'
 want "the fallback answer carries the entry file's own etag" \

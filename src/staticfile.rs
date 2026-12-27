@@ -532,6 +532,88 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+/// The bytes a URI path may carry unescaped: the unreserved set, the sub-delimiters, and the
+/// `:`/`@`/`[`/`]` a path legitimately holds. `?` and `#` are deliberately *not* in here -- a
+/// decoded `?` would otherwise split the rewritten target into a path and a query nobody asked for
+/// -- and neither is `%`: this runs on a decoded path, so a `%` that came out of a `%25` has to go
+/// back as `%25`, or the next reader (the upstream, or the next hop's own decode) would find an
+/// escape where the client sent a percent sign.
+const PATH_SAFE: &[u8] =
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/[]";
+
+/// Escape what a URI path cannot carry. `$uri` is decoded, so a target of `/v2$uri` for `/café`
+/// has to leave as `/v2caf%C3%A9`: `http::Uri` rejects the raw byte, and so would the upstream. The
+/// escaping is the inverse of [`decode_path`] over this set, which is what lets a path survive a
+/// rewrite without changing what it names: `/a%25b` decodes to `/a%b` and leaves as `/a%25b`.
+pub fn encode_uri_path(path: &[u8]) -> String {
+    if path.iter().all(|byte| PATH_SAFE.contains(byte)) {
+        // Every byte is in the ASCII set above, so there is nothing to fail on this copy.
+        return String::from_utf8_lossy(path).into_owned();
+    }
+    let mut out = String::with_capacity(path.len() + 8);
+    for byte in path {
+        if PATH_SAFE.contains(byte) {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// The pass nginx makes before it looks for a location: merge repeated slashes (`merge_slashes` is
+/// on by default) and resolve `.`/`..`, both on the *decoded* path, then re-escape the result so it
+/// is a URI path again. `None` says the request already reads this way and nothing has to move.
+///
+/// Location matching and the file lookup have to run on the same path, and a doubled slash is where
+/// they otherwise part company: `//admin/x` does not start with `/admin/`, so a guard written on
+/// that prefix -- `basic_auth:`, `access:`, `limits:` -- is skipped, while the file lookup drops
+/// the empty component ([`StaticSite::decide`]) and serves `<root>/admin/x` anyway. `%2f` decodes
+/// into the same doubled slash, so it opens the same door. A `..` is caught on the file side
+/// (`decide` refuses the component) but not on the matching side, which is the other half of what
+/// this closes.
+///
+/// Bytes that survive decoding as something a path cannot hold come back escaped, invalid UTF-8
+/// included, so the result is always a target `http::Uri` accepts -- and a path with a stray byte in
+/// front of it cannot keep its doubled slash by failing to normalise.
+pub fn normalize_path(raw: &str) -> Option<String> {
+    // The overwhelmingly common request is already in this shape; it should not pay for a decode, a
+    // split and two allocations to be told so.
+    if !raw.contains('%')
+        && !raw.contains("//")
+        && !raw.split('/').any(|part| part == "." || part == "..")
+    {
+        return None;
+    }
+    let decoded = decode_path(raw);
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in decoded.split(|byte| *byte == b'/') {
+        match part {
+            // A doubled slash, and a `.` that says nothing about where the file is.
+            b"" | b"." => {}
+            // Past the root there is nothing above the root: `nginx` clamps it the same way.
+            b".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut joined: Vec<u8> = Vec::with_capacity(decoded.len());
+    for part in parts {
+        joined.push(b'/');
+        joined.extend_from_slice(part);
+    }
+    if joined.is_empty() {
+        joined.push(b'/');
+    } else if decoded.ends_with(b"/") {
+        // `/admin//` is `/admin/`, and the trailing slash is what decides between a redirect, an
+        // index file and a plain file -- it has to survive the merge.
+        joined.push(b'/');
+    }
+    let encoded = encode_uri_path(&joined);
+    (encoded != raw).then_some(encoded)
+}
+
 /// The request path as the client sent it, with exactly one trailing slash and a leading one,
 /// so percent-escapes in the names it walked over survive the redirect.
 fn with_trailing_slash(raw_path: &str) -> String {
@@ -1273,6 +1355,10 @@ mod tests {
         ));
     }
 
+    /// A path that walks out of the base is refused, not resolved: `decide` never has to learn where
+    /// the base's parent lives. The proxy resolves `.`/`..` before it matches a location
+    /// ([`normalize_path`]), so these spellings reach it already merged -- what is pinned here is the
+    /// second net, and the only one for a caller that hands `decide` a path of its own.
     #[test]
     fn traversal_is_rejected_not_normalised() {
         let sandbox = Sandbox::new("traversal");
@@ -1323,6 +1409,55 @@ mod tests {
             no_base.decide("/x", &request("/a.txt", &none)),
             Decision::NotFound
         ));
+    }
+
+    /// The pass nginx runs before it looks for a location: slashes merged, dot segments resolved,
+    /// and the result escaped again so it is still a URI path.
+    #[test]
+    fn a_request_path_normalises_to_the_shape_locations_are_matched_on() {
+        for (raw, want) in [
+            ("//admin/secret.txt", "/admin/secret.txt"),
+            // `%2f` decodes into the doubled slash, so it opened the same hole.
+            ("/%2fadmin/secret.txt", "/admin/secret.txt"),
+            ("/admin//", "/admin/"),
+            ("/./admin/secret.txt", "/admin/secret.txt"),
+            ("/public/../admin/secret.txt", "/admin/secret.txt"),
+            ("/%2e%2e/admin/x", "/admin/x"),
+            ("/a/b/../../c", "/c"),
+            ("/a/..", "/"),
+            ("/..", "/"),
+            ("//", "/"),
+            // A stray byte in front of a doubled slash cannot keep that slash by failing to decode:
+            // what comes back out is the escaped spelling.
+            ("/%ff//x", "/%FF/x"),
+        ] {
+            assert_eq!(
+                normalize_path(raw).as_deref(),
+                Some(want),
+                "normalising {raw}"
+            );
+        }
+    }
+
+    /// The ordinary request is left byte for byte as the client sent it -- including an escape that
+    /// decodes to something a path cannot hold, since rewriting it would be a change nobody asked
+    /// for.
+    #[test]
+    fn an_already_normalised_path_is_left_alone() {
+        for raw in [
+            "/admin/secret.txt",
+            "/",
+            "/a+b",
+            "/café",
+            "/v1/users/42",
+            "/a%25b",
+            "*",
+        ] {
+            assert_eq!(normalize_path(raw), None, "{raw} needs no work");
+        }
+        // The two halves are each other's inverse over the safe set, which is the reason `/a%25b`
+        // needs no work above: decoding then re-escaping it has to land back on the same bytes.
+        assert_eq!(encode_uri_path(b"/a%b"), "/a%25b");
     }
 
     #[test]

@@ -405,6 +405,16 @@ impl ProxyHttp for Orbweb {
             return Ok(true);
         }
 
+        // The URI is normalised before anything reads it, the way nginx does before its
+        // find-config phase: repeated slashes merged, `.`/`..` resolved. Everything downstream --
+        // the location match, the file the path maps to, a rewrite target, the request line handed
+        // upstream, the access log -- then reads one and the same path, which is the only way a
+        // guard written on a prefix cannot be stepped around by spelling the slash twice. See
+        // [`staticfile::normalize_path`]; it returns `None` for the ordinary request.
+        if let Some(path) = staticfile::normalize_path(session.req_header().uri.path()) {
+            replace_path(session, &path);
+        }
+
         // Snapshot the routing table. `arc_swap::Guard` is not `Send`, so it must not be held
         // across an await: take the site out of it and drop the guard right away.
         let site = {
@@ -1639,26 +1649,6 @@ fn routing_path(session: &Session) -> String {
     String::from_utf8(staticfile::decode_path(raw)).unwrap_or_else(|_| raw.to_string())
 }
 
-/// Escape what a URI path cannot carry. `$uri` is decoded, so a target of `/v2$uri` for
-/// `/café` has to leave as `/v2caf%C3%A9`: `http::Uri` rejects the raw byte, and so would the
-/// upstream. An escape the client already sent (`%41`) is left as it is.
-fn encode_uri_path(path: &str) -> String {
-    const SAFE: &[u8] =
-        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/%[]";
-    if path.bytes().all(|b| SAFE.contains(&b)) {
-        return path.to_string();
-    }
-    let mut out = String::with_capacity(path.len() + 8);
-    for byte in path.bytes() {
-        if SAFE.contains(&byte) {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 fn content_length(session: &Session) -> Option<u64> {
     session
         .req_header()
@@ -1694,6 +1684,28 @@ fn set_path(session: &mut Session, target: &str) {
     match with_query.parse::<http::Uri>() {
         Ok(uri) => session.req_header_mut().set_uri(uri),
         Err(e) => log::warn!("rewrite target `{target}` is not a usable path: {e}"),
+    }
+}
+
+/// Replace the request path with a normalised spelling of itself, query string untouched.
+/// [`set_path`] is for a `rewrite` target and reads `?` and `://` out of the string it is handed;
+/// this has a path that has already been decoded, resolved and re-escaped, and `/a://b` must not be
+/// mistaken for a target that names a host.
+///
+/// A request line in absolute form (`GET http://host/a//b`) comes back out in origin-form, which is
+/// what a reverse proxy forwards to a backend anyway -- nginx builds the upstream request from the
+/// normalised URI and never from the original line either.
+fn replace_path(session: &mut Session, path: &str) {
+    let target = match session.req_header().uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    };
+    match target.parse::<http::Uri>() {
+        Ok(uri) => session.req_header_mut().set_uri(uri),
+        // Nothing downstream can be fooled by a path this refused to build, because it is the path
+        // the client sent that keeps being used; say so, since the guard that path skipped is the
+        // interesting part.
+        Err(e) => log::warn!("normalised path `{path}` is not a usable URI path: {e}"),
     }
 }
 
@@ -1743,8 +1755,13 @@ fn expand_vars(template: &str, session: &Session) -> String {
             "host" => out.push_str(&normalize_host(&host_of(session))),
             "scheme" => out.push_str(if is_tls(session) { "https" } else { "http" }),
             // `$uri` is the decoded path nginx matches locations on, put back into the escaped
-            // form a URI accepts, exactly as nginx re-escapes it when building the target.
-            "uri" | "path" => out.push_str(&encode_uri_path(&routing_path(session))),
+            // form a URI accepts, exactly as nginx re-escapes it when building the target -- and
+            // with `%` escaped, so a path that names a percent sign still names it after the trip.
+            "uri" | "path" => {
+                out.push_str(&staticfile::encode_uri_path(
+                    routing_path(session).as_bytes(),
+                ));
+            }
             "query" => out.push_str(session.req_header().uri.query().unwrap_or_default()),
             "request_uri" => out.push_str(&request_target(session)),
             // Nothing after `$`: a literal dollar sign.

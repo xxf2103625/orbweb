@@ -746,4 +746,45 @@ mod tests {
         assert_eq!(&*open.limit_ns, "shop /open");
         assert_eq!(&*rest.limit_ns, "shop");
     }
+
+    /// The bypass the prefix guards depend on: `//admin/x` does not start with `/admin/`, so the
+    /// location that answers is the open catch-all, while the file lookup drops the empty component
+    /// and serves the guarded file anyway. [`crate::staticfile::normalize_path`] is what closes it,
+    /// so both halves are pinned here rather than in either one alone.
+    #[test]
+    fn a_doubled_slash_reaches_the_guarded_prefix_only_once_normalised() {
+        let site = build(&gated_site(vec![
+            // No gates of its own, so the site's `deny 127.0.0.0/8` is what watches this prefix.
+            LocationConfig {
+                path: "/admin/".into(),
+                upstream: Some("x".into()),
+                ..Default::default()
+            },
+            LocationConfig {
+                path: "/".into(),
+                upstream: Some("x".into()),
+                access: vec![rule("allow", "all")],
+                ..Default::default()
+            },
+        ]));
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().expect("loopback");
+        let raw = "//admin/secret.txt";
+        assert_eq!(
+            match_location(&site, raw),
+            Some(1),
+            "the raw spelling picks the catch-all -- that is the bypass"
+        );
+        assert!(
+            site.locations[1].acl.allows(loopback),
+            "and that catch-all lets it through"
+        );
+        let normalized =
+            crate::staticfile::normalize_path(raw).expect("a doubled slash is worth normalising");
+        assert_eq!(normalized, "/admin/secret.txt");
+        assert_eq!(match_location(&site, &normalized), Some(0));
+        assert!(
+            !site.locations[0].acl.allows(loopback),
+            "so the guard the site wrote is the one that answers"
+        );
+    }
 }

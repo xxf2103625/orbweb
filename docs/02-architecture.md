@@ -23,7 +23,8 @@
 
 ```mermaid
 flowchart TD
-  A[连接进入 listener] --> B{Host 归一化后<br/>命中站点?}
+  A[连接进入 listener] --> A0[URI 归一化<br/>合并重复斜杠、解 . 与 ..]
+  A0 --> B{Host 归一化后<br/>命中站点?}
   B -- 否 --> B1[兜底站点 / 404]
   B -- 是 --> C{限速:rate 令牌桶<br/>concurrent 槽位}
   C -- 超限 --> C1[429 / 自定义状态<br/>带 Retry-After]
@@ -55,7 +56,7 @@ flowchart TD
 顺序里两处刻意的设计:
 
 - **限速在认证之前**(nginx 的 preaccess 早于 access)。否则每个不带凭据的洪水请求都要过一次 bcrypt,`limits.rate` 形同虚设。
-- **匹配与文件查找用同一个解码后的路径**。`staticfile::decode_path` 既给 location 匹配用也给文件系统用,`/%61dmin/secret.txt` 不会绕过 `/admin/` 的守卫。
+- **URI 在查站点之前先归一化,之后所有人都读同一份**。`staticfile::normalize_path` 做的是 nginx 在 find-config 之前那一步:percent-decode、合并重复斜杠(`merge_slashes` 默认开)、解 `.`/`..`,再按 URI 规则重新转义写回请求。location 匹配、静态文件映射、`rewrite` 目标、转发给后端的请求行、访问日志因此读的都是同一条路径。少了这一步,`//admin/x` 不以 `/admin/` 开头,那条前缀上的 `basic_auth:`、`access:`、`limits:` 一起被绕过,而文件查找把空段丢掉、照样把 `<root>/admin/x` 送出去;`%2f` 解码出来的就是同一个重复斜杠,是同一个洞的另一半。`/%61dmin/secret.txt` 这类编码变体靠的是两边共用 `staticfile::decode_path`。
 
 ## 状态与数据结构
 
