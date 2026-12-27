@@ -345,14 +345,14 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 - 换行写的 flow 序列 `servers:` 能被 `PUT /upstreams/{name}/servers` 整段替换,文件仍解析,池子就是写进去的那一个。
 - 入口文件是符号链接时写入穿过链接落到目标,链接没被甩断;目标原本的 `0600` 没被洗成 `0644`。
 - 定义在 fragment 里的站点:`GET/PUT /sites/{name}` 点名那个 fragment(`X-Orbweb-File`)、入口文件一个字节不动、被拒的编辑把原文放回(不留被拒文本、站点继续服务),六轮「fragment 写入与 `SIGHUP` 同时打」之后文件仍然解析、只有一份定义 —— 这条覆盖的是 fragment 写与 reload 共用一把锁(`apply_inner`)那件事。
-- `POST /cache/purge` 的 `url`/`prefix` 语义与没开缓存时的 `409`(断言在 `tmp/cache_check.sh`,77 项里含 `url` 精确、`prefix` 前缀、没开缓存 409 三种)。
+- `POST /cache/purge` 的 `url`/`prefix` 语义与没开缓存时的 `409`(断言在 `tmp/cache_check.sh`,173 项里含 `url` 精确、`prefix` 前缀、没开缓存 409 三种)。
 - 一个密码读写通吃:`GET /status`、`/metrics`、`PUT /config` 用的是同一个 `Authorization` 头;不带与不对都是 `401`(`403` 只留给来源地址与 CSRF 两件事)。
 - `allow: []` 的那个实例:API 回 `403` 并点名这条设置,`/healthz` 仍 `200`,启动日志写明「没有来源地址被允许」。
 - `unix:` 那个实例:socket 是 `0600`,对的密码在上面读得到 `/metrics`、错的密码一样 `401`,第二个进程遇到有人在听的名字不抢、崩溃留下的文件下次启动清掉。
 - `check`:`unix:/path` 通过;`unix:` 后面没路径、`allow` 项不像地址、`password` 写成空串都被拒绝;`password` 短于 12 字符只警告。旧的 `token:`/`tokens:` 现在是 `unknown field \`token\`, expected one of \`listen\`, \`account\`, \`password\`, \`allow\`, \`real_ip_from\`, \`audit_log\`, \`ui\``。
 - 审计的 `actor`:带了 `X-Orbweb-Actor` 取那个值,没带就是配置里那个账号名(默认 `orbweb`;cookie 登录也是它,不是「某个浏览器」)。
 - 审计的 `note` 与日志行尾的 ` note="…"`(`tmp/m3_check.sh` 逐条断言):中文备注按原样进审计行;备注里的 `%0A` 变成空格,所以一次变更仍只多一行(断言审计行数);不带这个头时那一行里没有 `note` 键;250 字的备注截到 200 字;被拒的写带着备注回 `422`,日志行尾照样有 ` note="…"`,但不多审计行。
-- 日志的两种读法(`tmp/logs_check.sh`,36 项):只进 stderr 的访问行与进文件的访问行出现在同一条流里;`slow` 行归 `error`;`kind=both` 按 `seq` 有序;认不出的 `kind` 是 `400`;密码读得到、错密码与不带都是 `401`;`follow=0` 读完即断;订阅之后写的行自己到达并带数字 id;按 id 续传不重不漏;环形缓冲写满后续传得到 `gap` 并报出丢了几行;超过 8 KiB 的行在流里截断、在文件里完整。
+- 日志的两种读法(`tmp/logs_check.sh`,39 项):只进 stderr 的访问行与进文件的访问行出现在同一条流里;`slow` 行归 `error`;`kind=both` 按 `seq` 有序;认不出的 `kind` 是 `400`;密码读得到、错密码与不带都是 `401`;`follow=0` 读完即断;订阅之后写的行自己到达并带数字 id;按 id 续传不重不漏;环形缓冲写满后续传得到 `gap` 并报出丢了几行;超过 8 KiB 的行在流里截断、在文件里完整。
 - 后端集合运行期增删:`GET /status` 里池子跟着 `PUT` 变,新池子立刻接流量。
 - `GET /sites`:文件里定义的每一行都在(`name`/`server_names`/`listen`/`enabled`/`live`/`locations`/`upstreams`/`file`),定义在 fragment 里的那一行点名那个 fragment;有人改了 fragment 还没应用 → 那几行 `live: false`,`POST /reload` 之后回到 `true`。
 - `PUT /sites/{name}/enabled`:不带 `If-Match` → 412,错密码 → 401,未知站点 → 404,正文缺 `enabled` → 422;关掉站点 → 版本 +1、文件里多出 `enabled: false` 那一行(邻居的注释不动)、那个名字得到 orbweb 自己的 404;再关一次 → `200` 但 `unchanged: true` 且版本不动;关一个单行 flow 写法的站点 → 422 并说明「没有那一行可改」,文件保持原样。

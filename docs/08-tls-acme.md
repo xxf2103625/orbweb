@@ -185,7 +185,7 @@ orbweb 不认识任何 DNS provider。它只跑一个程序,契约全在环境�
 
 ## 验证方式
 
-`tmp/acme_check.sh`(需要 pebble 与 pebble-challtestsrv,脚本头部有取法)。它把 pebble 配成「验证端口 8080、签 120 秒证书」,于是续期窗口在签发后约一分钟打开,续期与热替换在同一次运行里可观测。47 项断言全绿:
+`tmp/acme_check.sh`(需要 pebble 与 pebble-challtestsrv,脚本头部有取法)。它把 pebble 配成「验证端口 8080、签 120 秒证书」,于是续期窗口在签发后约一分钟打开,续期与热替换在同一次运行里可观测。66 项断言全绿:
 
 - `check` 接受这份 auto_tls 配置,并 warn 验证 listener 不在 80。
 - 仓库为空时:`acme.test` 的握手**失败**(没有覆盖这个名字的证),不带 SNI 的握手与 `fallback.test` 的握手都拿到 listener 自带的 `tls.cert`,`-tls1_2` 在空 acceptor 上也能握手(1.2 的密码套件选择比 1.3 更早需要证书),`/certs` 的 `sni_unmatched` 已经 +1。
