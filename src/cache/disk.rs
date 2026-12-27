@@ -686,38 +686,35 @@ impl HandleMiss for DiskMiss {
         Ok(())
     }
 
-    async fn finish(self: Box<Self>) -> Result<MissFinishType> {
-        // The store is a shared reference, so it survives taking the rest of `self` apart.
+    async fn finish(mut self: Box<Self>) -> Result<MissFinishType> {
+        // Nothing is moved out of `self` here: `DiskMiss` has a `Drop`, and a partially moved value
+        // cannot drop. What this path consumes is taken with `mem::take`; the file handle is closed
+        // when this function returns, which is soon enough -- renaming a file another handle still
+        // had open is fine on every platform orbweb runs on.
         let store = self.store;
-        let this = *self;
-        if this.too_big {
-            drop(this.file);
-            let _ = tokio::fs::remove_file(&this.tmp).await;
-            // `Created(0)` is how this trait says "nothing was admitted".
+        if self.too_big {
+            // `Created(0)` is how this trait says "nothing was admitted"; `Drop` takes the file.
             return Ok(MissFinishType::Created(0));
         }
-        let mut file = this.file;
-        file.flush().await.map_err(|e| {
+        self.file.flush().await.map_err(|e| {
             Error::because(ErrorType::InternalError, "cannot flush a cache file", e)
         })?;
-        drop(file);
         // The rename is what makes the object visible, and it is atomic: a reader either sees the
         // whole body or nothing. No fsync -- see the module comment.
-        if let Err(e) = tokio::fs::rename(&this.tmp, &this.path).await {
+        if let Err(e) = tokio::fs::rename(&self.tmp, &self.path).await {
             log::warn!(
                 "cannot move a stored response into {}: {e}",
-                this.path.display()
+                self.path.display()
             );
-            let _ = tokio::fs::remove_file(&this.tmp).await;
             return Ok(MissFinishType::Created(0));
         }
-        let key = this.key.clone();
+        let key = self.key.clone();
         let stored = store.index.put_with(
-            this.key,
-            this.primary,
-            this.meta,
+            std::mem::take(&mut self.key),
+            std::mem::take(&mut self.primary),
+            std::mem::take(&mut self.meta),
             Bytes::new(),
-            FRAME + this.tag.len() + this.written,
+            FRAME + self.tag.len() + self.written,
             &mut |victim| store.drop_file(victim),
         );
         if stored == 0 {
@@ -725,6 +722,24 @@ impl HandleMiss for DiskMiss {
             store.drop_file(&key);
         }
         Ok(MissFinishType::Created(stored))
+    }
+}
+
+impl Drop for DiskMiss {
+    fn drop(&mut self) {
+        // `HandleMiss`'s own words: a handler dropped without `finish` means the write failed. That
+        // is what happens when the upstream dies mid-body, when the client hangs up, and when
+        // `write_body` returns an error and pingora gives up on the admission -- and nothing else
+        // can reach what is left behind: no index entry points at the temporary, so no purge, no
+        // eviction and no budget will, and the sweep of `<dir>/tmp/` runs at start-up only. Without
+        // this a long-running proxy keeps one half-body file per abandoned stream until the next
+        // restart.
+        //
+        // After a successful `finish` the file has been renamed away, so this finds nothing; and a
+        // temporary's name carries a per-write sequence number, so it cannot find a newer write's
+        // file either. Synchronous because it is one unlink of a file this struct just created, on
+        // the path where nobody is waiting for the answer.
+        let _ = std::fs::remove_file(&self.tmp);
     }
 }
 
@@ -1168,6 +1183,47 @@ mod tests {
             fs::read_dir(root.join("tmp")).expect("tmp").count(),
             0,
             "a temporary file from a dead process is gone"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The same cleanup one process lifetime earlier, for a process that never dies: an admission
+    /// that is abandoned rather than finished has to take its temporary with it, because the
+    /// start-up sweep is the only other thing that ever looks in `<dir>/tmp/`.
+    #[tokio::test]
+    async fn an_abandoned_body_leaves_no_temporary_behind() {
+        let root = dir("abandoned");
+        let cache: &'static DiskCache = Box::leak(Box::new(
+            DiskCache::open(&root, 1 << 20, 1 << 20).expect("open"),
+        ));
+        let key = CacheKey::new(b"https://a.test/abandoned".to_vec(), "");
+        let mut miss = cache
+            .get_miss_handler(&key, &meta(200, 60), &span())
+            .await
+            .expect("a miss handler");
+        miss.write_body(Bytes::from("half a body"), false)
+            .await
+            .expect("collect a chunk");
+        assert_eq!(
+            fs::read_dir(root.join("tmp")).expect("tmp").count(),
+            1,
+            "the body is being collected in the temporary directory"
+        );
+
+        // No `finish`: this is the stream that died, or the client that hung up.
+        drop(miss);
+
+        assert_eq!(
+            fs::read_dir(root.join("tmp")).expect("tmp").count(),
+            0,
+            "dropping the handler unlinks what it was collecting"
+        );
+        assert_eq!(cache.entry_count(), 0, "and nothing was indexed");
+        assert!(
+            read_back(cache, "https://a.test/abandoned", "")
+                .await
+                .is_none(),
+            "and the half body is not readable as a stored response"
         );
         let _ = fs::remove_dir_all(&root);
     }
