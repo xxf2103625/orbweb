@@ -11,11 +11,11 @@ cargo clippy --all-targets -- -D warnings
 rustfmt --edition 2024 --check src/*.rs
 cd web && pnpm install           # 前端依赖(只有 `web/` 需要 node)
 cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
-cd web && pnpm test              # 前端单元(vitest,170 项)
+cd web && pnpm test              # 前端单元(vitest,214 项)
 cd web && pnpm lint              # oxlint
-./tmp/m2_check.sh                # 端到端:309 项 curl 断言,约 40 秒
+./tmp/m2_check.sh                # 端到端:323 项 curl 断言,约 90 秒
 ./tmp/cache_check.sh             # 响应缓存:170 项断言,约 70 秒
-./tmp/watch_check.sh             # 配置 watcher:27 项断言(Linux 与 macOS 各 27),约 45 秒
+./tmp/watch_check.sh             # 配置 watcher:31 项断言(Linux 与 macOS 各 31),约 70 秒
 ./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点增删改与启停、页面挂在自己的站点后面:354 项断言,约 3 分钟
 ./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:55 项断言,约 10 秒
 ./tmp/ws_check.sh                # WebSocket 隧道:44 项断言,约 40 秒
