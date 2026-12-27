@@ -116,6 +116,7 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 - **短寿命 CA**:如果 CA 签出的证书寿命本来就短于 `renew_before`(pebble、多数私有 CA),签发成功后不会每分钟重下一单:下一次下单排在 `(剩余寿命 - renew_before)`,已经必然在窗口内时排 `renew_before/4`(最少 60s),并 warn 一次说明这个 CA 满足不了那个窗口。
 - **账户**:`dir/account.json` 在就先 `from_credentials`,不在就注册一次并**立刻**落盘(LE 按 IP 统计注册数,注册成功却没存下密钥比重试一次贵得多)。`ca_root` 用来信任 pebble 或私有 ACME 的根。账户相关的错误都带上文件名与 CA 地址,否则「删掉 account.json 重来」这条出路没人知道。
 - **退避**:按 primary 名 `60s · 2^(n-1)`,封顶 6h;连续第 3 次失败 `log::error!` **一次**,之后同一个原因不再每小时刷屏;成功即清零,但成功也会把该名字排到上面那条时间。`GET /certs` 的 `pending` 给出 `failures` / `error` / `retry_in_secs`(只列真失败的,成功后排定的复查不算)。
+- **CA 不回话不等于一直等**:`instant-acme` 自己的 hyper client 既没有连接超时也没有响应超时,所以一次「TCP 连上了,从此不回话」的 CA(DNS 切过去被黑洞的地址、吞掉 socket 的出口代理、被压垮的私有 CA)会把续期任务钉在那一个 `await` 上:没有错误行、没有退避、不会重试,而 `GET /certs` 一直把那张正在过期的证报成有效。所以每一次 CA 请求都在 orbweb 侧套了期限:单发请求 60s,两个轮询调用(`poll_ready` / `poll_certificate`)240s —— 故意大于库自带的 180s,CA 只是验证得慢时该看到的是库那句(它知道是哪张 order、在等什么),这条外线只管库看不见的那种「一次请求彻底不回话」。超时算一次失败,走上面那条退避,消息点名卡在哪一步(`new order for shop.example.com: the CA did not answer within 1m`)。CA 真回了话就一个字不改:包装只加步骤名,problem document 本身才是诊断。
 - **兜底**:失败只更新状态,绝不把仓库里的旧证摘掉;新站在拿到第一张证之前,HTTP 侧一直正常,但 **TLS 握手对它失败**(名字还没有覆盖它的证,见「SNI 逐连接选证」),不是悄悄发一张别的站点的证。
 - **重启**:`AcmeService::start` 先 `restore()` 扫 `dir/certs/*` 装回仓库,并打一行 `N issued certificate(s) restored from <dir>`;恢复回来的名字算「已签发」,所以重启后只续期、不重复首签。CA 完全不可达时,重启后的进程仍然服务上个月的证书。目录名只决定文件放哪,**能服务哪些名字以 SAN 列表为准**;目录名不在 SAN 里会 warn,并且不会替那个名字挡下单。
 

@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
-    NewOrder, Order, OrderStatus, RetryPolicy,
+    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Error as AcmeError,
+    Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
@@ -317,6 +317,20 @@ pub struct Acme {
 /// polls its own API until the record is live, legitimately takes minutes; one that has wedged must
 /// not hold the renewal sweep forever.
 const DNS_HOOK_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// One request to the CA. `instant-acme` builds its own hyper client with no connect timeout and no
+/// response timeout, so a CA that accepts the TCP connection and then stops talking -- an address
+/// black-holed after a DNS change, an egress proxy that swallows the socket, a pebble wedged under a
+/// load test -- parks the renewal task inside that one `await`: no error line, no backoff, no retry,
+/// while `/certs` keeps showing a certificate that is running out. The CA is a third party on the
+/// public internet; waiting longer for it is never worth waiting forever.
+const CA_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The two polling calls, which carry the crate's own 180 s budget. The outer deadline is
+/// deliberately larger: for a CA that validates slowly, the crate's own timeout is the better message
+/// (it knows the order and what it was waiting for). This one is only for a single request inside the
+/// polling loop that goes silent, which the crate cannot see.
+const CA_POLL_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// The first wait after a failed order, and the longest the backoff ever grows to.
 const RETRY_FLOOR: Duration = Duration::from_secs(60);
@@ -675,16 +689,20 @@ impl Acme {
                     ));
                 }
                 let builder = self.builder()?;
-                builder
-                    .from_credentials(credentials)
-                    .await
-                    .map_err(|e| format!("ACME account ({} @ {url}): {e}", path.display()))
+                ca_call(
+                    &format!("ACME account ({} @ {url})", path.display()),
+                    CA_REQUEST_TIMEOUT,
+                    builder.from_credentials(credentials),
+                )
+                .await
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let contact: Vec<&str> = contacts.iter().map(String::as_str).collect();
                 let builder = self.builder()?;
-                let (account, credentials) = builder
-                    .create(
+                let (account, credentials) = ca_call(
+                    &format!("ACME registration ({url})"),
+                    CA_REQUEST_TIMEOUT,
+                    builder.create(
                         &NewAccount {
                             contact: &contact,
                             terms_of_service_agreed: true,
@@ -692,9 +710,9 @@ impl Acme {
                         },
                         url.clone(),
                         None,
-                    )
-                    .await
-                    .map_err(|e| format!("ACME registration ({url}): {e}"))?;
+                    ),
+                )
+                .await?;
                 self.write_private(
                     &path,
                     &serde_json::to_string(&credentials).unwrap_or_default(),
@@ -751,10 +769,12 @@ impl Acme {
         let account = self.account().await?;
         let identifiers: Vec<Identifier> =
             names.iter().map(|n| Identifier::Dns(n.clone())).collect();
-        let mut order = account
-            .new_order(&NewOrder::new(&identifiers))
-            .await
-            .map_err(|e| format!("new order for {}: {e}", names.join(", ")))?;
+        let mut order = ca_call(
+            &format!("new order for {}", names.join(", ")),
+            CA_REQUEST_TIMEOUT,
+            account.new_order(&NewOrder::new(&identifiers)),
+        )
+        .await?;
 
         let dns01 = self.cfg.dns01();
         let alpn01 = self.cfg.alpn01();
@@ -772,8 +792,15 @@ impl Acme {
         let mut published_alpn = tlsalpn::Published::new(&self.alpn);
         {
             let mut authorizations = order.authorizations();
-            while let Some(result) = authorizations.next().await {
-                let mut authz = result.map_err(|e| format!("authorization: {e}"))?;
+            loop {
+                // Each authorization is fetched lazily, so this is a CA round trip too.
+                let Some(mut authz) = ca_call("authorization", CA_REQUEST_TIMEOUT, async {
+                    authorizations.next().await.transpose()
+                })
+                .await?
+                else {
+                    break;
+                };
                 // Kept for the error message below: `challenge` borrows the authorization
                 // mutably for the rest of the block.
                 let url = authz.url().to_string();
@@ -810,10 +837,7 @@ impl Acme {
                         "auto_tls: {} name(s) awaiting a TLS-ALPN-01 validation",
                         self.alpn.len()
                     );
-                    challenge
-                        .set_ready()
-                        .await
-                        .map_err(|e| format!("challenge ready: {e}"))?;
+                    ca_call("challenge ready", CA_REQUEST_TIMEOUT, challenge.set_ready()).await?;
                     continue;
                 }
                 if dns01 {
@@ -846,10 +870,7 @@ impl Acme {
                 // a request that arrives before the answer is in the map is a 404 and a failed
                 // order.
                 self.challenges.publish(&token, key_authorization.as_str());
-                challenge
-                    .set_ready()
-                    .await
-                    .map_err(|e| format!("challenge ready: {e}"))?;
+                ca_call("challenge ready", CA_REQUEST_TIMEOUT, challenge.set_ready()).await?;
             }
         }
 
@@ -867,18 +888,21 @@ impl Acme {
                 tokio::time::sleep(self.cfg.dns_propagate).await;
             }
             let mut authorizations = order.authorizations();
-            while let Some(result) = authorizations.next().await {
-                let mut authz = result.map_err(|e| format!("authorization: {e}"))?;
+            loop {
+                let Some(mut authz) = ca_call("authorization", CA_REQUEST_TIMEOUT, async {
+                    authorizations.next().await.transpose()
+                })
+                .await?
+                else {
+                    break;
+                };
                 if !matches!(authz.status, AuthorizationStatus::Pending) {
                     continue;
                 }
                 let Some(mut challenge) = authz.challenge(ChallengeType::Dns01) else {
                     continue;
                 };
-                challenge
-                    .set_ready()
-                    .await
-                    .map_err(|e| format!("challenge ready: {e}"))?;
+                ca_call("challenge ready", CA_REQUEST_TIMEOUT, challenge.set_ready()).await?;
             }
         }
 
@@ -887,10 +911,16 @@ impl Acme {
         // 自己没有 error),`poll_ready` 于是回来 `Ok(Invalid)`,一句话里没有任何名字;pebble 会把
         // 原因挂在 order 上,`poll_ready` 直接报错。两种都要点名是哪个名字 —— 现场最常见的原因是
         // 那个名字根本没有 A 记录,或者还指着旧机器。
-        let failed = match order.poll_ready(&retry).await {
+        let failed = match ca_call(
+            "order never became ready",
+            CA_POLL_TIMEOUT,
+            order.poll_ready(&retry),
+        )
+        .await
+        {
             Ok(OrderStatus::Ready) => None,
             Ok(other) => Some(format!("order never became ready (status {other:?})")),
-            Err(e) => Some(format!("order never became ready: {e}")),
+            Err(why) => Some(why),
         };
         if let Some(base) = failed {
             let named = refused_names(&mut order).await;
@@ -913,21 +943,17 @@ impl Acme {
         let key_pem = match &order_key {
             Some(key) => {
                 let csr = key.csr(names)?;
-                order
-                    .finalize_csr(&csr)
-                    .await
-                    .map_err(|e| format!("finalize: {e}"))?;
+                ca_call("finalize", CA_REQUEST_TIMEOUT, order.finalize_csr(&csr)).await?;
                 key.private_key_pem()
             }
-            None => order
-                .finalize()
-                .await
-                .map_err(|e| format!("finalize: {e}"))?,
+            None => ca_call("finalize", CA_REQUEST_TIMEOUT, order.finalize()).await?,
         };
-        let chain_pem = order
-            .poll_certificate(&retry)
-            .await
-            .map_err(|e| format!("certificate: {e}"))?;
+        let chain_pem = ca_call(
+            "certificate",
+            CA_POLL_TIMEOUT,
+            order.poll_certificate(&retry),
+        )
+        .await?;
         drop(published);
         self.install(names, &chain_pem, &key_pem)
     }
@@ -1231,6 +1257,26 @@ impl Acme {
     }
 }
 
+/// One CA round trip under a deadline, with the step named in both outcomes. Every ACME request in
+/// this file goes through here. The name is what makes a timeout findable: "the CA did not answer"
+/// without the step is a search through the order's shape, while "new order for shop.example.com:
+/// the CA did not answer within 1m" says which call hung and against what.
+///
+/// A CA answer keeps its own words: the wrapper adds the step name and nothing else, because the
+/// CA's problem document is the diagnosis.
+async fn ca_call<T, F>(what: &str, limit: Duration, fut: F) -> Result<T, String>
+where
+    F: Future<Output = Result<T, AcmeError>>,
+{
+    match tokio::time::timeout(limit, fut).await {
+        Err(_) => Err(format!(
+            "{what}: the CA did not answer within {}",
+            human_duration(limit)
+        )),
+        Ok(result) => result.map_err(|e| format!("{what}: {e}")),
+    }
+}
+
 /// 这张作废的 order 里,CA 认为哪个名字验证不了,以及它给的原因。
 ///
 /// order 是原子的:一个名字失败整单作废,而 `status Invalid` 不点名。验证结果是写在各自的
@@ -1239,9 +1285,18 @@ impl Acme {
 async fn refused_names(order: &mut Order) -> Vec<(String, Option<String>)> {
     let mut refused: Vec<(String, Option<String>)> = Vec::new();
     let mut authorizations = order.authorizations();
-    while let Some(result) = authorizations.next().await {
-        let Ok(mut authz) = result else { continue };
-        let Ok(state) = authz.refresh().await else {
+    loop {
+        // Bounded and swallowed: a CA that stops answering here costs the names in the message, not
+        // the failure the operator is being told about.
+        let Ok(Some(mut authz)) = ca_call("authorization", CA_REQUEST_TIMEOUT, async {
+            authorizations.next().await.transpose()
+        })
+        .await
+        else {
+            break;
+        };
+        let Ok(state) = ca_call("authorization status", CA_REQUEST_TIMEOUT, authz.refresh()).await
+        else {
             continue;
         };
         if !matches!(state.status, AuthorizationStatus::Invalid) {
@@ -1578,6 +1633,78 @@ mod tests {
         assert!(
             wait <= RETRY_CEILING + Duration::from_secs(1),
             "capped at 6h, got {wait:?}"
+        );
+    }
+
+    /// A CA that accepts the connection and then stops talking. `instant-acme` builds its own hyper
+    /// client with no connect and no response timeout, so the request that hangs has no deadline of
+    /// its own: without `ca_call` this assertion would not fail, it would never finish, which is
+    /// exactly what a renewal task does in production while the certificate it was fetching expires.
+    #[tokio::test]
+    async fn a_ca_that_stops_talking_is_an_error_not_a_wait() {
+        // Bound and never accepted: the TCP connect completes out of the backlog, the TLS handshake
+        // that follows has nothing to talk to, and the first ACME request -- the directory fetch --
+        // waits for bytes that will never arrive.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a port to go silent on");
+        let url = format!("https://{}/dir", silent.local_addr().expect("address"));
+        let builder = Account::builder().expect("HTTP client");
+        let outcome = ca_call(
+            &format!("ACME registration ({url})"),
+            Duration::from_millis(500),
+            builder.create(
+                &NewAccount {
+                    contact: &[],
+                    terms_of_service_agreed: true,
+                    only_return_existing: false,
+                },
+                url.clone(),
+                None,
+            ),
+        )
+        .await;
+        let error = match outcome {
+            Ok(_) => panic!("a CA that never answers must not hand back an account"),
+            Err(error) => error,
+        };
+        assert!(
+            error.starts_with(&format!("ACME registration ({url}): "))
+                && error.contains("the CA did not answer within"),
+            "the error names the step and the deadline: {error}"
+        );
+    }
+
+    /// The wrapper's two jobs, both in one place: a silent call becomes an error that names the step
+    /// (which step hung is the whole difference between a 20-second search and a 20-minute one), and
+    /// a CA that does answer keeps its own words, because its problem document is the diagnosis.
+    #[tokio::test]
+    async fn a_deadline_names_the_step_while_a_ca_answer_keeps_its_own_words() {
+        let hung = ca_call(
+            "new order for shop.test",
+            Duration::from_millis(20),
+            std::future::pending::<Result<u8, AcmeError>>(),
+        )
+        .await
+        .expect_err("a future that never resolves is a timeout");
+        assert!(
+            hung.starts_with("new order for shop.test: the CA did not answer within "),
+            "{hung}"
+        );
+
+        let refused = ca_call("finalize", CA_REQUEST_TIMEOUT, async {
+            Err::<u8, _>(AcmeError::Crypto)
+        })
+        .await
+        .expect_err("the CA's own refusal passes through");
+        assert_eq!(refused, "finalize: cryptographic operation failed");
+
+        assert_eq!(
+            ca_call("finalize", CA_REQUEST_TIMEOUT, async {
+                Ok::<u8, AcmeError>(7)
+            })
+            .await
+            .expect("a value passes through"),
+            7,
+            "and the value is not wrapped in anything"
         );
     }
 
