@@ -153,7 +153,8 @@ function derive(snapshots: Snapshot[], windowMs: number, site: string): MetricsS
   const rejectedInWindow =
     from && latest && from !== latest
       ? (["rate", "concurrent"] as const).reduce(
-          (sum, kind) => sum + counterDelta(from, latest, "orbweb_limit_rejected_total", { kind }),
+          (sum, kind) =>
+            sum + counterDelta(from, latest, "orbweb_limit_rejected_total", { ...match, kind }),
           0,
         )
       : 0;

@@ -880,7 +880,12 @@ impl ProxyHttp for Orbweb {
                 } else {
                     cache::verdict(&session.cache.phase())
                 };
-                metrics::cache_verdict(verdict);
+                // The site's own counters: a graph filtered to one site asks
+                // `orbweb_cache_responses_total{site="…"}`, and a process-wide series answers it
+                // with nothing. `location(ctx)` being `Some` is what proves the site is here.
+                if let Some(site) = &ctx.site {
+                    site.metrics.cache_verdict(verdict);
+                }
                 upstream_response
                     .insert_header("X-Cache", HeaderValue::from_static(verdict))
                     .ok();

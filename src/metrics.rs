@@ -197,6 +197,8 @@ pub struct SiteMetrics {
     requests: [AtomicU64; CLASSES.len()],
     duration: Histogram,
     rejected: [AtomicU64; 2],
+    // One counter per `X-Cache` verdict, indexed by `CACHE_VERDICTS`.
+    cache_verdicts: [AtomicU64; CACHE_VERDICTS.len()],
 }
 
 impl SiteMetrics {
@@ -204,6 +206,17 @@ impl SiteMetrics {
     pub fn record(&self, class: StatusClass, seconds: f64) {
         self.requests[class.index()].fetch_add(1, Ordering::Relaxed);
         self.duration.observe(seconds);
+    }
+
+    /// One response this site served through the cache: the verdict that went out in `X-Cache`.
+    /// An unknown verdict (pingora adding one) is dropped rather than becoming a new label value
+    /// at runtime.
+    pub fn cache_verdict(&self, verdict: &str) {
+        let Some(index) = CACHE_VERDICTS.iter().position(|v| *v == verdict) else {
+            return;
+        };
+        self.cache_verdicts[index].fetch_add(1, Ordering::Relaxed);
+        CACHE_VERDICT_SEEN.store(true, Ordering::Relaxed);
     }
 
     pub fn rejected(&self, kind: RejectKind) {
@@ -280,14 +293,11 @@ static LISTENERS: Registry<ListenerMetrics> = Registry::new();
 static SITES: Registry<SiteMetrics> = Registry::new();
 static UPSTREAMS: Registry<UpstreamMetrics> = Registry::new();
 
-/// The `X-Cache` verdict counters are one set for the whole process, not one per configured name,
-/// so they do not go through [`Registry`]: `Registry::get` takes a mutex and formats a key string,
-/// and a verdict is counted on every cached response. The label values are fixed by
-/// [`CACHE_VERDICTS`], so an array of counters is the whole registry.
-static CACHE_VERDICTS_COUNT: [AtomicU64; CACHE_VERDICTS.len()] = [const { AtomicU64::new(0) }; 5];
-
-/// Whether any verdict has been counted at all. The series stay unpublished until one has: a
-/// process with no cache configured would otherwise look like a cache that only ever misses.
+/// Whether any verdict has been counted at all, which is what decides whether the
+/// `orbweb_cache_responses_total` family is published: a process with no cache configured would
+/// otherwise look like a cache that only ever misses. The counters themselves live on each site
+/// ([`SiteMetrics::cache_verdict`]) because the verdict belongs to the site that served it, and a
+/// graph filtered to one site has to be able to find it.
 static CACHE_VERDICT_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// Counters for one listener's in-flight requests.
@@ -325,16 +335,6 @@ pub fn site(listener: &str, name: &str) -> Arc<SiteMetrics> {
 /// Counters for one `upstreams:` entry. Called when the pools are built.
 pub fn upstream(name: &str) -> Arc<UpstreamMetrics> {
     UPSTREAMS.get(name, |m| m.name = name.to_string())
-}
-
-/// Count one `X-Cache` verdict. An unknown verdict (pingora adding one) is dropped rather than
-/// becoming a new label value at runtime.
-pub fn cache_verdict(verdict: &str) {
-    let Some(index) = CACHE_VERDICTS.iter().position(|v| *v == verdict) else {
-        return;
-    };
-    CACHE_VERDICTS_COUNT[index].fetch_add(1, Ordering::Relaxed);
-    CACHE_VERDICT_SEEN.store(true, Ordering::Relaxed);
 }
 
 /// What a scrape reads live, alongside the counters above.
@@ -392,6 +392,14 @@ pub fn render(snapshot: &Snapshot) -> String {
         "histogram",
         "Time from the first byte read to the last byte written.",
     );
+    if CACHE_VERDICT_SEEN.load(Ordering::Relaxed) {
+        family(
+            &mut out,
+            "orbweb_cache_responses_total",
+            "counter",
+            "Responses by what the cache did for them, the same verdict as the `X-Cache` header.",
+        );
+    }
     // The registry, not the routing table: the `-` series belongs to the listener rather than to
     // any site, so it is in no table, and a site that a reload dropped keeps the numbers it earned
     // instead of vanishing from the middle of a graph.
@@ -408,6 +416,22 @@ pub fn render(snapshot: &Snapshot) -> String {
                 &format!("{labels},status_class=\"{}\"", class.label()),
                 metrics.requests[class.index()].load(Ordering::Relaxed) as f64,
             );
+        }
+        // A site with no cached response publishes nothing at all: zeros here would read as a
+        // cache that only ever misses, which is the same lie the family gate exists to prevent.
+        if metrics
+            .cache_verdicts
+            .iter()
+            .any(|count| count.load(Ordering::Relaxed) != 0)
+        {
+            for (index, verdict) in CACHE_VERDICTS.iter().enumerate() {
+                sample(
+                    &mut out,
+                    "orbweb_cache_responses_total",
+                    &format!("{labels},verdict=\"{verdict}\""),
+                    metrics.cache_verdicts[index].load(Ordering::Relaxed) as f64,
+                );
+            }
         }
         sample(
             &mut out,
@@ -467,24 +491,6 @@ pub fn render(snapshot: &Snapshot) -> String {
         }
     }
 
-    family(
-        &mut out,
-        "orbweb_cache_responses_total",
-        "counter",
-        "Responses by what the cache did for them, the same verdict as the `X-Cache` header.",
-    );
-    if CACHE_VERDICT_SEEN.load(Ordering::Relaxed) {
-        for (index, verdict) in CACHE_VERDICTS.iter().enumerate() {
-            sample(
-                &mut out,
-                "orbweb_cache_responses_total",
-                &format!("verdict=\"{verdict}\""),
-                CACHE_VERDICTS_COUNT[index].load(Ordering::Relaxed) as f64,
-            );
-        }
-    }
-    // A cache that was never configured has nothing to report, and reporting zeros for the
-    // verdicts would look like a cache that is only ever missing.
     if let Some(cache) = crate::cache::handle() {
         family(
             &mut out,
@@ -722,11 +728,13 @@ mod tests {
 
     #[test]
     fn an_unknown_verdict_is_not_a_new_series() {
-        cache_verdict("HIT");
-        cache_verdict("SOMETHING NEW");
-        assert_eq!(CACHE_VERDICTS_COUNT[0].load(Ordering::Relaxed), 1);
+        let metrics = SiteMetrics::default();
+        metrics.cache_verdict("HIT");
+        metrics.cache_verdict("SOMETHING NEW");
+        assert_eq!(metrics.cache_verdicts[0].load(Ordering::Relaxed), 1);
         assert_eq!(
-            CACHE_VERDICTS_COUNT
+            metrics
+                .cache_verdicts
                 .iter()
                 .map(|c| c.load(Ordering::Relaxed))
                 .sum::<u64>(),

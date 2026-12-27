@@ -21,14 +21,14 @@
 | `orbweb_backend_healthy` | gauge 0/1 | `upstream,backend` | 主动健康检查结论 且 未被 `passive:` 标记 |
 | `orbweb_cache_bytes_held` | gauge | — | `MemoryCache::bytes_held()` |
 | `orbweb_cache_budget_bytes` | gauge | — | `MemoryCache::budget()` |
-| `orbweb_cache_responses_total` | counter | `verdict` | `cache::verdict()` 的返回值(`HIT`/`MISS`/`STALE`/`REVALIDATED`/`BYPASS`),与 `X-Cache` 头同一个函数 |
+| `orbweb_cache_responses_total` | counter | `listener`、`site`、`verdict` | `cache::verdict()` 的返回值(`HIT`/`MISS`/`STALE`/`REVALIDATED`/`BYPASS`),与 `X-Cache` 头同一个函数;记在**服务出这份响应的那个站点**上 |
 | `orbweb_limit_rejected_total` | counter | `listener,site,kind` | 选限速状态码处,`kind=rate\|concurrent` |
 | `orbweb_rate_limit_keys` | gauge | — | `RateTable::len()` |
 | `orbweb_cert_expiry_days` | gauge | `domain` | 证书仓库里每张证书的 `seconds_left/86400`,可为负 |
 | `orbweb_config_version` | gauge | — | 正在服务的配置版本号(= Admin API 的 `ETag`) |
 | `orbweb_config_last_apply_success` | gauge 0/1 | — | 上一次应用配置是否成功 |
 
-命中率不单独设指标:Prometheus 侧用 `rate(orbweb_cache_responses_total{verdict="HIT"}[5m]) / rate(orbweb_cache_responses_total[5m])` 算,存两个 counter 就够,存「命中率」会在抓取间隔上出错。
+命中率不单独设指标:Prometheus 侧用 `rate(orbweb_cache_responses_total{verdict="HIT"}[5m]) / rate(orbweb_cache_responses_total[5m])` 算,存两个 counter 就够,存「命中率」会在抓取间隔上出错。两边都加上 `{site="…"}` 就是那一个站点的命中率。一次缓存响应都没发出去的站点**根本不发这一族序列**(发了零会被读成「只会 MISS 的缓存」),所以那种站点上 `rate()` 是空,不是 0。
 
 :::note 三处与最初设计不同,都是实现时定下来的
 - **`orbweb_requests_active` 而不是 `connections_active`。** pingora 没有按 listener 暴露 accept/close 钩子,而「正在处理几个请求」才是限速与容量要看的那个数。它在 `Ctx` 上挂一个 guard,`Drop` 里减一,所以任何退出路径(包括没走到日志钩子的那条)都会归零。

@@ -197,10 +197,16 @@ want "the in-flight gauge is back to zero" \
 # --- cache verdicts -----------------------------------------------------------
 curl -sS -m 10 -o /dev/null -H 'Host: cached.test' "$BASE/hit"
 curl -sS -m 10 -o /dev/null -H 'Host: cached.test' "$BASE/hit"
-want "a stored response counts as a HIT" \
-  "$(value_of 'orbweb_cache_responses_total\{verdict="HIT"\}')" "1"
+# The verdict series carries the site's own labels: a graph filtered to one site asks for
+# `{site="cached"}`, and a process-wide series would answer it with nothing to sum.
+want "a stored response counts as a HIT, under the site that served it" \
+  "$(value_of 'orbweb_cache_responses_total\{listener="web",site="cached",verdict="HIT"\}')" "1"
 want "and the first one as a MISS" \
-  "$(value_of 'orbweb_cache_responses_total\{verdict="MISS"\}')" "1"
+  "$(value_of 'orbweb_cache_responses_total\{listener="web",site="cached",verdict="MISS"\}')" "1"
+want "a verdict the site never served is still a zero it can be divided by" \
+  "$(value_of 'orbweb_cache_responses_total\{listener="web",site="cached",verdict="BYPASS"\}')" "0"
+want "and only the site that served them publishes the family, five verdicts and nothing else" \
+  "$(curl -sS -m 5 -H "$AUTH" "$ADMIN/metrics" | grep -c '^orbweb_cache_responses_total{')" "5"
 want "the store reports the bytes it holds" \
   "$(value_of 'orbweb_cache_bytes_held')" \
   "$(curl -sS -m 5 -H "$AUTH" "$ADMIN/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache"]["bytes_held"])')"
