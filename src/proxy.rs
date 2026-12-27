@@ -1713,17 +1713,38 @@ fn set_path(session: &mut Session, target: &str) {
 /// what a reverse proxy forwards to a backend anyway -- nginx builds the upstream request from the
 /// normalised URI and never from the original line either.
 fn replace_path(session: &mut Session, path: &str) {
-    let target = match session.req_header().uri.query() {
+    let current = session.req_header().uri.clone();
+    let target = match current.query() {
         Some(query) => format!("{path}?{query}"),
         None => path.to_string(),
     };
-    match target.parse::<http::Uri>() {
+    match rebuilt_uri(&current, &target) {
         Ok(uri) => session.req_header_mut().set_uri(uri),
         // Nothing downstream can be fooled by a path this refused to build, because it is the path
         // the client sent that keeps being used; say so, since the guard that path skipped is the
         // interesting part.
         Err(e) => log::warn!("normalised path `{path}` is not a usable URI path: {e}"),
     }
+}
+
+/// The request URI after a normalisation: the new `path?query`, and otherwise the parts that were
+/// never ours to change.
+///
+/// Scheme and authority have to be carried over rather than dropped. HTTP/2 sends no `Host` header
+/// -- [`host_header`] reads the authority out of the URI for those requests -- so a URI rebuilt from
+/// the path alone takes away the site lookup's only input, and the request lands on the listener's
+/// default site: the wrong guards, the wrong content, and the wrong `site=` in the access log.
+/// HTTP/1.1 keeps working either way because it sends `Host`, which is why this needs a test of its
+/// own rather than riding along with the `//admin` cases.
+fn rebuilt_uri(current: &http::Uri, target: &str) -> Result<http::Uri, http::Error> {
+    let mut builder = http::uri::Builder::new();
+    if let Some(scheme) = current.scheme() {
+        builder = builder.scheme(scheme.clone());
+    }
+    if let Some(authority) = current.authority() {
+        builder = builder.authority(authority.clone());
+    }
+    builder.path_and_query(target).build()
 }
 
 /// The request target as it stands: `path` and `query` are stored apart in `http::Uri` and
@@ -2356,6 +2377,30 @@ async fn serve_file(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normalising_the_path_keeps_the_authority_that_carries_the_h2_host() {
+        // An h2 request carries its host in the URI's authority (`:authority`) and sends no `Host`
+        // header, so dropping the authority during a path rewrite sends the request to the default
+        // site of the listener instead of the one the client named.
+        let absolute: http::Uri = "https://www.example.com//deep/x".parse().unwrap();
+        let rebuilt = rebuilt_uri(&absolute, "/deep/x").unwrap();
+        assert_eq!(
+            rebuilt.authority().map(|a| a.as_str()),
+            Some("www.example.com")
+        );
+        assert_eq!(rebuilt.host(), Some("www.example.com"));
+        assert_eq!(rebuilt.path(), "/deep/x");
+        assert_eq!(rebuilt.scheme_str(), Some("https"));
+
+        // The query rides along, and an origin-form request (h1) stays origin-form: its host is in
+        // the `Host` header, and inventing an authority here would be a lie to everything upstream.
+        let origin: http::Uri = "/x?a=1".parse().unwrap();
+        let rebuilt = rebuilt_uri(&origin, "/?a=1").unwrap();
+        assert!(rebuilt.authority().is_none());
+        assert_eq!(rebuilt.path(), "/");
+        assert_eq!(rebuilt.query(), Some("a=1"));
+    }
+
     use super::*;
     use std::io::Read;
 
