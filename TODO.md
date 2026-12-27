@@ -1752,6 +1752,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - [x] 浏览器登录:页面里填 token → `POST /login` → 顶栏出现身份与「退出登录」→ 写一次配置(带 `X-CSRF-Token`)→ 登出后同一 cookie 立刻 `401`;`document.cookie` 里只有 `orbweb_csrf`,凭据那条读不到
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,40 项)
 - [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,55 项)
+- [x] 镜像:`docker build -f deploy/Dockerfile -t orbweb .` 实建通过 —— 镜像里的二进制 25.8 MB(`orbweb 0.1.0`),容器里 `GET /ui/` 回 200,`/ui/assets/index-<hash>.js` 与宿主机 `web/dist` 那份 md5 相同。页面是内嵌进二进制的,所以 `web` 那一阶段(node:24-alpine 里 `pnpm install --frozen-lockfile && pnpm build`)缺一不可;口径见 docs/05 的 Docker 一节
 - [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 23 项,Linux 容器 + 部署机各一遍),见 6.2、6.3、6.7 与 6.8
 - [~] 基准:与 nginx 同容器对比跑过四轮(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 当时仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。第四轮把静态 keepalive 从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒,`strace` 数出来的系统调用与 nginx 齐平),真机 Linux 上的数字待补。6.7 另有一轮**同容器 A/B**(改前 `ecebba5` 与改后各三遍、顺序交错):四格全在同一二进制自身的重复散布之内,nginx 对照自己摆 5.6% —— 吞吐读不出变化,能读出来的是每请求分配次数(访问日志开着时 102 → 66)。第五轮(6.2)在夹具里加了 `server.file_cache` 那一格(静态 keepalive 95 092 → 122 088,+28%)并把百分位改由 `hey` 量,`ab` 只留吞吐与均值
 

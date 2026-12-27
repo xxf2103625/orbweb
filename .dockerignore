@@ -1,0 +1,10 @@
+# The build context is the crate root. Everything listed here is either rebuilt inside the image
+# or never read by it -- and `target/` plus `web/node_modules/` are gigabytes of context to ship
+# to the daemon for nothing.
+target/
+.git/
+tmp/
+docs/
+web/node_modules/
+# The image builds the page itself (the `web` stage); a host `web/dist` must not stand in for it.
+web/dist/

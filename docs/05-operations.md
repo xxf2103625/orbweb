@@ -306,7 +306,7 @@ TimeoutStopSec=45s
 
 ## Docker
 
-`deploy/Dockerfile` 是两阶段构建(rust:1-slim 编译,debian:trixie-slim 运行,非 root 用户 uid 65500):
+`deploy/Dockerfile` 是三阶段构建(node:24-alpine 出前端产物 → rust:1-slim 编译 → debian:trixie-slim 运行,非 root 用户 uid 65500):
 
 ```sh
 docker build -f deploy/Dockerfile -t orbweb .
@@ -314,6 +314,11 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 ```
 
 - `ENTRYPOINT ["orbweb"]` + `CMD ["run", "-c", "/etc/orbweb/orbweb.yaml"]`:镜像参数直接接子命令,例如 `docker run --rm orbweb check -c /etc/orbweb/orbweb.yaml`。
+- 管理页面是**内嵌在二进制里**的(`src/ui.rs` 的 `include_dir!` 吃 `web/dist`),而检出里根本没有 `web/dist`(`web/.gitignore`),`build.rs` 只把它建成空目录 —— 少了 `web` 那一阶段,镜像照样编译通过、跑得好好的,只有 `/ui/` 回一句「这个二进制里没有管理页面」。所以那一阶段先 `pnpm install --frozen-lockfile` 再 `pnpm build`,后面跟一句 `test -s dist/index.html`:空目录不是编译失败,是一个没页面的二进制。运行阶段不需要 node。
+- `.dockerignore` 把 `target/`、`web/node_modules/`、`web/dist/` 挡在构建上下文之外:前两者是白传给 daemon 的一大堆,`web/dist/` 更要挡 —— 宿主机上那份会顶替镜像里刚建出来的那一份。
+- 编译阶段装的是 `cmake g++ make perl pkg-config`:`pingora-openssl` 把 OpenSSL **vendored** 进来自己编(要 perl 与 make),`libz-ng-sys` 用 cmake + C++ 编 zlib-ng。原先装的 `libssl-dev` 在这里没用到 —— 链的是 vendored 那份,不是发行版的。
+- 依赖预热那一层是先拿一个 `fn main() {}` 把依赖编好,再拷真源码重编。`COPY` 保留文件自己的 mtime,而检出的源码比刚编出来的那个桩还**旧**,cargo 于是认为 crate 是新鲜的:重编那一步 0.1 秒就"完成",镜像里装的是那个 457 KB 的桩 —— 它跑得起来、退出码 0、什么都不打印、也没有页面。所以最后一步先 `find src build.rs web/dist -exec touch {} +` 再 `cargo build`。
+- 实建验证过:`docker build -f deploy/Dockerfile -t orbweb .` 出来的二进制 25.8 MB(`orbweb 0.1.0`),容器里 `GET /ui/` 回 200 `text/html`,`/ui/assets/index-<hash>.js` 与宿主机 `web/dist` 那份 **md5 相同**。
 - 镜像里的 `/etc/orbweb` 只是仓库的 `conf/` 当默认值,真实配置挂到 `/etc/orbweb`,状态(证书、日志)挂到 `/var/lib/orbweb`。
 - `HEALTHCHECK` 只判断「8080 上有人接受连接」,配置正确性由启动时的 `check` 保证;如果你的 listener 不叫 8080,得改这条 HEALTHCHECK。
 - 容器里 `--upgrade` 走的是 Linux 路径,但 `upgrade_sock` 默认在 `/tmp`,不在挂载卷里的话新旧两个容器看不见同一个 socket 路径。常规做法是起新容器换掉旧容器,接受端口交接瞬间的少量重连;要真零停机,得把 socket 放到共享卷并让两个进程同时存活。
