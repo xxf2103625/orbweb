@@ -251,6 +251,7 @@ fn expand_includes(includes: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)> {
 }
 
 /// A write to a configuration file that is not the entry file.
+#[derive(Debug)]
 pub enum EditError {
     /// The file could not be read or written; nothing moved.
     Io(String),
@@ -260,6 +261,9 @@ pub enum EditError {
     /// The new text was refused, so the old text was written back — unless `restored` says it
     /// could not be, which leaves the file changed and the running configuration untouched.
     Refused { reject: Reject, restored: bool },
+    /// The `If-Match` version had moved by the time this write held the apply lock. Nothing was
+    /// written, so unlike [`Self::Refused`] there is no file to talk about.
+    Stale(Reject),
 }
 
 /// Which entries a reload cannot apply: changed in place, added, or removed.
@@ -293,6 +297,16 @@ pub enum Reject {
     Invalid(Vec<String>),
     /// Something outside `sites:` changed, which needs a new process.
     Structural(Vec<String>),
+    /// The `If-Match` a write arrived with no longer described the configuration by the time the
+    /// write held the apply lock: something else was applied in between (`pending_edit` false), or
+    /// an edit made outside orbweb is sitting on the disk unapplied (true). The text sent may be
+    /// perfectly good -- this is a `412` about *when* it was sent, not a `422` about its contents.
+    Stale {
+        /// The version to match against now.
+        current: u64,
+        /// Whether the version still matched and it was the files that moved.
+        pending_edit: bool,
+    },
 }
 
 impl Reject {
@@ -308,6 +322,24 @@ impl Reject {
                 } else {
                     changed.join(", ")
                 }
+            ),
+            // The two sentences the Admin API answers a `412` with; `precondition` asks the same
+            // question before the queue and builds its response out of these, so the answer cannot
+            // depend on which of the two checks caught the write.
+            Reject::Stale {
+                current,
+                pending_edit: true,
+            } => format!(
+                "the configuration files on disk changed since version {current} was applied, and \
+                 that edit has not been applied yet: GET /config to read what is there now, \
+                 POST /reload to apply it, or send `If-Match: *` to overwrite regardless"
+            ),
+            Reject::Stale {
+                current,
+                pending_edit: false,
+            } => format!(
+                "this write needs `If-Match` with the current version (now {current}); GET /config \
+                 first, or send `If-Match: *` to overwrite regardless"
             ),
         }
     }
@@ -337,6 +369,20 @@ pub enum Source<'a> {
     /// `PUT /upstreams/{name}/servers`). The text goes through the file, but a person made the
     /// change over the API, and the audit log has to be able to tell that from an out-of-band edit.
     ApiEdit,
+}
+
+/// The `If-Match` a write arrived with, as the Admin API read it off the header.
+///
+/// It is asked twice: once when the request comes in, and once when the write holds the apply lock
+/// ([`Applier::stale`]). The first answer is only an optimisation -- a `SIGHUP`, a watcher poll or
+/// another request's apply can spend a version while a write waits for that lock, and a check made
+/// before the queue is a check-then-act on a number that has already moved by the time it acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfMatch {
+    /// Write onto version `N` and nothing else.
+    Version(u64),
+    /// `If-Match: *`: the file may have moved, write it anyway.
+    Any,
 }
 
 /// Everything a configuration change goes through: parse, validate, refuse structural changes,
@@ -808,6 +854,9 @@ impl Applier {
 
     /// Put new text into one of the configuration's own files and apply the result.
     ///
+    /// `on` is the caller's `If-Match`, checked once this lock is held: the text goes into the file
+    /// only while the version it was written against is still the one serving.
+    ///
     /// A fragment cannot be validated the way the entry file is: a probe copy of it would be
     /// picked up by the same `include:` glob as the real file, and the configuration would then
     /// contain that site twice. So the file moves first and comes back if `apply` refuses it.
@@ -817,6 +866,7 @@ impl Applier {
     /// `note` is the caller's `X-Orbweb-Note`, for the audit row.
     pub fn apply_file_edit(
         &self,
+        on: IfMatch,
         path: &Path,
         text: &str,
         actor: &str,
@@ -831,6 +881,12 @@ impl Applier {
             .apply_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Before the file is touched, not when the request arrived: a fragment edit that queued
+        // behind a `SIGHUP` would otherwise delete what that reload just brought in.
+        if let Some(stale) = self.stale(on) {
+            return Err(EditError::Stale(stale));
+        }
 
         let previous = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -922,19 +978,61 @@ impl Applier {
     /// Apply a change. Nothing is touched until the new configuration is known to be good.
     ///
     /// `note` is the `X-Orbweb-Note` of the request behind the change, kept for the audit row.
+    /// Callers that bring an `If-Match` use [`Self::apply_on`].
     pub fn apply(
         &self,
         source: Source<'_>,
         actor: &str,
         note: Option<&str>,
     ) -> Result<Applied, Reject> {
-        let outcome = self.apply_inner(source, actor, false, note);
+        self.apply_on(IfMatch::Any, source, actor, note)
+    }
+
+    /// [`Self::apply`] with the `If-Match` the caller brought, checked again once the apply lock is
+    /// held. Every Admin API write comes through here; `SIGHUP`, `POST /reload` and the watcher have
+    /// no precondition and use [`Self::apply`].
+    pub fn apply_on(
+        &self,
+        on: IfMatch,
+        source: Source<'_>,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<Applied, Reject> {
+        let outcome = self.apply_inner(on, source, actor, false, note);
         self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
         outcome
     }
 
+    /// Whether a write that expected `on` has lost its right to write. Called with the apply lock
+    /// held, which is what makes it the answer rather than a hint: nothing can apply between this
+    /// reading the version and the caller writing the file.
+    fn stale(&self, on: IfMatch) -> Option<Reject> {
+        let IfMatch::Version(expected) = on else {
+            return None;
+        };
+        let current = self.version.load(Ordering::Acquire);
+        if current != expected {
+            return Some(Reject::Stale {
+                current,
+                pending_edit: false,
+            });
+        }
+        // The version only moves when something is applied, so an editor's save that nobody has
+        // applied yet hides behind a version that still matches; the file fingerprint is what sees it.
+        if self.config_changed() {
+            return Some(Reject::Stale {
+                current,
+                pending_edit: true,
+            });
+        }
+        None
+    }
+
     /// Write the entry file and apply what can be applied; when the only thing standing in the way
     /// is structural, keep the file and say what needs `--upgrade` instead of refusing the write.
+    ///
+    /// `on` is the caller's `If-Match`, re-checked under the apply lock like everywhere else -- a
+    /// staged write is a write, and the file it leaves behind is one a later `--upgrade` will run.
     ///
     /// The reason this exists is the ordinary one: a new `upstreams:` entry needs a new service
     /// (every backend pool has its own, with its own health probe), so no reload can bring it up --
@@ -950,11 +1048,12 @@ impl Applier {
     /// must not become the thing a bad start falls back to.
     pub fn apply_or_stage(
         &self,
+        on: IfMatch,
         text: &str,
         actor: &str,
         note: Option<&str>,
     ) -> Result<Applied, Reject> {
-        let outcome = self.apply_inner(Source::Text(text), actor, true, note);
+        let outcome = self.apply_inner(on, Source::Text(text), actor, true, note);
         self.last_apply_ok.store(outcome.is_ok(), Ordering::Relaxed);
         outcome
     }
@@ -988,6 +1087,7 @@ impl Applier {
 
     fn apply_inner(
         &self,
+        on: IfMatch,
         source: Source<'_>,
         actor: &str,
         stage: bool,
@@ -1002,6 +1102,14 @@ impl Applier {
             .apply_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // The caller's `If-Match` was true when it asked; say no if it stopped being true while this
+        // write waited for the lock. Not through `rejected()`: whatever moved the version is a real
+        // change that has already been applied, and forgiving a change here would mark the *other*
+        // party's edit as seen.
+        if let Some(stale) = self.stale(on) {
+            return Err(stale);
+        }
 
         self.apply_locked(source, actor, stage, note)
     }
@@ -1775,7 +1883,7 @@ sites:
             format!("{BASE}\nupstreams:\n  staged:\n    servers: [\"127.0.0.1:19999\"]\n");
 
         let applied = applier
-            .apply_or_stage(&with_backend, "tester", None)
+            .apply_or_stage(IfMatch::Any, &with_backend, "tester", None)
             .expect("a change that only needs a restart is written, not refused");
         assert_eq!(
             applied.staged,
@@ -1826,7 +1934,7 @@ sites:
         std::fs::write(&path, BASE).expect("write");
         let applier = applier(&path);
         let applied = applier
-            .apply_or_stage(&body("staged-but-live"), "tester", None)
+            .apply_or_stage(IfMatch::Any, &body("staged-but-live"), "tester", None)
             .expect("an applicable text is applied, staged or not");
         assert!(
             applied.staged.is_empty(),
@@ -1948,6 +2056,156 @@ sites:
         assert!(
             applier.apply(Source::File, "watch", None).is_ok(),
             "and the edit is still there to be applied"
+        );
+    }
+
+    /// `If-Match` is answered twice: when the request arrives, and again once the write holds the
+    /// apply lock. Between those two a `SIGHUP`, a watcher poll or another request's apply can spend
+    /// the version the caller read, and a write that then lands is the lost update the header exists
+    /// to prevent.
+    #[test]
+    fn a_version_that_moved_while_the_write_queued_refuses_it() {
+        let dir = Dir::new("stale");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        let applier = applier(&path);
+        let read = applier.version();
+
+        // The caller read `read`; somebody else's change was applied while this write queued.
+        let other = body("applied by someone else");
+        applier
+            .apply(Source::Text(&other), "admin", None)
+            .expect("applied");
+        let error = applier
+            .apply_on(
+                IfMatch::Version(read),
+                Source::Text(&body("the write that queued")),
+                "admin",
+                None,
+            )
+            .expect_err("the version moved while this write queued");
+        assert!(
+            matches!(error, Reject::Stale { current, pending_edit: false } if current == read + 1),
+            "{error:?}"
+        );
+        assert_eq!(
+            applier.file_text().expect("entry file"),
+            other,
+            "the refused write never touched the file"
+        );
+
+        // `If-Match: *` and the version that really is current both still write.
+        applier
+            .apply_on(
+                IfMatch::Any,
+                Source::Text(&body("overwritten regardless")),
+                "admin",
+                None,
+            )
+            .expect("`If-Match: *` writes regardless");
+        let now = applier.version();
+        applier
+            .apply_on(
+                IfMatch::Version(now),
+                Source::Text(&body("matched at last")),
+                "admin",
+                None,
+            )
+            .expect("the current version is writable");
+    }
+
+    /// The version only moves when something is applied, so an editor's save that nobody has applied
+    /// (`watch_config` is off by default) hides behind a version that still matches. The file
+    /// fingerprint is what refuses a write that would delete it.
+    #[test]
+    fn an_unapplied_edit_on_disk_refuses_a_write_that_expected_the_current_version() {
+        let dir = Dir::new("staleedit");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        let applier = applier(&path);
+        let edited = body("edited in an editor, not applied");
+        std::fs::write(&path, &edited).expect("out-of-band edit");
+
+        let error = applier
+            .apply_on(
+                IfMatch::Version(applier.version()),
+                Source::Text(&body("from the api")),
+                "admin",
+                None,
+            )
+            .expect_err("the disk holds an edit that was never applied");
+        assert!(
+            matches!(
+                error,
+                Reject::Stale {
+                    pending_edit: true,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            applier.file_text().expect("entry file"),
+            edited,
+            "the editor's text is still there to be applied"
+        );
+    }
+
+    /// A fragment edit is refused before its file is touched rather than restored afterwards: the
+    /// version it was written against had moved, so the text never went in at all.
+    #[test]
+    fn a_fragment_edit_that_queued_behind_another_change_writes_nothing() {
+        let dir = Dir::new("stalefrag");
+        let frag_dir = dir.0.join("conf.d");
+        std::fs::create_dir_all(&frag_dir).expect("conf.d");
+        let fragment = frag_dir.join("10-site.yaml");
+        let held = |text: &str| {
+            format!(
+                r#"
+sites:
+  - name: two
+    server_names: [two.test]
+    listen: [web]
+    locations:
+      - path: /
+        return:
+          status: 200
+          body: "{text}\n"
+"#
+            )
+        };
+        std::fs::write(&fragment, held("two")).expect("fragment");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(
+            &path,
+            "server:\n  threads: 1\n  daemon: false\ninclude: [conf.d]\nlisten:\n  - id: web\n    addr: 127.0.0.1:18099\n",
+        )
+        .expect("write");
+        let applier = applier(&path);
+        let read = applier.version();
+
+        // Another change spends the version this edit was written against -- a reload of the very
+        // same files will do, which is what a `SIGHUP` landing mid-request looks like.
+        applier
+            .apply(Source::File, "watch", None)
+            .expect("the other change applied");
+        let error = applier
+            .apply_file_edit(
+                IfMatch::Version(read),
+                &fragment,
+                &held("edited"),
+                "admin",
+                None,
+            )
+            .expect_err("the version moved while this edit queued");
+        assert!(
+            matches!(error, EditError::Stale(Reject::Stale { .. })),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fragment).expect("fragment"),
+            held("two"),
+            "the refused edit never touched the fragment"
         );
     }
 

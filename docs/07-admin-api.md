@@ -115,6 +115,8 @@ server:
 
 入口从「一个人 + 一个编辑器」变成「编辑器 + Web UI + CI」之后,`PUT` 全量配置就是 last-writer-wins:甲读出配置、乙在此期间加了站点、甲保存,乙的站点静默消失,而且配置仍然合法,`check` 不会报。所以 `PUT /config` 必须带 `If-Match`:不匹配(或没带)→ `412`,响应里给出当前版本;`If-Match: *` 表示「我知道文件可能已经变了,照写」。版本是进程内单调递增计数,启动为 1,每次应用 +1 —— 回滚同样 +1,不 rewind,这样审计日志读起来就是时间线本身。
 
+上面两道检查都在请求进门时做,而写入要排 `apply` 那把锁 —— 排队期间一个 `SIGHUP`、一轮 watcher、另一个请求的写入都能把版本推走。所以拿到锁之后同一件事**再问一遍**(版本 + 文件指纹),不对就 `412`,而**文件一个字都没动**:条目级写入在碰文件之前就被挡下,入口文件那侧根本没走到写。进门那次只是让明显落后的客户端不必排一次队才知道结果,真正作数的是拿锁之后那次。甲乙同时保存能挡住的,就是这种「甲检查的时候还是新的,等它拿到锁,盘上已经是乙的版本了」。
+
 `If-Match` 比对的版本只在**有东西被应用**时才动,所以它看不见「文件已经改了、但没人应用」这一种状态:`watch_config` 默认是 0,编辑器里存的那次改动会一直躺在磁盘上不被应用。这时带着正确版本号来的 `PUT` 会把那次手工改动删掉,还回答 `200` —— 正是这个端点想挡掉的事故。所以版本号对上之后还要比一次文件指纹(每个配置文件的 size + mtime,与 watcher 用的同一份状态):文件动过 → `412`,回答里说明「磁盘上的改动还没被应用」,让你先 `GET /config` 读现在的内容或 `POST /reload` 把它应用掉;`If-Match: *` 同样是照写。orbweb 自己写的文件不算带外改动 —— 每次成功应用都按新配置重取指纹。
 
 ## 写请求的语义:先验后写
@@ -161,7 +163,7 @@ server:
 | 401 | 没带密码、scheme 不是 `Bearer`、密码不符 |
 | 404 | `/sites/{name}`、`/upstreams/{name}/…` 在运行配置读的那些文件里找不到这个名字(正文把找过的文件列出来) |
 | 409 | 变更是结构性的,需要 `orbweb run --upgrade`;正文点名是哪一项(带 `X-Orbweb-Stage: 1` 的 `PUT /config` 不走这条,见下一节) |
-| 412 | `If-Match` 缺失或与当前版本不符 |
+| 412 | `If-Match` 缺失或与当前版本不符;或拿到 apply 锁之后版本已经动了、盘上出现没被应用的改动(见「为什么需要版本号」)。三种都是**一个字没写进去** |
 | 422 | 配置解析或校验有 error,`error` 字段是 `orbweb check` 同源的那几句话 |
 | 500 | 入口文件读不出来;或配置来源文件在 `locate` 期间消失/读不出 |
 
@@ -245,6 +247,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 | 真实符号 | 位置 | 用法 |
 | --- | --- | --- |
 | `Applier::apply(Source, actor)` | `reload.rs` | 两条通道唯一的入口:`Source::File` 给 `SIGHUP`/`POST /reload`,`Source::Text` 给 `PUT /config` |
+| `Applier::apply_on(IfMatch, …)` / `apply_or_stage` / `apply_file_edit` | `reload.rs` | 带 `If-Match` 的写入:拿到 apply 锁之后先核版本与文件指纹(`stale`),不对就 `412`,文件不碰 |
 | `Applier::check_text` | `reload.rs` | `POST /check` |
 | `Applier::files` / `apply_file_edit` | `reload.rs` | 条目级写入:找定义在哪个文件、写进去并应用,被拒则还原 |
 | `edit::site_span` / `servers_span` / `splice` | `edit.rs` | 只替换那一个条目的那几行 |

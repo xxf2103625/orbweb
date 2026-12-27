@@ -44,7 +44,7 @@ use crate::limits::Limiters;
 use crate::live;
 use crate::metrics;
 use crate::pool::Pools;
-use crate::reload::{Applier, EditError, Reject, Source};
+use crate::reload::{Applier, EditError, IfMatch, Reject, Source};
 use crate::session::Sessions;
 use crate::tls::CertStore;
 
@@ -883,6 +883,7 @@ impl ApiError {
             ApiError::Reject(reject) | ApiError::Refused { reject, .. } => match reject {
                 Reject::Structural(_) => StatusCode::CONFLICT,
                 Reject::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+                Reject::Stale { .. } => StatusCode::PRECONDITION_FAILED,
             },
             ApiError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::Issue(e) => match e {
@@ -1362,9 +1363,13 @@ enum Write {
 ///
 /// `note` is the caller's `X-Orbweb-Note` text: it goes to [`Applier::apply`] for the audit row, and
 /// its [`note_tail`] onto the log line this function owns.
+///
+/// `on` is what the caller's `If-Match` asked for; the `Applier` checks it again with the apply lock
+/// in hand, which is the half that makes it a precondition rather than a hint.
 async fn apply_config(
     state: &Arc<AdminState>,
     write: Write,
+    on: IfMatch,
     what: &str,
     actor: &str,
     note: Option<&str>,
@@ -1373,8 +1378,8 @@ async fn apply_config(
     let who = actor.to_string();
     let why = note.map(str::to_string);
     let outcome = blocking(move || match write {
-        Write::Files => applier.apply(Source::File, &who, why.as_deref()),
-        Write::Entry(text) => applier.apply(Source::Text(&text), &who, why.as_deref()),
+        Write::Files => applier.apply_on(on, Source::File, &who, why.as_deref()),
+        Write::Entry(text) => applier.apply_on(on, Source::Text(&text), &who, why.as_deref()),
     })
     .await
     .map_err(ApiError::Reject);
@@ -1415,10 +1420,14 @@ enum Written {
 /// `note` is the caller's `X-Orbweb-Note` text, for the audit row; every line this path writes gets
 /// its [`note_tail`], a refusal most of all -- a change that was said no to is the one whose reason
 /// somebody will go looking for.
+///
+/// `on` is the caller's `If-Match`, re-checked by the `Applier` under the apply lock.
+#[allow(clippy::too_many_arguments)]
 async fn write_file(
     state: &Arc<AdminState>,
     path: &std::path::Path,
     text: &str,
+    on: IfMatch,
     what: &str,
     actor: &str,
     note: Option<&str>,
@@ -1440,13 +1449,16 @@ async fn write_file(
                 return Ok(Written::Unchanged(message));
             }
             return applier
-                .apply(Source::Text(&text), &who, why.as_deref())
+                .apply_on(on, Source::Text(&text), &who, why.as_deref())
                 .map(|applied| Written::Applied(applied.version))
                 .map_err(ApiError::Reject);
         }
-        match applier.apply_file_edit(&path, &text, &who, why.as_deref()) {
+        match applier.apply_file_edit(on, &path, &text, &who, why.as_deref()) {
             Ok(applied) => Ok(Written::Applied(applied.version)),
             Err(EditError::Io(message)) => Err(ApiError::Io(message)),
+            // The version moved while this write queued behind whoever held the apply lock; nothing
+            // was written, so the answer is the plain `412` and not a refusal about the text.
+            Err(EditError::Stale(reject)) => Err(ApiError::Reject(reject)),
             // Nothing moved and no version was spent; the answer is still `ok`, because the caller
             // asked for the file to say this and it does. Which file already said it is the
             // `Applier`'s to name, and a write that changed nothing is otherwise invisible.
@@ -1578,14 +1590,16 @@ async fn put_config(
     note: Note,
     body: String,
 ) -> Result<Response, ApiError> {
-    if let Some(stale) = precondition(&state, &headers) {
-        return Ok(stale);
-    }
+    let on = match precondition(&state, &headers) {
+        Err(stale) => return Ok(stale),
+        Ok(on) => on,
+    };
     let tail = note_tail(note.text());
     if !wants_stage(&headers) {
         return apply_config(
             &state,
             Write::Entry(body),
+            on,
             "PUT /config",
             &actor(&headers),
             note.text(),
@@ -1599,7 +1613,7 @@ async fn put_config(
     let actor_name = actor(&headers);
     let who = actor_name.clone();
     let why = note.text().map(str::to_string);
-    let outcome = blocking(move || applier.apply_or_stage(&body, &who, why.as_deref())).await;
+    let outcome = blocking(move || applier.apply_or_stage(on, &body, &who, why.as_deref())).await;
     match &outcome {
         Ok(applied) if applied.staged.is_empty() => log::info!(
             "admin PUT /config: configuration {} applied by `{actor_name}`{tail}",
@@ -1633,15 +1647,30 @@ async fn put_config(
 /// The `If-Match` every write needs: `Some(response)` when the caller is holding a stale copy.
 /// The version is the one `GET /config` returned as its `ETag`, so a UI's read-modify-write
 /// either lands on the configuration it read or is refused instead of overwriting someone else.
-fn precondition(state: &Arc<AdminState>, headers: &HeaderMap) -> Option<Response> {
+/// `Err(response)` is the `412` this write is answered with; `Ok(IfMatch)` says it may go through,
+/// and carries the version the `Applier` re-checks with the apply lock in hand
+/// ([`crate::reload::Applier::stale`]). This first answer is what keeps a client that is obviously
+/// behind from queueing behind a slow apply only to be refused; it is not the answer that counts,
+/// because the version can move while the write waits for that lock.
+fn precondition(state: &Arc<AdminState>, headers: &HeaderMap) -> Result<IfMatch, Response> {
     let current = state.applier.version();
     let given = headers
         .get(header::IF_MATCH)
         .and_then(|value| value.to_str().ok())
         .map(str::trim);
+    let stale = |pending_edit: bool| {
+        err(
+            StatusCode::PRECONDITION_FAILED,
+            &Reject::Stale {
+                current,
+                pending_edit,
+            }
+            .message(),
+        )
+    };
     match given {
         // `*` means "I know the file may have moved, write it anyway".
-        Some("*") => None,
+        Some("*") => Ok(IfMatch::Any),
         Some(value) if value.trim_matches('"') == current.to_string() => {
             // The version moves when the file's bytes move: on an apply, and on a staged write
             // (`X-Orbweb-Stage`) that could not be applied. An edit made in an editor is on
@@ -1650,25 +1679,11 @@ fn precondition(state: &Arc<AdminState>, headers: &HeaderMap) -> Option<Response
             // the accident `If-Match` exists to prevent, so the check looks at the files as well
             // as at the number.
             if state.applier.config_changed() {
-                return Some(err(
-                    StatusCode::PRECONDITION_FAILED,
-                    &format!(
-                        "the configuration files on disk changed since version {current} was \
-                         applied, and that edit has not been applied yet: GET /config to read what \
-                         is there now, POST /reload to apply it, or send `If-Match: *` to \
-                         overwrite regardless"
-                    ),
-                ));
+                return Err(stale(true));
             }
-            None
+            Ok(IfMatch::Version(current))
         }
-        Some(_) | None => Some(err(
-            StatusCode::PRECONDITION_FAILED,
-            &format!(
-                "this write needs `If-Match` with the current version (now {current}); \
-                 GET /config first, or send `If-Match: *` to overwrite regardless"
-            ),
-        )),
+        Some(_) | None => Err(stale(false)),
     }
 }
 
@@ -1691,9 +1706,10 @@ async fn put_servers(
     note: Note,
     Json(body): Json<ServersBody>,
 ) -> Result<Response, ApiError> {
-    if let Some(stale) = precondition(&state, &headers) {
-        return Ok(stale);
-    }
+    let on = match precondition(&state, &headers) {
+        Err(stale) => return Ok(stale),
+        Ok(on) => on,
+    };
     if body.servers.is_empty() {
         return Err(ApiError::Status(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1719,6 +1735,7 @@ async fn put_servers(
         &state,
         &path,
         &edited,
+        on,
         &format!("PUT /upstreams/{name}/servers"),
         &actor(&headers),
         note.text(),
@@ -1794,9 +1811,10 @@ async fn put_site(
     note: Note,
     body: String,
 ) -> Result<Response, ApiError> {
-    if let Some(stale) = precondition(&state, &headers) {
-        return Ok(stale);
-    }
+    let on = match precondition(&state, &headers) {
+        Err(stale) => return Ok(stale),
+        Ok(on) => on,
+    };
     let site = one_site_yaml(&body)?;
     body_name_matches_path(
         &site,
@@ -1825,6 +1843,7 @@ async fn put_site(
         &state,
         &path,
         &edited,
+        on,
         &format!("PUT /sites/{name}"),
         &actor(&headers),
         note.text(),
@@ -1852,9 +1871,10 @@ async fn delete_site(
     headers: HeaderMap,
     note: Note,
 ) -> Result<Response, ApiError> {
-    if let Some(stale) = precondition(&state, &headers) {
-        return Ok(stale);
-    }
+    let on = match precondition(&state, &headers) {
+        Err(stale) => return Ok(stale),
+        Ok(on) => on,
+    };
     let Some((path, text, span)) =
         locate(&state, "site", &name, defines_site, edit::site_span).await?
     else {
@@ -1864,6 +1884,7 @@ async fn delete_site(
         &state,
         &path,
         &edit::splice(&text, &span.span, ""),
+        on,
         &format!("DELETE /sites/{name}"),
         &actor(&headers),
         note.text(),
@@ -2074,9 +2095,10 @@ async fn put_site_enabled(
     note: Note,
     Json(body): Json<EnabledBody>,
 ) -> Result<Response, ApiError> {
-    if let Some(stale) = precondition(&state, &headers) {
-        return Ok(stale);
-    }
+    let on = match precondition(&state, &headers) {
+        Err(stale) => return Ok(stale),
+        Ok(on) => on,
+    };
     let Some((path, text, span)) =
         locate(&state, "site", &name, defines_site, edit::site_span).await?
     else {
@@ -2108,6 +2130,7 @@ async fn put_site_enabled(
         &state,
         &path,
         &edited,
+        on,
         &format!("PUT /sites/{name}/enabled"),
         &actor(&headers),
         note.text(),
@@ -2541,6 +2564,9 @@ async fn reload(
     apply_config(
         &state,
         Write::Files,
+        // No precondition on purpose: "apply what is on the disk" is what the operator asked for,
+        // and there is no copy of the file the caller could have read stale.
+        IfMatch::Any,
         "POST /reload",
         &actor(&headers),
         note.text(),
