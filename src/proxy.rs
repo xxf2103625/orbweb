@@ -1519,7 +1519,11 @@ async fn respond_local(
     header
         .append_header("Content-Length", body.len().to_string())
         .ok();
-    header.append_header("Connection", "close").ok();
+    // No `Connection` here, same as `respond_text`: the h1 serializer writes that header from
+    // `will_keepalive()` as it serialises, so the `close` that used to be appended here never
+    // reached a client -- a `return` response went out saying `Connection: keep-alive` and the
+    // connection stayed open. The lever for ending one is `session.set_keepalive(None)`, and a
+    // `return` rule does not ask for that.
     apply_location_headers(&mut header, location);
     let end = body.is_empty();
     session.write_response_header(Box::new(header), end).await?;
