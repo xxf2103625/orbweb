@@ -46,6 +46,8 @@ cd web && pnpm lint              # oxlint
 
 每套脚本都绑一批固定端口(`180xx`/`181xx`,acme 用 8080/8443/14000),所以跑之前确认没有别的实例或 ssh 隧道占着:`lsof -nP -iTCP -sTCP:LISTEN | grep -E "18[0-9]{3}|8443"`。端口被占时脚本不会把 bind 失败报给你看 —— 那台实例没起来,你看到的是一条 `run --test` 红加某一段整片的 404。
 
+CI 在 `.github/workflows/ci.yml`,`push` 到 `main` 与每个 PR 都跑两格。`web` 那格是 `pnpm install --frozen-lockfile` → `pnpm test` → `pnpm lint` → `pnpm build`,产物 `web/dist` 交给下一格;`rust` 那格先把 dist 取回来(所以它验的是「真页面嵌得进二进制」这条路径),然后 `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --all-features`,最后把两条构建路径各编一遍(`--all-features` 与 `--no-default-features`)。CI 里只有这些「在干净机器上也跑得起来」的:`tmp/` 那十几套端到端脚本仍然在本地跑,因为它们的配置写着绝对路径(`tmp/m2.yaml` 里 19 处 `root:`),断言也按本机行为写。要把哪一套搬进去,先把路径换成从 `$PWD` 派生的(脚本里已经大半是了),再在 Linux 上跑一遍确认断言不挑平台。
+
 没有 node 也能 `cargo build`:`build.rs` 先把空的 `web/dist` 建出来,`include_dir!` 展开时就看得到目录,`/ui/` 于是回答一句「这个二进制里没有管理页面」而不是编译失败。改过 `web/dist` 会自动重编二进制(`cargo::rerun-if-changed=web/dist`)。前端产物不入库(`web/.gitignore`),所以要带页面的构建必须先 `cd web && pnpm build`(`deploy/Dockerfile` 的 `web` 阶段就是替这一步做的,它跑完还会 `test -s dist/index.html`);`--no-default-features` 那条路不碰 node。
 
 前端工具链的版本要求写死在 `web/package.json`:`engines.node >=22.22.0` 与 `packageManager: pnpm@<版本>`。Ubuntu 24.04 这类发行版的仓库里还是 node 18,连依赖都装不上,要先换源升 node(NodeSource 或 nvm)。pnpm 走 corepack(`corepack enable pnpm`),它按 `packageManager` 那一行下载指定版本 —— `corepack enable` 自己先下到的那个版本被回掉是正常的,不是装错。`web/` 下如果躺着 `package-lock.json`,那是 npm 的历史遗留:项目只用 pnpm,入库的锁文件是 `pnpm-lock.yaml`,`npm ci` 会装出另一棵树。

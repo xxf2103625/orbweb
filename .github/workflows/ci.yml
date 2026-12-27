@@ -1,0 +1,64 @@
+# 跑的是「在任何一台干净机器上都跑得起来」的那几条:fmt、clippy、cargo test,以及前端的
+# test / lint / build。`tmp/` 下那十几套端到端脚本不在这里 —— 它们的配置写着绝对路径
+# (`tmp/m2.yaml` 里 19 处 `root:`),断言也按本机行为写,口径见 docs/06-development.md。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # 前端先跑:它快,而且产物 `web/dist` 是 Rust 那一格要嵌进二进制里的。
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          # 版本取 web/package.json 的 packageManager,不在这里重复一份。
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          # web/package.json 的 engines.node 是 >=22.22.0。
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - run: pnpm lint
+      - run: pnpm build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+
+  rust:
+    needs: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 取回前端产物
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # pingora 走 openssl 后端;系统库装上,不去编 vendored 那份。
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev pkg-config
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --all-features
+      # 两条构建路径都过一遍:带页面的与只有 API 的。
+      - run: cargo build --all-features
+      - run: cargo build --no-default-features
