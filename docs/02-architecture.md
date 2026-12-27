@@ -26,25 +26,31 @@ flowchart TD
   A[连接进入 listener] --> A0[URI 归一化<br/>合并重复斜杠、解 . 与 ..]
   A0 --> B{Host 归一化后<br/>命中站点?}
   B -- 否 --> B1[兜底站点 / 404]
-  B -- 是 --> C{限速:rate 令牌桶<br/>concurrent 槽位}
+  B -- 是 --> R0{站点开了<br/>redirect_https?}
+  R0 -- 是且当前是明文 --> R1[301 → https]
+  R0 -- 否 --> F[location 匹配<br/>解码后的路径]
+  F -- 命中 --> G{rewrite?}
+  G -- 内部重写 --> G1[改 URI 后重匹配<br/>同 location 即停;10 跳未收敛 → 500]
+  G1 --> F
+  G -- 无或收敛 --> R{落点 location 开了<br/>redirect_https?}
+  R -- 是且当前是明文 --> R2[301 → https]
+  R -- 否 --> C{限速:rate 令牌桶<br/>concurrent 槽位}
   C -- 超限 --> C1[429 / 自定义状态<br/>带 Retry-After]
   C -- 通过 --> D{basic_auth?}
   D -- 缺/错 --> D1[401 + WWW-Authenticate]
   D -- 通过 --> E{access: allow/deny}
   E -- 拒绝 --> E1[403]
-  E -- 通过 --> F[location 匹配<br/>解码后的路径]
-  F -- 无 --> F1[404]
-  F -- 命中 --> G{rewrite?}
-  G -- 内部重写 --> G1[改 URI 后重匹配<br/>同 location 即停;10 跳未收敛 → 500]
-  G1 --> F
-  G -- 跳转 --> G2[301/302 + Location]
-  G -- 无 --> H{location 动作}
+  E -- 通过 --> F2{匹配到 location?}
+  F2 -- 无 --> F1[404]
+  F2 -- 有 --> G2{rewrite 是 30x?}
+  G2 -- 是 --> G3[301/302 + Location]
+  G2 -- 否 --> H{location 动作}
   H -- root/alias --> H1[静态文件:前置条件 412 / 条件请求 304 / Range 206 含 multipart / 416 / 403 / 405]
   H -- return --> H2[本地响应]
   H -- upstream --> C0{location 开了 cache<br/>且请求可用缓存?}
-  C0 -- 命中且新鲜 --> C1[发存量响应<br/>X-Cache: HIT/STALE/REVALIDATED]
+  C0 -- 命中且新鲜 --> C2[发存量响应<br/>X-Cache: HIT/STALE/REVALIDATED]
   C0 -- 否 --> H3[选后端 → 转发 → 响应改写<br/>回程按 Cache-Control 决定是否存储]
-  C1 --> J
+  C2 --> J
   H3 --> I{失败?}
   I -- 连接前失败/命中 next_upstream --> H3
   I -- 否 --> J[写响应 + 记 Ctx]
@@ -56,6 +62,7 @@ flowchart TD
 顺序里两处刻意的设计:
 
 - **限速在认证之前**(nginx 的 preaccess 早于 access)。否则每个不带凭据的洪水请求都要过一次 bcrypt,`limits.rate` 形同虚设。
+- **三道门都排在 location 匹配与 `rewrite` 之后**(`run_gates` 拿到的是「这条请求最终落在哪个 location」)。两个理由:一条 `rewrite: /private/x` 从一个没设门的 location 跳进设了门的 location,不能因为它从开放那一格进来就绕过门;而什么都没匹配上的请求也要先跑**站点**的那三份设置再吃 404,否则挂在 `basic_auth` 后面的站点会把「哪些路径存在」直接答给不带凭据的人。location 没写的门沿用站点的(`router` 建表时就把站点那份填进 location 空着的那几格),所以「跑的是哪一份」只有一个来源。
 - **URI 在查站点之前先归一化,之后所有人都读同一份**。`staticfile::normalize_path` 做的是 nginx 在 find-config 之前那一步:percent-decode、合并重复斜杠(`merge_slashes` 默认开)、解 `.`/`..`,再按 URI 规则重新转义写回请求。location 匹配、静态文件映射、`rewrite` 目标、转发给后端的请求行、访问日志因此读的都是同一条路径。少了这一步,`//admin/x` 不以 `/admin/` 开头,那条前缀上的 `basic_auth:`、`access:`、`limits:` 一起被绕过,而文件查找把空段丢掉、照样把 `<root>/admin/x` 送出去;`%2f` 解码出来的就是同一个重复斜杠,是同一个洞的另一半。`/%61dmin/secret.txt` 这类编码变体靠的是两边共用 `staticfile::decode_path`。
 
 ## 状态与数据结构
