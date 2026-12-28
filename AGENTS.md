@@ -4,7 +4,7 @@
 
 ## 1. 验证不走 GitHub CI
 
-改动不靠 push 触发 GitHub Actions 来验证。`.github/workflows/ci.yml` 是既有的(两格:`web` 与 `rust`),但**它不是验收口径**:验证要在本地或真机(部署机、x86 测试机)上跑项目自己的检查(`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --locked --all-features`、`tmp/` 那十几套端到端脚本、`cd web && pnpm test && pnpm lint && pnpm build`)。
+不用托管 CI:`.github/workflows/ci.yml` 已在 2026-12-29 删掉,仓库里没有任何工作流。改动只能靠本地或真机(部署机、x86 测试机)上跑项目自己的检查(`cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --locked --all-features`、`tmp/` 那十几套端到端脚本、`cd web && pnpm test && pnpm lint && pnpm build`)。
 
 本轮口头重申;更早的原话在会话归档里没检索到。
 
