@@ -123,10 +123,10 @@
 - 真机那一轮还没跑(要点头:打流会把生产机的 4 核打满几分钟)。2026-12-26 只读探过 部署机,没动它:
   - 部署机 = Linux 6.8.0-138 x86_64、**4 核**、内存 7.9 GiB(可用 7.2)、磁盘剩 35 G、uptime 121 天、探时 load 0.00;`nginx` 装着(`/usr/sbin/nginx`),`python3` 装着;`ab` 与 `hey` 没装,但仓库里都有(`apache2-utils 2.4.58-1ubuntu8.21`、`hey 0.1.4-2ubuntu0.24.04.3` —— 与容器里那个 0.1.4 同版本,口径不会变);出站 HTTPS 通;`18380-18399` 全空;源码在 `/root/orbweb-src`(里面有个 `adb1f6f` 的 release 产物),线上跑 `/usr/local/bin/orbweb`。
   - 所以缺的只有 `apt-get install -y apache2-utils hey`。`bench_linux.sh` 自己起 nginx(`nginx -c <生成的 conf>`,自己的 pid/error_log/cache 目录,全在 1838x),不碰线上那个 unit,也不碰 :80/:443。
-  - 顺序:先部署(流程见 6.3/6.8),再用**部署产物**当 `BIN` 跑量 —— 一次构建两用;否则量的是旧代码,还得在部署机 上多编一遍(热缓存 3m36s)。
-  - 这一轮要回答的不是「复现容器里的数」:部署机 只有 4 核、负载生成器同机、脚本给每台服务器 2 线程,与 10 核容器的第五轮不可比。它要回答的是「与 nginx 的差距在小机器上是什么样」,以及静态 keepalive 那一格在真机上还剩多少。
+  - 顺序:先部署(流程见 6.3/6.8),再用**部署产物**当 `BIN` 跑量 —— 一次构建两用;否则量的是旧代码,还得在部署机上多编一遍(热缓存 3m36s)。
+  - 这一轮要回答的不是「复现容器里的数」:部署机只有 4 核、负载生成器同机、脚本给每台服务器 2 线程,与 10 核容器的第五轮不可比。它要回答的是「与 nginx 的差距在小机器上是什么样」,以及静态 keepalive 那一格在真机上还剩多少。
   - 代价:8 格 × 3 轮 × `ab -n 20000 -c 50` 约 3-4 分钟把 4 核打满。
-  - **2026-12-26 定了:这一轮先不跑,部署机 也先不部署**(本地 `main` 领先线上二进制 `adb1f6f` 二十多个提交,先攒着)。同时定了 **下次部署时在部署机 上开 `server.file_cache`** —— 它要新二进制(键是 `e8759d8` 才有的,线上 `adb1f6f` 不认),所以这一条与部署绑在一起,不是现在能改的线上配置。`server.cache.dir` 不开。
+  - **2026-12-26 定了:这一轮先不跑,部署机也先不部署**(本地 `main` 领先线上二进制 `adb1f6f` 二十多个提交,先攒着)。同时定了 **下次部署时在部署机上开 `server.file_cache`** —— 它要新二进制(键是 `e8759d8` 才有的,线上 `adb1f6f` 不认),所以这一条与部署绑在一起,不是现在能改的线上配置。`server.cache.dir` 不开。
 - 第六轮(2026-12-26,同一容器、同一夹具、HEAD 的新二进制;`tmp/bench_linux.sh` 两处扩:多一格 `cachedisk`(orbweb 自己开 `server.cache.dir`,与 `cache` 格同预算同上游同对象,nginx 没有对应行),并加 `JOBS=` 只跑其中几格):
   - **B1-B4 没有引入吞吐回退**:18 格与第五轮同量级,方向全为正(+0.1% 到 +7.2%)。最该看的是 `cache` 格 —— B4 把存储换成 `Store` trait object,动的就是这条命中路径:keepalive 48 144 → 51 616(**+7.2%**),那层间接没有可测代价。
   - `cachedisk` 与 `cache` 同轮对比:keepalive 52 110 → 49 877(**−4.3%**),新建 39 015 → 38 860(−0.4%),hey 百分位两行一样(1.1 / 1.7 / 1.9 对 1.1 / 1.7 / 2),`failed` 0。**这一格不能说「慢 4%」**:同一格三次独立跑是 48 144 / 51 616 / 52 110,轮间散布本身 ±8%,−4.3% 落在散布里。能说的是「命中改由文件回答,在这个夹具上量不出代价」—— 夹具是 4 KiB 的同一个对象、页缓存全热,真带上冷文件与更大对象才会拉开。
@@ -194,15 +194,15 @@
 | `systemctl stop nginx` 不等于 disable:nginx 单元还是 `enabled`,一重启就回来抢 80/443 | `systemctl disable nginx` | `systemctl is-enabled nginx` → `disabled` |
 | WebSocket 隧道在真机上拿不到 101:后端 `/api/room/join/<token>` 恒 401,直连后端 9080 也一样,nginx 历史 access.log 里这条路径从来没有一条 101 | 不是代理的问题,记为「未能在真机验」;隧道行为仍由 `tmp/ws_check.sh`(43 项)覆盖 | orbweb 侧与直连后端的响应逐字一致,日志 `location=/api/room/ upstream=rust-ws-room backend=127.0.0.1:9080` |
 | 第二次交接(01:26 与 01:40)新进程一声 `--upgrade: /run/orbweb/orbweb.pid holds no running orbweb` 就去冷 bind,撞上还没排空的旧进程,重试到上限之后 proxy 线程 panic,只剩一个管理口 —— 部署机上的 unit 比仓库多一行 `RuntimeDirectory=orbweb`,systemd 在 stop 时把整个 `/run/orbweb` 删掉,而 pid 文件与 `upgrade_sock` 就在那儿 | 机器上的 unit 删掉那一行(仓库 unit 本来就没有,`deploy/orbweb.service` 现在写明别加;`write_pid_file` 自己建目录) | 去掉之后 01:43 的交接一次成功:`upgrading from pid 2995420` → 旧进程退出 → 同一个 pid 同时持有 80/443/8088,`systemctl is-active orbweb` = active |
-| 第一次在生产上做 fd 交接(01:25,`orbweb run --upgrade`):80/443 平滑接走、公网四个域名不断,但新进程 `admin: cannot bind 127.0.0.1:8088: Address already in use` 之后一声不响 —— 管理口是 axum 绑的,不在 pingora 的 fd 交接名单里,而旧进程要排空到 `grace_period` 结束才松手,新进程一次 bind 失败就放弃了整个进程寿命 | `admin::bind_waiting`:等 `server.grace_period` + 5s(先打一行 warn 说明在等谁),等不到才 error 放弃。`tmp/upgrade_check.sh` 加两条断言(交接前管理口应答、交接之后仍应答),fixture 里补 `server.admin`。另外记下收尾的坑:手工 `--upgrade` 起来的进程不归 unit 管,要再走一次带 `--upgrade` 的临时 drop-in 交接才能把主进程收回 systemd,见 [05-operations.md](docs/05-operations.md) | 部署机 上 `upgrade_check` 23/23 全绿,同一脚本拿交接前那个二进制跑正好红在「管理口 came over」(`want 200, got 000`) |
+| 第一次在生产上做 fd 交接(01:25,`orbweb run --upgrade`):80/443 平滑接走、公网四个域名不断,但新进程 `admin: cannot bind 127.0.0.1:8088: Address already in use` 之后一声不响 —— 管理口是 axum 绑的,不在 pingora 的 fd 交接名单里,而旧进程要排空到 `grace_period` 结束才松手,新进程一次 bind 失败就放弃了整个进程寿命 | `admin::bind_waiting`:等 `server.grace_period` + 5s(先打一行 warn 说明在等谁),等不到才 error 放弃。`tmp/upgrade_check.sh` 加两条断言(交接前管理口应答、交接之后仍应答),fixture 里补 `server.admin`。另外记下收尾的坑:手工 `--upgrade` 起来的进程不归 unit 管,要再走一次带 `--upgrade` 的临时 drop-in 交接才能把主进程收回 systemd,见 [05-operations.md](docs/05-operations.md) | 部署机上 `upgrade_check` 23/23 全绿,同一脚本拿交接前那个二进制跑正好红在「管理口 came over」(`want 200, got 000`) |
 | 照 docs/05 的三步交接走完,`MainPID` = pid 文件、80/443 都在新进程上,十几秒之后服务却自己退了(04:13) | 最后那步 `kill -QUIT "$(cat /run/orbweb/orbweb.pid)"` 打中的是新进程:`--upgrade` 起来的那个进程自己已经发过 QUIT(`SIGQUIT sent to pid 3030913`),而且一启动就把 pid 文件写成了自己的。文档去掉这一步 | 04:14:57 手工 restart 之后端口回来;按改过的顺序(不再补枪)交接,`pgrep -a orbweb` 只剩 unit 那一个。见 [docs/05-operations.md](docs/05-operations.md) 的五个坑 |
 
 与 nginx 的口径差(能力差,不是 bug,已逐条写进文档):
 与 nginx 的口径差(能力差,不是 bug,已逐条写进文档):`try_files` 只有 SPA 那一格(`fallback: /index.html`,缺掉的文件也拿外壳;资源想 404 就单独给一条不带 `fallback` 的 location)、scheme 条件只有整站那一格(`redirect_https: true`)、超时只有 upstream 级、不压缩、请求体上限默认不限(nginx 默认 1m)、`.`/`..` 段直接 404、Cloudflare 这类前置代理后面要配 `real_ip_from` 才有真实客户端地址。
 
-待观察:`auto_tls` 的自动续期要等窗口打开(预置进来的那张到期前 30 天)。部署机上的完整记录:`/root/orbweb-xg-issues.md`。
+待观察:`auto_tls` 的自动续期要等窗口打开(预置进来的那张到期前 30 天)。部署机上的完整记录:`/root/orbweb-deploy-issues.md`。
 
-00:15 用新二进制(658e618)在部署机 上复验过一遍,三条都对上了:
+00:15 用新二进制(658e618)在部署机上复验过一遍,三条都对上了:
 
 - 静态根:`/home/backrun` 不存在时 `check` 与启动都打 `site backrun location #0: /home/backrun cannot be read … ProtectHome=true …`,目录建好之后 warn 消失;同一份配置在旧二进制(971e445)上只有 "configuration is valid"。配置目录 warn 没误报(unit 里 `ReadWritePaths=/etc/orbweb` 在位)。
 - 点名:临时把 NXDOMAIN 的 `orbweb-check-7q9k.com` 加进 `backrun-http`,`POST /certs/issue` → 502 `order never became ready (status Invalid): orbweb-check-7q9k.com: API error: DNS problem: NXDOMAIN looking up A …`,pending 里留着同一句话与 `failures: 2`。这条 pebble 演不出(它把原因挂在 order 上,走的是 `poll_ready` 报错那条),只有生产 LE 走 `Ok(Invalid)`。顺带:`.invalid` 结尾的名字 LE 在下单时就拒(`rejectedIdentifier`),要走完验证再判 Invalid 得用真实 TLD 下不存在的域名。
@@ -214,16 +214,16 @@
 - 修法:acceptor 从此不装任何证书,回调是唯一来源。`SniSelector` 自己持有 listener 的 `tls.cert/key`:无 SNI → 发它;有 SNI 且仓库覆盖 → 发那张;有 SNI 但没覆盖 → **什么都不装**,握手失败 + `sni_unmatched`。判据抽成可测的 `Pick`/`pick()`。启动时每个 TLS listener warn 出「哪些站点名字还没有证书」,`auto_tls` 的名字不 warn(它们在等的就是签发)。
 - 复验(本地):`tmp/acme_check.sh` 40 → 47 项(空仓库时 `acme.test` 握手失败、无 SNI 与 `fallback.test` 都拿 `tls.cert`、`-tls1_2` 在空 acceptor 上也能握手、签发后偏向 RSA 的 sigalgs 两个名字都拿到自己的证、未知名签发后仍失败、`sni_unmatched` 计数)、`cargo test` 161 → 162、`tmp/m3_check.sh` 238 项、clippy 与 rustfmt 干净。
 - 两条口径记下来:探针的 `-sigalgs` 只给两项(`RSA-PSS+SHA256:ECDSA+SHA256`)会被**客户端自己**拒(alert 40 —— 链里中间证书的签名算法不在允许列表里),所以要比的就给一整套;换证之后浏览器可能仍显示旧证,同一 socket 被复用,得 `chrome://net-internals/#sockets` Flush 或重启浏览器才会重新握手。
-- 交接的坑:`systemctl kill -s QUIT orbweb` **不能单独用**。发 QUIT 之前必须已经有一个等 fd 的新进程,否则旧进程重试五次(`Max retry: 5 reached … ENOENT`)就当没事发生,继续排空到退出 —— 而它是干净退出,`Restart=on-failure` 不救,服务直接躺平(02:56 就这么停了一次,80/443 空了 40 秒)。零停机且最后仍归 systemd 管的完整顺序写进了 [docs/05-operations.md](docs/05-operations.md) 的「换二进制的同时不丢 systemd 监管」,03:04-03:05 在部署机 上照着走了一遍并核对过:接棒的手工进程要用 `runuser -u orbweb` 起(否则它签的证落进 root 手里)、`--upgrade` 的 drop-in 要等最后一次交接之后再删;走完 `MainPID` = pid 文件 = 3024332,80/443/8088 同一个 pid,`pgrep -a orbweb` 只剩这一个,全程没有请求掉(新进程那行 `admin: 127.0.0.1:8088 is still held … waiting up to 20s` 就是 `bind_waiting` 在真机上第一次真的等到)。
-- 启动 warn 的假阳性:`listen web-tls: no certificate for backrun.cn, www.backrun.cn, rust-doc.com` 是在**同一秒**里 `5 issued certificate(s) restored` 之前打的 —— warn 在建 listener 时读仓库,而仓库是 `acme` 服务 `start()` 才填的。修:`restore()` 移进 `Acme::open`(早于建 listener),顺带把判据从「这个站点自己是不是 `auto_tls`」换成「这个名字有没有被某个 `auto_tls` 站点认领」(拆成明文/内容两套站点时,`auto_tls` 挂在明文那半)。修完 部署机 上只剩 `rust-doc.com` 那条真话。
-- 03:05 在部署机 上把「每个配置里的名字都拿自己的证」逐个名字过了一遍(公网打源站,`-sigalgs` 用偏向 RSA 的那一整套):`backrun.cn`/`www.backrun.cn` → `DNS:backrun.cn DNS:www.backrun.cn`,`www.rust-doc.com`/`book.rust-doc.com`/`mj.rust-doc.com`/`ws.rust-doc.com` → 各自那张,六个全 200;`rust-doc.com`(apex,没有 A 记录所以从没签成过)与随手编的 `nope.example` 握手失败 —— 与启动 warn 点名的那份名单一字不差。没有 SNI 的握手仍拿 listener 自己的 `CN=www.rust-doc.com`。新开的 Chromium 里 `https://www.backrun.cn/` 直接渲染出页面,不再报 `ERR_CERT_COMMON_NAME_INVALID`(用户那个 Chrome 之前看到的是复用 socket 上的旧证)。
+- 交接的坑:`systemctl kill -s QUIT orbweb` **不能单独用**。发 QUIT 之前必须已经有一个等 fd 的新进程,否则旧进程重试五次(`Max retry: 5 reached … ENOENT`)就当没事发生,继续排空到退出 —— 而它是干净退出,`Restart=on-failure` 不救,服务直接躺平(02:56 就这么停了一次,80/443 空了 40 秒)。零停机且最后仍归 systemd 管的完整顺序写进了 [docs/05-operations.md](docs/05-operations.md) 的「换二进制的同时不丢 systemd 监管」,03:04-03:05 在部署机上照着走了一遍并核对过:接棒的手工进程要用 `runuser -u orbweb` 起(否则它签的证落进 root 手里)、`--upgrade` 的 drop-in 要等最后一次交接之后再删;走完 `MainPID` = pid 文件 = 3024332,80/443/8088 同一个 pid,`pgrep -a orbweb` 只剩这一个,全程没有请求掉(新进程那行 `admin: 127.0.0.1:8088 is still held … waiting up to 20s` 就是 `bind_waiting` 在真机上第一次真的等到)。
+- 启动 warn 的假阳性:`listen web-tls: no certificate for backrun.cn, www.backrun.cn, rust-doc.com` 是在**同一秒**里 `5 issued certificate(s) restored` 之前打的 —— warn 在建 listener 时读仓库,而仓库是 `acme` 服务 `start()` 才填的。修:`restore()` 移进 `Acme::open`(早于建 listener),顺带把判据从「这个站点自己是不是 `auto_tls`」换成「这个名字有没有被某个 `auto_tls` 站点认领」(拆成明文/内容两套站点时,`auto_tls` 挂在明文那半)。修完 部署机上只剩 `rust-doc.com` 那条真话。
+- 03:05 在部署机上把「每个配置里的名字都拿自己的证」逐个名字过了一遍(公网打源站,`-sigalgs` 用偏向 RSA 的那一整套):`backrun.cn`/`www.backrun.cn` → `DNS:backrun.cn DNS:www.backrun.cn`,`www.rust-doc.com`/`book.rust-doc.com`/`mj.rust-doc.com`/`ws.rust-doc.com` → 各自那张,六个全 200;`rust-doc.com`(apex,没有 A 记录所以从没签成过)与随手编的 `nope.example` 握手失败 —— 与启动 warn 点名的那份名单一字不差。没有 SNI 的握手仍拿 listener 自己的 `CN=www.rust-doc.com`。新开的 Chromium 里 `https://www.backrun.cn/` 直接渲染出页面,不再报 `ERR_CERT_COMMON_NAME_INVALID`(用户那个 Chrome 之前看到的是复用 socket 上的旧证)。
 - pebble 那两条(`the failure names the identifier the CA refused`、`GET /certs keeps the named failure for the next retry`)在本地红过一次,原因是 pebble 的 VA 在 challtestsrv 的 DNS 记录生效之前就去解析 `acme.test`,报的是 `could not resolve URL http://acme.test:8080/…`;整脚本重跑全绿。记为环境竞态,不是代码问题 —— 但脚本可以改成先等 challtestsrv 的名字可解析再进签发段。
 
-05:10 用新二进制(79250eb)在部署机 上把管理页在真浏览器里走了一遍,并把 `real_ip_from` 放到了它做出来要解决的那个场景里(CF 挡在前面)。
+05:10 用新二进制(79250eb)在部署机上把管理页在真浏览器里走了一遍,并把 `real_ip_from` 放到了它做出来要解决的那个场景里(CF 挡在前面)。
 
 - 走查(headless Chromium 打 `http://127.0.0.1:8088/ui/`,经 ssh 端口转发):口令登录换到会话 cookie,页头变成 `token·可写` + 退出;概览报 12 站点 / 8 启用 / 2 监听口 / 6 张证与各自剩余天数、3 个 upstream 全绿、缓存 0 B / 64.0 MiB;站点表把「定义在哪个文件」列出来,`backrun.yaml` 与 `xg.yaml` 混排正确,`catchall` 带兜底标;后端页 3/3 可用并列出地址;证书页的 issuer 与 SAN 与 `openssl s_client` 看到的一致;配置页拿到 `/etc/orbweb/orbweb.yaml` 全文可编辑;日志页实时收到真访问行(带 `listener=`/`site=`/`rt=` 那些字段);指标页四张图,三张有曲线(请求速率、P50 1.00ms / P99 1.98ms、5xx 0% + 4xx 6%),缓存那张在无可缓存请求时写「这段时间没有可缓存的请求」而不是画一条 0 —— 空态是对的。
 - `real_ip_from` 上真链路:`book`/`mj`/`ws`/`rust-doc.com` 走 Cloudflare,对端永远是 CF 边缘,`book.log` 里改之前全是 `162.158.179.174`、`104.23.168.54` 这类地址;把 CF 的 22 段(取自 `https://api.cloudflare.com/client/v4/ips`)写进 `web` 与 `web-tls` 两个 listener,`PUT /config` 热加载 —— `version` 1 → 2、12 站点不变、进程没换(`listen` 的结构指纹只含 `addr`/`tls` 与条目增删,所以这个字段不需要 `--upgrade`)。之后同一份日志里就是真客户端 `203.0.113.145`;直连的 `backrun.cn` 不在这张表里,照旧按对端记 —— 只裁得动可信对端,说的就是这个。
-- 换上新二进制(`eba92b7`)再验一遍静态压缩:`rsync` 源码(排除 `target`/`node_modules`/`tmp`)→ 部署机 上 `cargo build --release` 3m36s → `install` 成 `/usr/local/bin/orbweb.new` 再 `mv -f` 覆盖(运行中的可执行文件不能就地覆盖)→ `systemctl restart`。五个域名的入口文件全部 `HTTP/2 200` + `content-encoding: gzip` + `vary: accept-encoding` + `w/"..."` + `server: orbweb`;三个 dist 目录里一个 `.gz` 替身都没有,走的是当场压那一条
+- 换上新二进制(`eba92b7`)再验一遍静态压缩:`rsync` 源码(排除 `target`/`node_modules`/`tmp`)→ 部署机上 `cargo build --release` 3m36s → `install` 成 `/usr/local/bin/orbweb.new` 再 `mv -f` 覆盖(运行中的可执行文件不能就地覆盖)→ `systemctl restart`。五个域名的入口文件全部 `HTTP/2 200` + `content-encoding: gzip` + `vary: accept-encoding` + `w/"..."` + `server: orbweb`;三个 dist 目录里一个 `.gz` 替身都没有,走的是当场压那一条
 - 编码选择与流收尾在真机上验(`d68d03c`):`ws.rust-doc.com` 的静态 location 开成 `gzip` + `brotli` + `zstd`,其余保持只有 `gzip`。`Accept-Encoding` 矩阵逐条对上:浏览器那串 `gzip, deflate, br, zstd` 拿 `br`(客户端写的顺序不算偏好),`zstd, gzip` 拿 `zstd`,`gzip` 拿 `gzip`,`br` 单给也拿 `br`,`deflate`/`identity`/`*` 三份都不压(358 字节原样发 + `vary: accept-encoding`);只开 gzip 的那条上 `br, gzip` 现在也拿 gzip(改之前它一份都不压)。520 KB 的 `umi.js` 分块流出去,三种编码各自解回 `2028facb...`,与 `Accept-Encoding: identity` 那份完全一致 —— 用的是严格解码器(brotli 参考工具、node、zstd、gzip),不是 curl。headless Chromium 打开 `/` 落到 `/register`,SPA 起来了(注册表单渲染出来),它拿的是 zstd 那份。就是这一轮在部署机上发现 brotli 的流是断的,见上面「brotli 的响应是断的」。
 - 变体一致性在真机上复验:同一份入口文件的 GET 与 HEAD 描述同一份(都是 gzip、同一个弱校验符、都不带 `Content-Length`),拿这个弱校验符做 `If-None-Match` 得 304;不提 `Accept-Encoding` 的那一份是明文(强校验符、`content-length: 9318`、`accept-ranges: bytes`);`Range: bytes=0-99` 落在压过的响应上是 `content-range: bytes 0-99/9318`(区间基准仍是明文的)
 - 反代那一跳没改形状:`mj` 的 `/v1/health/live` 200、`POST /api/user/create` 405 与直连后端一致;`ws.rust-doc.com/api/room/` 带升级头的请求由后端自己答 404(那条路由要带房间号),orbweb 没有把它变成 502 或挂住。零停机升级用**部署产物**重跑 23 项全绿
@@ -399,7 +399,7 @@
 
 ### 6.8 部署到部署机:6.5/6.6 那批上真机 + 真机热升级(已执行)
 
-21:25-21:36,`adb1f6f`。流程照 docs/05:`rsync` 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机 上 `/root/orbweb-src` 里 `cargo build --release --locked` **3m36s**(缓存热的,与 6.3 记的那次同量级)→ `install -m 0755` + `mv -f` 覆盖 `/usr/local/bin/orbweb`(运行中的可执行文件不能就地覆盖)→ **新二进制先对线上配置跑 `check`**:`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` → docs/05:230-242 的两段交接。
+21:25-21:36,`adb1f6f`。流程照 docs/05:`rsync` 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机上 `/root/orbweb-src` 里 `cargo build --release --locked` **3m36s**(缓存热的,与 6.3 记的那次同量级)→ `install -m 0755` + `mv -f` 覆盖 `/usr/local/bin/orbweb`(运行中的可执行文件不能就地覆盖)→ **新二进制先对线上配置跑 `check`**:`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` → docs/05:230-242 的两段交接。
 
 **真机热升级是这批最该在真机上跑的一条** —— 6.7 的 23 项是在容器里,组合根(`LogFiles` 注入、`logging::files()` 删掉)与启动顺序的改动走的就是「新进程建自己的组合根 + 接 fd」这条路,而真机这一侧还有 systemd、pid 文件、`ReadWritePaths`、管理口 `bind_waiting` 这几层容器里没有的东西。
 
@@ -415,14 +415,14 @@
 
 交接之后的核对:六个域名 http 301 / https 200,**字节数与改前逐格相同**(90 / 90 / 9318 / 29178 / 478 / 358);`mj` 的 `/v1/health/live` 200 且指标里 `orbweb_upstream_attempts_total{upstream="manju-api"}` 跟着加;入口文件仍 `HTTP/2 200` + `content-encoding: gzip` + `etag: W/"…"` + `vary: accept-encoding`;`/ui/` 与它的资源都 200,发的是新 bundle(`web/src` 自 `d68d03c` 之后没动,所以就是 6.3 在真浏览器里走过的那份);公网侧经 Cloudflare 四个域名 200(`server: cloudflare` + `cf-ray` 在);`orbweb reload` → `listener web: configuration 2 applied, 6 site(s)` 两个 listener 都到,退出码 0;新进程的日志里只剩两条已知 warn —— `no certificate for rust-doc.com`(apex 没 A 记录的那句真话)与上面那句 `bind_waiting`。
 
-`tmp/upgrade_check.sh` 拿**部署产物** `/usr/local/bin/orbweb` 在部署机 上重跑:**23 项全绿**。
+`tmp/upgrade_check.sh` 拿**部署产物** `/usr/local/bin/orbweb` 在部署机上重跑:**23 项全绿**。
 
 两个坑:
 
 - `ssh 部署机 'cargo build'` 的非交互 shell 里 `/root/.cargo/bin` 不在 PATH,只响一句 `cargo: command not found`(命令本身退 0 之外不报错),构建其实没跑 —— 先 `export PATH=/root/.cargo/bin:$PATH`。与 6.7 容器里 `bash -lc` 那一条是同一类。
 - `upgrade_check.sh` 按 `dirname $0/..` 找 `tmp/echo.py` 起上游。只把脚本单独拷到 `/root/` 跑,十个走反代的断言全红在 `502`(`the first process serves` 也红),看着像回归,其实是上游进程压根没起来。要么放进 `/root/tmp/upgrade_check.sh` + `/root/tmp/echo.py`,要么连着 `tmp/` 一起拷。
 
-部署机上的完整记录:`/root/orbweb-xg-issues.md`。待观察的还是那条:`auto_tls` 的自动续期等窗口打开(orbweb 自己签的那张 2027-02-22 进窗口)。
+部署机上的完整记录:`/root/orbweb-deploy-issues.md`。待观察的还是那条:`auto_tls` 的自动续期等窗口打开(orbweb 自己签的那张 2027-02-22 进窗口)。
 
 ### 6.9 两处阻塞点(P2,已执行)
 
@@ -744,7 +744,7 @@ body 一直跟着进程走:重启即空,`stale-while-revalidate` 与 `stale-if-e
 
 ### 6.25 部署到部署机:攒着的 25 个提交上真机 + 开 `server.file_cache`(已执行)
 
-12:52-13:00,`8088d10`(线上是 `adb1f6f`,中间 25 个提交:`file_cache`、`cache.dir` 磁盘后端、`keepalive_time`、inotify watcher、`.br`/`.zst` 替身、`fallback` 链、location 级 `redirect_https`、purge 整缓存、B1-B4 那批每请求开销、flake 那三条)。流程照 docs/05:`rsync` 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`,先 `cd web && pnpm build` —— `web/dist` 比 `web/src` 旧,直接拷会发旧 bundle)→ 部署机 上 `cargo build --release --locked` **3m51s** → **新二进制先对线上配置跑 `check`**:`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` → `install -m 0755` + `mv -f` → docs/05:230-242 的两段交接。产物 sha256 前缀 `705f964807709050`,26 263 736 字节。
+12:52-13:00,`8088d10`(线上是 `adb1f6f`,中间 25 个提交:`file_cache`、`cache.dir` 磁盘后端、`keepalive_time`、inotify watcher、`.br`/`.zst` 替身、`fallback` 链、location 级 `redirect_https`、purge 整缓存、B1-B4 那批每请求开销、flake 那三条)。流程照 docs/05:`rsync` 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`,先 `cd web && pnpm build` —— `web/dist` 比 `web/src` 旧,直接拷会发旧 bundle)→ 部署机上 `cargo build --release --locked` **3m51s** → **新二进制先对线上配置跑 `check`**:`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` → `install -m 0755` + `mv -f` → docs/05:230-242 的两段交接。产物 sha256 前缀 `705f964807709050`,26 263 736 字节。
 
 **这次同时改了配置**:`server.file_cache: 8m`(静态路径的小热文件字节缓存,6.18)。它是结构性键(`reload.rs:97` 把它和 `server.cache` 放同一格),所以必须跟 `--upgrade` 同一次动 —— 正好在交接之前把它写进 `/etc/orbweb/orbweb.yaml`,新进程一起来就带着它。**回滚是二进制与配置一起回**:线上那个旧二进制不认这个键,拿改过的配置跑它是
 
@@ -765,18 +765,18 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 
 交接之后:`/status` `version 1`、`cache {budget: 67108864, entries: 0}`;`/certs` 六张(`sni_unmatched 0`),`days_left` 32~88;`/sites` 8 个全启用;`/logs` 的行还是那套字段(`listener=… site=…` 在);公网六个域名全 200 / `http/2` / `content-encoding: gzip`,backrun 两张 `server: orbweb`,rust-doc.com 那四个 `server: cloudflare`(Cloudflare 在前面,与 6.3/6.8 一致);新进程日志里只剩两条已知 warn:`no certificate for rust-doc.com`(apex 没 A 记录的真话)与上面那句 `bind_waiting`。
 
-`tmp/upgrade_check.sh` 拿部署产物在部署机 上重跑:**23 项全绿**。中间我又踩了一遍 6.8 记过的那个坑:只拷脚本没拷 `tmp/echo.py`,十个走反代的断言全红在 `502`(`13 checks passed, 10 failed`),拷上就绿 —— 检查产物留在 `/root/orbweb-check/`。
+`tmp/upgrade_check.sh` 拿部署产物在部署机上重跑:**23 项全绿**。中间我又踩了一遍 6.8 记过的那个坑:只拷脚本没拷 `tmp/echo.py`,十个走反代的断言全红在 `502`(`13 checks passed, 10 failed`),拷上就绿 —— 检查产物留在 `/root/orbweb-check/`。
 
 读数(口径写明,不与 6.8 的 59.7 MiB 对撞,那个是另一个 uptime):新进程 uptime 6 分钟时 `ps` 的 RSS **46.2 MiB / 18 线程**,同一刻 `systemctl show -p MemoryCurrent` = **33.8 MiB**。前者算共享的 text 页,后者是 cgroup 记的账,两个口径各是各的数。
 
 四个记下的事:
 
-- **`file_cache` 的观测面只有一行,而且只在 reload 时打**:启动没有它的日志行,`/metrics` 里也没有它的那一对(只有响应缓存的 `orbweb_cache_budget_bytes` / `orbweb_cache_bytes_held` / `orbweb_cache_responses_total`)。但 `orbweb reload` 会把两张表都报出来 —— `cache: 0 of 67108864 bytes held` 与 `file cache: 196607 of 8388608 bytes held`,后者就是这张表实际记了多少字节,所以**命中是看得见的,只是要敲一次 reload**。13:23 在部署机 上先打六个静态请求再敲 reload,拿到 `file cache: 196607 of 8388608 bytes held`(192 KiB / 8 MiB)—— 这张表在线上确实装着东西;同一行的 `cache: 0 of 67108864` 也印证了下面那条「响应缓存空转」。要随时看得见,还是得照 `server.cache` 那一对加 gauge。
-- **响应缓存在部署机 上是空转**:`server.cache.max_bytes: 64m` 配着,但 `conf.d/*.yaml` 里没有一个 location 写 `cache:` —— `entries: 0` 不是刚重启才空,是本来就没有东西进得去。开哪个 location 是行为变化(内容新旧由缓存说话),没点头不动。
+- **`file_cache` 的观测面只有一行,而且只在 reload 时打**:启动没有它的日志行,`/metrics` 里也没有它的那一对(只有响应缓存的 `orbweb_cache_budget_bytes` / `orbweb_cache_bytes_held` / `orbweb_cache_responses_total`)。但 `orbweb reload` 会把两张表都报出来 —— `cache: 0 of 67108864 bytes held` 与 `file cache: 196607 of 8388608 bytes held`,后者就是这张表实际记了多少字节,所以**命中是看得见的,只是要敲一次 reload**。13:23 在部署机上先打六个静态请求再敲 reload,拿到 `file cache: 196607 of 8388608 bytes held`(192 KiB / 8 MiB)—— 这张表在线上确实装着东西;同一行的 `cache: 0 of 67108864` 也印证了下面那条「响应缓存空转」。要随时看得见,还是得照 `server.cache` 那一对加 gauge。
+- **响应缓存在部署机上是空转**:`server.cache.max_bytes: 64m` 配着,但 `conf.d/*.yaml` 里没有一个 location 写 `cache:` —— `entries: 0` 不是刚重启才空,是本来就没有东西进得去。开哪个 location 是行为变化(内容新旧由缓存说话),没点头不动。
 - **约 12-28 有一次真续期**:`book.rust-doc.com` 剩 32 天,窗口是到期前 30 天(`auto_tls: renewing 30d before expiry`)。这是新二进制上第一次真的自动续期,过两天看一眼 `/certs` 的 `days_left` 有没有回到 90 附近。待观察那条(自签证 2027-02-22 进窗口)不变。
 - **一条与本次部署无关的既有错误**:13:00:54 `ERROR pingora_proxy] Fail to filter request: WriteError context: while writing h2 response to downstream cause: user error: unexpected frame type, status: 500, GET /images/favicon.ico, Host: book.rust-doc.com`。14 天内共 4 条(12-24、12-25 各一条,都在旧二进制上;12-26 两条一前一后),不是这 25 个提交带来的。分类是对的:指标里进的是 `status_class="err"`(1),不是 5xx —— 下游写失败就是没送出去;而它连访问日志那一行都没有(`Fail to filter request` 说的就是记那行日志的 filter 自己失败了)。像 Cloudflare 到源站那条 h2 流在响应写到一半时被 RST。
 
-部署机上的完整记录:`/root/orbweb-xg-issues.md`。
+部署机上的完整记录:`/root/orbweb-deploy-issues.md`。
 
 ### 6.26 后台权限收成「只有一个账号 orbweb + 一个密码」(已执行)
 
@@ -818,7 +818,7 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 两件记下的事:
 
 - **subagent 改端到端脚本会漏 helper 里的裸端口 curl**:`acme_check.sh` 第一跑 62/4 红,四处全在 `issue_b()` 与 `serial_of()` 这两个用字面量端口(8089/8088)的函数里 —— 按行找 `curl.*8088` 找不到它们。补上 `-H "$AUTH"` 之后 66 全绿。以后批量加认证头,要连 helper 函数一起看。
-- **部署机 上线前必须改配置**(实测:线上 `/etc/orbweb/orbweb.yaml:36` 是 `token: "<前缀隐去>"`,48 位 hex;`/etc/orbweb` 是 `drwxrwxr-x root orbweb`,入口文件 `-rw-r----- orbweb orbweb`;unit 有 `User=orbweb`、`ProtectSystem=strict`、`ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run`)。`token:` 在这个二进制里是 `unknown field`,`ExecStartPre` 的 `check` 会直接挡住启动 —— 最省的改法是把键名换成 `password:`(值不动,48 位 ≥12 所以不 warn,现有脚本与页面都继续用同一个密码),或者删掉那一行让它生成,那样首次部署后要从 `journalctl -u orbweb -b | grep 管理员` 读密码。目录权限这边已经够了:组是 `orbweb` 且 `ReadWritePaths` 覆盖它,`admin-account.txt` 写得下去,不会每次重启换密码。
+- **部署机上线前必须改配置**(实测:线上 `/etc/orbweb/orbweb.yaml:36` 是 `token: "<前缀隐去>"`,48 位 hex;`/etc/orbweb` 是 `drwxrwxr-x root orbweb`,入口文件 `-rw-r----- orbweb orbweb`;unit 有 `User=orbweb`、`ProtectSystem=strict`、`ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run`)。`token:` 在这个二进制里是 `unknown field`,`ExecStartPre` 的 `check` 会直接挡住启动 —— 最省的改法是把键名换成 `password:`(值不动,48 位 ≥12 所以不 warn,现有脚本与页面都继续用同一个密码),或者删掉那一行让它生成,那样首次部署后要从 `journalctl -u orbweb -b | grep 管理员` 读密码。目录权限这边已经够了:组是 `orbweb` 且 `ReadWritePaths` 覆盖它,`admin-account.txt` 写得下去,不会每次重启换密码。
 
 ### 6.27 配置历史换成一份「上一次能用的配置」,页面上不再有版本号(已执行)
 
@@ -1026,7 +1026,7 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 
 ### 6.32 窄屏的壳、写之前的一句确认、写完的下一步、以及「为什么改」(已执行)
 
-一个口径:页面上的东西要少而有用。用户这一轮两件事 —— ①「管理页面的导航栏手机端隐藏,展示样式照 `本机一份参考样式目录` 改」;②「然后完成所有后续任务」,即我此前列的 #6 启停开关加确认、#5 建完/复制完给下一步、#7 写请求带备注进审计。
+一个口径:页面上的东西要少而有用。用户这一轮两件事 —— ①「管理页面的导航栏手机端隐藏,展示样式照 本机一份参考样式目录 改」;②「然后完成所有后续任务」,即我此前列的 #6 启停开关加确认、#5 建完/复制完给下一步、#7 写请求带备注进审计。
 
 **① 壳照 rtemp。** rtemp 是兄弟项目(Rust + antd 后台模版),它的窄屏做法是断点取 `lg`=992:宽屏常驻可折叠 `Sider`,以下整体离屏成抽屉 + 顶栏汉堡。orbweb 的 `styles/theme.ts` 注释里早就写着「窄屏那个离屏导航抽屉复用同一份」「BasicLayout 的 sticky 顶栏直接用它」—— 注释先于实现存在,这次是让注释成真。新增 `hooks/useAtLeast.ts`(照 rtemp 同名文件):`Grid.useBreakpoint` 首帧返回空对象,直接用它第一帧会按宽屏渲染再跳一下,所以回落到 `window.matchMedia`。`Sider` 自带的按宽度自动收起关掉了(`breakpoint={undefined}`):拖窗口调 DevTools 时侧栏不该自己玩消失。抽屉 `destroyOnHidden`(没开就不在 DOM 里),标题靠 `aria-labelledby` 指回侧栏那个品牌块。面包屑与「运行 N/3 站点」在 <768 不再显示,「没连上」永远留着 —— 那是唯一会说「你现在看到的不是实时值」的地方。
 
@@ -1260,7 +1260,7 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 [26/Dec/2026:22:09:41 +0800] 127.0.0.1:64145 - - "GET /two HTTP/1.1" 200 10 "-" "curl/8.7.1" listener=web site=to-file location=/ upstream=- backend=- rt=0.000 ut=0.000 recv=0 attempts=0
 ```
 
-**为什么这么改、代价在哪。**这是这一行唯一偏离 nginx `combined` 的地方,所以代价写清楚:拿 combined 解析器读它的脚本要跟着改(字段位置全变)。换来的是两件事:JSON 格式的第一个键本来就是 `time`,两种格式从此同一个口径;而日志文件是按时间读、`tail`、`sort` 的,时间打头之后 `cut -d' ' -f1-2` 与裸 `sort` 不用先算字段位置。查过没有外部消费者踩这条:部署机 上没有 logrotate 条目、没有 fail2ban、`/root` 下没有读 `access.log` 的脚本。**JSON 格式没动**(`time` 已经是第一个键)。管理页不解析这一行、原样渲染,所以前端只有 `useLogStream.test.ts` 的两处样例文本跟着换形状。
+**为什么这么改、代价在哪。**这是这一行唯一偏离 nginx `combined` 的地方,所以代价写清楚:拿 combined 解析器读它的脚本要跟着改(字段位置全变)。换来的是两件事:JSON 格式的第一个键本来就是 `time`,两种格式从此同一个口径;而日志文件是按时间读、`tail`、`sort` 的,时间打头之后 `cut -d' ' -f1-2` 与裸 `sort` 不用先算字段位置。查过没有外部消费者踩这条:部署机上没有 logrotate 条目、没有 fail2ban、`/root` 下没有读 `access.log` 的脚本。**JSON 格式没动**(`time` 已经是第一个键)。管理页不解析这一行、原样渲染,所以前端只有 `useLogStream.test.ts` 的两处样例文本跟着换形状。
 
 验证:`cargo test` **239/0**、`cargo clippy --all-targets -- -D warnings` 0、`bash tmp/logs_check.sh` **37/0`(重编之后落盘那一行才是上面这个形状;第一次跑的是旧二进制,那 37 项全是与顺序无关的子串断言,两种形状都绿)`、`cargo fmt` 干净;`docs/04` 的样例行与字段表按实测改过(`[time]` 提到表首)。
 
@@ -1306,7 +1306,7 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 
 ### 6.42 部署到部署机:日志的新形状 + 管理口默认上真机(已执行)
 
-22:34-22:36,`b7beffd`(线上前一个是我 22:05 部署的 `0674010`,中间三个提交:访问日志那一行时间打头并改成年月日、补上漏掉的测试行、管理口默认公网 `0.0.0.0:18080` + 公网口必须写 `password`)。流程照 docs/05:`rsync` 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上先 `pnpm build` 过的 `web/dist`)→ 部署机 上 `cargo build --release --locked` **4m06s** → 产物 sha256 前缀 `bb40f12d6e6776fc` → `install -m 0755` + `mv -f` → 改配置 → 新二进制对线上配置 `check`:`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` → docs/05:230-260 的两段交接。
+22:34-22:36,`b7beffd`(线上前一个是我 22:05 部署的 `0674010`,中间三个提交:访问日志那一行时间打头并改成年月日、补上漏掉的测试行、管理口默认公网 `0.0.0.0:18080` + 公网口必须写 `password`)。流程照 docs/05:`rsync` 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上先 `pnpm build` 过的 `web/dist`)→ 部署机上 `cargo build --release --locked` **4m06s** → 产物 sha256 前缀 `bb40f12d6e6776fc` → `install -m 0755` + `mv -f` → 改配置 → 新二进制对线上配置 `check`:`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` → docs/05:230-260 的两段交接。
 
 **这次同时改的配置**(`/etc/orbweb/orbweb.yaml` 的 `server.admin`):`listen: 127.0.0.1:8088` → `listen: 0.0.0.0:18080`;新增 `allow: ["all"]`(缺省已经是任何来源,写出来是为了让配置自己说明白);顶上那句注释里的地址跟着改。`password:` 不动 —— 它是 48 位十六进制,新那条「公网口必须写 password」正是为它这种组合准备的。备份四份:`/usr/local/bin/orbweb.prev-20261226-1256`、`.prev-20261226-2205`、`/root/orbweb.yaml.bak-20261226-2205`、`.bak-20261226-2236`。
 
@@ -1326,7 +1326,7 @@ orbweb: /etc/orbweb/orbweb.yaml: server: unknown field `file_cache`, expected on
 ```
 
 复查:`/status` `version 1`、`uptime 71`、`sites 8`、`fallback: None`;`/certs` 六张、`sni_unmatched 0`、`pending {}`;`/healthz` 200;`/ui/` 200 / 1310 B。
-**管理页从公网还进不来,原因不在这台机器。**`0.0.0.0:18080` 确实在听(部署机 本机 `/healthz`、`/status`、`/certs`、`/sites` 全 200),但 `nc -z 203.0.113.145 18080` 从外面不通,而**同一个 IP 的 80 与 443 通** —— `backrun.cn` 就解析到这个地址,所以它是真的公网入口,挡的是云安全组(机器上 `iptables -S INPUT` 是 `-P INPUT ACCEPT` 无规则)。放开 18080 之前用隧道:`ssh -L 18080:127.0.0.1:18080 部署机` 然后开 `http://127.0.0.1:18080/ui/`(实测隧道里页面 200 / 1310 B,带密码打 `/sites` 出数据)。待观察那条不变:`book.rust-doc.com` 约 12-28 进续期窗口。
+**管理页从公网还进不来,原因不在这台机器。**`0.0.0.0:18080` 确实在听(部署机本机 `/healthz`、`/status`、`/certs`、`/sites` 全 200),但 `nc -z 203.0.113.145 18080` 从外面不通,而**同一个 IP 的 80 与 443 通** —— `backrun.cn` 就解析到这个地址,所以它是真的公网入口,挡的是云安全组(机器上 `iptables -S INPUT` 是 `-P INPUT ACCEPT` 无规则)。放开 18080 之前用隧道:`ssh -L 18080:127.0.0.1:18080 部署机` 然后开 `http://127.0.0.1:18080/ui/`(实测隧道里页面 200 / 1310 B,带密码打 `/sites` 出数据)。待观察那条不变:`book.rust-doc.com` 约 12-28 进续期窗口。
 
 **22:47 补:安全组放开 18080,从公网验过。**`nc -z 203.0.113.145 18080` 通;`/healthz` 200、`/ui/` 200 / 1310 B、`/status` 不带密码 `401 missing or wrong bearer token`、错密码 `401`、带密码 `200`(`version 1`、`sites 8`、`fallback: None`);`POST /login` 从公网换到会话 cookie,`/whoami` 的 `address` 是 `171.40.212.14`(这台验证机的公网出口)—— 这就是 `allow: ["all"]` 放行公网对端的凭据,系统日志里对应两行 `admin: \`orbweb\` logged in from 171.40.212.14 (session for 86400s)`。浏览器(Chromium)从公网打开 `http://203.0.113.145:18080/ui/` 登录进概览:8 站点 / 2 监听口 / 三个后端 `1/1 可用` / 六张证最短 `剩 32d 7h`(`book.rust-doc.com`,续期窗口 30 天,约 12-28 真续)。80 与 443 没回归:`www.backrun.cn`、`backrun.cn` 都 200 / `http/2`。**代价写明白**:这个口现在对全网开着,而且是明文 HTTP —— 密码与页面上每一行配置都在网上裸走;要收窄就改 `allow`(它缺省已经是 `all`),或者照 docs/09 把它挂到一个 TLS 站点后面。
 
@@ -1354,7 +1354,7 @@ server: orbweb
 
 ### 6.44 删掉 `admin-account.txt`,账号名进配置(已执行)
 
-先量:用户问「部署机 中的密码存放到了哪里」。查清是**一处**——`/etc/orbweb/orbweb.yaml` 第 36 行 `password: "<前缀隐去>"`,`-rw-r----- orbweb:orbweb`;快照 `orbweb.yaml.last-good/orbweb.yaml` 同样 0640(目录 755 但文件挡住了读),`conf.d/` 里没有口令;`journalctl -u orbweb -b | grep -c <口令前缀>` = **0**,明文从不进日志。而 `admin-account.txt` 在部署机 上**根本不存在**——口令是写死的,那个文件只在「没写 `password` 且真跑起来」时才生成。于是用户拍板:「那就移除admin-account.txt这个功能」「直接放入配置文件就行,管理员用户名也加入配置文件」。
+先量:用户问「部署机中的密码存放到了哪里」。查清是**一处**——`/etc/orbweb/orbweb.yaml` 第 36 行 `password: "<前缀隐去>"`,`-rw-r----- orbweb:orbweb`;快照 `orbweb.yaml.last-good/orbweb.yaml` 同样 0640(目录 755 但文件挡住了读),`conf.d/` 里没有口令;`journalctl -u orbweb -b | grep -c <口令前缀>` = **0**,明文从不进日志。而 `admin-account.txt` 在部署机上**根本不存在**——口令是写死的,那个文件只在「没写 `password` 且真跑起来」时才生成。于是用户拍板:「那就移除admin-account.txt这个功能」「直接放入配置文件就行,管理员用户名也加入配置文件」。
 
 - **新键 `server.admin.account`**(默认 `orbweb`):`check` 查形状(1-64 个 `A-Za-z0-9._+-@`、不许空格),不对 → error `server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`,空串同样(否则登录屏就在对一个空名字要密码)。它是标签不是凭据:进启动行、`/whoami` 的 `name`、`POST /login` 的 `name`、登录日志与审计。
 - **`src/account.rs` 从 512 行删到 216 行**:`read`/`store`/`write`(临时名 + `create_new` + `0600` + rename + 目录 `sync_all`)、`Origin::Reused`/`Created`、`Resolved.account` 全去;`resolve(account, pinned)` 只剩 `Config` / `Generated` / `Ephemeral{系统随机数不可用}`。生成的口令那句换成 `管理员账号 <account>,密码 <口令>(随机的 24 位,只活到这个进程重启;要固定就写 server.admin.password)`,启动行那半句换成 `password generated for this process, not written down`。
@@ -1461,7 +1461,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 
 **测试脚手架的两处修正**(都是脚手架的问题,不是产品的):①`tmp/echo.py` 原来只按 `Content-Length` 读体,chunked 的身体留在 socket 上,**把这条复用的后端连接的下一个请求打成 501**(请求行读成了身体字节)—— 现在每条路由都把身体抽干(h1 chunked 自己解帧,含 trailer),并把读到的字节数报成 `body_bytes`,于是「上限没有吃字节」这种话有得断;②访问日志一秒 flush 一次,断言前得等那一下。
 
-部署:01:41-01:46 上部署机,产物 sha256 前缀 `497ee66ea42a6400`(部署机 上 `cargo build --release --locked` 3m59s),备份 `/usr/local/bin/orbweb.prev-20261227-0145`。新二进制先对线上配置跑 `check`(8 站点 / 3 后端组 / 2 监听口,valid)再换。归位三核对通过:`MainPID` = pid 文件 = **3189261**,80/443/18080 同一个 pid,最后只剩这一个进程(接棒的手工进程 01:46:10 排空退出,交接后约 20 秒),drop-in 已删。交接期间公网探针:80 **114 次全 301**、443 **113 次全 200**、18080 111 次 401 + **2 次 `000`** —— 管理口的交接空窗第二次复现(6.47 那次是 1 次),业务口两次都是零掉。公网复验:80 → `301 https://backrun.cn/`、443 → 200、`/status` 登录后 200 并报出 `web tls:false h2:false` / `web-tls tls:true h2:true` 与三个后端组的 `tls/h2`,页面 bundle 与本机 dist 同为 `orbweb-B63xrWKi.js`。**线上没有任何站点配 `max_body_size`**,所以这次的行为变化面是零(今天的 413 基线也是 0)。
+部署:01:41-01:46 上部署机,产物 sha256 前缀 `497ee66ea42a6400`(部署机上 `cargo build --release --locked` 3m59s),备份 `/usr/local/bin/orbweb.prev-20261227-0145`。新二进制先对线上配置跑 `check`(8 站点 / 3 后端组 / 2 监听口,valid)再换。归位三核对通过:`MainPID` = pid 文件 = **3189261**,80/443/18080 同一个 pid,最后只剩这一个进程(接棒的手工进程 01:46:10 排空退出,交接后约 20 秒),drop-in 已删。交接期间公网探针:80 **114 次全 301**、443 **113 次全 200**、18080 111 次 401 + **2 次 `000`** —— 管理口的交接空窗第二次复现(6.47 那次是 1 次),业务口两次都是零掉。公网复验:80 → `301 https://backrun.cn/`、443 → 200、`/status` 登录后 200 并报出 `web tls:false h2:false` / `web-tls tls:true h2:true` 与三个后端组的 `tls/h2`,页面 bundle 与本机 dist 同为 `orbweb-B63xrWKi.js`。**线上没有任何站点配 `max_body_size`**,所以这次的行为变化面是零(今天的 413 基线也是 0)。
 
 **记一笔待查**:`tmp/m2.yaml` 的 `tls` 监听口自己带了证,但 SNI 写 `body.test`(一个没有自己证书、却和带证站点共用这个口的名字)握手直接失败(`sslv3 alert handshake failure`),写 `tls.test` 正常;本机预览实例(整个配置里没有一张站点证)同样的口服务 `demo.local` 正常。看起来是「证库里一旦有按名字的证,没证的名字就不落到监听口那张默认证上」。与本次改动无关,没动代码,回头单独看。(**2026-12-28 查清:不是 bug,这句猜测把触发条件说错了,见 6.50**。)
 
@@ -1482,7 +1482,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 
 ### 6.51 攒了 34 个提交的部署上部署机,顺带逮到 h2 上归一化丢 `:authority`(已部署;修复在本地待验)
 
-**部署(2026-12-28 03:35-03:37)**:线上从 `8da3547`(sha `497ee66ea42a6400`,12-27 01:45 上机)换到 `d93ffa9`(sha `01bf182e8590c0c9`),中间 34 个提交、19 条动 `src/`(16 文件 `+2006 −422`)。流程照 `docs/05`:本地 `pnpm build` → rsync 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机 上 `cargo build --release --locked` 3m47s → 新二进制对线上配置 `check`(`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid`)→ 备份 `orbweb.prev-20261228-0337` → `install` + `mv -f` → 带 `--upgrade` 的 drop-in 两段交接。归位三核对:`MainPID` = pid 文件 = **3245947**,80/443/18080 同一个 pid,只剩这一个进程,drop-in 已删。公网探针(`tmp/deploy_probe.sh`,本地脚本,`tmp/` 不入库;80/443/18080 三条独立循环,每 0.3 秒一轮共 150 轮):80 **150/150 全 404**(裸 IP 的 Host 落兜底站点,与交接前一致)、443 **150/150 全 200**(不带 `-k`,证书链一起验过)、18080 `/healthz` 148 次 200 + **2 次 `000`**(03:36:51、03:37:12,两段交接各一次 —— 管理口交接空窗第三次复现,业务口照旧零掉)。`/ui/` 发的 bundle 与本机 `web/dist` 同为 `orbweb-B63xrWKi.js`。日志 client 字段的新写法在线上直接看得见:直连的行是 `ip:port`,穿 Cloudflare 的行是真实客户 IP 且**不再带前置的源端口**(`2b9ba14` 要修的就是这个)。
+**部署(2026-12-28 03:35-03:37)**:线上从 `8da3547`(sha `497ee66ea42a6400`,12-27 01:45 上机)换到 `d93ffa9`(sha `01bf182e8590c0c9`),中间 34 个提交、19 条动 `src/`(16 文件 `+2006 −422`)。流程照 `docs/05`:本地 `pnpm build` → rsync 源码(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机上 `cargo build --release --locked` 3m47s → 新二进制对线上配置 `check`(`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid`)→ 备份 `orbweb.prev-20261228-0337` → `install` + `mv -f` → 带 `--upgrade` 的 drop-in 两段交接。归位三核对:`MainPID` = pid 文件 = **3245947**,80/443/18080 同一个 pid,只剩这一个进程,drop-in 已删。公网探针(`tmp/deploy_probe.sh`,本地脚本,`tmp/` 不入库;80/443/18080 三条独立循环,每 0.3 秒一轮共 150 轮):80 **150/150 全 404**(裸 IP 的 Host 落兜底站点,与交接前一致)、443 **150/150 全 200**(不带 `-k`,证书链一起验过)、18080 `/healthz` 148 次 200 + **2 次 `000`**(03:36:51、03:37:12,两段交接各一次 —— 管理口交接空窗第三次复现,业务口照旧零掉)。`/ui/` 发的 bundle 与本机 `web/dist` 同为 `orbweb-B63xrWKi.js`。日志 client 字段的新写法在线上直接看得见:直连的行是 `ip:port`,穿 Cloudflare 的行是真实客户 IP 且**不再带前置的源端口**(`2b9ba14` 要修的就是这个)。
 
 **线上顺手验出来的 bug:h2 上归一化改写 URI 会把 `:authority` 一起丢掉,请求落到监听口的默认站点。**
 
@@ -1491,7 +1491,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 后果:凡是路径需要归一化的 h2 请求(`//`、`%2f`、`%2e` 这类)都会走错站点 —— 守卫、内容、日志与指标里的 `site=` 全换了人家那一格。兜底站点若有 `fallback: /index.html` 这种 SPA 回落,`//admin/x` 会拿 200 的回落页顶掉真站点的 401,等于 6.4x 那道归一化在 h2 上白做了一半。
 - 修复(本地已改,`src/proxy.rs`):`replace_path` 改走新的 `rebuilt_uri(current, target)`,只换 `path?query`,scheme 与 authority 原样带上。单测 `normalising_the_path_keeps_the_authority_that_carries_the_h2_host` 先证红(旧实现下 `left: None, right: Some("www.example.com")`)再证绿;`cargo test --all-features` 256/0、`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features` 无告警。
 - 端到端那条断言**没立起来**:先在 `tmp/m2.yaml` 加了个 `server_names: [part.test]`、`listen: [tls]` 的站点想区分「自己的站点」与「默认站点」,但 `part.test` 在这个监听口上已被 `redirect-part` 认领,配置直接不合法(`server name \`part.test\` is claimed by both \`redirect-part\` and \`tls-host\``),整套 m2 起不来(90 过 238 败)。夹具与断言都已还原(m2 回到 325 项那一版)。下次要补这条:给夹具证书加一个新 SAN(脚本生成 `tls.test` 那张时 `-addext subjectAltName` 多写一个名),或换一个在这个监听口上没被认领的名字。
-- 线上现状(当时):部署机 跑的是**会丢 authority 的那一版** —— 已清,带修复的二进制在 6.57 部署上去了。今天线上带 `//` 的请求只有 1 条,还是扫描器的 `/boaform/adminformLogout//boaform/admin/login.asp`,落兜底站点回 404,没有内容错发,风险低;带修复的二进制跟上(rsync + build + 交接约 6 分钟)—— 6.57 做了。
+- 线上现状(当时):部署机跑的是**会丢 authority 的那一版** —— 已清,带修复的二进制在 6.57 部署上去了。今天线上带 `//` 的请求只有 1 条,还是扫描器的 `/boaform/adminformLogout//boaform/admin/login.asp`,落兜底站点回 404,没有内容错发,风险低;带修复的二进制跟上(rsync + build + 交接约 6 分钟)—— 6.57 做了。
 - 文档不用改:`docs/04:34` 说的是「location 匹配读归一化之后的路径」,这条一直成立,坏的是站点查找;实现约束写在 `rebuilt_uri` 的注释里。
 
 
@@ -1597,11 +1597,11 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 
 **结论:线上从 `d93ffa9`(sha `01bf182e8590c0c9`,pid 3245947)换到 `9255a52`(sha `069c3644548d805e`,pid 3269640),6.51 挂着的「线上跑的是会丢 authority 的那一版」清了;交接全程公网探针 0 个 `000`/5xx。**
 
-- 流程照 `docs/05`:本地 `pnpm build` → rsync 源码到 `/root/orbweb-src`(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机 上 `cargo build --release --locked` 3m50s → **新二进制先对线上配置 `check`**(`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid`,无线程告警)→ 备份 `orbweb.prev-20261228-1441` → `install` + `mv -f` → drop-in 两段交接 → 归位三核对。
+- 流程照 `docs/05`:本地 `pnpm build` → rsync 源码到 `/root/orbweb-src`(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机上 `cargo build --release --locked` 3m50s → **新二进制先对线上配置 `check`**(`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid`,无线程告警)→ 备份 `orbweb.prev-20261228-1441` → `install` + `mv -f` → drop-in 两段交接 → 归位三核对。
 - 交接时刻(`14:41`):20s 备份换二进制 → 21s `runuser -u orbweb -- setsid … --upgrade` 站好 → 24s `systemctl kill -s QUIT orbweb` → 36s `systemctl restart orbweb`(unit 是 dead,所以这是 start,带着 `--upgrade` 自己发那一枪)→ 51s 归位:`MainPID` = pid 文件 = **3269640**,`ss` 上 80/443/18080 同一个 pid,drop-in 已删。新进程日志里 `admin: 0.0.0.0:18080 is still held … waiting up to 20s` → `14:41:47 admin api on …`,就是 `docs/05` 写的 `bind_waiting`,不是故障。
 - 公网探针(`tmp/deploy_probe.sh`,三条并行循环):p443 90×200、p18080 104×200、p80 107 次全 404(见下条)——**没有一个 `000`,端口一次没空过**。
 - **修的那个 bug 在真机上的读数**:h2 `//` 404 → **200**、`//index.html` 404 → **200**、`//admin` h2 与 h1 都是 404(以前 h2 落兜底站点、h1 落真站点,现在两边一致);`http://backrun.cn/` → 301、`https://backrun.cn/` → 200(真证书链)。
-- **线程语义在真机上生效了**:线上 `server.threads: 4` + 两个监听口 —— 旧二进制是每口 4 个共 8 个 worker,新的是 2+2 共 4 个,启动日志 `listen web: 6 site(s) on 0.0.0.0:80 (plain), 2 worker thread(s)` / `listen web-tls: … (tls), 2 worker thread(s)`。部署机 是 4 核,所以旧的那份是核数的两倍,正是 6.56 量出来的那种超配形状;新的刚好压在核数上。
+- **线程语义在真机上生效了**:线上 `server.threads: 4` + 两个监听口 —— 旧二进制是每口 4 个共 8 个 worker,新的是 2+2 共 4 个,启动日志 `listen web: 6 site(s) on 0.0.0.0:80 (plain), 2 worker thread(s)` / `listen web-tls: … (tls), 2 worker thread(s)`。部署机是 4 核,所以旧的那份是核数的两倍,正是 6.56 量出来的那种超配形状;新的刚好压在核数上。
 - 可点名而**没点**的(等拍板,要再来一次 `--upgrade`):`web` 口上 6 个站点里 `book`/`manju`/`rust-ws` 都是 `redirect_https: true`(只答 301),按 6.53 的用法给它 `threads: 1`、`web-tls` 拿 3 是标准形状。
 - 探针脚本改了(「全绿但期望写错」的那种红下次会被当噪声):p80 原来不带 `Host` 头而期望写 301 —— 裸 IP 对不上任何 `server_names`,落默认站点就是 404。现在四条:`p80host`(带 `Host: backrun.cn`,期望 301)、`p80ip`(裸 IP,期望 404,证明 80 上有人回答)、`p443`(200)、`p18080`(200),结束按「期望 vs 实到」各打一行结论,`IP`/`DOMAIN`/`SAMPLES` 可用环境变量改。复验:`SAMPLES=12` 跑过,四条 12/12。
 - 顺手补了两个漏跟踪的脚本:`tmp/deploy_probe.sh` 与 `tmp/proxy_profile.sh` 都不在 `.gitignore` 的 `!tmp/…` 白名单里(`/tmp/*` 是整目录忽略),所以从没进过仓库 —— 而 `docs/06` 两处指着 `proxy_profile.sh`,新克隆的人跑不了。现在两条都加进白名单并跟踪。`docs/05` 的交接一节补两条:交接期间从公网打那几个口(就是这次用的探针,含「裸 IP 期望 404 而不是 301」的理由),以及**接棒的老进程松手之后不会立刻消失**不是没交接干净(判断只看 `ss -tlnp`,别去 `kill`)。
@@ -1642,7 +1642,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 | 管理口 | 新进程 14:41:47 才 bind 上(等了 20s = `grace_period + 5s` 上限) | `admin::bind_waiting` |
 | 合计 | **40s** | |
 
-1. **把重活挪到发信号之前**(结构性,收益最大)。`src/main.rs:277-300` 的顺序是 `spawn_upgrade_signal` → `server.bootstrap()`(在这里收 fd)→ `Shared::build`(缓存 store、后端池、证书与 SNI 表)→ `build_listeners`。也就是**fd 已经到手、旧进程的 accept 余量只剩 5 秒,我们才开始建证书和后端池**。部署机 上这段是 1s,余量 5×;站点与后端多起来(几百张证、几十个 upstream 的初始健康检查)就会把它吃掉 —— 溢出表现是新连接堆在 backlog 后被丢(部署机 上 `ss` 显示服务口 backlog 实际 4096,pingora 请求的是 65535(`listeners/l4.rs:65`),40k RPS 下 4096 只够排 100ms)。改法:把 `Shared::build(&cfg, &mut server)`(`src/main.rs:477`)拆成「纯数据构建(证书/池/路由/缓存 store)」与「向 server 注册服务」两半,前者提到 `bootstrap()` 之前。
+1. **把重活挪到发信号之前**(结构性,收益最大)。`src/main.rs:277-300` 的顺序是 `spawn_upgrade_signal` → `server.bootstrap()`(在这里收 fd)→ `Shared::build`(缓存 store、后端池、证书与 SNI 表)→ `build_listeners`。也就是**fd 已经到手、旧进程的 accept 余量只剩 5 秒,我们才开始建证书和后端池**。部署机上这段是 1s,余量 5×;站点与后端多起来(几百张证、几十个 upstream 的初始健康检查)就会把它吃掉 —— 溢出表现是新连接堆在 backlog 后被丢(部署机上 `ss` 显示服务口 backlog 实际 4096,pingora 请求的是 65535(`listeners/l4.rs:65`),40k RPS 下 4096 只够排 100ms)。改法:把 `Shared::build(&cfg, &mut server)`(`src/main.rs:477`)拆成「纯数据构建(证书/池/路由/缓存 store)」与「向 server 注册服务」两半,前者提到 `bootstrap()` 之前。
 2. **发 `SIGQUIT` 之前先确认接收端已 bind**(小改,消掉赌一把)。`spawn_upgrade_signal` 现在是固定睡 50ms 就发(`src/main.rs:786-801`)。改成对 `upgrade_sock` 试连直到成功(上限 5s;超时就不发信号并记 error —— 让旧进程继续跑,比硬交接好),并把三条预检放在发信号之前:父目录存在且可写、路径 ≤107 字节、同名文件必须是 socket(pingora 的 `bind()`/`fchmodat()` 都是 `unwrap()`,`transfer_fd/mod.rs:143-176`,panic 时旧进程已在排空)。
 3. **给交接装上仪表**(小改,收益高)。pingora 有 `Server::watch_execution_phase()`(`server/mod.rs:235`,相位枚举 `:83`),**orbweb 一处都没用**。订阅它,把 `GracefulUpgradeTransferringFds` → `GracefulUpgradeCloseTimeout` → `Running` 的相位耗时打进日志,并在 `/status` 里给出 `upgrade: {from_pid, fd_taken_ms, services_up_ms, admin_up_ms}`。部署脚本就能断言「fd 到手 <1s、服务起来 <3s」,而不是像 6.57 那样手抄 journald 对时间。
 4. **`grace_period` 15s → 5s**(改配置就省 10s)。6.58 已证那 15 秒里没有任何东西在排空;静态与 API 都是毫秒级请求,WebSocket 也不受它保护(超过 `grace_period + 5s` 一律 abort)。顺带 `TimeoutStopSec=45s` 的余量更宽。
@@ -1687,7 +1687,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 
 **结论:线上从 `9255a52`(sha `069c3644548d805e`,pid 3269640)换到 `918e543`(sha `ae3c3c1c634051c9`,pid 3278774),`/etc/orbweb/mime.types` 装上去并被读到 —— 启动日志 `mime types /etc/orbweb/mime.types (127 extension(s))`,6.61 挂着的「部署机上没量过」清了。两次交接期间公网探针 0 个 `000`、0 个 5xx。**
 
-- 流程照 `docs/05`:本地 `pnpm build` → rsync 源码到 `/root/orbweb-src`(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机 上 `cargo build --release --locked` 3m58s → **新二进制先对线上配置 `check`**(`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` + 那一行表)→ 备份 `orbweb.prev-20261228-1725` → `install` + `mv -f` → drop-in 两段交接 → 归位三核对。
+- 流程照 `docs/05`:本地 `pnpm build` → rsync 源码到 `/root/orbweb-src`(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机上 `cargo build --release --locked` 3m58s → **新二进制先对线上配置 `check`**(`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` + 那一行表)→ 备份 `orbweb.prev-20261228-1725` → `install` + `mv -f` → drop-in 两段交接 → 归位三核对。
 - 交接时刻:`17:27:07` 备份并换二进制 → `17:27:08` drop-in 到位 → `17:27:12` 接棒进程站好、`systemctl kill -s QUIT` → `17:27:21` `ss` 上 80/443/18080 已经在手工接棒进程(3278716)手里 → `17:27:28` `systemctl restart`(unit 当时是 dead,所以这是 start,带着 `--upgrade` 自己发那一枪)→ `17:27:41` 删 drop-in。归位:`MainPID` = pid 文件 = **3278774**,三口同一个 pid,`pgrep` 只剩这一个。
 - 表是 `install -m 0644` 装的(0644 root:root),`runuser -u orbweb -- head` 读得到 —— **hardened unit 下 `/etc` 仍可读**这条在真机上确认了。线上 YAML 一个字没动:`server.mime_types` 的默认值就指那儿,所以这次交接只搬二进制。
 - **表在真机上的三读**(站点 `mj.rust-doc.com`,`root: /home/manju-licensing/dist`,放一个表里没有的 `orb-probe.orbtest`):`text/plain`(默认值)→ 往 `/etc/orbweb/mime.types` 加一行 `text/x-orbtest orbtest;` + `orbweb reload` → `text/x-orbtest` → 删掉那行再 reload → `text/plain`。改表换类型不需要 `--upgrade`,这一条从「容器里推的」变成「部署机上量过的」。
@@ -1703,7 +1703,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 改法就是插两行(各在它那口的 `addr:` 之后,带一句为什么),原文件备份 `orbweb.yaml.prev-20261228-1740`;`check` 过(`8 site(s), 3 upstream(s), 2 listener(s)`,表仍是 `/etc/orbweb/mime.types (127 extension(s))`)。
 - 交接(`17:54:28` drop-in → `17:54:32` 接棒进程站好 + QUIT → `17:54:41` 三口已在手工接棒进程 3280827 → `17:54:48` systemd 接手 → `17:55:01` 删 drop-in):`MainPID` = pid 文件 = **3280919**,80/443/18080 同一个 pid。`/status` 的 `handover` 自己把耗时讲完:`Bootstrap 6ms` → `BootstrapComplete 1010ms`(监听 fd 到手)→ `Running 1423ms` → `admin_api 5056ms`(等旧进程排空才拿到管理口,`grace_period` 是下限)。
 - **这一轮探针把两次交接都盖住了**:`SAMPLES=240`(约 120 秒)的四条并行循环 `p80host 240/240`、`p80ip 240/240`、`p443 240/240`、`p18080 240/240`,0 个 `000`、0 个 5xx —— 6.63 那个「第二次交接没读数」的空档补上了。
-- 443 从 2 个 worker 变 3 个,部署机 是 4 核:80 口那一份算力几乎全给了 443,而 80 上六个站点里三个是 `redirect_https: true`,一条 301 用不满一个线程。要再核一次口径的话:`/status.listeners[].threads` 是在听的数,`orbweb check` 不打这个数。
+- 443 从 2 个 worker 变 3 个,部署机是 4 核:80 口那一份算力几乎全给了 443,而 80 上六个站点里三个是 `redirect_https: true`,一条 301 用不满一个线程。要再核一次口径的话:`/status.listeners[].threads` 是在听的数,`orbweb check` 不打这个数。
 
 ### 6.65 访问日志补回客户端原样的请求目标,`$request_uri` 的口径写清(已执行)
 
@@ -1719,7 +1719,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 
 **结论:线上从 `ae3c3c1c634051c9`(pid 3280919)换到 `ed5a1755a1cf6e7e`(pid 3284527),两次交接四条公网探针 240/240 全中、0 个 `000`、0 个 5xx。线上访问日志里现在能读到 `raw_target=`,80 与 443 两个口都验到,普通请求仍然没有这一格。**
 
-- 先推 GitHub:`762e1e7..6874a32`。流程照 `docs/05` 与 6.63:本地 `pnpm build` → rsync 源码到 `/root/orbweb-src`(排 `target`/`node_modules`/`tmp`/`.git`,带 `web/dist`)→ 部署机 上 `cargo build --release --locked` 3m41s(cargo 在 `/root/.cargo/bin`,非登录 shell 的 PATH 里没有它)→ **新二进制先对线上配置 `check`**(`8 site(s), 3 upstream(s), 2 listener(s)` + `mime types … 127 extension(s)`)→ 备份 `orbweb.prev-20261228-1845` → `install` + `mv -f` → drop-in 两段交接 → 归位三核对。
+- 先推 GitHub:`762e1e7..6874a32`。流程照 `docs/05` 与 6.63:本地 `pnpm build` → rsync 源码到 `/root/orbweb-src`(排 `target`/`node_modules`/`tmp`/`.git`,带 `web/dist`)→ 部署机上 `cargo build --release --locked` 3m41s(cargo 在 `/root/.cargo/bin`,非登录 shell 的 PATH 里没有它)→ **新二进制先对线上配置 `check`**(`8 site(s), 3 upstream(s), 2 listener(s)` + `mime types … 127 extension(s)`)→ 备份 `orbweb.prev-20261228-1845` → `install` + `mv -f` → drop-in 两段交接 → 归位三核对。
 - 交接时刻:`18:42:27` drop-in 到位 → `18:42:33` 接棒进程 3284423 站好、`systemctl kill -s QUIT` → `18:42:34` `ss` 上 80/443/18080 已在 3284423 手里 → `18:42:45` `systemctl restart`(unit 是 dead,所以这是 start,带 `--upgrade` 自己发那一枪)→ `18:43:08` `MainPID` = pid 文件 = **3284527**,`pgrep` 只剩这一个,三口同一个 pid → `18:43:09` 删 drop-in。`/status` 的 `handover`:`Bootstrap 7ms` → `BootstrapComplete 1011ms` → `Running 1319ms` → `admin_api 5067ms`(等旧进程松手才拿到管理口,`grace_period` 是下限)。
 - 探针(`tmp/deploy_probe.sh`,`SAMPLES=240` ≈ 120 秒,两次交接都盖住):`p80host 240/240` 301、`p80ip 240/240` 404、`p443 240/240` 200、`p18080 240/240` 200。6.63 那个「第二次交接没读数」的空档这次没有。结构性键没动:6.64 分的 `web 1` / `web-tls 3` 换二进制之后原样在(`/status.listeners`),`fallback` 仍是 `null`,`journalctl -p warning --since 18:41` 一条没有。
 - **线上读数**:80 口(`access.log`,`listener=web`)与 443 口经 Cloudflare 的 h2(`backrun.log`,`listener=web-tls`)各三条 —— `raw_target=/a//b`、`raw_target=/a/./b`、`raw_target=/%2e/a`,同批的 `/healthz` 无此格。**Cloudflare 不吞 `//`、`/.`、`%2e`**:从公网打进去,原样到了 origin,所以这一格在 CF 后面照样有用(它要是自己合并了斜杠,这格就只能从回环口看见)。
@@ -1748,13 +1748,13 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 
 **结论:x86 真机(x86_64 真机)上从零跑通:clone → `pnpm build` → `cargo build --locked --release` 1m32s → `check` / `run --test` → 管理口 + 页面 + metrics + reload → `tmp/upgrade_check.sh` 55/55 → `cargo fmt` / `clippy -D warnings` / `cargo test --all-features` 全绿(285 项,Linux 比 macOS 多一项)。基准两边按口 8 线程:新建连接六格贴平 nginx(−4.2% ~ −7.4%),keepalive 四格是 nginx 的 57%~73%,「内存显著更小」与「P99 更低」这两条在真机上达成。**
 
-- 机器与工具链:Ubuntu 24.04.5、`Linux 7.0.0-56-generic`、AMD Ryzen 7 5800X(8C/16T)、62 GiB,`~/work/orbweb` 从 GitHub clone。rustc 1.101.0 走 rustup(在非登录 shell 的 PATH 里,**和部署机 一样**要自己 `export PATH=$HOME/.cargo/bin`),node 22.15.0 走 nvm,pnpm 10.34.10 由 corepack 按 `packageManager` 拉。`web/package.json` 的 `engines.node >=22.22.0` 比机器上的 22.15.0 高,`pnpm install --frozen-lockfile` 与 `pnpm build` 都不拦,产物 1 304 字节的 `dist/index.html` 编进二进制,起来之后 `/ui/` 与它引用的一个 asset 都是 200。
-- 环境两处坑,都不是代码:① `~/.cargo/registry/cache` 里 1735 个 `.crate` 有一批尾巴断了(`failed to unpack ... invalid gzip header`,6.66 在部署机 上撞过同类),`gzip -t` 全表清一遍再删 `registry/src`,之后 `cargo build --locked --release` 一次过;② 这台机器 `sudo` 要密码,装不了 `apache2-utils` 与 `hey`,`apt-get download` + `dpkg-deb -x` 解到 `~/tools/prefix`,`ab` 外面套一层带 `LD_LIBRARY_PATH` 的 wrapper(`hey` 是静态 Go 二进制,直接软链)。
+- 机器与工具链:Ubuntu 24.04.5、`Linux 7.0.0-56-generic`、AMD Ryzen 7 5800X(8C/16T)、62 GiB,`~/work/orbweb` 从 GitHub clone。rustc 1.101.0 走 rustup(在非登录 shell 的 PATH 里,**和部署机一样**要自己 `export PATH=$HOME/.cargo/bin`),node 22.15.0 走 nvm,pnpm 10.34.10 由 corepack 按 `packageManager` 拉。`web/package.json` 的 `engines.node >=22.22.0` 比机器上的 22.15.0 高,`pnpm install --frozen-lockfile` 与 `pnpm build` 都不拦,产物 1 304 字节的 `dist/index.html` 编进二进制,起来之后 `/ui/` 与它引用的一个 asset 都是 200。
+- 环境两处坑,都不是代码:① `~/.cargo/registry/cache` 里 1735 个 `.crate` 有一批尾巴断了(`failed to unpack ... invalid gzip header`,6.66 在部署机上撞过同类),`gzip -t` 全表清一遍再删 `registry/src`,之后 `cargo build --locked --release` 一次过;② 这台机器 `sudo` 要密码,装不了 `apache2-utils` 与 `hey`,`apt-get download` + `dpkg-deb -x` 解到 `~/tools/prefix`,`ab` 外面套一层带 `LD_LIBRARY_PATH` 的 wrapper(`hey` 是静态 Go 二进制,直接软链)。
 - 部署冒烟(`tmp/ub-deploy.yaml`:`threads: 8`、`admin` 挂 127.0.0.1:18090 开 `ui`、站点在 18091):`check` 与 `run --test` 都过,`/status` 报 `listeners[].threads: 8`;`/healthz` 不鉴权 200、`/status` 无 bearer 401、带 bearer 200;`POST /login` 换 cookie → `/whoami` 是 `via: session`;`PUT /log/level` 的 debug↔info 立刻生效;`/metrics` 92 行;`/logs?tail=2` 能看见刚打的访问行;`kill -HUP` 与 `orbweb reload` 之后进程仍在(配置版本 1 → 3)。`server.error_log` 在前景模式下那行 warn 也照打(见 `docs/05`),`/etc/orbweb/mime.types` 不在,读的是内嵌那张(127 extension(s))。
 - **零停机升级在真 x86 上第一次跑:`tmp/upgrade_check.sh` 55 项全绿**(此前是容器与部署机)。
 - **Linux 上 `cargo test --all-features` 原先根本编不过**:`src/fswatch.rs` 里那条 `#[cfg(target_os = "linux")]` 的 watcher 测试还在调早已删掉的 `FileEvents::for_paths`(现存的只有 `for_dirs`),macOS 上这一条被 cfg 掉,所以本地跑 284 项全绿看不见它,而 CI 是 ubuntu-latest —— `cargo clippy --all-targets` 与 `cargo test` 从 `044c8f4` 起就该红。改成 `for_dirs(&dir)`(盯目录,`IN_CLOSE_WRITE` 就是唤醒源)之后:fmt 干净、clippy `-D warnings` 无告警、`cargo test --locked --all-features` **285/285**,比 macOS 多的那一项正是这条 Linux-only 的测试。**教训:一条只在某个平台编译的测试,本地是零覆盖 —— 平台专属测试要在该平台上编一次。**
 - 夹具改法(`tmp/bench_linux.sh`):两边线程按口对齐这件事原先写死 2,现在换成 `THREADS`(默认 8)—— nginx `worker_processes 8`,orbweb 主夹具 `threads: $((THREADS * 3))`(三个口各 8),单口夹具(`logged` / `staticfc` / `cachedisk`)`threads: 8`。另一处真机才有的坑:Debian 的 nginx 把 `--http-proxy-temp-path=/var/lib/nginx/proxy` 焊成绝对路径且 mode 700 `www-data`,非 root 跑 `cache` 格就是 `open() ... failed (13: Permission denied) while reading upstream`,而 `-p` 挪不动一个编译期绝对路径 —— 夹具里显式写 `proxy_temp_path` / `client_body_temp_path` 才成。
-- 表(`ab -n 20000 -c 50` 三轮中位,`hey -z 3s -c 50`,原始输出在x86 真机 的 `tmp/bench-8t/`):
+- 表(`ab -n 20000 -c 50` 三轮中位,`hey -z 3s -c 50`,原始输出在x86 真机的 `tmp/bench-8t/`):
 
 | server | job | connections | RPS (median of 3) | mean ms/req | P99 ms | failed | hey P50/P95/P99 ms | RSS MiB | threads |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -1779,7 +1779,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 | nginx | proxy | keepalive | 161 782 | 0.300 | 0 | 0 | 0.4 0.6 0.8 | 123.5 | 26 |
 | orbweb | proxy | keepalive | 92 961 | 0.470 | 1 | 0 | 0.5 1 1.4 | 99.9 | 32 |
 
-- 新建连接六格 −4.2%(静态)/ −5.8%(带日志)/ −7.0%(缓存)/ −7.4%(反代),两边都贴着同一把 ~26k RPS 的天花板:50 并发每请求新建连接,ab 自己与内核的 connect + TIME_WAIT 就是瓶颈,这一档量的不是两家的差。keepalive 四格 57%~73%,比第七轮 4 核 部署机 的 −45% ~ −59% 明显收窄,方向与 6.15 那句「这一格被每请求 CPU 顶住,不是一把锁」一致(同一格 threads 2 → 4 是 +48%)。
+- 新建连接六格 −4.2%(静态)/ −5.8%(带日志)/ −7.0%(缓存)/ −7.4%(反代),两边都贴着同一把 ~26k RPS 的天花板:50 并发每请求新建连接,ab 自己与内核的 connect + TIME_WAIT 就是瓶颈,这一档量的不是两家的差。keepalive 四格 57%~73%,比第七轮 4 核 部署机的 −45% ~ −59% 明显收窄,方向与 6.15 那句「这一格被每请求 CPU 顶住,不是一把锁」一致(同一格 threads 2 → 4 是 +48%)。
 - 唯一比容器那几轮更难看的是反代 keepalive:−42.5%(92 961 对 161 782),hey P99 1.4 ms 对 0.8 ms —— nginx 那侧 `upstream { keepalive 64 }` 与 orbweb 的上游复用都在场,差距就是 pingora 每请求建 session 那一段。
 - 「内存显著更小」在真机上是达成的:每一格 orbweb 43.3 ~ 103.6 MiB 对 nginx 8 worker + master 的 120.7 ~ 123.5 MiB(静态 60.6 对 120.7、带日志 43.6 对 121.4、缓存 84.5 对 122.5、反代 99.9 对 123.5),而且 orbweb 是一个进程、nginx 是 9 个。容器那轮「两边都是 ~51 MiB」是 2 worker 的口径,别拿它顶掉这一条。
 - 「P99 更低」6 格里赢 5 格(静态 1.7 对 3.1 新建、0.8 对 1.2 keepalive;带日志 1.9 对 3.1、0.9 对 1.2;缓存 1.8 对 3.1、0.8 对 1.2),只有反代 keepalive 输(1.4 对 0.8)。P50 仍是 nginx 低(0.2~0.6 对 0.3~0.9),与吞吐同源。
@@ -1790,7 +1790,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 
 **结论:同一台 x86 真机、同一个 GitHub `aa13c66` 二进制,`ab -n 200000 -c 200` 与 `h2load -n 200000 -c 200 -t 8` 各三轮中位。加压挪出来一个弱点:反代新建连接从 −7.4% 掉到 −36.8%。h2 是另一处:静态 h2 成了对 nginx 最差的一格(−40.7%),而它相对自己的 h1 掉 22.6%,nginx 只掉 5.3% —— 差在 h2 那一层,不在静态路径。**
 
-- 夹具(`tmp/bench_linux.sh`):`THREADS` 之外新增 `CERT` / `KEY` / `H2_THREADS` / `RUN_H2` / `FRESH_N`。nginx 侧加两个 `listen … ssl http2` 口(1.24 的写法,1.25.1 起改成 `http2 on;`),orbweb 侧单独一个进程两个 `listen[].tls.h2` 口(`threads: $((THREADS * 2))`,保持「按口 8 线程」的口径)。四个 h2 口在打流之前先 `curl --http2` 断言 ALPN 真协商到 h2,协商不到就退出 —— 否则「配了 h2 其实答的是 h1」会读成一组能看的数字。x86 真机 上那份 checkout 保持 GitHub 干净态,改过的夹具放 `~/bench/tmp/bench_h2.sh`,`BIN` 指向 GitHub 版二进制。
+- 夹具(`tmp/bench_linux.sh`):`THREADS` 之外新增 `CERT` / `KEY` / `H2_THREADS` / `RUN_H2` / `FRESH_N`。nginx 侧加两个 `listen … ssl http2` 口(1.24 的写法,1.25.1 起改成 `http2 on;`),orbweb 侧单独一个进程两个 `listen[].tls.h2` 口(`threads: $((THREADS * 2))`,保持「按口 8 线程」的口径)。四个 h2 口在打流之前先 `curl --http2` 断言 ALPN 真协商到 h2,协商不到就退出 —— 否则「配了 h2 其实答的是 h1」会读成一组能看的数字。x86 真机上那份 checkout 保持 GitHub 干净态,改过的夹具放 `~/bench/tmp/bench_h2.sh`,`BIN` 指向 GitHub 版二进制。
 - 新建连接那一档不能跟着加 `-n`:~25k conn/s × 60 s TIME_WAIT 要 150 万个临时端口,默认 `ip_local_port_range` 只有 ~28k,而 `tcp_tw_reuse` 是 root 的 sysctl。所以那一档固定在 `FRESH_N=20000`,keepalive 与 h2 吃 `N=200000`,表头把这件事打出来。
 - h2 只能由 `h2load` 打(`ab` 与 `hey` 都是 HTTP/1.1 生成器)。三处坑:h2load **没有 `-k`**(那是 `nghttp` 的短选项,h2load 直接报 invalid option),它本来就不校验对端证书,所以自签的 `conf/certs/example.*` 不用任何开关;1.59 的汇总**没有百分位表**,只有 min/max/mean/sd,所以 h2 表没有 P99 列,别拿 hey 的列去补(hey 也是 h1);`--http1` 在 1.59 里叫 **`--h1`**,写错是「无法识别的选项」,而调用失败被这一版脚本读成 0 RPS 而不是报错 —— 第一次跑就整列是 0。
 - h1-over-TLS 参照行用同一个 `h2load --h1` 打同样四个口,所以 h2 与 h1 的差里不夹压测器;它与上面 ab 那张表**不是同一口径**(h2load 比 ab 便宜得多:nginx 静态 keepalive 213.2k 对 ab 的 166.0k),别对撞。
