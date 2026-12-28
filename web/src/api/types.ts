@@ -151,8 +151,9 @@ export interface LogLevel {
 
 /** 一行日志。`GET /logs` 的 `lines[]` 与 `/logs/stream` 的 `line` 事件是同一个形状 */
 export interface LogLine {
-  /** 进程内的行号,也是 SSE 的 event id:重连时靠它接着要 */
+  /** 进程内行号;SSE id 还包含进程代际。 */
   seq: number;
+  id?: string;
   kind: "access" | "error";
   text: string;
 }

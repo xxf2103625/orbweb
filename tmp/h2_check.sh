@@ -95,6 +95,11 @@ want "the origin negotiates h2 with a client that asks" \
 want "dialling the origin directly with --http2 speaks h2" \
   "$(curl -k -sS -m 10 --http2 -o /dev/null -w '%{http_version}' -H 'Host: h2.test' "$ORIGIN/probe" 2>/dev/null)" \
   "2"
+H2_REWRITE=$(curl -k -sS -m 10 --http2 -H 'Host: rewrite.test' "$ORIGIN/before?original=1" 2>/dev/null)
+want "downstream h2 rewrite retains authority as upstream Host" "$(jget "$H2_REWRITE" host)" "rewrite.test"
+want "downstream h2 rewrite preserves the rewritten path and query" "$(jget "$H2_REWRITE" path)" "/after?rewritten=1"
+want "an upstream certificate for the wrong SNI is rejected" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: bad-name.test' "$FRONT/probe" 2>/dev/null)" "502"
 
 # --- the front reaches the origin over TLS -------------------------------------
 BODY=$(front_get h2-front.test /probe?keep=1 -H 'X-Alpha: hop')

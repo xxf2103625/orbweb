@@ -38,10 +38,10 @@ P1=$!
 wait_port
 sleep 0.5
 [ -d "$D/orbweb.yaml.last-good" ] && say "启动之后有缓存目录" ok || say "启动之后有缓存目录" bad
-cmp -s "$D/orbweb.yaml" "$D/orbweb.yaml.last-good/orbweb.yaml" && say "缓存里的入口文件跟盘上一样" ok || say "缓存里的入口文件跟盘上一样" bad
-want=$(stat -f %Lp "$D/orbweb.yaml" 2>/dev/null || stat -c %a "$D/orbweb.yaml")
-perm=$(stat -f %Lp "$D/orbweb.yaml.last-good/orbweb.yaml" 2>/dev/null || stat -c %a "$D/orbweb.yaml.last-good/orbweb.yaml")
-[ "$perm" = "$want" ] && say "缓存文件权限 $perm(跟入口文件一致)" ok || say "缓存文件权限 $perm(入口文件是 $want)" bad
+snapshot="$D/orbweb.yaml.last-good/$(<"$D/orbweb.yaml.last-good/current")/0"
+cmp -s "$D/orbweb.yaml" "$snapshot" && say "缓存里的入口文件跟盘上一样" ok || say "缓存里的入口文件跟盘上一样" bad
+perm=$(stat -f %Lp "$snapshot" 2>/dev/null || stat -c %a "$snapshot")
+[ -n "$perm" ] && [ "$((8#$perm & 077))" -eq 0 ] && say "缓存文件权限 $perm 不向组或其他用户开放" ok || say "缓存文件权限不安全: $perm" bad
 admin /status | grep -q '"fallback":null' && say "正常启动时 /status 的 fallback 是 null" ok || say "正常启动时 /status 的 fallback 是 null" bad
 curl -sS -H 'Host: fb.demo.local' http://127.0.0.1:18077/ | grep -q '<h1>one</h1>' && say "静态站点回的是盘上的那份" ok || say "静态站点回的是盘上的那份" bad
 kill $P1; wait $P1 2>/dev/null
@@ -85,7 +85,8 @@ YAML
 curl -sS -X POST -H "Authorization: Bearer $PW" http://127.0.0.1:18078/reload | grep -q '"ok":true' && say "修好之后 reload 通过" ok || say "修好之后 reload 通过" bad
 sleep 0.5
 admin /status | grep -q '"fallback":null' && say "reload 之后 fallback 回到 null" ok || say "reload 之后 fallback 回到 null" bad
-grep -q 'fb-two' "$D/orbweb.yaml.last-good/orbweb.yaml" && say "缓存刷成了新那份" ok || say "缓存刷成了新那份" bad
+snapshot="$D/orbweb.yaml.last-good/$(<"$D/orbweb.yaml.last-good/current")/0"
+grep -q 'fb-two' "$snapshot" && say "缓存刷成了新那份" ok || say "缓存刷成了新那份" bad
 kill $P2; wait $P2 2>/dev/null
 
 # 4) 没有缓存时坏了就是起不来;check 不写缓存
@@ -101,7 +102,7 @@ printf 'sites:\n  - name: broken\n    listen: [nope]\n' > "$D2/orbweb.yaml"
 "$BIN" run -c "$D2/orbweb.yaml" > "$D2/bad.log" 2>&1
 rc=$?
 [ "$rc" -ne 0 ] && say "没有缓存时坏了就是启动失败(退出码 $rc)" ok || say "没有缓存时坏了就是启动失败" bad
-grep -q '没有可用的上一次配置' "$D2/bad.log" && say "失败原因里说了没有缓存可用" ok || say "失败原因里说了没有缓存可用" bad
+grep -q 'no complete snapshot' "$D2/bad.log" && say "失败原因里说了没有完整缓存可用" ok || say "失败原因里说了没有完整缓存可用" bad
 "$BIN" check -c "$D2/orbweb.yaml" > /dev/null 2>&1
 [ ! -e "$D2/orbweb.yaml.last-good" ] && say "check 不写缓存" ok || say "check 不写缓存" bad
 rm -rf "$D" "$D2"

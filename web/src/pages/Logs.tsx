@@ -177,11 +177,14 @@ export default function Logs() {
         </Space>
       </Card>
 
+      {stream.generationReset ? (
+        <Alert type="warning" showIcon title="日志进程已更换,旧进程的实时日志无法续传" />
+      ) : null}
       {stream.dropped > 0 ? (
         <Alert
           type="warning"
           showIcon
-          title={`断线期间 orbweb 又写了 ${stream.dropped} 行,内存里已经放不下,这几行没补上`}
+          title="日志流有缺口,部分事件未能补回"
           description="完整的在日志文件里:访问日志看 server.access_log.file,系统日志看 stderr(或 daemon 模式下的 server.error_log)。"
         />
       ) : null}
@@ -209,7 +212,7 @@ export default function Logs() {
             </Typography.Text>
           ) : (
             shown.map((line) => (
-              <div key={line.seq} style={{ color: toneColor(toneOf(line)), whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+              <div key={line.id ?? line.seq} style={{ color: toneColor(toneOf(line)), whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
                 {line.text}
               </div>
             ))

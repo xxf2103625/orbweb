@@ -277,6 +277,9 @@ $BIN check -c tmp/bad13.yaml 2>&1 | grep -q 'fallback` must be an absolute path'
 $BIN check -c tmp/bad13.yaml 2>&1 | grep -q 'fallback` is an empty list' \
   && ok "check rejects an empty fallback chain" || bad "check rejects an empty fallback chain" "$($BIN check -c tmp/bad13.yaml 2>&1 | grep -i fallback | head -2)"
 # 链里有一环在就不吵;一个都不在才说,而且说清缺的是哪几个。
+# 校验发生在静态夹具重建前,干净工作区也要先有那一环。
+mkdir -p tmp/web
+[ -f tmp/web/index.html ] || printf 'index\n' > tmp/web/index.html
 cat > tmp/good11.yaml <<YAML
 listen: [{id: web, addr: "127.0.0.1:18498"}]
 sites:
@@ -493,13 +496,14 @@ h=$(hdrs static.test /data.txt | tr -d '\r')
 has "content type" "$h" 'content-type: text/plain'
 etag=$(printf '%s' "$h" | tr -d '\r' | grep -i '^etag:' | sed 's/^[Ee][Tt]ag: //')
 [ -n "$etag" ] && ok "etag present" || bad "etag present" "missing"
-want "if-none-match -> 304" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-None-Match: $etag" "$BASE/data.txt")" "304"
+want "metadata tag does not assert byte identity" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-None-Match: $etag" "$BASE/data.txt")" "200"
+want "if-none-match existence condition -> 304" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'If-None-Match: *' "$BASE/data.txt")" "304"
 want "range -> 206" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'Range: bytes=0-9' "$BASE/data.txt")" "206"
 has "content-range" "$(curl -sS -m 5 -D - -o /dev/null -H 'Host: static.test' -H 'Range: bytes=0-9' "$BASE/data.txt" | tr -d '\r')" 'Content-Range: bytes 0-9/100'
 want "unsatisfiable range -> 416" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'Range: bytes=200-300' "$BASE/data.txt")" "416"
 # 前置条件:先问"还是那份吗",再谈新鲜度。
-want "If-Match with the file's own tag -> 200" \
-  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-Match: $etag" "$BASE/data.txt")" "200"
+want "If-Match rejects the file's weak tag" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-Match: $etag" "$BASE/data.txt")" "412"
 want "If-Match: * -> 200" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'If-Match: *' "$BASE/data.txt")" "200"
 want "If-Match with another file's tag -> 412" \
@@ -507,10 +511,10 @@ want "If-Match with another file's tag -> 412" \
 want "a 412 sends no body" \
   "$(curl -sS -m 5 -o /dev/null -w '%{size_download}' -H 'Host: static.test' -H 'If-Match: "1-1"' "$BASE/data.txt")" "0"
 has "a 412 says what is actually there" "$(hdrs static.test /data.txt 'If-Match: "1-1"')" "etag: $etag"
-want "a weak tag does not satisfy If-Match" \
-  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-Match: W/$etag" "$BASE/data.txt")" "412"
+want "a strong spelling of the weak tag still does not satisfy If-Match" \
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H "If-Match: ${etag#w/}" "$BASE/data.txt")" "412"
 want "If-Match outranks the 304 the same request would get" \
-  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'If-Match: "1-1"' -H "If-None-Match: $etag" "$BASE/data.txt")" "412"
+  "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'If-Match: "1-1"' -H 'If-None-Match: *' "$BASE/data.txt")" "412"
 lm=$(printf '%s' "$h" | tr -d '\r' | grep -i '^last-modified:' | sed 's/^[Ll]ast-[Mm]odified: //')
 want "If-Unmodified-Since before the file -> 412" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H 'Host: static.test' -H 'If-Unmodified-Since: Thu, 01 Jan 1970 00:00:00 GMT' "$BASE/data.txt")" "412"
@@ -580,14 +584,12 @@ want "traversal does not escape the root -> 404" "$(status static.test /%2e%2e%2
 want "POST to static -> 405" "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Host: static.test' "$BASE/data.txt")" "405"
 has "static location applies its header map" "$(hdrs static.test /data.txt)" 'x-static: yes'
 want "unreadable file -> 403" "$(status static.test /unreadable.txt)" "403"
-want "If-Range that matches keeps the 206" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H "If-Range: $etag" -H 'Range: bytes=5-' "$BASE/data.txt")" "206 95"
+want "weak If-Range cannot authorize a partial response" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H "If-Range: $etag" -H 'Range: bytes=5-' "$BASE/data.txt")" "200 100"
 want "If-Range from an older file -> full 200" "$(curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: static.test' -H 'If-Range: "1-1"' -H 'Range: bytes=5-9' "$BASE/data.txt")" "200 100"
 want "non-ascii directory keeps its Location" "$(hdrs static.test /café | grep '^location:')" 'location: /caf%c3%a9/'
 
 # --- 小热文件的字节缓存(server.file_cache)------------------------------------
-# 主进程没写这个键(默认关),所以上面那些「文件改了下一个请求就跟着变」的断言说的还是默认行为。
-# 这一节另起一个进程,把窗口那笔交易量清楚:窗口之内一个文件系统调用都不做,代价是被就地改写的
-# 文件最多旧一个窗口 —— 字节与校验符一起旧,不会一半新一半旧。
+# 另起一个开启字节缓存的进程,验证缓存命中仍检查文件身份并及时发现就地改写。
 mkdir -p tmp/fcache-web
 printf 'abcdefgh' > tmp/fcache-web/a.txt
 cat > tmp/fcache.yaml <<'YAML'
@@ -617,18 +619,18 @@ for _ in $(seq 50); do
 done
 FCB=http://127.0.0.1:18101
 want "第一份字节是从磁盘上来的" "$(curl -sS -m 10 -H 'Host: f.test' "$FCB/a.txt" 2>/dev/null)" "abcdefgh"
-# 就地改写:窗口之内发出去的还是缓存里那一份
+# 就地改写后,新的文件元数据使旧缓存条目失效。
 printf 'XYZ' > tmp/fcache-web/a.txt
-want "窗口之内改写的字节还没进来" "$(curl -sS -m 10 -H 'Host: f.test' "$FCB/a.txt" 2>/dev/null)" "abcdefgh"
+want "窗口之内改写的字节立即可见" "$(curl -sS -m 10 -H 'Host: f.test' "$FCB/a.txt" 2>/dev/null)" "XYZ"
 fcetag=$(curl -sS -m 10 -D - -o /dev/null -H 'Host: f.test' "$FCB/a.txt" 2>/dev/null | tr -d '\r' \
   | awk -F': ' '/^[Ee][Tt]ag:/{print $2}')
-want "校验符说的是发出去的那份字节,不是磁盘上那份" \
-  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: f.test' -H "If-None-Match: $fcetag" "$FCB/a.txt" 2>/dev/null)" "304"
+want "元数据标签不作为表示身份的保证" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: f.test' -H "If-None-Match: $fcetag" "$FCB/a.txt" 2>/dev/null)" "200"
 # 区间也从同一份字节里切:缓存里那份没有描述符可以回去读第二个块
 want "单区间是从缓存的字节里切的" \
-  "$(curl -sS -m 10 -H 'Host: f.test' -r 0-2 "$FCB/a.txt" 2>/dev/null)" "abc"
+  "$(curl -sS -m 10 -H 'Host: f.test' -r 0-2 "$FCB/a.txt" 2>/dev/null)" "XYZ"
 want "多区间也是,而且每一段都在" \
-  "$(curl -sS -m 10 -H 'Host: f.test' -r 0-2,4-6 "$FCB/a.txt" 2>/dev/null | tr -d '\r' | tr -d ' ' | grep -c 'abc\|efg')" "2"
+  "$(curl -sS -m 10 -H 'Host: f.test' -r 0-0,2-2 "$FCB/a.txt" 2>/dev/null | tr -d '\r' | tr -d ' ' | grep -c '^X$\|^Z$')" "2"
 # 压缩过的那一份也进表:进表的是这次真正发出去的字节,不是被它代表的那个文件
 printf 'plain text for the sidecar\n' > tmp/fcache-web/g.txt
 python3 -c "import gzip;open('tmp/fcache-web/g.txt.gz','wb').write(gzip.compress(b'plain text for the sidecar\n'))"
@@ -688,8 +690,8 @@ gz_tag=$(gzhdrs /side.txt gzip | sed -n 's/^etag: //p')
   || bad "the two variants carry different validators" "plain=$plain_tag gz=$gz_tag"
 want "the plain variant's tag does not answer for the compressed one" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H "If-None-Match: $plain_tag" "$BASE/side.txt")" "200"
-want "the compressed variant's own tag does" \
-  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H "If-None-Match: $gz_tag" "$BASE/side.txt")" "304"
+want "the compressed variant's metadata tag does not guarantee identity" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H "If-None-Match: $gz_tag" "$BASE/side.txt")" "200"
 want "a range of a sidecar is a range over its own bytes" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' "$BASE/side.txt")" "206 2"
 has "and says which bytes of the sidecar's total" \
@@ -698,8 +700,7 @@ has "and says which bytes of the sidecar's total" \
 want "those two bytes are the sidecar's own first two" \
   "$(curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' "$BASE/side.txt" | od -An -tx1 | tr -d ' \n')" \
   "$(od -An -tx1 -N2 < tmp/web/side.txt.gz | tr -d ' \n')"
-# If-Range 与替身:客户端存的校验符说明的是明文那一份(或弱得不能用于 If-Range),判不合就整个发出去;
-# 按 .gz 的 Last-Modified 判合的,切的是 .gz 的字节
+# 元数据标签与秒级日期都不能证明内容身份,If-Range 必须回完整替身。
 want "an If-Range that describes the plain file does not slice the stand-in" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' -H "If-Range: $plain_tag" "$BASE/side.txt")" \
   "200 $gzlen"
@@ -713,9 +714,9 @@ gz_lm=$(curl -sSI -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/sid
 # 而它们从第一天起就是这个拼法 —— 大小写敏感的读取方(有些 If-Range 的搬运)靠的就是这个。
 want "a static response spells its validators exactly as it always did" \
   "$(curl -sSI -m 10 -H 'Host: gz.test' "$BASE/side.txt" | tr -d '\r' | grep -cE '^(ETag|Last-Modified): ')" "2"
-has "and one that matches the stand-in slices its bytes" \
-  "$(curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' -H "If-Range: $gz_lm" "$BASE/side.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" \
-  "content-range: bytes 0-1/$gzlen"
+want "a second-resolution date cannot authorize a partial stand-in" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' -H "If-Range: $gz_lm" "$BASE/side.txt")" \
+  "200 $gzlen"
 has "HEAD describes the bytes a GET would send" \
   "$(curl -sSI -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' "$BASE/side.txt" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" 'content-encoding: gzip'
 # 同一个变体的三种形状必须说同一份话:200、HEAD、304 里 `Content-Encoding` 与 `ETag` 的强弱
@@ -734,14 +735,14 @@ want "a streamed variant says the same thing on GET and HEAD" \
   "$(gz_shape GET /data.txt | grep -vE '^accept-ranges:')" "$(gz_shape HEAD /data.txt | grep -vE '^accept-ranges:')"
 tag=$(gz_shape GET /data.txt | sed -n 's/^etag: //p')
 want "and the same thing again on the 304 that revalidates it" \
-  "$(gz_shape GET /data.txt "If-None-Match: $tag" | grep -vE '^accept-ranges:')" "$(gz_shape GET /data.txt | grep -vE '^accept-ranges:')"
+  "$(gz_shape GET /data.txt 'If-None-Match: *' | grep -vE '^accept-ranges:')" "$(gz_shape GET /data.txt | grep -vE '^accept-ranges:')"
 has "the streamed variant's tag is weak, on all three shapes" "$tag" 'w/"'
 want "a sidecar variant says the same thing on GET and HEAD" \
   "$(gz_shape GET /side.txt | grep -vE '^accept-ranges:')" "$(gz_shape HEAD /side.txt | grep -vE '^accept-ranges:')"
 want "and the same thing again on its 304" \
-  "$(gz_shape GET /side.txt "If-None-Match: $(gz_shape GET /side.txt | sed -n 's/^etag: //p')" | grep -vE '^accept-ranges:')" \
+  "$(gz_shape GET /side.txt 'If-None-Match: *' | grep -vE '^accept-ranges:')" \
   "$(gz_shape GET /side.txt | grep -vE '^accept-ranges:')"
-has "a sidecar's tag stays strong -- those bytes are the file" "$(gz_shape GET /side.txt)" 'etag: "'
+has "a sidecar's metadata tag is weak" "$(gz_shape GET /side.txt)" 'etag: w/"'
 # 压缩过的响应不再承诺区间(区间压的是那一段,不是原文件的第 N 字节)
 hasnt "a compressed streamed response stops advertising ranges" "$(gzhdrs /data.txt gzip)" 'accept-ranges:'
 has "a sidecar still advertises them" "$(gzhdrs /side.txt gzip)" 'accept-ranges: bytes'
@@ -792,7 +793,7 @@ want "a sidecar that is a symlink is not used either" \
 plain_tag=$(curl -sS -m 10 -D - -o /dev/null -H 'Host: gz.test' "$BASE/dirdesc.txt" | tr -d '\r' | sed -n 's/^ETag: //Ip')
 # gzhdrs 把整个响应折成小写,所以期望值也写小写
 want "and its validator, weakened by the coding" \
-  "$(gzhdrs /dirdesc.txt gzip | sed -n 's/^etag: //p')" "w/$plain_tag"
+  "$(gzhdrs /dirdesc.txt gzip | sed -n 's/^etag: //p')" "$(printf '%s' "$plain_tag" | tr '[:upper:]' '[:lower:]')"
 # 多段区间:一份 gzip 流拆不成信封(信封是明文,拆开来的每段都解不开),那就整个发出去
 want "a multi-range request for a precompressed file gets the whole file" \
   "$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{size_download}' -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1,4-5' "$BASE/side.txt")" \
@@ -856,15 +857,14 @@ want "a brotli client does not get the gzip stand-in" \
   "$(codedrs /side.txt 'br, gzip' | sed -n 's/^content-encoding: //p')" "br"
 coded_plain_tag=$(curl -sSI -m 10 -H 'Host: coded.test' "$BASE/side.txt" | tr -d '\r' | sed -n 's/^ETag: //Ip')
 want "and its validator is the configured file's own, weakened" \
-  "$(codedrs /side.txt 'br, gzip' | sed -n 's/^etag: //p')" "w/$coded_plain_tag"
+  "$(codedrs /side.txt 'br, gzip' | sed -n 's/^etag: //p')" "$(printf '%s' "$coded_plain_tag" | tr '[:upper:]' '[:lower:]')"
 # 变体一致性在 brotli 这条上同样是硬要求:200 / HEAD / 304 说的是同一份体
 want "HEAD describes the brotli its GET describes" \
   "$(coded_shape HEAD /data.txt 'br')" "$(coded_shape GET /data.txt 'br')"
-br_tag=$(coded_shape GET /data.txt 'br' | sed -n 's/^etag: //p')
 want "a 304 for the brotli variant describes it too" \
-  "$(coded_shape GET /data.txt 'br' "If-None-Match: $br_tag")" "$(coded_shape GET /data.txt 'br')"
+  "$(coded_shape GET /data.txt 'br' 'If-None-Match: *')" "$(coded_shape GET /data.txt 'br')"
 want "and it is a 304, not a compressed body" \
-  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: coded.test' -H 'Accept-Encoding: br' -H "If-None-Match: $br_tag" "$BASE/data.txt")" \
+  "$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -H 'Host: coded.test' -H 'Accept-Encoding: br' -H 'If-None-Match: *' "$BASE/data.txt")" \
   "304"
 # 当场压的那条:区间照旧是明文的区间,压的是那一段
 curl -sS -m 10 -H 'Host: gz.test' -H 'Accept-Encoding: gzip' -H 'Range: bytes=100-199' -o /tmp/orb_gzrange.body "$BASE/big.txt"
@@ -1350,7 +1350,7 @@ listen:
     addr: 127.0.0.1:18099
 sites:
   - name: mine
-    server_names: [shared.test]
+    server_names: [site-a.test]
     listen: [web]
     tls:
       cert: $ROOT/tmp/tls/site-a.test.crt
@@ -1363,7 +1363,7 @@ want "站点自己指一张证是合法配置" "$($BIN check -c tmp/site-cert.ya
 
 cat >> tmp/site-cert.yaml <<YAML
   - name: theirs
-    server_names: [shared.test]
+    server_names: [site-a.test]
     listen: [web]
     auto_tls: true
     locations:
@@ -1400,7 +1400,7 @@ sites:
 YAML
 has "指不到文件就说那个文件" "$($BIN check -c tmp/site-cert-missing.yaml 2>&1)" "orbweb-no-such.crt"
 
-# 站点写的名字不在证上:配置合法,但要说清楚那个名字拿不到这张证。
+# 站点配置的全部明确名称都必须由证书覆盖。
 cat > tmp/site-cert-partial.yaml <<YAML
 listen:
   - id: web
@@ -1416,8 +1416,8 @@ sites:
       - path: /
         return: {status: 200, body: "ok\n"}
 YAML
-has "证上没有的名字会警告" "$($BIN check -c tmp/site-cert-partial.yaml 2>&1)" "is not on the certificate"
-want "警告不算错" "$($BIN check -c tmp/site-cert-partial.yaml >/dev/null 2>&1; echo $?)" "0"
+has "证上没有的名字会拒绝" "$($BIN check -c tmp/site-cert-partial.yaml 2>&1)" "is not covered by the certificate"
+[ "$($BIN check -c tmp/site-cert-partial.yaml >/dev/null 2>&1; echo $?)" != 0 ] && ok "证书名称不完整属于配置错误" || bad "证书名称不完整属于配置错误" "exit 0"
 rm -f tmp/site-cert.yaml tmp/site-cert-missing.yaml tmp/site-cert-partial.yaml
 
 # --- shutdown drain ----------------------------------------------------------

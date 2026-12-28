@@ -44,12 +44,15 @@ use crate::limits::Limiters;
 use crate::live;
 use crate::metrics;
 use crate::pool::Pools;
-use crate::reload::{Applier, EditError, IfMatch, Reject, Source};
+use crate::reload::{Applier, ConfigSnapshot, EditError, IfMatch, Reject, Source};
 use crate::session::Sessions;
 use crate::tls::CertStore;
 
-/// Who changed the configuration, from `X-Orbweb-Actor`; the audit log is near useless without it.
+/// The authenticated principal, injected by middleware after removing any client-supplied value.
 const ACTOR_HEADER: &str = "x-orbweb-actor";
+
+#[derive(Clone)]
+struct DeclaredActor(String);
 
 /// `X-Orbweb-Stage: 1` on `PUT /config`: write the entry file even when the change cannot be
 /// applied without `--upgrade`, instead of answering `409` and touching nothing. The Web UI's
@@ -115,12 +118,13 @@ where
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Infallible> {
-        Ok(Note(
-            parts
-                .headers
-                .get(NOTE_HEADER)
-                .and_then(|value| note_text(value.as_bytes())),
-        ))
+        let note = parts.headers.get(NOTE_HEADER).and_then(|value| note_text(value.as_bytes()));
+        let declared = parts.extensions.get::<DeclaredActor>().map(|actor| actor.0.as_str());
+        Ok(Note(match (note, declared) {
+            (Some(note), Some(actor)) => Some(format!("{note} [declared actor: {actor}]")),
+            (None, Some(actor)) => Some(format!("declared actor: {actor}")),
+            (note, None) => note,
+        }))
     }
 }
 
@@ -153,11 +157,7 @@ const SESSION_COOKIE: &str = "orbweb_session";
 const CSRF_COOKIE: &str = "orbweb_csrf";
 const CSRF_HEADER: &str = "x-csrf-token";
 
-/// What `server.admin.allow` means when it is not written: every source address, which is the pair
-/// the default bind (`0.0.0.0:18080`) is meant to have -- a port on every interface that answers to
-/// nobody but the box itself is a port nobody asked for. The gate is `gate`, an HTTP `403` on the
-/// peer address, so the password is what the internet actually meets; that is why the generated one
-/// is 24 characters and `check` warns below 12.
+/// An omitted ACL admits all peers; the default bind itself is loopback-only.
 const DEFAULT_ALLOW: [&str; 2] = ["0.0.0.0/0", "::/0"];
 
 struct AdminState {
@@ -173,6 +173,8 @@ struct AdminState {
     /// [`crate::account`] generated at start-up. Empty only when the machine had no randomness, and
     /// that refuses every request rather than answering unauthenticated.
     password: String,
+    metrics_token: Option<String>,
+    ready_upstreams: Vec<String>,
     /// The account this process answers to: `server.admin.account`, `orbweb` unless written. A label,
     /// not a credential -- the password above is the whole credential -- and it is fixed for the life
     /// of the process: renaming means editing the configuration and restarting, the same as the
@@ -255,6 +257,8 @@ impl AdminService {
                 limits,
                 account: cfg.account.clone(),
                 password: account.password,
+                metrics_token: cfg.metrics_token.clone(),
+                ready_upstreams: cfg.ready_upstreams.clone(),
                 password_from: account.origin,
                 allow,
                 real_ip,
@@ -385,6 +389,7 @@ impl AdminService {
 fn router(state: Arc<AdminState>) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/readyz/details", get(readiness_details))
         .route("/config", get(get_config).put(put_config))
         .route("/check", post(check))
         .route("/reload", post(reload))
@@ -535,45 +540,48 @@ async fn scrape(State(state): State<Arc<AdminState>>) -> Response {
         .into_response()
 }
 
-/// `GET /readyz`: can this instance serve traffic? Deliberately not the same question as
-/// `/healthz`: an orchestrator should stop sending requests to an instance whose backends are all
-/// dead, and should not restart it -- a new process would find the same dead backends, and killing
-/// the ones that are still answering would only spread the outage.
+/// Instance readiness requires a serving site and only explicitly critical upstreams.
 async fn readyz(State(state): State<Arc<AdminState>>) -> Response {
     let tables = state.applier.tables();
     if tables.is_empty() || tables.iter().all(|table| table.site_count() == 0) {
         return (StatusCode::SERVICE_UNAVAILABLE, "no site is serving\n").into_response();
     }
     let pools = state.pools.status();
-    let mut dead: Vec<String> = Vec::new();
-    for table in tables {
+    let dead: Vec<&str> = state.ready_upstreams.iter().filter(|name| {
+        !pools.iter().any(|pool| pool.name == **name &&
+            pool.backends.iter().any(|backend| backend.healthy && !backend.marked_down))
+    }).map(String::as_str).collect();
+    if dead.is_empty() {
+        (StatusCode::OK, "ready\n".to_string()).into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE,
+            format!("no healthy backend behind critical upstreams: {}\n", dead.join(", "))).into_response()
+    }
+}
+
+/// Authenticated per-site diagnostics do not change instance readiness.
+async fn readiness_details(State(state): State<Arc<AdminState>>) -> Response {
+    let pools = state.pools.status();
+    let mut sites = Vec::new();
+    for table in state.applier.tables() {
         let guard = table.load();
         for site in guard.sites() {
-            for location in &site.locations {
-                let name: &str = match &location.upstream {
-                    Some(name) => name,
-                    None => continue,
-                };
-                if let Some(upstream) = pools.iter().find(|u| u.name == name)
-                    && !upstream
-                        .backends
-                        .iter()
-                        .any(|b| b.healthy && !b.marked_down)
-                    && !dead.iter().any(|held| held == name)
-                {
-                    dead.push(name.to_string());
-                }
+            let mut upstreams = Vec::new();
+            for name in site.locations.iter().filter_map(|location| location.upstream.as_deref()) {
+                if upstreams.iter().any(|(held, _)| *held == name) { continue; }
+                let healthy = pools.iter().any(|pool| pool.name == name &&
+                    pool.backends.iter().any(|backend| backend.healthy && !backend.marked_down));
+                upstreams.push((name, healthy));
             }
+            sites.push(json!({
+                "name": site.name.as_ref(),
+                "listener": table.listen_id(),
+                "healthy": upstreams.iter().all(|(_, healthy)| *healthy),
+                "upstreams": upstreams.iter().map(|(name, healthy)| json!({"name": name, "healthy": healthy})).collect::<Vec<_>>(),
+            }));
         }
     }
-    if dead.is_empty() {
-        return (StatusCode::OK, "ready\n").into_response();
-    }
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        format!("no healthy backend behind: {}\n", dead.join(", ")),
-    )
-        .into_response()
+    Json(json!({"sites": sites, "critical_upstreams": state.ready_upstreams})).into_response()
 }
 
 /// What `/logs` and `/logs/stream` are asked for.
@@ -622,7 +630,7 @@ fn line_json(line: &live::Line) -> serde_json::Value {
 fn line_event(line: &live::Line) -> Event {
     Event::default()
         .event(line.kind)
-        .id(line.seq.to_string())
+        .id(format!("{}:{}", live::generation(), line.seq))
         .data(line.text.clone())
 }
 
@@ -631,6 +639,16 @@ fn json_event(name: &str, body: &serde_json::Value) -> Event {
         .event(name)
         .json_data(body)
         .expect("an object of strings and numbers always serialises")
+}
+
+/// Legacy, malformed, future and other-process cursors must restart from the available ring.
+fn stream_cursor(value: Option<&str>, generation: &str, current: u64) -> (Option<u64>, bool) {
+    let cursor = value.map(str::trim).filter(|value| !value.is_empty());
+    let after = cursor.and_then(|id| {
+        let (held, seq) = id.split_once(':')?;
+        (held == generation).then(|| seq.parse::<u64>().ok()).flatten()
+    }).filter(|seq| *seq <= current);
+    (after, cursor.is_some() && after.is_none())
 }
 
 /// `GET /logs` — the newest lines this process still holds, oldest first.
@@ -672,35 +690,17 @@ async fn logs_stream(
     let kinds = log_kinds(query.kind.as_deref())?;
     let want = query.tail.unwrap_or(100).clamp(1, live::CAPACITY);
     let follow = !switched_off(query.follow.as_deref());
-    // A reconnect names the line it stopped at; a first open asks for the tail.
-    let after = headers
-        .get("last-event-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
-    // Listen before reading the ring: a line published in between waits in the receiver's queue
-    // and is filtered out by sequence below, so the seam between history and live loses nothing.
+    // Legacy numeric IDs carry no generation and cannot safely be resumed after a restart.
+    let (after, reset) = stream_cursor(
+        headers.get("last-event-id").and_then(|value| value.to_str().ok()),
+        live::generation(),
+        live::current_sequence(),
+    );
+    // Subscribe before one atomic multi-kind snapshot so the replay/live seam cannot lose lines.
     let mut receiver = live::subscribe();
-    let (replay, dropped) = match after {
-        Some(seq) => {
-            let mut lines = Vec::new();
-            let mut dropped = 0;
-            for kind in kinds {
-                let replay = live::since(kind, seq);
-                lines.extend(replay.lines);
-                dropped += replay.dropped;
-            }
-            lines.sort_by_key(|line| line.seq);
-            (lines, Some(dropped))
-        }
-        None => {
-            let mut lines = Vec::new();
-            for kind in kinds {
-                lines.extend(live::tail(kind, want));
-            }
-            lines.sort_by_key(|line| line.seq);
-            (lines, None)
-        }
-    };
+    let snapshot = live::snapshot(kinds, after, if reset { live::CAPACITY } else { want });
+    let replay = snapshot.lines;
+    let dropped = snapshot.dropped;
     let (sender, body) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let hello = json!({
         "kinds": kinds,
@@ -711,6 +711,7 @@ async fn logs_stream(
         },
         "follow": follow,
         "resumed": after.is_some(),
+        "generation": live::generation(),
     });
     tokio::spawn(async move {
         // The client hanging up closes the receiver, and every `send` below then fails: that is
@@ -719,11 +720,13 @@ async fn logs_stream(
         if sender.send(Ok(json_event("hello", &hello))).await.is_err() {
             return;
         }
-        if dropped.is_some_and(|lost| lost > 0) {
-            let gap = json!({"dropped": dropped, "since": after});
-            if sender.send(Ok(json_event("gap", &gap))).await.is_err() {
-                return;
-            }
+        if reset {
+            let gap = json!({"reason": "generation", "dropped": 0});
+            let event = json_event("gap", &gap).id(format!("{}:0", live::generation()));
+            if sender.send(Ok(event)).await.is_err() { return; }
+        } else if dropped > 0 {
+            let gap = json!({"reason": "overflow", "dropped": dropped, "since": after});
+            if sender.send(Ok(json_event("gap", &gap))).await.is_err() { return; }
         }
         for line in replay {
             if line.seq <= last {
@@ -754,7 +757,7 @@ async fn logs_stream(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(lost)) => {
-                    let gap = json!({"dropped": lost, "since": last});
+                    let gap = json!({"reason": "overflow", "dropped": lost, "since": last});
                     if sender.send(Ok(json_event("gap", &gap))).await.is_err() {
                         return;
                     }
@@ -1033,7 +1036,7 @@ fn etag(version: u64) -> String {
 async fn gate(State(state): State<Arc<AdminState>>, req: Request, next: Next) -> Response {
     if !state.socket {
         match req.extensions().get::<ConnectInfo<SocketAddr>>() {
-            Some(info) if state.allow.iter().any(|net| net.contains(&info.0.ip())) => {}
+            Some(info) if state.allow.iter().any(|net| net.contains(&crate::access::normalize(info.0.ip()))) => {}
             Some(info) => {
                 return err(
                     StatusCode::FORBIDDEN,
@@ -1070,10 +1073,29 @@ async fn authenticate(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let bearer = req.headers().contains_key(header::AUTHORIZATION);
+    let address = client_address(&req, &state.real_ip);
+    let reservation = if bearer {
+        match state.sessions.attempt(address) {
+            Ok(window) => Some(window),
+            Err(wait) => {
+                log::warn!("admin: credential attempts throttled for {address}");
+                return throttled(wait);
+            }
+        }
+    } else { None };
     let caller = match who_calls(&state, &req) {
         Ok(caller) => caller,
-        Err(refusal) => return refusal.into_response(),
+        Err(refusal) => {
+            if bearer { log::warn!("admin: bearer authentication refused for {address}"); }
+            return refusal.into_response();
+        }
     };
+    // A successful request releases only its reservation, not other clients' failed attempts.
+    if let Some(window) = reservation { state.sessions.authenticated(address, window); }
+    if caller.via == "metrics" && (!reads_only(req.method()) || req.uri().path() != "/metrics") {
+        return err(StatusCode::FORBIDDEN, "the metrics credential only permits reading /metrics");
+    }
     let who = caller.name.clone();
     // A cookie leaves the browser on its own, so a page under someone else's origin can get the
     // browser to send it along with a write. The header is the part that page cannot set, which is
@@ -1107,14 +1129,19 @@ async fn authenticate(
         via: caller.via,
         address,
     });
-    // What the audit log records when the caller does not say who it is: the account, so a write is
-    // attributable even when nobody brought an actor header.
-    if !req.headers().contains_key(ACTOR_HEADER) {
-        if let Ok(value) = HeaderValue::from_str(&who) {
-            req.headers_mut().insert(ACTOR_HEADER, value);
-        }
-    }
+    inject_principal(&mut req, &who);
     next.run(req).await
+}
+
+/// The audit principal comes only from authentication; the supplied actor is an untrusted claim.
+fn inject_principal(req: &mut Request, who: &str) {
+    if let Some(declared) = req.headers().get(ACTOR_HEADER).and_then(|v| note_text(v.as_bytes())) {
+        req.extensions_mut().insert(DeclaredActor(declared));
+    }
+    req.headers_mut().remove(ACTOR_HEADER);
+    if let Ok(value) = HeaderValue::from_str(who) {
+        req.headers_mut().insert(ACTOR_HEADER, value);
+    }
 }
 
 /// Who this request says it is: the password in a bearer header the caller put there, or a session
@@ -1132,6 +1159,9 @@ fn who_calls(state: &AdminState, req: &Request) -> Result<Caller, ApiError> {
     if let Some(given) = given.filter(|value| value.starts_with("Bearer ")) {
         // An empty password matches nothing, not even the empty bearer header it would otherwise
         // answer to: no password means nothing gets in.
+        if state.metrics_token.as_deref().is_some_and(|token| !token.is_empty() && matches_token(given, token)) {
+            return Ok(Caller { name: "metrics".to_string(), via: "metrics", csrf: None });
+        }
         if state.password.is_empty() || !matches_token(given, &state.password) {
             return Err(ApiError::Unauthorized);
         }
@@ -1186,8 +1216,11 @@ fn peer_address(req: &Request) -> std::net::IpAddr {
 /// Nothing that *authorises* a request goes through here -- `allow` and the tokens read the peer,
 /// which is the one thing a client cannot put in a header.
 fn client_address(req: &Request, real_ip: &crate::access::RealIp) -> std::net::IpAddr {
-    let peer = peer_address(req);
-    real_ip.resolve(Some(peer), req.headers()).unwrap_or(peer)
+    let Some(info) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        // Unix sockets have no IP peer: a synthetic loopback is not proof of a trusted proxy.
+        return peer_address(req);
+    };
+    real_ip.resolve(Some(info.0.ip()), req.headers()).unwrap_or(info.0.ip())
 }
 
 /// Whether the client spoke TLS to a front the configuration trusts (`server.admin.real_ip_from`).
@@ -1200,7 +1233,10 @@ fn client_address(req: &Request, real_ip: &crate::access::RealIp) -> std::net::I
 /// one, since a front appends its own. Anyone else can write that header to the plain port, and the
 /// cookie it would earn is one the browser refuses to send back over http: "login does not stick".
 fn served_over_https(req: &Request, real_ip: &crate::access::RealIp) -> bool {
-    if !real_ip.trusted(peer_address(req)) {
+    let Some(info) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        return false;
+    };
+    if !real_ip.trusted(info.0.ip()) {
         return false;
     }
     let Some(scheme) = req
@@ -1258,6 +1294,14 @@ struct LoginBody {
     password: String,
 }
 
+fn throttled(wait: Duration) -> Response {
+    let secs = wait.as_secs().saturating_add(u64::from(wait.subsec_nanos() > 0)).max(1);
+    (StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, secs.to_string())],
+        Json(json!({"error": "too many credential attempts", "retry_after": secs})),
+    ).into_response()
+}
+
 /// `POST /login`: trade a token for a session cookie, so a browser can hold the page open without
 /// keeping the credential in its own storage -- where every script on the origin could read it, and
 /// where it would outlive the tab.
@@ -1266,20 +1310,13 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
     // Read before the body takes the request: the transport claim is a header, and the cookie that
     // carries it goes out only if the password turns out to be right.
     let secure = secure_attr(&req, &state.real_ip);
-    if let Some(wait) = state.sessions.retry_after(address) {
-        let secs = wait.as_secs().max(1).to_string();
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, secs.clone())],
-            Json(json!({
-                "error": format!(
-                    "{address} has failed too many logins in the last minute; try again in {secs}s"
-                ),
-                "retry_after": secs,
-            })),
-        )
-            .into_response();
-    }
+    let reservation = match state.sessions.attempt(address) {
+        Ok(window) => window,
+        Err(wait) => {
+            log::warn!("admin: credential attempts throttled for {address}");
+            return throttled(wait);
+        }
+    };
     if state.password.is_empty() {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1305,11 +1342,10 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
         );
     };
     if !secret_matches(&body.password, &state.password) {
-        state.sessions.failure(address);
         log::warn!("admin: login refused for {address}");
         return err(StatusCode::UNAUTHORIZED, "that is not the admin password");
     }
-    state.sessions.success(address);
+    state.sessions.authenticated(address, reservation);
     let Some(issued) = state.sessions.issue() else {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1500,6 +1536,7 @@ enum Written {
 #[allow(clippy::too_many_arguments)]
 async fn write_file(
     state: &Arc<AdminState>,
+    snapshot: ConfigSnapshot,
     path: &std::path::Path,
     text: &str,
     on: IfMatch,
@@ -1509,26 +1546,12 @@ async fn write_file(
     extra: &[(&str, serde_json::Value)],
 ) -> Result<Response, ApiError> {
     let applier = state.applier.clone();
-    let entry = applier.path().to_path_buf();
     let path = path.to_path_buf();
     let text = text.to_string();
     let who = actor.to_string();
     let why = note.map(str::to_string);
     let outcome = blocking(move || {
-        if path == entry {
-            // A byte-identical write to the entry file is the same nothing a byte-identical write to
-            // a fragment is. Without this question the entry-file answer to "I already wrote this"
-            // is a new version and a new audit line -- and the `unchanged` field
-            // the page branches on means "the entry happens to live in a fragment".
-            if let Some(message) = applier.already_holds(&text) {
-                return Ok(Written::Unchanged(message));
-            }
-            return applier
-                .apply_on(on, Source::Text(&text), &who, why.as_deref())
-                .map(|applied| Written::Applied(applied.version))
-                .map_err(ApiError::Reject);
-        }
-        match applier.apply_file_edit(on, &path, &text, &who, why.as_deref()) {
+        match applier.apply_snapshot_edit(&snapshot, on, &path, &text, &who, why.as_deref()) {
             Ok(applied) => Ok(Written::Applied(applied.version)),
             Err(EditError::Io(message)) => Err(ApiError::Io(message)),
             // The version moved while this write queued behind whoever held the apply lock; nothing
@@ -1611,10 +1634,15 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         })
         .collect::<Vec<_>>();
     let cache = crate::cache::handle().map(|store| {
+        let (inflight_bytes, inflight_fills, fill_rejected, fill_discarded) = store.fill_stats();
         json!({
             "entries": store.entry_count(),
             "bytes_held": store.bytes_held(),
             "budget": store.budget(),
+            "inflight_bytes": inflight_bytes,
+            "inflight_fills": inflight_fills,
+            "fill_rejected": fill_rejected,
+            "fill_discarded": fill_discarded,
         })
     });
     Json(json!({
@@ -1631,6 +1659,7 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         "listeners": listeners,
         "upstreams": state.pools.status(),
         "cache": cache,
+        "static_io": { "rejected": crate::proxy::static_io_rejected() },
         // What the last `--upgrade` cost, in ms from the moment this process decided to take over;
         // absent for a process that was cold-started. Read this instead of transcribing journald.
         "handover": crate::reload::handover_trace().map(|(from_pid, phases)| {
@@ -1649,23 +1678,19 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
 /// `GET /config` — the entry file as it is on disk, with the version as its `ETag`.
 async fn get_config(State(state): State<Arc<AdminState>>) -> Result<Response, ApiError> {
     let applier = state.applier.clone();
-    let text = match blocking(move || applier.file_text()).await {
-        Ok(text) => text,
-        Err(e) => return Err(ApiError::Io(e)),
-    };
+    let snapshot = blocking(move || applier.read_snapshot()).await.map_err(ApiError::Io)?;
+    let (path, text) = snapshot.files.into_iter().next().ok_or_else(|| ApiError::Io("empty configuration snapshot".into()))?;
     Ok((
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("text/yaml")),
-            (
-                header::ETAG,
-                HeaderValue::from_str(&etag(state.applier.version()))
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
-            ),
+            (header::ETAG, HeaderValue::from_str(&etag(snapshot.version))
+                .unwrap_or_else(|_| HeaderValue::from_static("\"0\""))),
+            (HeaderName::from_static("x-orbweb-pending"), HeaderValue::from_static(if snapshot.pending { "true" } else { "false" })),
+            (HEADER_FILE, HeaderValue::from_str(&path.display().to_string()).unwrap_or_else(|_| HeaderValue::from_static("?"))),
         ],
         text,
-    )
-        .into_response())
+    ).into_response())
 }
 
 /// `POST /check` — validate a body as the entry file; nothing is written or swapped.
@@ -1813,7 +1838,7 @@ async fn put_servers(
                 .to_string(),
         ));
     }
-    let Some((path, text, span)) = locate(
+    let Some((path, text, span, snapshot)) = locate(
         &state,
         "upstream",
         &name,
@@ -1829,6 +1854,7 @@ async fn put_servers(
     // Say what the pool is now, so the caller does not need a second round trip to confirm it.
     write_file(
         &state,
+        snapshot,
         &path,
         &edited,
         on,
@@ -1858,13 +1884,13 @@ async fn get_site(
     State(state): State<Arc<AdminState>>,
     Path(name): Path<String>,
 ) -> Result<Response, ApiError> {
-    let Some((path, text, span)) =
+    let Some((path, text, span, snapshot)) =
         locate(&state, "site", &name, defines_site, edit::site_span).await?
     else {
         return Err(not_found(&state, "site", &name));
     };
     let block = lines_of_span(&text, &span.span);
-    let version = etag(state.applier.version());
+    let version = etag(snapshot.version);
     Ok((
         StatusCode::OK,
         [
@@ -1879,6 +1905,7 @@ async fn get_site(
                 HeaderValue::from_str(&path.display().to_string())
                     .unwrap_or_else(|_| HeaderValue::from_static("?")),
             ),
+            (HeaderName::from_static("x-orbweb-pending"), HeaderValue::from_static(if snapshot.pending { "true" } else { "false" })),
         ],
         format!("{block}\n"),
     )
@@ -1924,7 +1951,7 @@ async fn put_site(
         "the body has no `name`, which is how the site to replace is chosen",
     )?;
 
-    let Some((path, text, span)) =
+    let Some((path, text, span, snapshot)) =
         locate(&state, "site", &name, defines_site, edit::site_span).await?
     else {
         return Err(not_found(&state, "site", &name));
@@ -1937,6 +1964,7 @@ async fn put_site(
     let edited = edit::splice(&text, &span.span, &block);
     write_file(
         &state,
+        snapshot,
         &path,
         &edited,
         on,
@@ -1971,13 +1999,14 @@ async fn delete_site(
         Err(stale) => return Ok(stale),
         Ok(on) => on,
     };
-    let Some((path, text, span)) =
+    let Some((path, text, span, snapshot)) =
         locate(&state, "site", &name, defines_site, edit::site_span).await?
     else {
         return Err(not_found(&state, "site", &name));
     };
     write_file(
         &state,
+        snapshot,
         &path,
         &edit::splice(&text, &span.span, ""),
         on,
@@ -2075,8 +2104,18 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
     // the configuration reads is opened to find which one defines which name, so this belongs on the
     // blocking pool for the same reason a write does.
     let applier = state.applier.clone();
-    let (cfg, defined_in, stale) = blocking(move || {
-        let cfg = match Config::load(applier.path()) {
+    let (cfg, defined_in, pending) = blocking(move || {
+        let snapshot = applier.read_snapshot().map_err(ApiError::Io)?;
+        let cfg = match Config::load_with(applier.path(), &|path| {
+            snapshot.files.iter().find(|(file, _)| file == path)
+                .map(|(_, text)| text.clone())
+                .or_else(|| snapshot.mime.as_ref()
+                    .filter(|(file, _)| file == path)
+                    .and_then(|(_, text)| text.clone()))
+                .or_else(|| snapshot.ca_files.iter().find(|(file, _)| file == path)
+                    .map(|(_, text)| text.clone()))
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "file not in configuration snapshot"))
+        }) {
             Ok(cfg) => cfg,
             Err(errors) => {
                 return Err(ApiError::Status(
@@ -2087,15 +2126,10 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
         };
         // One read per file, then a name lookup per site: the same scan `locate` does, for every
         // name at once instead of one at a time.
-        let defined_in: Vec<(PathBuf, Vec<String>)> = applier
-            .files()
-            .into_iter()
-            .filter_map(|file| {
-                let text = std::fs::read_to_string(&file).ok()?;
-                defined_names(&text, "sites").map(|names| (file, names))
-            })
+        let defined_in: Vec<(PathBuf, Vec<String>)> = snapshot.files.into_iter()
+            .filter_map(|(file, text)| defined_names(&text, "sites").map(|names| (file, names)))
             .collect();
-        Ok((cfg, defined_in, applier.stale_files()))
+        Ok((cfg, defined_in, snapshot.pending))
     })
     .await?;
     let sites = cfg
@@ -2120,7 +2154,7 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
                 "enabled": site.enabled,
                 // On disk but not in the tables: someone edited a fragment and no reload has
                 // taken it. Saying so here is cheaper than a request hitting the old routing.
-                "live": defined.is_some_and(|(path, _)| !stale.contains(path)),
+                "live": defined.is_some() && !pending,
                 "locations": site.locations.len(),
                 "upstreams": upstreams,
                 "auto_tls": site.auto_tls,
@@ -2195,7 +2229,7 @@ async fn put_site_enabled(
         Err(stale) => return Ok(stale),
         Ok(on) => on,
     };
-    let Some((path, text, span)) =
+    let Some((path, text, span, snapshot)) =
         locate(&state, "site", &name, defines_site, edit::site_span).await?
     else {
         return Err(not_found(&state, "site", &name));
@@ -2208,22 +2242,9 @@ async fn put_site_enabled(
         }
     };
     let edited = edit::splice(&text, &span.span, &replacement);
-    if edited == text {
-        // Already in that state: no version for a change that changed nothing.
-        return Ok(Json(json!({
-            "ok": true,
-            "unchanged": true,
-            "version": state.applier.version(),
-            "site": name,
-            "enabled": body.enabled,
-            // Same shape as the branch that did write: a client that names the file it touched
-            // should not have to care whether anything needed touching.
-            "file": path.display().to_string(),
-        }))
-        .into_response());
-    }
     write_file(
         &state,
+        snapshot,
         &path,
         &edited,
         on,
@@ -2264,7 +2285,7 @@ async fn check_site(
         },
         "the body has no `name`, which is the site being replaced",
     )?;
-    let Some((path, text, span)) =
+    let Some((path, text, span, _snapshot)) =
         locate(&state, "site", &body.name, defines_site, edit::site_span).await?
     else {
         return Err(not_found(&state, "site", &body.name));
@@ -2475,9 +2496,8 @@ fn looks_like_key(target: &str) -> bool {
 /// [`crate::proxy::Orbweb::cache_key_callback`] makes), because the store keys on its hash and a
 /// hash cannot be asked "what did you store under `/img/`?".
 ///
-/// `site` asks the routing table instead: every stored host that would be handed to that site goes
-/// with it. That covers the two things a name list cannot spell — a site whose `server_names` is
-/// `*.example.com`, and a listener's `default_site`, which answers every host nobody claimed.
+/// `site` purges the named site's cache namespaces across listeners and configuration generations.
+/// URL and prefix purges apply across all namespaces.
 ///
 /// Nothing is refused here that the store would not accept: a target that matches nothing purges
 /// zero entries and says so.
@@ -2494,6 +2514,7 @@ async fn purge_cache(
                 .to_string(),
         ));
     };
+    let mut retired_site = None;
     let (matcher, what) = match (body.url, body.prefix, body.site, body.all) {
         (Some(url), None, None, _) => {
             if !looks_like_key(&url) {
@@ -2501,7 +2522,7 @@ async fn purge_cache(
             }
             let what = format!("url `{url}`");
             (
-                Box::new(move |stored: &str| stored == url) as Box<dyn Fn(&str) -> bool + Sync>,
+                Box::new(move |stored: &str, _: &str| stored == url) as Box<dyn Fn(&str, &str) -> bool + Sync>,
                 what,
             )
         }
@@ -2511,39 +2532,25 @@ async fn purge_cache(
             }
             let what = format!("prefix `{prefix}`");
             (
-                Box::new(move |stored: &str| stored.starts_with(prefix.as_str()))
-                    as Box<dyn Fn(&str) -> bool + Sync>,
+                Box::new(move |stored: &str, _: &str| stored.starts_with(prefix.as_str()))
+                    as Box<dyn Fn(&str, &str) -> bool + Sync>,
                 what,
             )
         }
         (None, None, Some(site), _) => {
             let tables = state.applier.tables().to_vec();
-            if !tables
-                .iter()
-                .any(|t| t.load().sites().iter().any(|s| *s.name == site))
-            {
-                return Err(ApiError::Status(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!(
-                        "no site named `{site}` is being served: `GET /status` lists the names \
-                         this process answers for"
-                    ),
-                ));
+            if !tables.iter().any(|t| t.load().sites().iter().any(|s| *s.name == site)) {
+                // A deleted site can still have entries from an older generation.
+                retired_site = Some(site.clone());
             }
             let what = format!("site `{site}`");
-            let matcher = move |stored: &str| match crate::cache::url_host(stored) {
-                // A key whose host the tables cannot place belongs to no site.
-                Some(host) => tables
-                    .iter()
-                    .any(|t| t.load().find(host).is_some_and(|s| *s.name == site)),
-                None => false,
-            };
-            (Box::new(matcher) as Box<dyn Fn(&str) -> bool + Sync>, what)
+            let matcher = move |_: &str, tag: &str| crate::cache::tag_for_site(tag, &site);
+            (Box::new(matcher) as Box<dyn Fn(&str, &str) -> bool + Sync>, what)
         }
         // The deploy-everything case the other three cannot say without first asking `GET /status`
         // which sites this process answers for.
         (None, None, None, Some(true)) => (
-            Box::new(|_stored: &str| true) as Box<dyn Fn(&str) -> bool + Sync>,
+            Box::new(|_: &str, _: &str| true) as Box<dyn Fn(&str, &str) -> bool + Sync>,
             "the whole cache".to_string(),
         ),
         _ => {
@@ -2556,7 +2563,11 @@ async fn purge_cache(
             ));
         }
     };
-    let (count, freed) = store.purge_matching(&matcher);
+    let (count, freed) = store.purge_matching_scoped(&matcher);
+    if count == 0 && let Some(site) = retired_site {
+        return Err(ApiError::Status(StatusCode::UNPROCESSABLE_ENTITY,
+            format!("no site named `{site}` is being served or has cached entries")));
+    }
     log::info!(
         "admin POST /cache/purge {what}: {count} entr{} purged, {freed} bytes freed{tail}",
         if count == 1 { "y" } else { "ies" }
@@ -2586,7 +2597,7 @@ async fn locate<S>(
     name: &str,
     holds: impl Fn(&str, &str) -> bool + Send + 'static,
     span_of: impl Fn(&str, &str) -> Result<S, String> + Send + 'static,
-) -> Result<Option<(PathBuf, String, S)>, ApiError>
+) -> Result<Option<(PathBuf, String, S, ConfigSnapshot)>, ApiError>
 where
     S: Send + 'static,
 {
@@ -2594,14 +2605,13 @@ where
     let what = what.to_string();
     let name = name.to_string();
     blocking(move || {
+        let snapshot = applier.read_snapshot().map_err(ApiError::Io)?;
         let mut found: Option<(PathBuf, String, S)> = None;
-        for file in applier.files() {
-            let text = std::fs::read_to_string(&file)
-                .map_err(|e| ApiError::Io(format!("{}: {e}", file.display())))?;
-            if !holds(&text, &name) {
+        for (file, text) in &snapshot.files {
+            if !holds(text, &name) {
                 continue;
             }
-            let span = span_of(&text, &name)
+            let span = span_of(text, &name)
                 .map_err(|e| ApiError::Status(StatusCode::UNPROCESSABLE_ENTITY, e))?;
             if found.is_some() {
                 return Err(ApiError::Status(
@@ -2612,9 +2622,9 @@ where
                     ),
                 ));
             }
-            found = Some((file, text, span));
+            found = Some((file.clone(), text.clone(), span));
         }
-        Ok(found)
+        Ok(found.map(|(file, text, span)| (file, text, span, snapshot)))
     })
     .await
 }
@@ -2673,12 +2683,39 @@ async fn reload(
 #[cfg(test)]
 mod tests {
     use super::{
-        Note, bind_waiting, bind_waiting_unix, client_address, matches_token, note_text,
-        served_over_https,
+        Note, actor, bind_waiting, bind_waiting_unix, client_address, inject_principal,
+        matches_token, note_text, served_over_https, stream_cursor,
     };
     use axum::extract::Request;
     use axum::extract::connect_info::ConnectInfo;
     use std::time::Duration;
+
+    #[test]
+    fn cursor_reset_never_filters_a_new_process_by_an_old_sequence() {
+        assert_eq!(stream_cursor(Some("gen:12"), "gen", 20), (Some(12), false));
+        assert_eq!(stream_cursor(Some("12"), "gen", 20), (None, true));
+        assert_eq!(stream_cursor(Some("old:12"), "gen", 20), (None, true));
+        assert_eq!(stream_cursor(Some("gen:21"), "gen", 20), (None, true));
+        assert_eq!(stream_cursor(None, "gen", 20), (None, false));
+    }
+
+    #[test]
+    fn unix_socket_does_not_treat_a_synthetic_loopback_as_a_trusted_proxy() {
+        let real_ip = crate::access::RealIp::compile(&["127.0.0.1".to_string()]).unwrap();
+        let req = Request::builder().header("x-forwarded-for", "203.0.113.8")
+            .header("x-forwarded-proto", "https").body(axum::body::Body::empty()).unwrap();
+        assert_eq!(client_address(&req, &real_ip), "127.0.0.1".parse::<std::net::IpAddr>().unwrap());
+        assert!(!served_over_https(&req, &real_ip));
+    }
+
+    #[test]
+    fn supplied_actor_cannot_replace_the_authenticated_principal() {
+        let mut req = Request::builder().header("x-orbweb-actor", "forged")
+            .body(axum::body::Body::empty()).unwrap();
+        inject_principal(&mut req, "actual-account");
+        assert_eq!(actor(req.headers()), "actual-account");
+        assert_eq!(req.extensions().get::<super::DeclaredActor>().unwrap().0, "forged");
+    }
 
     #[test]
     fn a_note_is_decoded_flattened_and_cut_to_the_limit() {

@@ -11,12 +11,22 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 BIN="${BIN:-target/debug/orbweb}"
-CFG=tmp/logs.yaml
-BASE=http://127.0.0.1:18095
-ADMIN=http://127.0.0.1:18096
+RUN=$(mktemp -d "${TMPDIR:-/tmp}/orbweb-logs.XXXXXXXX") || exit 1
+CFG=$RUN/logs.yaml
+# Reserve distinct ephemeral ports together, then release them for the child processes.
+read -r WEB_PORT ADMIN_PORT SLOW_PORT < <(python3 - <<'PY'
+import socket
+sockets = [socket.socket() for _ in range(3)]
+for sock in sockets:
+    sock.bind(('127.0.0.1', 0))
+print(*(sock.getsockname()[1] for sock in sockets))
+PY
+)
+BASE=http://127.0.0.1:$WEB_PORT
+ADMIN=http://127.0.0.1:$ADMIN_PORT
 AUTH='Authorization: Bearer logs-check-pass'
-ACCESS_LOG=tmp/logs-access.log
-RUN_LOG=tmp/logs-run.log
+ACCESS_LOG=$RUN/access.log
+RUN_LOG=$RUN/run.log
 pass=0
 fails=()
 
@@ -29,7 +39,7 @@ hasnt(){ case "$2" in *"$3"*) bad "$1" "unexpected '$3' in: $2";; *) ok "$1";; e
 api() { # api METHOD PATH [HEADER ...] -> "<status>\n<body>"
   local m=$1 p=$2 extra=() authed=no
   [ $# -ge 3 ] && extra=("${@:3}")
-  local args=(-sS -m 10 -X "$m" -o /tmp/logs_api -w '%{http_code}')
+  local args=(-sS -m 10 -X "$m" -o "$RUN/api" -w '%{http_code}')
   for h in "${extra[@]+"${extra[@]}"}"; do
     case "$h" in [Aa]uthorization:*) authed=yes ;; esac
     args+=(-H "$h")
@@ -37,12 +47,12 @@ api() { # api METHOD PATH [HEADER ...] -> "<status>\n<body>"
   [ "$authed" = no ] && args+=(-H "$AUTH")
   local code
   code=$(curl "${args[@]}" "$ADMIN$p" 2>/dev/null)
-  printf '%s\n%s' "$code" "$(cat /tmp/logs_api)"
+  printf '%s\n%s' "$code" "$(cat "$RUN/api")"
 }
 stream() { # stream PATH [HEADER ...] -> the whole event stream (bounded by --max-time)
   local p=$1 extra=() authed=no
   [ $# -ge 2 ] && extra=("${@:2}")
-  local args=(-sS -N --max-time 4 -o /tmp/logs_stream -w '%{http_code}')
+  local args=(-sS -N --max-time 4 -o "$RUN/stream" -w '%{http_code}')
   for h in "${extra[@]+"${extra[@]}"}"; do
     case "$h" in [Aa]uthorization:*) authed=yes ;; esac
     args+=(-H "$h")
@@ -50,7 +60,7 @@ stream() { # stream PATH [HEADER ...] -> the whole event stream (bounded by --ma
   [ "$authed" = no ] && args+=(-H "$AUTH")
   local code
   code=$(curl "${args[@]}" "$ADMIN$p" 2>/dev/null)
-  printf '%s\n%s' "$code" "$(cat /tmp/logs_stream)"
+  printf '%s\n%s' "$code" "$(cat "$RUN/stream")"
 }
 code_of() { head -1; }
 body_of() { tail -n +2; }
@@ -64,14 +74,80 @@ texts() { # the `text` of every `data:` line in an event stream, one per line
 }
 
 cleanup() {
-  [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
-  [ -n "${SLOW:-}" ] && kill "$SLOW" 2>/dev/null
-  return 0
+  [ -n "${LIVE:-}" ] && kill "$LIVE" 2>/dev/null || :
+  [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null || :
+  [ -n "${SLOW:-}" ] && kill "$SLOW" 2>/dev/null || :
+  wait 2>/dev/null || :
+  rm -rf "$RUN"
 }
 trap cleanup EXIT
 
-rm -f "$ACCESS_LOG" "$RUN_LOG"
-python3 tmp/logs_slow.py & SLOW=$!
+# Generate every input inside the private run directory, including the slow origin.
+cat > "$CFG" <<YAML
+server:
+  threads: 2
+  daemon: false
+  pid_file: "$RUN/orbweb.pid"
+  upgrade_sock: "$RUN/orbweb.sock"
+  grace_period: 2s
+  access_log:
+    enabled: true
+    format: text
+  admin:
+    listen: "127.0.0.1:$ADMIN_PORT"
+    password: logs-check-pass
+listen:
+  - id: web
+    addr: "127.0.0.1:$WEB_PORT"
+upstreams:
+  slow:
+    servers: ["127.0.0.1:$SLOW_PORT"]
+sites:
+  - name: no-file
+    server_names: [nofile.test]
+    listen: [web]
+    locations:
+      - path: /
+        return: {status: 200, body: "no file"}
+  - name: to-file
+    server_names: [tofile.test]
+    listen: [web]
+    access_log:
+      file: "$ACCESS_LOG"
+      slow: 100ms
+    locations:
+      - path: /slow
+        upstream: slow
+      - path: /
+        return: {status: 200, body: "to a file"}
+YAML
+python3 - "$SLOW_PORT" <<'PY' &
+import sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(0.2)
+        self.send_response(200)
+        self.send_header('Content-Length', '5')
+        self.end_headers()
+        self.wfile.write(b'slow\n')
+    def log_message(self, *args):
+        pass
+HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+PY
+SLOW=$!
+python3 - "$SLOW_PORT" <<'PY' || exit 1
+import socket, sys, time
+deadline = time.monotonic() + 10
+while True:
+    try:
+        with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1):
+            break
+    except OSError:
+        if time.monotonic() >= deadline:
+            raise SystemExit('slow origin did not start')
+        time.sleep(0.05)
+PY
 "$BIN" run --config "$CFG" >"$RUN_LOG" 2>&1 & ORB=$!
 for _ in $(seq 1 60); do
   curl -s -m 2 -o /dev/null "$ADMIN/healthz" && break
@@ -142,35 +218,44 @@ lines=$(grep -c '^event: ' <<<"$body")
 
 # A live stream: subscribe, then write, and the new line has to arrive without a reload. This one
 # writes straight to the file (`stream` only prints once curl is done, which is never for a follow).
-curl -sN -m 4 -H "$AUTH" "$ADMIN/logs/stream?kind=access&tail=1&follow=1" >/tmp/logs_live 2>&1 &
+curl -sN -m 4 -H "$AUTH" "$ADMIN/logs/stream?kind=access&tail=1&follow=1" >"$RUN/live" 2>&1 & LIVE=$!
 sleep 0.8
 curl -s -o /dev/null -H 'Host: nofile.test' "$BASE/pushed"
 sleep 1.2
-live=$(cat /tmp/logs_live)
+live=$(cat "$RUN/live")
 has "a line written after subscribing arrives on its own" "$live" '/pushed'
 pushed=$(grep '^id: ' <<<"$live" | tail -1 | cut -d' ' -f2)
-# The id is what a reconnect comes back with, so it has to be a number and nothing else.
-case "${pushed:-}" in (*[!0-9]*|'') bad "the line arrives with a numeric event id" "got '${pushed:-none}' in: $live";; (*) ok "the line arrives with a numeric event id ($pushed)";; esac
+# IDs bind a sequence to the process generation, so old processes cannot hide new lines.
+if [[ ${pushed:-} =~ ^[0-9a-f]{32}:[0-9]+$ ]]; then
+  ok "the line arrives with a generation-qualified event id"
+else
+  bad "the line arrives with a generation-qualified event id" "got '${pushed:-none}' in: $live"
+fi
+generation=${pushed%%:*}
 
 # Reconnect from the id the client stopped at: nothing older, nothing missing.
 resume=$(stream "/logs/stream?kind=access&follow=0" "Last-Event-ID: $pushed")
 hasnt "resuming from the last line does not replay it" "$(body_of <<<"$resume")" '/pushed'
 has "resuming says so in the hello" "$(body_of <<<"$resume")" '"resumed":true'
-older=$(stream "/logs/stream?kind=access&follow=0" "Last-Event-ID: 2")
-has "resuming from a line the ring still has replays forward from it" "$(body_of <<<"$older")" '/one'
-hasnt "and does not include the line the client already had" "$(body_of <<<"$older")" 'id: 2'$'\n'
+older=$(stream "/logs/stream?kind=access&follow=0" "Last-Event-ID: $generation:0")
+has "resuming from an earlier position replays forward" "$(body_of <<<"$older")" '/one'
+legacy=$(stream "/logs/stream?kind=access&follow=0" "Last-Event-ID: 2")
+has "a legacy id reports a generation reset" "$(body_of <<<"$legacy")" '"reason":"generation"'
+has "a generation reset does not claim an exact loss count" "$(body_of <<<"$legacy")" '"dropped":0'
+has "a legacy id still receives current lines" "$(body_of <<<"$legacy")" '/one'
 
 # ---- falling out of the ring -----------------------------------------------------------------
 for _ in $(seq 1 600); do curl -s -o /dev/null -H 'Host: nofile.test' "$BASE/flood"; done
 sleep 0.5
 held=$(json "$(api GET '/logs?kind=access&tail=1' | body_of)" '["held"]["access"]')
 want "the ring stops at its capacity" "$held" "500"
-gap=$(stream "/logs/stream?kind=access&follow=0" "Last-Event-ID: 3")
+gap=$(stream "/logs/stream?kind=access&follow=0" "Last-Event-ID: $generation:3")
 has "a resume whose place was evicted gets a gap event" "$(body_of <<<"$gap")" 'event: gap'
+has "an eviction gap reports overflow" "$(body_of <<<"$gap")" '"reason":"overflow"'
 dropped=$(grep -A1 '^event: gap' <<<"$(body_of <<<"$gap")" | grep '^data: ' | sed 's/^data: //' \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["dropped"])')
-[ "${dropped:-0}" -gt 0 ] && ok "the gap counts what it dropped ($dropped lines)" \
-  || bad "the gap counts what it dropped" "dropped=$dropped"
+[ "${dropped:-0}" -gt 0 ] && ok "the replay gap reports at least one lost line ($dropped)" \
+  || bad "the replay gap reports at least one lost line" "dropped=$dropped"
 has "and the newest line is still offered" "$(body_of <<<"$gap")" '/flood'
 
 # ---- a line longer than the ring keeps -------------------------------------------------------
@@ -185,6 +270,25 @@ for _ in $(seq 1 20); do [ "$(tail -1 "$ACCESS_LOG" | wc -c | tr -d ' ')" -gt 90
 file=$(tail -1 "$ACCESS_LOG")
 [ "${#file}" -gt 9000 ] && ok "the file keeps the whole line (${#file} chars)" \
   || bad "the file keeps the whole line" "only ${#file} chars"
+
+# A cursor from the old process must not suppress the new process's lower sequences.
+kill "$ORB" 2>/dev/null || :
+wait "$ORB" 2>/dev/null || :
+"$BIN" run --config "$CFG" >>"$RUN_LOG" 2>&1 & ORB=$!
+for _ in $(seq 1 60); do
+  curl -s -m 1 -o /dev/null "$ADMIN/healthz" && break
+  sleep 0.2
+done
+if ! curl -s -m 2 -o /dev/null "$ADMIN/healthz"; then
+  echo "orbweb did not restart"
+  tail -20 "$RUN_LOG"
+  exit 1
+fi
+curl -s -o /dev/null -H 'Host: nofile.test' "$BASE/after-restart"
+sleep 0.3
+reset=$(stream '/logs/stream?kind=access&follow=0' "Last-Event-ID: $pushed")
+has "an earlier process id reports a generation reset" "$(body_of <<<"$reset")" '"reason":"generation"'
+has "an earlier process id receives new-process lines" "$(body_of <<<"$reset")" '/after-restart'
 
 printf '\n%s passed, %s failed\n' "$pass" "${#fails[@]}"
 [ "${#fails[@]}" -eq 0 ] || printf ' - %s\n' "${fails[@]}"

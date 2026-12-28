@@ -45,15 +45,29 @@ pub struct Line {
 
 /// Every line the process has published, in order, across both kinds: a stream that carries both
 /// has to be able to say which lines it skipped.
-static SEQ: AtomicU64 = AtomicU64::new(1);
-static BUS: LazyLock<broadcast::Sender<Arc<Line>>> = LazyLock::new(|| broadcast::channel(QUEUE).0);
+ static SEQ: AtomicU64 = AtomicU64::new(1);
+ static BUS: LazyLock<broadcast::Sender<Arc<Line>>> = LazyLock::new(|| broadcast::channel(QUEUE).0);
+ static GENERATION: LazyLock<String> = LazyLock::new(|| {
+     let mut bytes = [0u8; 16];
+     openssl::rand::rand_bytes(&mut bytes).expect("randomness for log stream generation");
+     bytes.iter().map(|b| format!("{b:02x}")).collect()
+ });
+
+ /// Process-unique generation for SSE cursors.
+ pub(crate) fn generation() -> &'static str {
+     GENERATION.as_str()
+ }
+
+pub(crate) fn current_sequence() -> u64 {
+    let _rings = RINGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    SEQ.load(Ordering::Relaxed).saturating_sub(1)
+}
 
 struct Ring {
     lines: VecDeque<Arc<Line>>,
     bytes: usize,
-    /// Lines of this kind the process has ever published, so a stream can be told how many of them
-    /// are already gone rather than being handed a short list in silence.
-    published: u64,
+    /// Highest sequence actually evicted, across both kinds' shared sequence space.
+    evicted_through: u64,
 }
 
 /// One ring per kind, so a busy access log cannot push the error log out of the tail.
@@ -97,7 +111,6 @@ pub fn publish_owned(kind: &'static str, text: String) {
     if gated(kind) {
         return;
     }
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let text = if text.len() > LINE_LIMIT {
         // Cut on a character boundary: a log line is UTF-8 and the stream is text.
         let mut end = LINE_LIMIT;
@@ -108,28 +121,36 @@ pub fn publish_owned(kind: &'static str, text: String) {
     } else {
         text
     };
+    publish_inner(&RINGS, &SEQ, &BUS, kind, text);
+}
+
+fn publish_inner(
+    rings: &Mutex<HashMap<&'static str, Ring>>,
+    seq: &AtomicU64,
+    bus: &broadcast::Sender<Arc<Line>>,
+    kind: &'static str,
+    text: String,
+) {
     let bytes = text.len();
+    // Allocation of the sequence, insertion and broadcast form one short synchronous transaction.
+    // A broadcast send never waits for a receiver, so slow readers cannot hold this lock.
+    let mut rings = rings.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let seq = seq.fetch_add(1, Ordering::Relaxed);
     let line = Arc::new(Line { seq, kind, text });
-    {
-        let mut rings = RINGS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let ring = rings.entry(kind).or_insert_with(|| Ring {
-            lines: VecDeque::new(),
-            bytes: 0,
-            published: 0,
-        });
-        ring.published += 1;
-        ring.bytes += bytes;
-        ring.lines.push_back(Arc::clone(&line));
-        while (ring.bytes > BYTE_LIMIT || ring.lines.len() > CAPACITY) && ring.lines.len() > 1 {
-            if let Some(old) = ring.lines.pop_front() {
-                ring.bytes -= old.text.len();
-            }
+    let ring = rings.entry(kind).or_insert_with(|| Ring {
+        lines: VecDeque::new(),
+        bytes: 0,
+        evicted_through: 0,
+    });
+    ring.bytes += bytes;
+    ring.lines.push_back(Arc::clone(&line));
+    while (ring.bytes > BYTE_LIMIT || ring.lines.len() > CAPACITY) && ring.lines.len() > 1 {
+        if let Some(old) = ring.lines.pop_front() {
+            ring.bytes -= old.text.len();
+            ring.evicted_through = old.seq;
         }
     }
-    // `Err` only when nobody is subscribed.
-    let _ = BUS.send(line);
+    let _ = bus.send(line);
 }
 
 /// The newest `want` lines of one kind, oldest first.
@@ -159,33 +180,26 @@ pub struct Replay {
     pub dropped: u64,
 }
 
-/// Everything of this kind still held with `seq > after`, and how many of them the ring has
-/// already forgotten. `dropped` is a floor, not an exact count: the ring knows how many lines it
-/// evicted, not which of those the viewer had seen.
-pub fn since(kind: &str, after: u64) -> Replay {
-    let rings = RINGS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(ring) = rings.get(kind) else {
-        return Replay {
-            lines: Vec::new(),
-            dropped: 0,
-        };
-    };
-    let lines: Vec<Arc<Line>> = ring
-        .lines
-        .iter()
-        .filter(|line| line.seq > after)
-        .cloned()
-        .collect();
-    let dropped = match ring.lines.front() {
-        // The viewer's place is behind the oldest line still held, so everything evicted since
-        // then is gone to it.
-        Some(oldest) if oldest.seq > after + 1 => ring.published - ring.lines.len() as u64,
-        // Nothing of this kind is held at all: whatever was published is gone.
-        None => ring.published,
-        _ => 0,
-    };
+/// Snapshot all selected kinds under one lock, after subscribing to the broadcast channel.
+/// Taking per-kind snapshots separately can otherwise skip a line across the replay/live seam.
+pub(crate) fn snapshot(kinds: &[&str], after: Option<u64>, want: usize) -> Replay {
+    let rings = RINGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut lines = Vec::new();
+    let mut dropped = 0;
+    for kind in kinds {
+        let Some(ring) = rings.get(kind) else { continue };
+        match after {
+            Some(seq) => {
+                dropped += u64::from(ring.evicted_through > seq);
+                lines.extend(ring.lines.iter().filter(|line| line.seq > seq).cloned());
+            }
+            None => {
+                let skip = ring.lines.len().saturating_sub(want);
+                lines.extend(ring.lines.iter().skip(skip).cloned());
+            }
+        }
+    }
+    lines.sort_by_key(|line| line.seq);
     Replay { lines, dropped }
 }
 
@@ -274,7 +288,7 @@ mod tests {
         }
         let after_early = tail("test-resume", 1)[0].seq;
         publish("test-resume", "just now");
-        let replay = since("test-resume", after_early);
+        let replay = snapshot(&["test-resume"], Some(after_early), CAPACITY);
         let texts: Vec<&str> = replay.lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["just now"]);
         assert_eq!(
@@ -287,7 +301,7 @@ mod tests {
         for index in 0..=newest {
             publish("test-resume", &format!("late {index}"));
         }
-        let replay = since("test-resume", after_early);
+        let replay = snapshot(&["test-resume"], Some(after_early), CAPACITY);
         assert!(
             replay.dropped > 0,
             "the ring forgot lines after {} and said nothing",
@@ -334,6 +348,49 @@ mod tests {
         set_enabled(true);
         publish(ACCESS, "on again");
         assert_eq!(held(ACCESS), before + 2);
+    }
+
+    #[test]
+    fn concurrent_publishers_deliver_in_sequence_order() {
+        let rings = Arc::new(Mutex::new(HashMap::new()));
+        let sequence = Arc::new(AtomicU64::new(1));
+        let (bus, mut receiver) = broadcast::channel(QUEUE);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let threads: Vec<_> = (0..2).map(|thread| {
+            let (rings, sequence, bus, barrier) = (rings.clone(), sequence.clone(), bus.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                for n in 0..100 {
+                    publish_inner(&rings, &sequence, &bus, "test-concurrent-order", format!("{thread}-{n}"));
+                }
+            })
+        }).collect();
+        barrier.wait();
+        for thread in threads { thread.join().unwrap(); }
+        let mut sequences = Vec::new();
+        for _ in 0..200 { sequences.push(recv_kind(&mut receiver, "test-concurrent-order").seq); }
+        assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
+        let held = rings.lock().unwrap();
+        assert_eq!(sequences, held["test-concurrent-order"].lines.iter().map(|line| line.seq).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn slow_subscriber_is_not_silently_contiguous() {
+        let rings = Mutex::new(HashMap::new());
+        let sequence = AtomicU64::new(1);
+        let (bus, mut rx) = broadcast::channel(QUEUE);
+        for _ in 0..QUEUE + 1 {
+            publish_inner(&rings, &sequence, &bus, "test-lagged", "x".to_string());
+        }
+        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Lagged(_))));
+    }
+
+    #[test]
+    fn evictions_before_cursor_do_not_report_a_gap() {
+        for _ in 0..CAPACITY + 2 { publish("test-eviction-before", "x"); }
+        let last = tail("test-eviction-before", 1)[0].seq;
+        publish("test-eviction-before", "new");
+        assert_eq!(snapshot(&["test-eviction-before"], Some(last), CAPACITY).dropped, 0);
     }
 
     #[test]

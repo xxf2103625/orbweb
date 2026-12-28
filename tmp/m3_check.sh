@@ -313,7 +313,8 @@ has "the old site still serves" "$(req one.test /)" '"backend": "a1"'
 has "the file on disk was rewritten" "$(cat $CFG)" 'two.test'
 want "GET /config is re-tagged" "$(curl -sS -m 5 -D - -o /dev/null -H "$AUTH" "$ADMIN/config" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="etag:"{print $2}')" '"2"'
 want "a stale If-Match is now refused" "$(api PUT /config "$two" 'If-Match: "1"' | code_of)" "412"
-has "the audit log names the actor" "$(cat tmp/m3-audit.log)" '"actor":"alice"'
+has "the audit log names the authenticated account" "$(cat tmp/m3-audit.log)" '"actor":"orbweb"'
+has "the declared actor is only a note" "$(cat tmp/m3-audit.log)" 'declared actor: alice'
 want "the audit log has one line per change" "$(wc -l < tmp/m3-audit.log | tr -d ' ')" "1"
 
 # --- a structural change is refused, and the file is left alone --------------
@@ -335,7 +336,8 @@ want "POST /reload applies an out-of-band edit" "$(api POST /reload '' 'X-Orbweb
 has "the reloaded site serves" "$(req three.test /)" '"backend": "a2"'
 want "reload bumped the version" "$(api GET /status '' | field .version)" "3"
 has "the reload is audited as the file path" "$(tail -1 tmp/m3-audit.log)" '"from_file":true'
-has "the reload audit names the actor" "$(tail -1 tmp/m3-audit.log)" '"actor":"bob"'
+has "the reload audit names the authenticated account" "$(tail -1 tmp/m3-audit.log)" '"actor":"orbweb"'
+has "the reload audit records the declared actor as a note" "$(tail -1 tmp/m3-audit.log)" 'declared actor: bob'
 python3 - <<'PY'
 import re
 s = open('tmp/m3-live.yaml').read()
@@ -354,7 +356,7 @@ has "SIGHUP is audited too" "$(cat tmp/m3-audit.log)" '"actor":"sighup"'
 want "GET /config/history is gone" "$(api GET /config/history '' | code_of)" "404"
 want "POST /config/rollback is gone" "$(api POST /config/rollback '{"version": 1}' 'Content-Type: application/json' | code_of)" "404"
 want "the snapshot holds what is serving" \
-  "$(cmp -s $CFG "$CFG.last-good/$(basename "$CFG")" && echo same)" "same"
+  "$(cmp -s "$CFG" "$CFG.last-good/$(<"$CFG.last-good/current")/0" && echo same)" "same"
 want "a process serving the entry file reports no fallback" "$(api GET /status '' | field .fallback)" "null"
 
 # --- the status view sees a dead backend -------------------------------------
@@ -824,8 +826,7 @@ want "and so does a request with no Authorization at all" \
 # process bind an address the loopback interface does not have.
 want "an address inside \`allow\` gets an answer" "$(api GET /status '' | code_of)" "200"
 
-# A write that says nothing about who it is: the account is all the API knows, and that is what the
-# audit line records unless the caller brings `X-Orbweb-Actor` (asserted above).
+# A write without a declared actor still records the authenticated account.
 ver=$(api GET /status '' | field .version)
 current=$(api GET /config '' | body_of)
 want "a write with no actor header goes through" \
@@ -1024,6 +1025,8 @@ ver=$(api GET /status '' | field .version)
 staged=$(awk '/^upstreams:$/{print; print "  probe:"; print "    servers: [\"127.0.0.1:19198\"]"; next} {print}' "$CFG")
 r=$(api PUT /config "$staged" "If-Match: \"$ver\"" 'X-Orbweb-Stage: 1' 'X-Orbweb-Actor: carol')
 want "a staged write of a new upstream is 200" "$(printf '%s' "$r" | code_of)" "200"
+has "  the staged audit keeps the authenticated actor" "$(tail -1 tmp/m3-audit.log)" '"actor":"orbweb"'
+has "  the staged audit marks the declared actor as a note" "$(tail -1 tmp/m3-audit.log)" 'declared actor: carol'
 want "  it says the change is not applied" "$(printf '%s' "$r" | field .applied)" "false"
 want "  and names what waits for --upgrade" \
   "$(printf '%s' "$r" | field '.structural[0]')" 'upstream `probe` (added)'

@@ -302,6 +302,13 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     }
     // With `--test` pingora exits 0 right after bootstrap.
     server.bootstrap();
+    // Do not replace the old process's pid until fd reception has succeeded.
+    if !daemon {
+        let pid_file = cfg.server.pid_file.as_deref().unwrap_or(DEFAULT_PID_FILE);
+        if let Err(e) = write_pid_file(pid_file) {
+            log::warn!("cannot write {pid_file}: {e}; `orbweb reload` will not find this process");
+        }
+    }
     drop(handover_lock);
 
     log::info!(
@@ -355,7 +362,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         // `apply` only ever runs for a *change*, so the configuration the process started with has
         // to be snapshotted here -- it is the thing a bad start afterwards falls back to.
         None => {
-            if let Err(why) = reload::write_last_good(path, &reload::config_paths(&cfg, path)) {
+            if let Err(why) = reload::write_last_good_checked(path, &reload::config_paths(&cfg, path), &cfg) {
                 log::warn!("上一次能用的配置没写全({why})");
             }
         }
@@ -483,14 +490,6 @@ fn plan_launch(
     // Pingora's own `--test` exits inside bootstrap before any socket is created, so the
     // preflight that actually catches an unparseable key or a busy port is ours.
     preflight(cfg, test && !upgrade)?;
-    // pingora only creates `pid_file` when it daemonizes, and `orbweb reload` has to find us
-    // either way — under systemd the process stays in the foreground.
-    if !daemon && let Err(e) = write_pid_file(&pid_file) {
-        log::warn!(
-            "cannot write {}: {e}; `orbweb reload` will not find this process",
-            pid_file
-        );
-    }
     Ok(Launch {
         opt,
         conf,
@@ -511,6 +510,7 @@ struct Shared {
     limits: Arc<Limiters>,
     logs: Arc<logging::LogFiles>,
     cache: Option<&'static dyn cache::Store>,
+    cache_epoch: Option<String>,
     certs: Arc<CertStore>,
     /// Only `Some` when `server.auto_tls` is configured: the map a CA's validation request is
     /// answered from, read by every listener because nothing in the configuration says which of
@@ -552,6 +552,9 @@ impl Shared {
             // process alive on a configuration that was already reported.
             _ => cache::handle(),
         };
+        // Allocate only for the configuration actually parsed, including a last-good fallback.
+        // This happens after opening the store and never in `check`.
+        let cache_epoch = cache::load_generation(cfg).map_err(|e| vec![e])?;
         // The static path's byte cache, same shape and same reason: one process-wide allocation read
         // when the services are built, so its budget is a `--upgrade` setting too. Absent means the
         // static path keeps doing `open`+`fstat`+`read` per request, which is what it did before the
@@ -598,6 +601,7 @@ impl Shared {
             limits,
             logs,
             cache,
+            cache_epoch,
             certs,
             challenge_answers,
             alpn_answers,
@@ -639,10 +643,14 @@ fn build_listeners(
     let shares = cfg.worker_shares();
 
     for (idx, listen) in cfg.listen.iter().enumerate() {
+        let sites = SiteTable::build(cfg, &listen.id)?;
+        if let Some(epoch) = shared.cache_epoch.as_deref() {
+            sites.set_cache_epoch(epoch).map_err(|e| vec![e.to_string()])?;
+        }
         let table = Arc::new(ReloadableTable::new(
             listen.id.clone(),
             listen.addr.clone(),
-            SiteTable::build(cfg, &listen.id)?,
+            sites,
             listen.tls.is_some(),
             listen.tls.as_ref().is_some_and(|tls| tls.h2),
             // Carried so `/status` can report the thread count this runtime actually has.
@@ -669,6 +677,11 @@ fn build_listeners(
             .expect("the proxy service was just built and still holds its app");
         // `HttpServerOptions` is `#[non_exhaustive]`, so it is filled in from its default.
         let mut options = HttpServerOptions::default();
+        options.downstream_header_timeout = Some(cfg.server.downstream_header_timeout);
+        options.downstream_body_timeout = Some(cfg.server.downstream_body_timeout);
+        options.downstream_write_timeout = Some(cfg.server.downstream_write_timeout);
+        options.downstream_idle_timeout = Some(cfg.server.downstream_idle_timeout);
+        options.h2_idle_timeout = Some(cfg.server.downstream_idle_timeout);
         // pingora counts reuses still allowed and decrements when the connection is handed to the
         // next request, so a limit of N there serves N + 1 requests; `tmp/m2_check.sh` pins that. The
         // configuration counts requests, like nginx's `keepalive_requests`, hence the one apart.
@@ -1025,4 +1038,254 @@ fn fail(errors: Vec<String>) -> ExitCode {
         eprintln!("orbweb: {e}");
     }
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod transport_timeout_tests {
+    use std::time::Duration;
+
+    use pingora::http::ResponseHeader;
+    use pingora::protocols::http::v1::server::HttpSession;
+    use pingora::prelude::ErrorType;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::time::{sleep, timeout};
+
+    #[tokio::test]
+    async fn slow_header_is_closed_even_when_bytes_keep_arriving() {
+        let (mut client, server) = duplex(1024);
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_request_header_timeouts(Some(Duration::from_millis(120)), Some(Duration::from_secs(1)), false);
+        let task = tokio::spawn(async move { session.read_request().await });
+        client.write_all(b"GET / HTTP/1.1\r\nHost: ").await.unwrap();
+        for _ in 0..5 {
+            sleep(Duration::from_millis(30)).await;
+            if client.write_all(b"x").await.is_err() {
+                break;
+            }
+        }
+        let error = timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap_err();
+        assert!(matches!(error.etype, ErrorType::ReadTimedout));
+        let mut byte = [0; 1];
+        assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn reused_connection_closes_after_idle_timeout() {
+        let (mut client, server) = duplex(1024);
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_request_header_timeouts(Some(Duration::from_secs(1)), Some(Duration::from_millis(60)), true);
+        let task = tokio::spawn(async move { session.read_request().await });
+        assert!(timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap().is_none());
+        let mut byte = [0; 1];
+        assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_may_outlive_timeout_when_each_part_makes_progress() {
+        let (mut client, server) = duplex(1024);
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_read_timeout(Some(Duration::from_millis(250)));
+        let task = tokio::spawn(async move {
+            session.read_request().await.unwrap();
+            let mut body = Vec::new();
+            while let Some(bytes) = session.read_body_bytes().await.unwrap() {
+                body.extend_from_slice(&bytes);
+            }
+            body
+        });
+        client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n").await.unwrap();
+        for byte in b"data" {
+            sleep(Duration::from_millis(90)).await;
+            client.write_all(&[*byte]).await.unwrap();
+        }
+        assert_eq!(timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), b"data");
+    }
+
+    #[tokio::test]
+    async fn upload_timeout_excludes_time_when_application_stops_reading() {
+        let (mut client, server) = duplex(1024);
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_read_timeout(Some(Duration::from_millis(100)));
+        client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n").await.unwrap();
+        session.read_request().await.unwrap();
+        // Cancel a pending read as the proxy's select loop does, then model a
+        // longer pause while it is applying backpressure to the upstream.
+        assert!(timeout(Duration::from_millis(20), session.read_body_bytes()).await.is_err());
+        sleep(Duration::from_millis(150)).await;
+        client.write_all(b"x").await.unwrap();
+        let body = timeout(Duration::from_secs(1), session.read_body_bytes()).await.unwrap().unwrap().unwrap();
+        assert_eq!(&body[..], b"x");
+    }
+
+    #[tokio::test]
+    async fn stalled_upload_and_blocked_response_release_the_connection() {
+        let (mut client, server) = duplex(1024);
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_read_timeout(Some(Duration::from_millis(60)));
+        let task = tokio::spawn(async move {
+            session.read_request().await.unwrap();
+            session.read_body_bytes().await
+        });
+        client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n").await.unwrap();
+        let error = timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap_err();
+        assert!(matches!(error.etype, ErrorType::ReadTimedout));
+        let mut byte = [0; 1];
+        assert_eq!(client.read(&mut byte).await.unwrap(), 0);
+
+        let (mut client, server) = duplex(64);
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_write_timeout(Some(Duration::from_millis(60)));
+        let task = tokio::spawn(async move {
+            session.read_request().await.unwrap();
+            let mut header = ResponseHeader::build(200, None).unwrap();
+            header.insert_header("x-large", "x".repeat(1024)).unwrap();
+            session.write_response_header(Box::new(header)).await
+        });
+        client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+        let error = timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap_err();
+        assert!(matches!(error.etype, ErrorType::WriteTimedout));
+        let mut output = Vec::new();
+        client.read_to_end(&mut output).await.unwrap();
+        assert!(output.starts_with(b"HTTP/1.1 200"));
+    }
+
+    #[tokio::test]
+    async fn slow_download_can_progress_longer_than_write_timeout() {
+        let (mut client, server) = duplex(32);
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_write_timeout(Some(Duration::from_millis(180)));
+        let task = tokio::spawn(async move {
+            session.read_request().await.unwrap();
+            let mut header = ResponseHeader::build(200, None).unwrap();
+            header.insert_header("content-length", "256").unwrap();
+            session.write_response_header(Box::new(header)).await.unwrap();
+            session.write_body(&[b'x'; 256]).await.unwrap();
+            session.finish_body().await.unwrap();
+        });
+        client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+        let mut output = Vec::new();
+        let mut buf = [0; 16];
+        loop {
+            let n = timeout(Duration::from_secs(2), client.read(&mut buf)).await.unwrap().unwrap();
+            if n == 0 { break; }
+            output.extend_from_slice(&buf[..n]);
+            sleep(Duration::from_millis(30)).await;
+        }
+        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        let split = output.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(&output[split..], &[b'x'; 256]);
+    }
+
+    #[tokio::test]
+    async fn h2_stalled_upload_does_not_cancel_a_sibling_stream() {
+        use pingora::protocols::Digest;
+        use pingora::protocols::http::v2::server::{self, H2Accept};
+        use tokio::sync::oneshot;
+
+        let (client_io, server_io) = duplex(65536);
+        let (result_tx, result_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut connection = server::handshake(Box::new(server_io), None).await.unwrap();
+            let mut result_tx = Some(result_tx);
+            while let Some(event) = server::HttpSession::from_h2_conn(
+                &mut connection,
+                std::sync::Arc::new(Digest::default()),
+            ).await.unwrap() {
+                if let H2Accept::Session(mut session) = event {
+                    if session.req_header().uri.path() == "/slow" {
+                        let result_tx = result_tx.take().unwrap();
+                        tokio::spawn(async move {
+                            session.set_read_timeout(Some(Duration::from_millis(100)));
+                            let error = session.read_body_bytes().await.unwrap_err();
+                            let _ = result_tx.send(matches!(error.etype, ErrorType::ReadTimedout));
+                        });
+                    } else {
+                        session.write_response_header(Box::new(ResponseHeader::build(200, None).unwrap()), true).unwrap();
+                    }
+                }
+            }
+        });
+        let (client, connection) = h2::client::handshake(client_io).await.unwrap();
+        let client_driver = tokio::spawn(connection);
+        let mut client = client.ready().await.unwrap();
+        let slow = http::Request::builder().method("POST").uri("https://a/slow").body(()).unwrap();
+        let (_slow_response, _slow_body) = client.send_request(slow, false).unwrap();
+        let mut client = client.ready().await.unwrap();
+        let fast = http::Request::builder().uri("https://a/fast").body(()).unwrap();
+        let (fast_response, _) = client.send_request(fast, true).unwrap();
+        let response = timeout(Duration::from_secs(1), fast_response).await.unwrap().unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert!(timeout(Duration::from_secs(1), result_rx).await.unwrap().unwrap());
+        drop(client);
+        client_driver.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn h2_download_progress_resets_flow_control_timeout() {
+        use pingora::protocols::Digest;
+        use pingora::protocols::http::v2::server::{self, H2Accept};
+        use tokio::sync::oneshot;
+
+        let (client_io, server_io) = duplex(65536);
+        let (done_tx, done_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut connection = server::handshake(Box::new(server_io), None).await.unwrap();
+            let mut done_tx = Some(done_tx);
+            while let Some(event) = server::HttpSession::from_h2_conn(
+                &mut connection,
+                std::sync::Arc::new(Digest::default()),
+            ).await.unwrap() {
+                if let H2Accept::Session(mut session) = event {
+                    let done_tx = done_tx.take().unwrap();
+                    tokio::spawn(async move {
+                        session.set_write_timeout(Some(Duration::from_millis(400)));
+                        session.write_response_header(Box::new(ResponseHeader::build(200, None).unwrap()), false).unwrap();
+                        let result = session.write_body(bytes::Bytes::from(vec![b'x'; 320 * 1024]), true).await;
+                        let _ = done_tx.send(result.is_ok());
+                    });
+                }
+            }
+        });
+        let (client, connection) = h2::client::handshake(client_io).await.unwrap();
+        let client_driver = tokio::spawn(connection);
+        let mut client = client.ready().await.unwrap();
+        let request = http::Request::builder().uri("https://a/download").body(()).unwrap();
+        let (response, _) = client.send_request(request, true).unwrap();
+        let mut body = timeout(Duration::from_secs(2), response).await.unwrap().unwrap().into_body();
+        let mut received = 0;
+        while let Some(chunk) = timeout(Duration::from_secs(2), body.data()).await.unwrap() {
+            let chunk = chunk.unwrap();
+            assert!(chunk.iter().all(|byte| *byte == b'x'));
+            received += chunk.len();
+            body.flow_control().release_capacity(chunk.len()).unwrap();
+            sleep(Duration::from_millis(60)).await;
+        }
+        assert_eq!(received, 320 * 1024);
+        assert!(timeout(Duration::from_secs(2), done_rx).await.unwrap().unwrap());
+        drop(client);
+        client_driver.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_can_remain_idle_past_request_body_timeout() {
+        let (mut client, server) = duplex(1024);
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_read_timeout(Some(Duration::from_millis(60)));
+        let task = tokio::spawn(async move {
+            session.read_request().await.unwrap();
+            let mut header = ResponseHeader::build(101, None).unwrap();
+            header.set_version(http::Version::HTTP_11);
+            session.write_response_header(Box::new(header)).await.unwrap();
+            session.read_body_bytes().await.unwrap().unwrap()
+        });
+        client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        let mut response = [0; 128];
+        let n = client.read(&mut response).await.unwrap();
+        assert!(response[..n].starts_with(b"HTTP/1.1 101"));
+        sleep(Duration::from_millis(150)).await;
+        client.write_all(b"hello").await.unwrap();
+        assert_eq!(&timeout(Duration::from_secs(1), task).await.unwrap().unwrap()[..], b"hello");
+    }
 }

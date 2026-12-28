@@ -184,14 +184,24 @@ want "the Expires entry came from the store" "$(fetches)" "$e1"
 
 # --- stale-while-revalidate -------------------------------------------------
 # Only reachable with a cache-key lock: without one pingora never enters the serve-stale branch.
-swr='/hit?cc=max-age=1,stale-while-revalidate=30'
+# Origin Date has second precision: max-age=1 can leave almost no freshness after a refresh, so
+# sleeping 0.6s after it can legitimately see another stale entry. Three seconds still expires
+# quickly but leaves at least two seconds for observing a completed refresh regardless of Date.
+swr='/hit?cc=max-age=3,stale-while-revalidate=30'
 want "a short-lived object misses" "$(cache_state "$swr")" "MISS"
 want "and hits while fresh" "$(cache_state "$swr")" "HIT"
 s1=$(fetches)
-sleep 1.4
+sleep 3.2
 want "expired but inside the stale window is served stale" "$(cache_state "$swr")" "STALE"
-sleep 0.6
-want "the background refresh refilled it" "$(cache_state "$swr")" "HIT"
+want "the stale response kept the original body" "$(fetches)" "$s1"
+# Poll only while refresh is in progress rather than guessing when the origin has finished.
+swr_state=STALE
+for _ in $(seq 20); do
+  sleep 0.1
+  swr_state=$(cache_state "$swr")
+  [ "$swr_state" = STALE ] || break
+done
+want "the background refresh refilled it" "$swr_state" "HIT"
 want "the refreshed entry came from the origin once more" "$(fetches)" "$((s1 + 1))"
 
 # --- what the location decides ---------------------------------------------
@@ -444,25 +454,31 @@ want "and a client that named no coding is not the next reader of it" \
   "$(cache_state "$BE" 'Accept-Encoding: ')" "MISS"
 want "which is then its own entry" "$(cache_state "$BE" 'Accept-Encoding: ')" "HIT"
 # 键的这一维是「这个客户端能解哪些编码」,不是「orbweb 会给它压成哪一档」:命中不过压缩器,
-# 后端自己压的 gzip 存在 `br, gzip` 那一档,只写 `br` 的客户端要是也落在这一档,拿到的就是一身
-# 解不开的 gzip —— 而它 MISS 的时候是好的。
+# 后端强制 gzip 存在 `br, gzip` 那一档,只接受 br 的客户端既不能复用它,也不能接收后端的 gzip。
 BEG="/coded?cc=max-age=60&slot=backendce2&ce=gzip"
 want "a backend's gzip is stored for the pair that asked for it" \
   "$(cache_state "$BEG" 'Accept-Encoding: br, gzip')" "MISS"
 has "and it really is the backend's gzip" "$(hdrs "$BEG" 'Accept-Encoding: br, gzip')" "content-encoding: gzip"
-want "a client that can only decode brotli is not the next reader of it" \
-  "$(cache_state "$BEG" 'Accept-Encoding: br')" "MISS"
+beg_status=$(curl -sS -m 10 -D /tmp/orb_cache_headers -o /tmp/orb_cache_body -w '%{http_code}' \
+  -H 'Host: cache.test' -H 'Accept-Encoding: br' "$BASE$BEG" 2>/dev/null)
+want "a brotli-only client is refused the backend's forced gzip" "$beg_status" "406"
+hasnt "the refusal carries no gzip content encoding" \
+  "$(tr -d '\r' < /tmp/orb_cache_headers | tr '[:upper:]' '[:lower:]')" 'content-encoding: gzip'
+hasnt "the refusal does not expose the backend body" "$(cat /tmp/orb_cache_body)" '"backend": "echo"'
+want "the compatible cached gzip remains available" \
+  "$(cache_state "$BEG" 'Accept-Encoding: br, gzip')" "HIT"
 hasnt "and neither is a client that names no coding at all" "$(hdrs "$GZ")" "content-encoding:"
 has "naming gzip after a coding the compressor does not know still asks for gzip" \
   "$(hdrs "$GZ" 'Accept-Encoding: deflate, gzip;q=1.0')" "content-encoding: gzip"
-# 三种编码都开的 location:选哪种由 orbweb 定,而「顺序不同、拿到的体相同」的两次请求就该共用
-# 一条缓存 —— 浏览器一律把 gzip 写在最前面,照客户端顺序存的代理会把同一份体存成两条。
+# 保留原始协商字段:即使 orbweb 选的编码相同,不同的原始请求也不假定后端会选相同表示。
 CD="/coded?cc=max-age=60&slot=coding"
 want "the first reader of a coding stores its own body" \
   "$(cache_state "$CD" 'Accept-Encoding: gzip, br')" "MISS"
 has "and that body is brotli, though the client wrote gzip first" \
   "$(hdrs "$CD" 'Accept-Encoding: gzip, br')" 'content-encoding: br'
-want "a client that wrote brotli first reads the same entry" \
+want "a differently ordered negotiation has its own entry" \
+  "$(cache_state "$CD" 'Accept-Encoding: br, gzip')" "MISS"
+want "and the same negotiation can reuse it" \
   "$(cache_state "$CD" 'Accept-Encoding: br, gzip')" "HIT"
 want "one that named only gzip gets a different body, so a different entry" \
   "$(cache_state "$CD" 'Accept-Encoding: gzip')" "MISS"

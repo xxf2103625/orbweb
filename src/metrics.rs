@@ -18,7 +18,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Bucket edges in seconds, plus the `le` spelling each one is published with. P99 is an
 /// acceptance target, and on loopback every request would land in a single bucket if the low end
@@ -244,47 +245,105 @@ impl UpstreamMetrics {
     }
 }
 
-/// The registries below exist so a counter survives a reload: the tables are rebuilt from the
-/// configuration and would otherwise start counting again from zero, which a `rate()` cannot
-/// recover from. The scrape walks these registries, so a name that leaves the configuration keeps
-/// the numbers it accumulated rather than dropping out of a graph mid-window -- bounded by the
-/// number of names ever configured, which is what makes keeping them honest.
+/// Keep recently removed labels across a short reload or scrape gap, but do not retain every name
+/// ever configured. Active handles cannot be evicted; only entries held solely by the registry are
+/// eligible. Cleanup runs on scrapes and periodically as new names are inserted.
+const RETIRED_RETENTION: Duration = Duration::from_secs(5 * 60);
+const MAX_RETIRED: usize = 1024;
+const REGISTRY_SWEEP_INTERVAL: usize = 64;
+
+struct RegistryEntry<T> {
+    value: Arc<T>,
+    retired_since: Option<Instant>,
+}
+
+struct RegistryState<T> {
+    slots: BTreeMap<String, RegistryEntry<T>>,
+    inserted_since_sweep: usize,
+}
+
+impl<T> RegistryState<T> {
+    const fn new() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+            inserted_since_sweep: 0,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.inserted_since_sweep = 0;
+        self.slots.retain(|_, entry| {
+            if Arc::strong_count(&entry.value) > 1 {
+                entry.retired_since = None;
+                return true;
+            }
+            let retired = *entry.retired_since.get_or_insert(now);
+            now.saturating_duration_since(retired) < RETIRED_RETENTION
+        });
+        let retired = self
+            .slots
+            .values()
+            .filter(|entry| entry.retired_since.is_some())
+            .count();
+        if retired > MAX_RETIRED {
+            let mut oldest: Vec<_> = self
+                .slots
+                .iter()
+                .filter_map(|(key, entry)| entry.retired_since.map(|since| (since, key.clone())))
+                .collect();
+            oldest.sort_unstable();
+            for (_, key) in oldest.into_iter().take(retired - MAX_RETIRED) {
+                self.slots.remove(&key);
+            }
+        }
+    }
+}
+
 struct Registry<T> {
-    slots: OnceLock<Mutex<BTreeMap<String, Arc<T>>>>,
+    state: Mutex<RegistryState<T>>,
 }
 
 impl<T: Default> Registry<T> {
     const fn new() -> Self {
         Registry {
-            slots: OnceLock::new(),
+            state: Mutex::new(RegistryState::new()),
         }
     }
 
-    /// The handle for `key`, with `fill` applied to a handle seen for the first time (a name that
-    /// comes back after a reload keeps the counters it already had, so `fill` only ever sets the
-    /// labels).
+    /// A table rebuilt during reload takes the existing handle, keeping its counters. Once the
+    /// final table or request drops it, the old label remains only for the bounded grace period.
     fn get(&self, key: &str, fill: impl FnOnce(&mut T)) -> Arc<T> {
-        let slots = self.slots.get_or_init(|| Mutex::new(BTreeMap::new()));
-        let mut slots = slots
+        let mut state = self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = slots.entry(key.to_string()).or_insert_with(|| {
-            let mut value = T::default();
-            fill(&mut value);
-            Arc::new(value)
-        });
-        Arc::clone(entry)
+        if let Some(entry) = state.slots.get_mut(key) {
+            entry.retired_since = None;
+            return Arc::clone(&entry.value);
+        }
+        if state.inserted_since_sweep >= REGISTRY_SWEEP_INTERVAL {
+            state.prune(Instant::now());
+        }
+        let mut value = T::default();
+        fill(&mut value);
+        let value = Arc::new(value);
+        state.slots.insert(
+            key.to_string(),
+            RegistryEntry {
+                value: Arc::clone(&value),
+                retired_since: None,
+            },
+        );
+        state.inserted_since_sweep += 1;
+        value
     }
 
     fn visit(&self, mut each: impl FnMut(&Arc<T>)) {
-        let Some(slots) = self.slots.get() else {
-            return;
-        };
-        let slots = slots
+        let mut state = self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for value in slots.values() {
-            each(value);
+        state.prune(Instant::now());
+        for entry in state.slots.values() {
+            each(&entry.value);
         }
     }
 }
@@ -442,9 +501,8 @@ pub fn render(snapshot: &Snapshot) -> String {
             "Responses by what the cache did for them, the same verdict as the `X-Cache` header.",
         );
     }
-    // The registry, not the routing table: the `-` series belongs to the listener rather than to
-    // any site, so it is in no table, and a site that a reload dropped keeps the numbers it earned
-    // instead of vanishing from the middle of a graph.
+    // The `-` series belongs to the listener rather than to a site. Recently removed sites keep
+    // their counters during the bounded retention period, while active tables keep theirs alive.
     SITES.visit(|metrics| {
         let labels = format!(
             "listener=\"{}\",site=\"{}\"",
@@ -558,7 +616,30 @@ pub fn render(snapshot: &Snapshot) -> String {
             "",
             cache.budget() as f64,
         );
+        let (bytes, active, rejected, discarded) = cache.fill_stats();
+        for (name, kind, description, value) in [
+            ("orbweb_cache_fill_bytes", "gauge", "Bytes held by in-flight cache fills.", bytes as f64),
+            ("orbweb_cache_fills_active", "gauge", "In-flight cache fills.", active as f64),
+            ("orbweb_cache_fill_rejected_total", "counter", "Cache fill admissions rejected.", rejected as f64),
+            ("orbweb_cache_fill_discarded_total", "counter", "Cache fills discarded.", discarded as f64),
+        ] {
+            family(&mut out, name, kind, description);
+            sample(&mut out, name, "", value);
+        }
     }
+
+    family(
+        &mut out,
+        "orbweb_static_io_rejected_total",
+        "counter",
+        "Static filesystem operations rejected because the worker budget was full.",
+    );
+    sample(
+        &mut out,
+        "orbweb_static_io_rejected_total",
+        "",
+        crate::proxy::static_io_rejected() as f64,
+    );
 
     family(
         &mut out,
@@ -758,6 +839,38 @@ mod tests {
         );
         // The same site on another listener is a different series.
         assert!(!Arc::ptr_eq(&first, &site("web-tls", "round-trip")));
+    }
+
+    #[test]
+    fn retired_labels_expire_without_evicting_active_counters() {
+        let registry = Registry::<SiteMetrics>::new();
+        let active = registry.get("active", |m| m.site = "active".into());
+        active.record(StatusClass::S2, 0.01);
+        drop(registry.get("retired", |m| m.site = "retired".into()));
+        let now = Instant::now();
+        {
+            let mut state = registry.state.lock().unwrap();
+            state.prune(now);
+            state.prune(now + RETIRED_RETENTION);
+            assert!(!state.slots.contains_key("retired"));
+            assert!(state.slots.contains_key("active"));
+        }
+        let again = registry.get("active", |_| {});
+        assert!(Arc::ptr_eq(&active, &again));
+        assert_eq!(again.requests[StatusClass::S2.index()].load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn retired_label_count_stays_bounded_under_name_churn() {
+        let registry = Registry::<SiteMetrics>::new();
+        let active = registry.get("active", |_| {});
+        for i in 0..(MAX_RETIRED + 2 * REGISTRY_SWEEP_INTERVAL) {
+            drop(registry.get(&format!("retired-{i}"), |_| {}));
+        }
+        let mut visible = 0;
+        registry.visit(|_| visible += 1);
+        assert!(visible <= MAX_RETIRED + 1, "{visible} labels remain");
+        assert!(Arc::ptr_eq(&active, &registry.get("active", |_| {})));
     }
 
     #[test]

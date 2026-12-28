@@ -26,6 +26,8 @@ pub const WINDOW: Duration = Duration::from_secs(60);
 /// Roughly one entry per open tab: past this the session that expires soonest makes room, so a
 /// script that logs in a thousand times cannot grow the table without bound.
 const CAP: usize = 1024;
+/// Bound memory even when a distributed attack uses more than 4096 source addresses per window.
+const ATTEMPT_CAP: usize = 4096;
 
 /// What `POST /login` hands back: the cookie value, the value its companion (readable) cookie has
 /// to carry back in a header, and the `Max-Age` for both. The idle window is not a cookie attribute
@@ -67,6 +69,7 @@ pub struct Sessions {
 struct Inner {
     by_id: HashMap<String, Entry>,
     attempts: HashMap<IpAddr, Attempts>,
+    last_attempt_sweep: Option<Instant>,
 }
 
 impl Sessions {
@@ -138,56 +141,44 @@ impl Sessions {
             .unwrap_or(false)
     }
 
-    /// How long this address still has to wait, if it has to wait at all.
-    pub fn retry_after(&self, addr: IpAddr) -> Option<Duration> {
-        self.retry_after_at(addr, Instant::now())
+    /// Reserve one credential attempt atomically. Successful authentication releases only its own
+    /// reservation, never other callers' failures. Sessions remain usable during an attack.
+    pub fn attempt(&self, addr: IpAddr) -> Result<Instant, Duration> {
+        self.attempt_at(addr, Instant::now())
     }
 
-    fn retry_after_at(&self, addr: IpAddr, now: Instant) -> Option<Duration> {
-        let inner = self.inner.lock().ok()?;
-        let attempts = inner.attempts.get(&addr)?;
-        if attempts.failures < MAX_FAILURES {
-            return None;
+    fn attempt_at(&self, addr: IpAddr, now: Instant) -> Result<Instant, Duration> {
+        let Ok(mut inner) = self.inner.lock() else { return Err(WINDOW) };
+        if !inner.attempts.contains_key(&addr) && inner.attempts.len() >= ATTEMPT_CAP {
+            // A distributed attack must not force an O(capacity) sweep for every new address.
+            if inner.last_attempt_sweep.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1)) {
+                inner.attempts.retain(|_, entry| now.saturating_duration_since(entry.window) < WINDOW);
+                inner.last_attempt_sweep = Some(now);
+            }
+            if inner.attempts.len() >= ATTEMPT_CAP {
+                return Err(WINDOW);
+            }
         }
-        let elapsed = now.saturating_duration_since(attempts.window);
+        let entry = inner.attempts.entry(addr).or_insert(Attempts { window: now, failures: 0 });
+        let elapsed = now.saturating_duration_since(entry.window);
         if elapsed >= WINDOW {
-            return None;
+            entry.window = now;
+            entry.failures = 0;
+        } else if entry.failures >= MAX_FAILURES {
+            return Err(WINDOW - elapsed);
         }
-        Some(WINDOW - elapsed)
+        entry.failures += 1;
+        Ok(entry.window)
     }
 
-    /// One wrong password from this address. Only failures are counted: a box whose operator types a
-    /// correct password every morning should never be asked to wait.
-    pub fn failure(&self, addr: IpAddr) {
-        self.failure_at(addr, Instant::now());
-    }
-
-    fn failure_at(&self, addr: IpAddr, now: Instant) {
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        let attempts = inner.attempts.entry(addr).or_insert(Attempts {
-            window: now,
-            failures: 0,
-        });
-        if now.saturating_duration_since(attempts.window) >= WINDOW {
-            attempts.window = now;
-            attempts.failures = 0;
-        }
-        attempts.failures += 1;
-        // The counter map is one entry per address that has failed recently; an address that stops
-        // failing is dropped on the next sweep rather than kept forever.
-        if inner.attempts.len() > 4096 {
-            inner
-                .attempts
-                .retain(|_, attempts| now.saturating_duration_since(attempts.window) < WINDOW);
-        }
-    }
-
-    /// A successful login clears the address's count, so one typo in a fresh window costs nothing.
-    pub fn success(&self, addr: IpAddr) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.attempts.remove(&addr);
+    /// Release a successful reservation only if its original window is still active.
+    pub fn authenticated(&self, addr: IpAddr, window: Instant) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(entry) = inner.attempts.get_mut(&addr)
+            && entry.window == window
+        {
+            entry.failures = entry.failures.saturating_sub(1);
+            if entry.failures == 0 { inner.attempts.remove(&addr); }
         }
     }
 
@@ -220,6 +211,33 @@ mod tests {
 
     fn issue(sessions: &Sessions, now: Instant) -> Issued {
         sessions.issue_at(now).expect("randomness")
+    }
+
+    #[test]
+    fn successful_attempt_only_releases_its_own_reservation() {
+        let sessions = Sessions::default();
+        let address: IpAddr = "192.0.2.1".parse().unwrap();
+        let success = sessions.attempt(address).unwrap();
+        for _ in 1..MAX_FAILURES { assert!(sessions.attempt(address).is_ok()); }
+        assert!(sessions.attempt(address).is_err());
+        sessions.authenticated(address, success);
+        assert!(sessions.attempt(address).is_ok());
+        assert!(sessions.attempt(address).is_err());
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        assert!(sessions.attempt(other).is_ok());
+    }
+
+    #[test]
+    fn distributed_sources_cannot_grow_the_attempt_table_without_bound() {
+        let sessions = Sessions::default();
+        let now = Instant::now();
+        for n in 0..ATTEMPT_CAP {
+            let addr = IpAddr::V6(std::net::Ipv6Addr::from(n as u128 + 1));
+            assert!(sessions.attempt_at(addr, now).is_ok());
+        }
+        let extra = IpAddr::V6(std::net::Ipv6Addr::from(ATTEMPT_CAP as u128 + 1));
+        assert_eq!(sessions.attempt_at(extra, now), Err(WINDOW));
+        assert!(sessions.attempt_at(extra, now + WINDOW).is_ok());
     }
 
     #[test]
@@ -296,49 +314,24 @@ mod tests {
         let now = Instant::now();
         let sessions = Sessions::default();
         let addr = "10.0.0.7".parse::<IpAddr>().expect("addr");
-        // Ten wrong passwords are still answered with a 401, which is what an honest typo needs.
-        for i in 1..MAX_FAILURES {
-            sessions.failure_at(addr, now);
-            assert!(
-                sessions.retry_after_at(addr, now).is_none(),
-                "failure {i} should still leave the address free to try"
-            );
+        for _ in 0..MAX_FAILURES {
+            assert!(sessions.attempt_at(addr, now).is_ok());
         }
-        sessions.failure_at(addr, now);
-        let wait = sessions
-            .retry_after_at(addr, now)
-            .expect("the limit is reached");
-        assert!(wait <= WINDOW && wait > WINDOW - Duration::from_secs(2));
-        assert!(
-            sessions
-                .retry_after_at("10.0.0.8".parse().expect("addr"), now)
-                .is_none()
-        );
-        assert!(
-            sessions
-                .retry_after_at(addr, now + WINDOW + Duration::from_secs(1))
-                .is_none(),
-            "the window has passed"
-        );
+        assert_eq!(sessions.attempt_at(addr, now), Err(WINDOW));
+        assert!(sessions.attempt_at("10.0.0.8".parse().expect("addr"), now).is_ok());
+        assert!(sessions.attempt_at(addr, now + WINDOW).is_ok());
     }
 
     #[test]
-    fn a_success_clears_the_count_and_a_new_window_starts_at_zero() {
+    fn late_success_does_not_clear_a_new_window() {
         let now = Instant::now();
         let sessions = Sessions::default();
         let addr = "10.0.0.7".parse::<IpAddr>().expect("addr");
-        for _ in 0..MAX_FAILURES {
-            sessions.failure_at(addr, now);
-        }
-        sessions.success(addr);
-        assert!(sessions.retry_after_at(addr, now).is_none());
-        // A fresh failure after the window starts a fresh count, not a continuation of the old one.
-        sessions.failure_at(addr, now + WINDOW + Duration::from_secs(1));
-        assert!(
-            sessions
-                .retry_after_at(addr, now + WINDOW + Duration::from_secs(1))
-                .is_none()
-        );
+        let old = sessions.attempt_at(addr, now).unwrap();
+        let next = now + WINDOW;
+        for _ in 0..MAX_FAILURES { assert!(sessions.attempt_at(addr, next).is_ok()); }
+        sessions.authenticated(addr, old);
+        assert_eq!(sessions.attempt_at(addr, next), Err(WINDOW));
     }
 
     #[test]

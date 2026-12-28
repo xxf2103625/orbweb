@@ -33,14 +33,20 @@ upstreams:
     servers: ["127.0.0.1:18743"]
     tls: true
     sni: h2.test
-    verify_cert: false
+    ca_file: tls/h2.test.crt
     h2: true
   via-h1:
     servers: ["127.0.0.1:18743"]
     tls: true
     sni: h2.test
-    verify_cert: false
+    ca_file: tls/h2.test.crt
     h2: false
+  bad-name:
+    servers: ["127.0.0.1:18743"]
+    tls: true
+    sni: wrong.test
+    ca_file: tls/h2.test.crt
+    h2: true
   # `h2` on a plaintext backend: ALPN does not exist there, so this must simply keep working.
   plain-h2:
     servers: ["127.0.0.1:19101"]
@@ -60,6 +66,22 @@ sites:
     locations:
       - path: /
         upstream: plain
+
+  - name: downstream-h2-rewrite
+    server_names: [rewrite.test]
+    listen: [origin]
+    locations:
+      - path: /before
+        rewrite: /after?rewritten=1
+      - path: /
+        upstream: plain
+
+  - name: front-bad-name
+    server_names: [bad-name.test]
+    listen: [front]
+    locations:
+      - path: /
+        upstream: bad-name
 
   - name: front-h2
     server_names: [h2-front.test]

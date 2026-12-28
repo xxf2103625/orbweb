@@ -107,24 +107,42 @@ impl CachePolicy {
     }
 }
 
-/// The second half of the stored key: this request's values for the headers the location says its
-/// responses vary by. A header the client did not send is a dimension too -- `-` keeps a request
-/// without `Origin` from landing on the entry stored for one with it -- and the separator is a
-/// control character so a header value cannot spell out the next dimension's name.
+/// Length-prefixed field names and all raw values, hex encoded to preserve arbitrary header bytes.
+/// Missing, empty and repeated fields are distinct; repeated lines retain their wire order.
 pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> String {
+    use std::fmt::Write;
     let mut tag = String::new();
     for name in vary {
-        tag.push_str(name.as_str());
-        tag.push('=');
-        match headers.get(name) {
-            // Bytes, lossily: an opaque value still tells two requests apart, which is all the
-            // key needs it to do.
-            Some(value) => tag.push_str(&String::from_utf8_lossy(value.as_bytes())),
-            None => tag.push('-'),
+        let values = headers.get_all(name);
+        let count = values.iter().count();
+        let _ = write!(tag, "V{}:{}:{}:", name.as_str().len(), name.as_str(), count);
+        for value in values.iter() {
+            let _ = write!(tag, "{}:", value.as_bytes().len());
+            for byte in value.as_bytes() {
+                let _ = write!(tag, "{byte:02x}");
+            }
         }
-        tag.push('\u{1}');
     }
     tag
+}
+
+/// The primary key remains a URL for management purges; the tag isolates its owners and generation.
+pub fn namespace_tag(listener: &str, site: &str, generation: &str) -> String {
+    format!("N2:{}:{}{}:{}{}:{}", listener.len(), listener, site.len(), site, generation.len(), generation)
+}
+
+/// Match a site across listeners and configuration generations without interpreting the URL.
+pub fn tag_for_site(mut tag: &str, site: &str) -> bool {
+    fn field<'a>(input: &mut &'a str) -> Option<&'a str> {
+        let (length, rest) = input.split_once(':')?;
+        let length: usize = length.parse().ok()?;
+        let value = rest.get(..length)?;
+        *input = rest.get(length..)?;
+        Some(value)
+    }
+    let Some(rest) = tag.strip_prefix("N2:") else { return false; };
+    tag = rest;
+    field(&mut tag).is_some() && field(&mut tag) == Some(site)
 }
 
 /// The codings a location is willing to produce, and at what level. The order the fields are
@@ -143,28 +161,64 @@ pub struct Codings {
     pub gzip: Option<u32>,
 }
 
-/// The codings `Accept-Encoding` names that a compressor has a concept of, in the client's order.
-/// `*` counts as one (`"anything"`, which is a coding nobody specifically asked for) and q-values are
-/// ignored, both of which are the compressor's own rules, copied rather than asked about.
-fn offered_codings(headers: &http::HeaderMap) -> Vec<&'static str> {
-    let Some(raw) = headers.get(http::header::ACCEPT_ENCODING) else {
-        return Vec::new();
-    };
-    let Some(raw) = raw.to_str().ok() else {
-        return Vec::new();
-    };
-    // The fast path the compressor takes, and the header an old client actually sends, spelled so.
-    if raw == "gzip" {
-        return vec!["gzip"];
+/// Return the quality of a coding, treating malformed and conflicting values conservatively.
+fn coding_quality(headers: &http::HeaderMap, coding: &str) -> u16 {
+    fn quality(value: &str) -> Option<u16> {
+        let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+        if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut n = 0u16;
+        for b in fraction.bytes() { n = n * 10 + u16::from(b - b'0'); }
+        for _ in fraction.len()..3 { n *= 10; }
+        match whole {
+            "0" => Some(n),
+            "1" if n == 0 => Some(1000),
+            _ => None,
+        }
     }
-    raw.split(',')
-        .filter_map(|item| {
-            let token = item.split(';').next().unwrap_or("").trim();
-            ["gzip", "br", "zstd", "dcb", "dcz", "*"]
-                .into_iter()
-                .find(|known| token.eq_ignore_ascii_case(known))
-        })
-        .collect()
+    let mut explicit: Option<u16> = None;
+    let mut wildcard: Option<u16> = None;
+    for value in headers.get_all(http::header::ACCEPT_ENCODING) {
+        let Ok(raw) = value.to_str() else { return 0; };
+        for item in raw.split(',') {
+            let mut parts = item.trim().split(';');
+            let name = parts.next().unwrap_or("").trim();
+            let mut q = Some(1000);
+            let mut seen = false;
+            for parameter in parts {
+                let Some((key, value)) = parameter.trim().split_once('=') else { q = None; break; };
+                if seen || !key.trim().eq_ignore_ascii_case("q") { q = None; break; }
+                seen = true;
+                q = quality(value.trim());
+            }
+            let q = q.unwrap_or(0);
+            let slot = if name.eq_ignore_ascii_case(coding) { &mut explicit }
+                else if name == "*" { &mut wildcard } else { continue };
+            *slot = Some(slot.map_or(q, |old| old.min(q)));
+        }
+    }
+    if coding == "identity" {
+        return explicit.unwrap_or(if wildcard == Some(0) { 0 } else { 1000 });
+    }
+    if !headers.contains_key(http::header::ACCEPT_ENCODING) { return 1000; }
+    explicit.or(wildcard).unwrap_or(0)
+}
+
+pub(crate) fn identity_allowed(headers: &http::HeaderMap) -> bool {
+    coding_quality(headers, "identity") > 0
+}
+
+pub(crate) fn response_encoding_allowed(request: &http::HeaderMap, response: &http::HeaderMap) -> bool {
+    if !response.contains_key(http::header::CONTENT_ENCODING) {
+        return identity_allowed(request);
+    }
+    response.get_all(http::header::CONTENT_ENCODING).iter().all(|value| {
+        value.to_str().ok().is_some_and(|text| text.split(',').all(|coding| {
+            let coding = coding.trim();
+            !coding.is_empty() && coding_quality(request, coding) > 0
+        }))
+    })
 }
 
 impl Codings {
@@ -177,87 +231,41 @@ impl Codings {
     /// enabled). `dcb`/`dcz` never come back: they are names orbweb can recognise in a backend's
     /// answer but has no encoder for.
     pub fn produced(&self, headers: &http::HeaderMap) -> Option<&'static str> {
-        if self.none() {
+        if self.none() || !headers.contains_key(http::header::ACCEPT_ENCODING) {
             return None;
         }
-        let offered = offered_codings(headers);
-        [("br", self.br), ("zstd", self.zstd), ("gzip", self.gzip)]
+        let best = [("br", self.br), ("zstd", self.zstd), ("gzip", self.gzip)]
             .into_iter()
-            .find(|(name, level)| level.is_some() && offered.iter().any(|o| o == name))
-            .map(|(name, _)| name)
+            .filter_map(|(name, level)| level.map(|_| (name, coding_quality(headers, name))))
+            .filter(|(_, q)| *q > 0)
+            .fold(None, |best, next| match best {
+                Some((_, q)) if q >= next.1 => best,
+                _ => Some(next),
+            });
+        let identity_explicit = headers.get_all(http::header::ACCEPT_ENCODING).iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|item| item.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("identity"));
+        if identity_explicit && best.is_some_and(|(_, q)| coding_quality(headers, "identity") > q) {
+            None
+        } else {
+            best.map(|(name, _)| name)
+        }
     }
 
-    /// The `Accept-Encoding` to hand the compressor so it picks what [`Codings::produced`] says:
-    /// the chosen coding first, then the rest in the client's order. `None` when the client's own
-    /// order already picks the same thing, which is the common case and needs no new header.
+    /// Offer only the selected coding to the encoder; the origin still receives the original field.
     pub fn offer(&self, headers: &http::HeaderMap) -> Option<String> {
-        let chosen = self.produced(headers)?;
-        let offered = offered_codings(headers);
-        if offered.first().copied() == Some(chosen) {
-            return None;
-        }
-        let mut out = String::from(chosen);
-        for other in offered.iter().filter(|o| **o != chosen) {
-            out.push_str(", ");
-            out.push_str(other);
-        }
-        Some(out)
+        self.produced(headers).map(str::to_owned)
     }
 }
 
-/// The codings this client will accept, spelled for a cache key: every token `Accept-Encoding`
-/// names, lowercased with its `q=` suffix dropped, deduplicated and sorted, joined with `+`. So
-/// `gzip, br` and `br, gzip` are one shelf while `gzip` and `gzip, br` are two. A header that names
-/// nothing, no header at all, and anything containing `*` all mean "this client will take whatever
-/// comes back" and are `"any"`; a header whose bytes are not text is `"unknown"`, which shares a
-/// shelf with nothing.
+/// Preserve all raw Accept-Encoding lines, including qualities and explicit exclusions.
 fn accepted_codings(headers: &http::HeaderMap) -> String {
-    let Some(raw) = headers.get(http::header::ACCEPT_ENCODING) else {
-        return "any".to_string();
-    };
-    let Some(raw) = raw.to_str().ok() else {
-        return "unknown".to_string();
-    };
-    let mut named: Vec<String> = raw
-        .split(',')
-        .map(|item| {
-            item.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .filter(|token| !token.is_empty())
-        .collect();
-    if named.iter().any(|token| token == "*") {
-        return "any".to_string();
-    }
-    named.sort();
-    named.dedup();
-    match named.is_empty() {
-        true => "any".to_string(),
-        false => named.join("+"),
-    }
+    variant_key(headers, &[http::header::ACCEPT_ENCODING])
 }
 
-/// The `Accept-Encoding` dimension of a compressing location's key: which codings this client can
-/// decode, spelled the way [`variant_key`] spells its dimensions ([`accepted_codings`]). `None` when
-/// the location does not compress and the key needs no new dimension.
-///
-/// The dimension is the set the client accepts, not the coding orbweb would produce for it, because
-/// a hit never reaches the compressor: what comes back is whatever coding the entry holds, and that
-/// coding is not always orbweb's choice. A backend that negotiates codings itself answers
-/// `br, gzip` with whichever of the two it prefers, and those bytes are filed under the key of the
-/// client that happened to ask first. Keying on the produced coding filed that body under a shelf
-/// the client that named only `br` also lands on, and handed it gzip bytes it cannot decode -- while
-/// the same request on a MISS was fine. The accepted set is what makes the replay safe: everyone on
-/// the shelf can decode everything on it, as long as the backend does not send a coding nobody
-/// named, which RFC 9110 §12.5.3 forbids.
-///
-/// Which body the shelf actually holds on a MISS is still [`Codings::produced`]'s answer, copied
-/// from the compressor rather than asked of it, because the key is built before the response exists.
-/// Codings orbweb has no encoder for (`deflate`, `compress`) stay in the set: they are the backend's
-/// to answer, and a client that named one must not share a shelf with a client that did not.
+/// Preserve the complete negotiation field because an origin can select a different acceptable
+/// coding from the proxy, and the cache stores the representation actually sent.
 pub fn encoding_class(headers: &http::HeaderMap, codings: Codings) -> Option<String> {
     match codings.none() {
         true => None,
@@ -287,7 +295,7 @@ pub fn url_host(url: &str) -> Option<&str> {
 /// Decide whether this response goes into the cache, and for how long.
 ///
 /// The origin's `Cache-Control` wins inside the limits the location sets: `no-store`/`private`
-/// are refused, `s-maxage` beats `max-age`, `no-cache`/`must-revalidate` store the entry but make
+/// are refused, `s-maxage` beats `max-age`, and `no-cache` stores the entry but makes
 /// it expire immediately (so every reuse revalidates). A response carrying `Vary` is stored only
 /// when the location keys on every field the origin names (`cache.vary`); otherwise the entry
 /// would be handed to a client whose answer was supposed to differ. A request carrying
@@ -295,10 +303,21 @@ pub fn url_host(url: &str) -> Option<&str> {
 /// credentials. The two stale windows (`stale-while-revalidate`, `stale-if-error`) are stored with
 /// the entry: the origin's number, or the location's when the origin gave none, and nothing at all
 /// when an override in the response forbids serving it stale.
+#[allow(dead_code)]
 pub fn decide(
     policy: &CachePolicy,
     resp: &ResponseHeader,
     authorization_present: bool,
+) -> RespCacheable {
+    decide_at(policy, resp, authorization_present, SystemTime::now(), Duration::ZERO)
+}
+
+pub(crate) fn decide_at(
+    policy: &CachePolicy,
+    resp: &ResponseHeader,
+    authorization_present: bool,
+    now: SystemTime,
+    response_delay: Duration,
 ) -> RespCacheable {
     let uncacheable =
         |reason: &'static str| RespCacheable::Uncacheable(NoCacheReason::Custom(reason));
@@ -351,9 +370,22 @@ pub fn decide(
         .and_then(|c| c.s_maxage().ok().flatten())
         .or_else(|| control.as_ref().and_then(|c| c.max_age().ok().flatten()))
         .map(|secs| Duration::from_secs(secs as u64));
-    let must_revalidate = control
-        .as_ref()
-        .is_some_and(|c| c.no_cache() || c.must_revalidate());
+    let no_cache = control.as_ref().is_some_and(|c| c.no_cache());
+    let must_revalidate = control.as_ref().is_some_and(|c| c.must_revalidate());
+    let date = resp.headers.get(http::header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| chrono::DateTime::parse_from_rfc2822(v).ok())
+        .map(SystemTime::from)
+        .unwrap_or(now);
+    let mut age = Duration::ZERO;
+    for value in resp.headers.get_all(http::header::AGE) {
+        let Some(seconds) = value.to_str().ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
+            return uncacheable("invalid age");
+        };
+        age = age.max(Duration::from_secs(seconds));
+    }
+    let apparent_age = now.duration_since(date).unwrap_or(Duration::ZERO);
+    let current_age = apparent_age.max(age.saturating_add(response_delay));
     // RFC 9111 gives `Cache-Control` precedence, so `Expires` is only consulted when the origin
     // said nothing with `max-age`/`s-maxage`. It is not a bonus on top of `default_ttl`: a
     // response that carries only `Expires: <future>` has stated its own freshness and should be
@@ -363,10 +395,8 @@ pub fn decide(
     let mut ttl = origin_ttl;
     if ttl.is_none() {
         if let Some(expires) = calculate_expires_header_time(resp) {
-            let until = expires
-                .duration_since(SystemTime::now())
-                .unwrap_or(Duration::ZERO);
-            if until.is_zero() && !must_revalidate {
+            let until = expires.duration_since(date).unwrap_or(Duration::ZERO);
+            if until.is_zero() && !no_cache {
                 return uncacheable("expired");
             }
             ttl = Some(until);
@@ -374,16 +404,17 @@ pub fn decide(
     }
     let ttl = match ttl.or(policy.default_ttl) {
         Some(ttl) => ttl,
-        // `no-cache`/`must-revalidate` is the origin speaking *to* a cache: the response is
+        // `no-cache` is the origin speaking *to* a cache: the response is
         // storable, it just has to be revalidated before it is reused. Storing it is what makes
         // that revalidation a 304 instead of a full fetch.
-        None if must_revalidate && control.is_some() => Duration::ZERO,
+        None if no_cache && control.is_some() => Duration::ZERO,
         None => return RespCacheable::Uncacheable(NoCacheReason::OriginNotCache),
     };
-    let fresh_for = if must_revalidate {
-        Duration::ZERO
+    let lifetime = if no_cache { Duration::ZERO } else { ttl.min(policy.max_ttl) };
+    let fresh_until = if current_age <= lifetime {
+        now.checked_add(lifetime - current_age).unwrap_or(now)
     } else {
-        ttl.min(policy.max_ttl)
+        now.checked_sub(current_age - lifetime).unwrap_or(SystemTime::UNIX_EPOCH)
     };
     // RFC 9111 §4.2.4 lets an override in the stored response forbid serving it stale at all.
     // `must-revalidate` and `proxy-revalidate` demand a check with the origin, and serving a body
@@ -391,7 +422,7 @@ pub fn decide(
     // exactly a reuse without that check. §5.2.2.9 adds `s-maxage`: a shared cache that was given
     // its own lifetime for this response is told not to use either extension.
     let stale_forbidden = control.as_ref().is_some_and(|c| {
-        must_revalidate || c.proxy_revalidate() || c.s_maxage().ok().flatten().is_some()
+        no_cache || must_revalidate || c.proxy_revalidate() || c.s_maxage().ok().flatten().is_some()
     });
     // The two windows mean different things: `stale-while-revalidate` answers now and refetches in
     // the background because the origin is merely slow, `stale-if-error` answers only when the
@@ -415,10 +446,9 @@ pub fn decide(
     );
     let stale_if_error = window(CacheControl::stale_if_error, policy.stale_if_error);
 
-    let now = SystemTime::now();
     RespCacheable::Cacheable(CacheMeta::new(
-        now + fresh_for,
-        now,
+        fresh_until,
+        now.checked_sub(current_age).unwrap_or(SystemTime::UNIX_EPOCH),
         stale_while_revalidate.as_secs() as u32,
         stale_if_error.as_secs() as u32,
         strip_listed_headers(resp, control.as_ref()),
@@ -463,6 +493,12 @@ pub use disk::DiskCache;
 /// orbweb's questions rather than pingora's, and because [`handle`] has to hand out one type for
 /// whichever backend `server.cache.dir` asked for.
 pub trait Store: Storage + Send + Sync {
+    /// Allocate a new generation or recover a matching committed generation.
+    fn generation(&self, fingerprint: &str, force: bool) -> std::result::Result<String, String>;
+    /// In-flight bytes, active fills, refused reservations, and discarded fills.
+    fn fill_stats(&self) -> (usize, usize, u64, u64);
+    /// Version recorded before lookup to prevent a pre-purge response from refilling the cache.
+    fn purge_version(&self) -> u64;
     /// Bytes the store is holding: body bytes for the memory backend, file sizes for the disk one.
     fn bytes_held(&self) -> usize;
     /// The budget the store was created with.
@@ -472,9 +508,23 @@ pub trait Store: Storage + Send + Sync {
     /// Drop every stored response whose key text `matches` accepts, reporting how many went and how
     /// many bytes came back.
     fn purge_matching(&self, matches: &(dyn Fn(&str) -> bool + Sync)) -> (usize, usize);
+    /// Purge by URL and internal tag, for site-scoped invalidation.
+    fn purge_matching_scoped(&self, matches: &(dyn Fn(&str, &str) -> bool + Sync)) -> (usize, usize);
 }
 
 impl Store for MemoryCache {
+    fn generation(&self, _fingerprint: &str, _force: bool) -> std::result::Result<String, String> {
+        random_generation()
+    }
+
+    fn fill_stats(&self) -> (usize, usize, u64, u64) {
+        self.fill.stats()
+    }
+
+    fn purge_version(&self) -> u64 {
+        self.purge_version.load(Ordering::Acquire)
+    }
+
     fn bytes_held(&self) -> usize {
         MemoryCache::bytes_held(self)
     }
@@ -490,6 +540,10 @@ impl Store for MemoryCache {
     fn purge_matching(&self, matches: &(dyn Fn(&str) -> bool + Sync)) -> (usize, usize) {
         MemoryCache::purge_matching(self, matches)
     }
+
+    fn purge_matching_scoped(&self, matches: &(dyn Fn(&str, &str) -> bool + Sync)) -> (usize, usize) {
+        self.purge_scoped_with(matches, &mut |_| {})
+    }
 }
 
 /// Map key: the hashed primary key plus the user tag, both derivable from a [`CacheKey`] and from
@@ -497,7 +551,14 @@ impl Store for MemoryCache {
 pub(crate) type MapKey = ([u8; 16], Box<str>);
 
 pub(crate) fn map_key(key: &impl CacheHashKey) -> MapKey {
-    (key.primary_bin(), key.user_tag().into())
+    let tag = key.user_tag();
+    let stored = tag.split_once('#').filter(|(version, _)| version.parse::<u64>().is_ok())
+        .map_or(tag, |(_, tag)| tag);
+    (key.primary_bin(), stored.into())
+}
+
+fn key_version(key: &impl CacheHashKey) -> Option<u64> {
+    key.user_tag().split_once('#')?.0.parse().ok()
 }
 
 /// One stored response. `pub(crate)` because the disk backend reads the same entries the index
@@ -533,6 +594,9 @@ struct Table {
 /// Bounded in-memory cache storage.
 pub struct MemoryCache {
     entries: Mutex<Table>,
+    fill: FillBudget,
+    publish_lock: Mutex<()>,
+    purge_version: AtomicU64,
     held: AtomicUsize,
     budget: usize,
     /// Bodies larger than this are streamed to the client and not stored. It is process-wide
@@ -550,6 +614,9 @@ impl MemoryCache {
                 lru: BTreeMap::new(),
             }),
             held: AtomicUsize::new(0),
+            fill: FillBudget::new(budget.max(1)),
+            publish_lock: Mutex::new(()),
+            purge_version: AtomicU64::new(0),
             budget: budget.max(1),
             max_object: max_object.max(1),
             clock: AtomicU64::new(0),
@@ -572,6 +639,7 @@ impl MemoryCache {
 
     /// Store one response, dropping least-recently-used entries to make room. Returns the bytes
     /// the entry takes, or `0` when it was refused because it cannot fit the budget at all.
+    #[cfg(test)]
     fn put(&self, key: MapKey, primary: String, meta: (Vec<u8>, Vec<u8>), body: Bytes) -> usize {
         self.put_with(key, primary, meta, body, 0, &mut |_| {})
     }
@@ -641,6 +709,20 @@ impl MemoryCache {
         Some(entry)
     }
 
+    fn remove_if_same(&self, key: &MapKey, expected: &Arc<Entry>) -> bool {
+        let Ok(mut guard) = self.entries.lock() else { return false; };
+        if !guard.map.get(key).is_some_and(|entry| Arc::ptr_eq(entry, expected)) {
+            return false;
+        }
+        if let Some(entry) = guard.map.remove(key) {
+            guard.lru.remove(&entry.used.load(Ordering::Relaxed));
+            self.held.fetch_sub(entry.bytes, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     fn remove(&self, key: &MapKey) -> bool {
         let mut guard = match self.entries.lock() {
             Ok(guard) => guard,
@@ -667,7 +749,7 @@ impl MemoryCache {
     /// Who is asking (a site, a tenant, a deploy) is decided by the caller, which is the only place
     /// that knows what a name means.
     pub fn purge_matching(&self, matches: impl Fn(&str) -> bool + Sync) -> (usize, usize) {
-        self.purge_matching_with(&matches, &mut |_| {})
+        self.purge_scoped_with(&|url, _| matches(url), &mut |_| {})
     }
 
     /// [`Self::purge_matching`] with a word for each key that went, so the disk backend can delete
@@ -677,13 +759,23 @@ impl MemoryCache {
         matches: &(dyn Fn(&str) -> bool + Sync),
         on_victim: &mut dyn FnMut(&MapKey),
     ) -> (usize, usize) {
+        self.purge_scoped_with(&|url, _| matches(url), on_victim)
+    }
+
+    pub(crate) fn purge_scoped_with(
+        &self,
+        matches: &(dyn Fn(&str, &str) -> bool + Sync),
+        on_victim: &mut dyn FnMut(&MapKey),
+    ) -> (usize, usize) {
+        let Ok(_publish) = self.publish_lock.lock() else { return (0, 0); };
+        self.purge_version.fetch_add(1, Ordering::AcqRel);
         let Ok(mut table) = self.entries.lock() else {
             return (0, 0);
         };
         let victims: Vec<MapKey> = table
             .map
             .iter()
-            .filter(|(_, entry)| matches(&entry.primary))
+            .filter(|(key, entry)| matches(&entry.primary, &key.1))
             .map(|(key, _)| key.clone())
             .collect();
         let mut freed = 0;
@@ -761,6 +853,76 @@ impl MemoryCache {
     }
 }
 
+/// A separate ceiling for concurrent, not-yet-admitted bodies and temporary files.
+struct FillBudget {
+    bytes: AtomicUsize,
+    active: AtomicUsize,
+    rejected: AtomicU64,
+    discarded: AtomicU64,
+    limit: usize,
+}
+
+impl FillBudget {
+    fn new(limit: usize) -> Self {
+        Self { bytes: AtomicUsize::new(0), active: AtomicUsize::new(0), rejected: AtomicU64::new(0), discarded: AtomicU64::new(0), limit }
+    }
+
+    fn stats(&self) -> (usize, usize, u64, u64) {
+        (self.bytes.load(Ordering::Relaxed), self.active.load(Ordering::Relaxed),
+         self.rejected.load(Ordering::Relaxed), self.discarded.load(Ordering::Relaxed))
+    }
+
+    fn acquire(&'static self) -> Option<FillLease> {
+        if self.active.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n < 128).then_some(n + 1)).is_err() {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(FillLease { budget: self, bytes: 0 })
+    }
+}
+
+struct FillLease {
+    budget: &'static FillBudget,
+    bytes: usize,
+}
+
+impl FillLease {
+    fn reserve(&mut self, amount: usize) -> bool {
+        if self.budget.bytes.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            n.checked_add(amount).filter(|n| *n <= self.budget.limit)
+        }).is_err() {
+            self.budget.rejected.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.bytes += amount;
+        true
+    }
+
+    fn release(&mut self, amount: usize) {
+        self.bytes -= amount;
+        self.budget.bytes.fetch_sub(amount, Ordering::AcqRel);
+    }
+
+    fn discard(&self) {
+        self.budget.discarded.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for FillLease {
+    fn drop(&mut self) {
+        self.budget.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.budget.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct DiscardMiss;
+
+#[async_trait]
+impl HandleMiss for DiscardMiss {
+    async fn write_body(&mut self, _data: Bytes, _eof: bool) -> Result<()> { Ok(()) }
+    async fn finish(self: Box<Self>) -> Result<MissFinishType> { Ok(MissFinishType::Created(0)) }
+}
+
 /// The process-wide cache. pingora's [`Storage`] takes `&'static self`, and there is exactly one
 /// budget to share, so the store is a static rather than something threaded through every service.
 static GLOBAL: OnceLock<Box<dyn Store>> = OnceLock::new();
@@ -823,6 +985,29 @@ pub fn handle() -> Option<&'static dyn Store> {
     GLOBAL.get().map(|store| &**store)
 }
 
+fn random_generation() -> std::result::Result<String, String> {
+    use std::fmt::Write;
+    let mut random = [0u8; 16];
+    openssl::rand::rand_bytes(&mut random).map_err(|e| format!("cache generation randomness: {e}"))?;
+    let mut result = String::with_capacity(32);
+    for byte in random { let _ = write!(result, "{byte:02x}"); }
+    Ok(result)
+}
+
+/// Prepare an isolated generation before committing a configuration. Failure must abort publication.
+pub fn prepare_generation(cfg: &crate::config::Config) -> std::result::Result<Option<String>, String> {
+    let Some(store) = handle() else { return Ok(None); };
+    store.generation(&crate::router::cache_fingerprint(cfg), true).map(Some)
+}
+
+/// Recover the last matching generation at startup, or persist a new one on mismatch.
+pub fn load_generation(cfg: &crate::config::Config) -> std::result::Result<Option<String>, String> {
+    let Some(store) = handle() else { return Ok(None); };
+    // Configured CA bytes are part of the immutable config snapshot and its fingerprint. System
+    // roots use the trust decision made when the response was filled, within its cache lifetime.
+    store.generation(&crate::router::cache_fingerprint(cfg), false).map(Some)
+}
+
 /// `X-Cache` for a proxied response: what the cache did for this request, in the vocabulary
 /// operators already know from nginx's `X-Cache-Status`.
 pub fn verdict(phase: &CachePhase) -> &'static str {
@@ -846,6 +1031,9 @@ impl Storage for MemoryCache {
         key: &CacheKey,
         _trace: &SpanHandle,
     ) -> Result<Option<(CacheMeta, HitHandler)>> {
+        if key_version(key).is_some_and(|version| version != self.purge_version.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
         let entry = match self.get(&map_key(key)) {
             Some(entry) => entry,
             None => return Ok(None),
@@ -875,9 +1063,12 @@ impl Storage for MemoryCache {
         meta: &CacheMeta,
         _trace: &SpanHandle,
     ) -> Result<MissHandler> {
+        let Some(lease) = self.fill.acquire() else { return Ok(Box::new(DiscardMiss)); };
         // Serialised now, while the caller still holds the meta: `finish` only gets `self`.
         let meta = meta.serialize()?;
         Ok(Box::new(Miss {
+            lease,
+            version: key_version(key).unwrap_or_else(|| self.purge_version.load(Ordering::Acquire)),
             key: map_key(key),
             primary: String::from_utf8_lossy(key.primary_key()).into_owned(),
             meta,
@@ -897,6 +1088,8 @@ impl Storage for MemoryCache {
             PurgeTarget::Active(key) => map_key(key),
             PurgeTarget::Exact(entry) => map_key(entry.key()),
         };
+        let Ok(_publish) = self.publish_lock.lock() else { return Ok(PurgeOutcome::NotFound); };
+        self.purge_version.fetch_add(1, Ordering::AcqRel);
         if self.remove(&key) {
             Ok(PurgeOutcome::Purged(None))
         } else {
@@ -910,6 +1103,10 @@ impl Storage for MemoryCache {
         meta: &CacheMeta,
         _trace: &SpanHandle,
     ) -> Result<bool> {
+        let Ok(_publish) = self.publish_lock.lock() else { return Ok(false); };
+        if key_version(key).is_some_and(|version| version != self.purge_version.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
         Ok(self.replace_meta(&map_key(key), meta))
     }
 
@@ -977,6 +1174,8 @@ impl HandleHit for Hit {
 
 /// Collects one response body; nothing is visible to readers until `finish` runs.
 struct Miss {
+    lease: FillLease,
+    version: u64,
     key: MapKey,
     /// The key before hashing, kept so `POST /cache/purge` can find this entry by URL.
     primary: String,
@@ -998,10 +1197,47 @@ impl HandleMiss for Miss {
         if self.too_big {
             return Ok(());
         }
-        if self.body.len() + data.len() > self.store.max_object {
+        let Some(required) = self.body.len().checked_add(data.len()) else {
+            self.lease.discard();
             self.body = Vec::new();
             self.too_big = true;
             return Ok(());
+        };
+        if required > self.store.max_object {
+            self.lease.discard();
+            self.body = Vec::new();
+            self.lease.release(self.lease.bytes);
+            self.too_big = true;
+            return Ok(());
+        }
+        if required > self.body.capacity() {
+            let capacity = required.max(self.body.capacity().saturating_mul(2)).min(self.store.max_object);
+            if !self.lease.reserve(capacity) {
+                self.lease.discard();
+                self.body = Vec::new();
+                self.lease.release(self.lease.bytes);
+                self.too_big = true;
+                return Ok(());
+            }
+            let mut next = Vec::new();
+            if next.try_reserve_exact(capacity).is_err() {
+                self.lease.discard();
+                self.body = Vec::new();
+                self.lease.release(self.lease.bytes);
+                self.too_big = true;
+                return Ok(());
+            }
+            if next.capacity() > capacity && !self.lease.reserve(next.capacity() - capacity) {
+                self.lease.discard();
+                self.body = Vec::new();
+                self.lease.release(self.lease.bytes);
+                self.too_big = true;
+                return Ok(());
+            }
+            let old = self.body.capacity();
+            next.extend_from_slice(&self.body);
+            self.body = next;
+            self.lease.release(old);
         }
         self.body.extend_from_slice(&data);
         Ok(())
@@ -1014,16 +1250,16 @@ impl HandleMiss for Miss {
             // a zero size keeps the cache layer's own accounting honest.
             return Ok(MissFinishType::Created(0));
         }
-        // `From<Vec<u8>>` keeps the `Vec`'s capacity, and doubling growth can leave up to twice
-        // the body's length allocated. `held` is the number the byte budget is enforced against,
-        // so it has to describe what the process actually keeps.
-        let mut body = self.body;
-        body.shrink_to_fit();
-        // `0` is the store's own refusal (over the byte budget): nothing was admitted, which is
-        // also what `Created(0)` tells the cache layer.
-        let stored = self
-            .store
-            .put(self.key, self.primary, self.meta, Bytes::from(body));
+        let Ok(_publish) = self.store.publish_lock.lock() else { return Ok(MissFinishType::Created(0)); };
+        if self.version != self.store.purge_version.load(Ordering::Acquire) {
+            self.lease.discard();
+            return Ok(MissFinishType::Created(0));
+        }
+        // Bytes retains the Vec allocation, so charge unused capacity instead of reallocating it.
+        let extra = self.body.capacity() - self.body.len();
+        let stored = self.store.put_with(
+            self.key, self.primary, self.meta, Bytes::from(self.body), extra, &mut |_| {},
+        );
         Ok(MissFinishType::Created(stored))
     }
 }
@@ -1302,20 +1538,11 @@ mod tests {
     /// `no-cache` keeps the entry but makes every reuse revalidate; the body still saves a
     /// transfer when the origin answers 304.
     #[test]
-    fn must_revalidate_is_stored_but_not_fresh() {
+    fn no_cache_is_stored_but_not_fresh() {
         let policy = CachePolicy::default();
-        for directive in ["no-cache", "max-age=600, must-revalidate"] {
-            let verdict = decide_with(&policy, &response(200, &[("cache-control", directive)]));
-            assert!(
-                verdict.is_cacheable(),
-                "`{directive}` should still be stored"
-            );
-            assert_eq!(
-                fresh_seconds(&verdict),
-                0,
-                "`{directive}` must expire at once"
-            );
-        }
+        let verdict = decide_with(&policy, &response(200, &[("cache-control", "no-cache")]));
+        assert!(verdict.is_cacheable(), "no-cache should still be stored");
+        assert_eq!(fresh_seconds(&verdict), 0, "no-cache must expire at once");
     }
 
     #[test]
@@ -1520,8 +1747,8 @@ mod tests {
             "must-revalidate has to win over stale-while-revalidate"
         );
         assert!(
-            meta.fresh_until() <= SystemTime::now(),
-            "and the entry is stored already expired"
+            meta.fresh_until() > SystemTime::now(),
+            "must-revalidate leaves the explicit freshness lifetime intact"
         );
 
         let meta = meta_of(decide_with(
@@ -1803,6 +2030,8 @@ mod tests {
     async fn an_oversized_body_stops_being_buffered() {
         let store: &'static MemoryCache = Box::leak(Box::new(MemoryCache::new(4_096, 64)));
         let mut miss = Box::new(Miss {
+            lease: store.fill.acquire().expect("fill budget"),
+            version: 0,
             key: map_key(&CacheKey::new(b"https://a.test/big".to_vec(), "")),
             primary: "https://a.test/big".to_string(),
             meta: (Vec::new(), Vec::new()),
@@ -1834,139 +2063,129 @@ mod tests {
         assert_eq!(store.bytes_held(), 0, "and it must not be counted");
     }
 
-    #[test]
-    fn the_compressed_variant_is_a_dimension_of_its_own() {
-        let gzip_only = Codings {
-            gzip: Some(6),
-            ..Default::default()
-        };
-        let every = Codings {
-            br: Some(4),
-            zstd: Some(3),
-            gzip: Some(6),
-        };
-        let headers = |ae: &str| request_headers(&[("accept-encoding", ae)]);
-        let class = |ae: &str, codings: Codings| encoding_class(&headers(ae), codings);
-        // A location that does not compress adds nothing to the key: its stored bytes are the
-        // response, whoever asked for it, and the `Vary` gate then refuses anything that says it
-        // varies by encoding at all.
-        assert_eq!(class("gzip", Codings::default()), None);
-        assert_eq!(class("zstd, br, gzip", Codings::default()), None);
-        assert_eq!(class("gzip", gzip_only), Some("gzip".to_string()));
-        // The client's order is a capability list, not a preference -- every browser writes `gzip`
-        // first whatever it would rather have -- so it does not split the shelf. Which of the
-        // accepted codings the body uses is `Codings::produced`'s business, not the key's.
-        assert_eq!(
-            class("gzip, br", every),
-            class("br, gzip", every),
-            "one set of codings is one shelf"
-        );
-        // What does split it is a coding one of two clients cannot decode. The entry a backend
-        // filled for `br, gzip` holds whichever of the two the backend preferred; the client that
-        // named only `br` must not be handed the gzip one on a hit.
-        assert_ne!(
-            class("br", every),
-            class("br, gzip", every),
-            "a body chosen for a wider set is not this client's answer"
-        );
-        assert_eq!(
-            class("gzip, deflate, br, zstd", every),
-            Some("br+deflate+gzip+zstd".to_string()),
-            "what a browser actually sends -- one shelf for the whole population"
-        );
-        assert_eq!(
-            class("br, gzip", gzip_only),
-            Some("br+gzip".to_string()),
-            "the coding this location cannot produce still belongs to the client's set: the \
-             backend answers it with bytes of its own"
-        );
-        // Codings orbweb has no encoder for are the backend's to answer, and they keep the shelf
-        // apart all the same. q-values are ignored exactly as the compressor ignores them.
-        assert_eq!(class("dcb", every), Some("dcb".to_string()));
-        assert_eq!(class("dcz;q=0.9", every), Some("dcz".to_string()));
-        assert_eq!(
-            class("deflate, gzip;q=1.0", gzip_only),
-            Some("deflate+gzip".to_string())
-        );
-        assert_ne!(
-            class("zstd, br, gzip", gzip_only),
-            class("identity", gzip_only),
-            "a zstd answer must not be the answer for a client that named only `identity`"
-        );
-        // "anything" is one shelf: no header, an empty one, and anything with `*` in it all mean a
-        // client that will take whatever comes back.
-        for ae in ["*", "", "gzip, *"] {
-            assert_eq!(
-                class(ae, every),
-                Some("any".to_string()),
-                "`{ae}` accepts anything"
-            );
-        }
-        assert_eq!(
-            class("compress", every),
-            Some("compress".to_string()),
-            "`compress` is a coding the backend may answer with, not a blank cheque"
-        );
-        assert_eq!(
-            encoding_class(&request_headers(&[]), every),
-            Some("any".to_string()),
-            "no `Accept-Encoding` at all is also \"anything\""
-        );
-        assert_ne!(
-            class("identity", every),
-            class("*", every),
-            "a client that named `identity` cannot take what an `*` client can"
-        );
-        // A header whose bytes are not text cannot be read, so it shares a shelf with nothing.
-        let mut unreadable = http::HeaderMap::new();
-        unreadable.insert(
-            http::header::ACCEPT_ENCODING,
-            http::HeaderValue::from_bytes(&[b'g', b'z', 0xff]).expect("header bytes"),
-        );
-        assert_eq!(
-            encoding_class(&unreadable, every),
-            Some("unknown".to_string())
-        );
+    #[tokio::test]
+    async fn purge_prevents_old_fill_from_reappearing() {
+        static STORE: std::sync::LazyLock<MemoryCache> = std::sync::LazyLock::new(|| MemoryCache::new(4096, 1024));
+        let store: &'static MemoryCache = &STORE;
+        let key = CacheKey::new(b"https://example.test/a".to_vec(), "0#N2:1:l1:s1:g");
+        let mut miss = Box::new(Miss {
+            lease: store.fill.acquire().unwrap(),
+            version: 0,
+            key: map_key(&key),
+            primary: "https://example.test/a".into(),
+            meta: (Vec::new(), Vec::new()),
+            body: Vec::new(),
+            too_big: false,
+            store,
+        });
+        miss.write_body(Bytes::from_static(b"old response"), false).await.unwrap();
+        store.purge_matching(|url| url == "https://example.test/a");
+        assert!(matches!(miss.finish().await.unwrap(), MissFinishType::Created(0)));
+        assert!(store.get(&map_key(&key)).is_none());
+        assert_eq!(store.fill.stats().0, 0);
+        assert_eq!(store.fill.stats().1, 0);
     }
 
     #[test]
-    fn the_preference_is_put_on_the_wire_before_the_compressor_sees_it() {
-        let headers = |ae: &str| request_headers(&[("accept-encoding", ae)]);
-        let gzip_only = Codings {
-            gzip: Some(6),
-            ..Default::default()
-        };
-        let every = Codings {
-            br: Some(4),
-            zstd: Some(3),
-            gzip: Some(6),
-        };
-        // The compressor compresses with the first coding it parses, so that is the one that has to
-        // come first -- and only when reordering actually changes the answer.
+    fn concurrent_fill_reservations_release_on_drop() {
+        static BUDGET: std::sync::LazyLock<FillBudget> = std::sync::LazyLock::new(|| FillBudget::new(100));
+        let budget = &*BUDGET;
+        let mut first = budget.acquire().unwrap();
+        let mut second = budget.acquire().unwrap();
+        assert!(first.reserve(80));
+        assert!(!second.reserve(21));
+        assert_eq!(budget.stats(), (80, 2, 1, 0));
+        drop(first);
+        assert!(second.reserve(21));
+        drop(second);
+        assert_eq!(budget.stats(), (0, 0, 1, 0));
+    }
+
+    #[test]
+    fn encoding_quality_and_cache_variants() {
+        let codings = Codings { br: Some(4), zstd: Some(3), gzip: Some(6) };
+        let h = |value: &str| request_headers(&[("accept-encoding", value)]);
+        assert_eq!(codings.produced(&h("gzip;q=0")), None);
+        assert_eq!(codings.produced(&h("gzip;q=0.9, br;q=0.2")), Some("gzip"));
+        assert_eq!(codings.produced(&h("gzip;q=0.5, identity;q=1")), None);
+        assert_eq!(codings.produced(&h("*;q=0.5, br;q=0")), Some("zstd"));
+        assert_eq!(codings.produced(&h("gzip;q=garbage")), None);
+        assert_eq!(codings.offer(&h("gzip;q=0.9, br;q=0.2")), Some("gzip".into()));
+        assert!(!identity_allowed(&h("identity;q=0, *;q=0")));
+        assert!(identity_allowed(&h("gzip;q=0")));
+        assert!(identity_allowed(&request_headers(&[])));
+        assert_ne!(encoding_class(&h("gzip;q=0"), codings), encoding_class(&h("gzip"), codings));
+    }
+
+    #[test]
+    fn varying_raw_values_do_not_collide() {
+        let vary = named(&["x-tenant"]);
+        let absent = http::HeaderMap::new();
+        let dash = request_headers(&[("x-tenant", "-")]);
+        let empty = request_headers(&[("x-tenant", "")]);
+        let mut multiple = dash.clone();
+        multiple.append("x-tenant", http::HeaderValue::from_static("second"));
+        let mut opaque_a = http::HeaderMap::new();
+        let mut opaque_b = http::HeaderMap::new();
+        opaque_a.insert("x-tenant", http::HeaderValue::from_bytes(&[0x80]).unwrap());
+        opaque_b.insert("x-tenant", http::HeaderValue::from_bytes(&[0x81]).unwrap());
+        let keys = [&absent, &dash, &empty, &multiple, &opaque_a, &opaque_b]
+            .map(|headers| variant_key(headers, &vary));
+        for (i, key) in keys.iter().enumerate() {
+            for other in &keys[i + 1..] { assert_ne!(key, other); }
+        }
+    }
+
+    #[test]
+    fn namespaces_preserve_site_and_listener_boundaries() {
+        let a = namespace_tag("listen:a", "site:b", "one");
+        let b = namespace_tag("listen", "a:site:b", "one");
+        assert_ne!(a, b);
+        assert!(tag_for_site(&a, "site:b"));
+        assert!(!tag_for_site(&b, "site:b"));
+        assert!(tag_for_site(&namespace_tag("other", "site:b", "two"), "site:b"));
+    }
+
+    #[test]
+    fn second_precision_date_can_make_a_short_refresh_expire_quickly() {
+        let date = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        let received = date + Duration::from_millis(900);
+        let date_header = chrono::DateTime::<chrono::Utc>::from(date)
+            .format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let short = response(200, &[
+            ("cache-control", "max-age=1, stale-while-revalidate=30"),
+            ("date", &date_header),
+        ]);
+        let meta = meta_of(decide_at(&CachePolicy::default(), &short, false, received, Duration::ZERO));
+        assert_eq!(meta.fresh_until(), date + Duration::from_secs(1));
+        assert_eq!(meta.stale_while_revalidate_sec(), 30);
         assert_eq!(
-            every.offer(&headers("gzip, br")),
-            Some("br, gzip".to_owned())
+            (received + Duration::from_millis(600)).duration_since(meta.fresh_until()).unwrap(),
+            Duration::from_millis(500),
         );
-        assert_eq!(every.offer(&headers("br, gzip")), None, "already first");
-        assert_eq!(
-            every.offer(&headers("gzip, deflate, br, zstd")),
-            Some("br, gzip, zstd".to_owned()),
-            "the names it does not produce stay on the list, in the client's order"
-        );
-        assert_eq!(
-            gzip_only.offer(&headers("br, gzip")),
-            Some("gzip, br".to_owned()),
-            "a gzip-only proxy asks for gzip first even of a client that prefers brotli"
-        );
-        assert_eq!(
-            gzip_only.offer(&headers("br")),
-            None,
-            "nothing to produce for: the header goes to the compressor as it came"
-        );
-        assert_eq!(
-            Codings::default().offer(&headers("gzip")),
-            None,
-            "a location that compresses nothing rewrites nothing"
-        );
+
+        let longer = response(200, &[
+            ("cache-control", "max-age=3, stale-while-revalidate=30"),
+            ("date", &date_header),
+        ]);
+        let meta = meta_of(decide_at(&CachePolicy::default(), &longer, false, received, Duration::ZERO));
+        assert_eq!(meta.fresh_until(), date + Duration::from_secs(3));
+        assert_eq!(meta.fresh_until().duration_since(received).unwrap(), Duration::from_millis(2100));
+    }
+
+    #[test]
+    fn age_and_response_delay_reduce_freshness() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        let resp = response(200, &[("cache-control", "max-age=100"), ("age", "35")]);
+        let meta = meta_of(decide_at(&CachePolicy::default(), &resp, false, now, Duration::from_secs(5)));
+        assert_eq!(meta.fresh_until().duration_since(now).unwrap(), Duration::from_secs(60));
+        let expired = response(200, &[("cache-control", "max-age=20"), ("age", "35")]);
+        let meta = meta_of(decide_at(&CachePolicy::default(), &expired, false, now, Duration::ZERO));
+        assert_eq!(now.duration_since(meta.fresh_until()).unwrap(), Duration::from_secs(15));
+        let date = chrono::DateTime::<chrono::Utc>::from(now - Duration::from_secs(30))
+            .format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let dated = response(200, &[("cache-control", "max-age=100, must-revalidate"), ("date", &date), ("age", "10")]);
+        let meta = meta_of(decide_at(&CachePolicy::default(), &dated, false, now, Duration::from_secs(2)));
+        assert_eq!(meta.fresh_until().duration_since(now).unwrap(), Duration::from_secs(70));
     }
 }

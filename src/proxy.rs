@@ -80,6 +80,25 @@ const MAX_REWRITES: usize = 10;
 /// Read size when streaming a file from disk.
 const READ_CHUNK: usize = 64 * 1024;
 
+static STATIC_IO_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STATIC_IO_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(64)));
+
+pub fn static_io_rejected() -> u64 {
+    STATIC_IO_REJECTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+async fn static_io<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let Ok(permit) = STATIC_IO_SLOTS.clone().try_acquire_owned() else {
+        STATIC_IO_REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        task()
+    }).await.ok()
+}
+
 /// One proxy service per listener; the routing table only holds the sites bound to it.
 pub struct Orbweb {
     listen_id: String,
@@ -424,7 +443,11 @@ impl ProxyHttp for Orbweb {
             if ctx.raw_target.is_none() {
                 ctx.raw_target = Some(request_target(session).into_boxed_str());
             }
-            replace_path(session, &path);
+            if !replace_path(session, &path) {
+                ctx.status = 400;
+                respond_error(session, 400).await?;
+                return Ok(true);
+            }
         }
 
         // Snapshot the routing table. `arc_swap::Guard` is not `Send`, so it must not be held
@@ -483,7 +506,11 @@ impl ProxyHttp for Orbweb {
                         if ctx.orig_target.is_none() {
                             ctx.orig_target = Some(request_target(session).into_boxed_str());
                         }
-                        set_path(session, &target);
+                        if !set_path(session, &target) {
+                            ctx.status = 400;
+                            respond_error(session, 400).await?;
+                            return Ok(true);
+                        }
                         match site.match_location(&routing_path(session)) {
                             Some(next) if next.index != current.index => {
                                 current = next;
@@ -502,12 +529,18 @@ impl ProxyHttp for Orbweb {
                                     return Ok(true);
                                 }
                             }
-                            _ => break,
+                            Some(_) => break,
+                            None => {
+                                route = None;
+                                break;
+                            }
                         }
                     }
                 }
             }
-            route = Some(current);
+            if route.is_some() {
+                route = Some(current);
+            }
         }
 
         // The location's own `redirect_https`, on the location the request ended up in and ahead of
@@ -573,8 +606,15 @@ impl ProxyHttp for Orbweb {
             }
         }
 
-        if let Some(files) = &location.static_site {
-            ctx.status = serve_static(session, files, location).await?;
+        if location.static_site.is_some() {
+            if !cache::identity_allowed(&session.req_header().headers)
+                && coding_for(location, session.req_header()).is_none()
+            {
+                ctx.status = 406;
+                respond_error(session, 406).await?;
+                return Ok(true);
+            }
+            ctx.status = serve_static(session, &site, route.index).await?;
             return Ok(true);
         }
 
@@ -716,6 +756,14 @@ impl ProxyHttp for Orbweb {
             return Ok(());
         };
 
+        // HTTP/2 can carry the authority without a separate Host field. Preserve it when the
+        // upstream request is translated to HTTP/1, before configured header edits are applied.
+        if !upstream_request.headers.contains_key(header::HOST)
+            && let Some(authority) = session.req_header().uri.authority()
+        {
+            upstream_request.insert_header(header::HOST, authority.as_str()).ok();
+        }
+
         // These three headers are the reason an upstream can name its client, so they go out on
         // every proxied request — which also makes them the most expensive thing in this file that
         // a request pays for. Each value below is built without an allocation that can be avoided:
@@ -738,10 +786,9 @@ impl ProxyHttp for Orbweb {
                 )
                 .ok();
             if let Some(host) = session.req_header().headers.get(&header::HOST) {
-                let host = host.clone();
-                upstream_request
-                    .insert_header("X-Forwarded-Host", host)
-                    .ok();
+                upstream_request.insert_header("X-Forwarded-Host", host.clone()).ok();
+            } else if let Some(authority) = session.req_header().uri.authority() {
+                upstream_request.insert_header("X-Forwarded-Host", authority.as_str()).ok();
             }
         }
 
@@ -792,16 +839,15 @@ impl ProxyHttp for Orbweb {
                 .location(ctx)
                 .and_then(|location| compressor(location.codings, session.req_header()));
         }
-        let Some(encoder) = ctx.compress.as_mut() else {
-            return Ok(());
-        };
-        // A response with no body must not leave an encoder half-used: `end` takes the ctx past the
-        // body phase. `304` is the one that matters -- revalidation answers with headers only, and
-        // it is most of what a compressing location says all day.
         let status = upstream_response.status.as_u16();
-        encoder
-            .ctx
-            .response_header_filter(upstream_response, matches!(status, 204 | 304));
+        if let Some(encoder) = ctx.compress.as_mut() {
+            encoder.filter_header(upstream_response, matches!(status, 204 | 304));
+        }
+        if !matches!(status, 100..=199 | 204 | 304)
+            && !cache::response_encoding_allowed(&session.req_header().headers, &upstream_response.headers)
+        {
+            return Err(Error::new(HTTPStatus(406)));
+        }
         Ok(())
     }
 
@@ -824,9 +870,7 @@ impl ProxyHttp for Orbweb {
         // The encoder answers `None` for a chunk it has swallowed without producing bytes, which is
         // normal mid-stream. The last call -- no data, stream ended -- is where the footer comes
         // from, so a response that ends without it is a truncated gzip stream, not a short one.
-        if let Some(compressed) = encoder.encode(body.as_ref(), end_of_stream) {
-            *body = Some(compressed);
-        }
+        encoder.filter_body(body, end_of_stream);
         Ok(None)
     }
 
@@ -882,7 +926,9 @@ impl ProxyHttp for Orbweb {
             // `clear_response_headers` drop it: it exists to make cache behaviour visible in a
             // curl, not to be a contract.
             if location.cache.is_some() {
-                let verdict = if !cache_eligible(session.req_header()) {
+                let verdict = if !cache_eligible(session.req_header())
+                    || ctx.site.as_ref().and_then(|site| site.cache_epoch.get()).is_none()
+                {
                     "BYPASS"
                 } else if ctx.stale_on_error {
                     // The origin is failing; the body going out is the one already in the store.
@@ -924,7 +970,9 @@ impl ProxyHttp for Orbweb {
         if self.location(ctx).and_then(|l| l.cache.as_ref()).is_none() {
             return Ok(());
         }
-        if !cache_eligible(session.req_header()) {
+        if !cache_eligible(session.req_header())
+            || ctx.site.as_ref().and_then(|site| site.cache_epoch.get()).is_none()
+        {
             return Ok(());
         }
         // The lock is not optional in practice: without it pingora never enters the
@@ -970,10 +1018,13 @@ impl ProxyHttp for Orbweb {
             Some(query) => format!("{scheme}://{host}{path}?{query}"),
             None => format!("{scheme}://{host}{path}"),
         };
-        let mut tag = match self.location(ctx).and_then(|l| l.cache.as_ref()) {
-            Some(policy) => cache::variant_key(&req.headers, &policy.vary),
-            None => String::new(),
-        };
+        let site = ctx.site.as_ref().ok_or_else(|| Error::new_str("cache key requested without a site"))?;
+        let generation = site.cache_epoch.get()
+            .ok_or_else(|| Error::new_str("cache generation is not initialized"))?;
+        let mut tag = cache::namespace_tag(&self.listen_id, &site.name, generation);
+        if let Some(policy) = self.location(ctx).and_then(|l| l.cache.as_ref()) {
+            tag.push_str(&cache::variant_key(&req.headers, &policy.vary));
+        }
         // A compressing location stores one coding's bytes, not the response, and a hit never
         // reaches the compressor -- so what identifies those bytes is what this client can decode.
         // Keyed on the coding orbweb would produce instead, a body whose coding a backend chose for
@@ -987,7 +1038,8 @@ impl ProxyHttp for Orbweb {
             tag.push_str(&class);
             tag.push('\u{1}');
         }
-        Ok(CacheKey::new(key, tag))
+        let version = self.cache.map(|store| store.purge_version()).unwrap_or_default();
+        Ok(CacheKey::new(key, format!("{version}#{tag}")))
     }
 
     /// Whether an expired body already in the store may answer while it is refreshed.
@@ -1035,7 +1087,13 @@ impl ProxyHttp for Orbweb {
             .req_header()
             .headers
             .contains_key(header::AUTHORIZATION);
-        Ok(cache::decide(policy, resp, authorization))
+        Ok(cache::decide_at(
+            policy,
+            resp,
+            authorization,
+            std::time::SystemTime::now(),
+            ctx.upstream_start.map(|start| start.elapsed()).unwrap_or_default(),
+        ))
     }
 
     /// Count connect failures and cap retries at the upstream's `retries`.
@@ -1287,9 +1345,7 @@ fn opt_str(value: &str) -> Option<&str> {
 /// write, and a `HEAD` that describes a different representation than its `GET` is the same bug as
 /// the `304` [`staticfile::describe_variant`] exists to avoid).
 fn compressor(codings: Codings, req: &RequestHeader) -> Option<Encoder> {
-    if codings.none() {
-        return None;
-    }
+    let coding = codings.produced(&req.headers)?;
     let mut encoder = ResponseCompressionCtx::new(0, false, false);
     if let Some(level) = codings.gzip {
         encoder.adjust_algorithm_level(Algorithm::Gzip, level);
@@ -1311,7 +1367,8 @@ fn compressor(codings: Codings, req: &RequestHeader) -> Option<Encoder> {
         None => encoder.request_filter(req),
     }
     Some(Encoder {
-        coding: codings.produced(&req.headers),
+        coding: Some(coding),
+        active: false,
         ctx: encoder,
     })
 }
@@ -1324,6 +1381,7 @@ fn compressor(codings: Codings, req: &RequestHeader) -> Option<Encoder> {
 struct Encoder {
     ctx: ResponseCompressionCtx,
     coding: Option<&'static str>,
+    active: bool,
 }
 
 /// The end of a brotli stream: an empty final block. `ISLAST` and `ISLASTEMPTY`, two bits written
@@ -1333,6 +1391,18 @@ const BROTLI_END: &[u8] = &[0x03];
 impl Encoder {
     fn is_header_phase(&self) -> bool {
         self.ctx.is_header_phase()
+    }
+
+    fn filter_header(&mut self, response: &mut ResponseHeader, end: bool) {
+        let already_encoded = response.headers.contains_key(header::CONTENT_ENCODING);
+        self.ctx.response_header_filter(response, end);
+        self.active = !already_encoded && response.headers.contains_key(header::CONTENT_ENCODING);
+    }
+
+    fn filter_body(&mut self, body: &mut Option<Bytes>, end: bool) {
+        if self.active {
+            *body = self.encode(body.as_ref(), end);
+        }
     }
 
     /// One chunk through pingora's encoder, plus the byte pingora forgets.
@@ -1483,7 +1553,7 @@ fn cache_eligible(req: &RequestHeader) -> bool {
     // §5.2.1.4 says such a request has to be revalidated with the origin; bypassing the cache is
     // the honest reading of that, and it keeps `X-Cache: BYPASS` true rather than a lie.
     if let Some(control) = CacheControl::from_headers_named("cache-control", &req.headers)
-        && (control.no_cache() || matches!(control.max_age(), Ok(Some(0))))
+        && (control.no_store() || control.no_cache() || matches!(control.max_age(), Ok(Some(0))))
     {
         return false;
     }
@@ -1707,29 +1777,32 @@ fn content_length(session: &Session) -> Option<u64> {
 /// unless the target carries a `?` of its own; a target ending in `?` drops it, which is nginx's
 /// spelling for "rewrite the path, throw the arguments away". A target that still names a host
 /// is a redirect, rejected by `check`, so only a path reaches here.
-fn set_path(session: &mut Session, target: &str) {
-    let (target, own_query) = match target.split_once('?') {
-        // A bare `?` at the end asks for the arguments to be dropped, so it does not survive
-        // into the new target as an empty query.
-        Some((path, "")) => (path.to_string(), true),
-        Some((path, query)) => (format!("{path}?{query}"), true),
-        None => (target.to_string(), false),
-    };
-    let path = match target.split_once("://") {
-        Some((_, rest)) => match rest.find('/') {
-            Some(index) => &rest[index..],
-            None => "/",
-        },
-        None => target.as_str(),
-    };
-    let with_query = match (own_query, session.req_header().uri.query()) {
-        (true, _) | (false, None | Some("")) => path.to_string(),
-        (false, Some(query)) => format!("{path}?{query}"),
-    };
-    match with_query.parse::<http::Uri>() {
-        Ok(uri) => session.req_header_mut().set_uri(uri),
-        Err(e) => log::warn!("rewrite target `{target}` is not a usable path: {e}"),
+fn set_path(session: &mut Session, target: &str) -> bool {
+    match rewrite_uri(&session.req_header().uri, target) {
+        Some(uri) => {
+            session.req_header_mut().set_uri(uri);
+            true
+        }
+        None => false,
     }
+}
+
+fn rewrite_uri(current: &http::Uri, target: &str) -> Option<http::Uri> {
+    let (path, query) = match target.split_once('?') {
+        Some((path, "")) => (path, None),
+        Some((path, query)) => (path, Some(query)),
+        None => (target, current.query()),
+    };
+    if !path.starts_with('/') || path.contains('#') {
+        return None;
+    }
+    let normalized = staticfile::normalize_path(path);
+    let path = normalized.as_deref().unwrap_or(path);
+    let target = match query {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_owned(),
+    };
+    rebuilt_uri(current, &target).ok()
 }
 
 /// Replace the request path with a normalised spelling of itself, query string untouched.
@@ -1740,18 +1813,21 @@ fn set_path(session: &mut Session, target: &str) {
 /// A request line in absolute form (`GET http://host/a//b`) comes back out in origin-form, which is
 /// what a reverse proxy forwards to a backend anyway -- nginx builds the upstream request from the
 /// normalised URI and never from the original line either.
-fn replace_path(session: &mut Session, path: &str) {
+fn replace_path(session: &mut Session, path: &str) -> bool {
     let current = session.req_header().uri.clone();
     let target = match current.query() {
         Some(query) => format!("{path}?{query}"),
         None => path.to_string(),
     };
     match rebuilt_uri(&current, &target) {
-        Ok(uri) => session.req_header_mut().set_uri(uri),
-        // Nothing downstream can be fooled by a path this refused to build, because it is the path
-        // the client sent that keeps being used; say so, since the guard that path skipped is the
-        // interesting part.
-        Err(e) => log::warn!("normalised path `{path}` is not a usable URI path: {e}"),
+        Ok(uri) => {
+            session.req_header_mut().set_uri(uri);
+            true
+        }
+        Err(e) => {
+            log::warn!("normalised path `{path}` is not a usable URI path: {e}");
+            false
+        }
     }
 }
 
@@ -1844,19 +1920,22 @@ fn expand_vars(template: &str, session: &Session) -> String {
 }
 
 /// Serve a `root`/`alias` location; returns the status written downstream, for the log.
-async fn serve_static(
-    session: &mut Session,
-    files: &StaticSite,
-    location: &Location,
-) -> Result<u16> {
-    let decision = {
-        let req = session.req_header();
-        let info = RequestInfo {
-            path: req.uri.path(),
-            method: req.method.as_str(),
-            headers: &req.headers,
-        };
-        files.decide(&location.path, &info)
+async fn serve_static(session: &mut Session, site: &Arc<Site>, index: usize) -> Result<u16> {
+    let location = &site.locations[index];
+    let request_path = session.req_header().uri.path().to_owned();
+    let method = session.req_header().method.as_str().to_owned();
+    let decision_site = Arc::clone(site);
+    let decision = match static_io(move || {
+        let location = &decision_site.locations[index];
+        let headers = http::HeaderMap::new();
+        let info = RequestInfo { path: &request_path, method: &method, headers: &headers };
+        location.static_site.as_ref().expect("static location").decide(&location.path, &info)
+    }).await {
+        Some(decision) => decision,
+        None => {
+            respond_error(session, 503).await?;
+            return Ok(503);
+        }
     };
     match decision {
         Decision::Redirect {
@@ -1887,7 +1966,21 @@ async fn serve_static(
         }
         Decision::Autoindex { dir } => {
             let path = session.req_header().uri.path().to_string();
-            let body = match staticfile::render_autoindex(&dir, &path) {
+            let listing_site = Arc::clone(site);
+            let listing_dir = dir.clone();
+            let result = static_io(move || {
+                let files = listing_site.locations[index].static_site.as_ref().expect("static location");
+                let directory = files.open_beneath(&listing_dir)?;
+                if !directory.metadata()?.is_dir() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+                }
+                staticfile::render_autoindex(directory, &path)
+            }).await;
+            let Some(result) = result else {
+                respond_error(session, 503).await?;
+                return Ok(503);
+            };
+            let body = match result {
                 Ok(body) => body,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     respond_error(session, 404).await?;
@@ -1934,6 +2027,10 @@ async fn serve_static(
                     compress = None;
                 }
             }
+            if compress.is_none() && !cache::identity_allowed(&session.req_header().headers) {
+                respond_error(session, 406).await?;
+                return Ok(406);
+            }
             apply_location_headers(&mut header, location);
             session.write_response_header(Box::new(header), end).await?;
             if !end {
@@ -1941,7 +2038,7 @@ async fn serve_static(
             }
             Ok(200)
         }
-        Decision::Serve { path } => serve_file(session, &path, location, files).await,
+        Decision::Serve { path } => serve_file(session, &path, site, index).await,
     }
 }
 
@@ -2103,49 +2200,55 @@ struct Opened {
 
 /// Open a file, take its metadata off the descriptor, and read it when it is small.
 ///
-/// Three syscalls, run on the worker instead of handed to `spawn_blocking`. For a file that fits
-/// in one chunk the read is a page-cache copy, and the pool round trip cost more than the work it
-/// dispatched: on the static bench (`ab -n 40000 -c 50`, 2 workers, Linux/arm64) that change alone
-/// took 30.3k -> 46.6k RPS on fresh connections and 34.8k -> 78.0k with keepalive, and the process
-/// from 42 threads to 7. nginx -- the comparison in docs/11 -- does the same thing: its default is
-/// a synchronous `pread` on the worker. The exposure is bounded the same way: nothing bigger than a
-/// chunk is read here, a larger file is streamed from the blocking pool below, so a slow device can
-/// hold a worker over one small file, not over a download.
-fn open_static(path: &Path) -> std::io::Result<Opened> {
-    let file = std::fs::File::open(path)?;
+/// Called in the bounded blocking pool; rejects special files before reading their contents.
+fn open_static(files: &StaticSite, path: &Path) -> std::io::Result<Opened> {
+    use std::os::unix::fs::MetadataExt;
+    let file = files.open_beneath(path)?;
     let meta = file.metadata()?;
-    let head = if meta.len() <= READ_CHUNK as u64 {
-        // A regular file answers a read with everything up to EOF, so one call covers the file.
-        let mut head = vec![0u8; meta.len() as usize];
-        // `&File` reads through the descriptor without taking it, so the caller keeps the file. A
-        // directory, or a file that will not answer, reads as nothing: the streaming path below
-        // reports that failure, as it did before this function existed.
-        let read = std::io::Read::read(&mut &file, &mut head).unwrap_or_default();
-        head.truncate(read);
-        head
-    } else {
-        Vec::new()
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not a regular file"));
+    }
+    let file_meta = FileMeta {
+        len: meta.len(),
+        mtime: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        is_dir: false,
     };
-    Ok(Opened {
-        meta: FileMeta {
-            len: meta.len(),
-            mtime: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-            is_dir: meta.is_dir(),
-        },
-        file: Some(file),
-        head: Bytes::from(head),
-    })
+    // The descriptor has already been opened beneath the root. Cache identity comes from that
+    // descriptor, never from a sidecar name that might have failed to open or from a path raced
+    // after authorization. ctime changes on replacement and in-place writes.
+    let key = std::path::PathBuf::from(format!("/{}/{}/{}/{}/{}/{}/{}",
+        meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.mtime(), meta.mtime_nsec(), meta.len()));
+    if let Some((head, cached_meta)) = crate::filecache::handle().and_then(|cache| cache.get(&key))
+        && cached_meta == file_meta
+    {
+        return Ok(Opened { meta: file_meta, file: None, head });
+    }
+    let head = if meta.len() <= READ_CHUNK as u64 {
+        let mut head = vec![0u8; meta.len() as usize];
+        std::io::Read::read_exact(&mut &file, &mut head)?;
+        let bytes = Bytes::from(head);
+        if let Ok(after) = file.metadata()
+            && after.dev() == meta.dev() && after.ino() == meta.ino()
+            && after.ctime() == meta.ctime() && after.ctime_nsec() == meta.ctime_nsec()
+            && after.mtime() == meta.mtime() && after.mtime_nsec() == meta.mtime_nsec()
+            && after.len() == meta.len()
+            && let Some(cache) = crate::filecache::handle()
+        {
+            cache.put(&key, bytes.clone(), file_meta);
+        }
+        bytes
+    } else {
+        Bytes::new()
+    };
+    Ok(Opened { meta: file_meta, file: Some(file), head })
 }
 
 /// Stream one file, honouring `If-None-Match`/`If-Modified-Since` (304) and a single `Range`
 /// (206). The body is copied in 64 KiB pieces, so a large download does not have to fit in
 /// memory.
-async fn serve_file(
-    session: &mut Session,
-    path: &Path,
-    location: &Location,
-    files: &StaticSite,
-) -> Result<u16> {
+async fn serve_file(session: &mut Session, path: &Path, site: &Arc<Site>, index: usize) -> Result<u16> {
+    let location = &site.locations[index];
+    let files = location.static_site.as_ref().expect("static location");
     // Which bytes answer this request: the file, or the precompressed one the operator shipped
     // beside it. The sidecar is opened first, so a file that has one costs one open rather than
     // two. Any failure on it -- missing, unreadable, not even a regular file -- falls through to
@@ -2162,68 +2265,40 @@ async fn serve_file(
     // the wire means a promised length and no body), and it may not be a symlink -- the
     // containment `decide` proved was about the file the configuration names, and nothing here has
     // proven where this link points.
-    let sidecar = coding
-        .and_then(|coding| staticfile::sidecar(path, coding))
-        .filter(|found| std::fs::symlink_metadata(found).is_ok_and(|meta| meta.is_file()));
-    let mut served = path;
+    let candidate = coding.and_then(|coding| staticfile::sidecar(path, coding));
     // The coding the bytes on the wire carry because a sidecar stood in for the configured file --
     // `Content-Encoding` says this, not a hard-coded `gzip`, which is how the second and third
     // coding got left out the first time this was written.
-    let mut precompressed: Option<&'static str> = None;
-    let cache = crate::filecache::handle();
-    let wanted = sidecar.as_deref().unwrap_or(path);
-    // The byte cache is asked for whichever file this request would open -- the sidecar when there
-    // is one -- because a hit answers it without a single filesystem call. That is what the window
-    // buys; what it costs is on the key: a file rewritten in place can be served, bytes and
-    // validators together, up to one window stale.
-    //
-    // Open before anything goes downstream: a file the worker can stat but not read is a 403,
-    // which a half-written 200 cannot say afterwards. The metadata then comes from the same
-    // descriptor, so the size and validators describe the bytes actually being streamed.
-    let opened = match cache.and_then(|cache| cache.get(wanted)) {
-        Some((head, meta)) => {
-            if sidecar.is_some() {
-                served = wanted;
-                precompressed = coding;
-            }
-            Opened {
-                meta,
-                file: None,
-                head,
-            }
+    let original = path.to_path_buf();
+    let open_site = Arc::clone(site);
+    let result = static_io(move || {
+        let files = open_site.locations[index].static_site.as_ref().expect("static location");
+        if let Some(candidate) = candidate
+            && std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_file())
+            && let Ok(opened) = open_static(files, &candidate)
+        {
+            return Ok((opened, candidate, true));
         }
-        None => match sidecar.as_deref().map(open_static) {
-            Some(Ok(found)) => {
-                served = sidecar.as_deref().unwrap_or(path);
-                precompressed = coding;
-                found
-            }
-            _ => match open_static(path) {
-                Ok(opened) => opened,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    respond_error(session, 404).await?;
-                    return Ok(404);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    respond_error(session, 403).await?;
-                    return Ok(403);
-                }
-                Err(e) => {
-                    return Err(Error::new_str("static file open failed")
-                        .more_context(format!("{}: {e}", path.display())));
-                }
-            },
-        },
+        open_static(files, &original).map(|opened| (opened, original, false))
+    }).await;
+    let Some(result) = result else {
+        respond_error(session, 503).await?;
+        return Ok(503);
     };
-    // A file that came off the disk in one read is worth remembering for a window: the next request
-    // for it does no filesystem call at all. Only whole reads are offered, so a file big enough to
-    // be streamed is never half-cached, and neither is a read that came up short.
-    if let Some(cache) = cache
-        && opened.file.is_some()
-        && opened.head.len() as u64 == opened.meta.len
-    {
-        cache.put(wanted, opened.head.clone(), opened.meta);
-    }
+    let (opened, served, is_sidecar) = match result {
+        Ok(result) => result,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            respond_error(session, 404).await?;
+            return Ok(404);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            respond_error(session, 403).await?;
+            return Ok(403);
+        }
+        Err(e) => return Err(Error::new_str("static file open failed")
+            .more_context(format!("{}: {e}", path.display()))),
+    };
+    let precompressed = if is_sidecar { coding } else { None };
     let meta = opened.meta;
     // The answer depends on `Accept-Encoding` whenever this location compresses and these are the
     // kind of bytes it would compress. The header goes on the plain variant too: a cache that never
@@ -2241,7 +2316,7 @@ async fn serve_file(
         };
         // 排版从缓存里拿。校验符按真正发出去的那份字节算(可能是 sidecar 的 fstat),类型按被它
         // 代表的那个名字说:客户端解开的是它要的那个文件。
-        let template = files.header_template_as(served, path, &meta);
+        let template = files.header_template_as(&served, path, &meta);
         let mut header =
             staticfile::response_header(path, &meta, &info, Some(&template), &files.mime);
         if let Some(coding) = precompressed {
@@ -2297,6 +2372,10 @@ async fn serve_file(
         // Several ranges at once are one multipart body, not one range: the envelope replaces the
         // header this one was built with.
         RangeOutcome::Multiple(ranges) if precompressed.is_none() => {
+            if !cache::identity_allowed(&session.req_header().headers) {
+                respond_error(session, 406).await?;
+                return Ok(406);
+            }
             return serve_multipart(session, header, path, &meta, ranges, location, opened).await;
         }
         // Whole bytes, which is also the answer to a multi-range request for a precompressed file:
@@ -2341,6 +2420,12 @@ async fn serve_file(
         if !header.headers.contains_key(header::CONTENT_ENCODING) {
             compress = None;
         }
+    }
+    if precompressed.is_none() && compress.is_none()
+        && !cache::identity_allowed(&session.req_header().headers)
+    {
+        respond_error(session, 406).await?;
+        return Ok(406);
     }
     apply_location_headers(&mut header, location);
     session
@@ -2428,6 +2513,27 @@ mod tests {
     }
 
     #[test]
+    fn request_no_store_bypasses_cache() {
+        let mut req = RequestHeader::build(Method::GET, b"/", None).unwrap();
+        assert!(cache_eligible(&req));
+        req.insert_header(header::CACHE_CONTROL, "no-store").unwrap();
+        assert!(!cache_eligible(&req));
+    }
+
+    #[test]
+    fn rewrite_normalizes_and_preserves_authority_and_query() {
+        let current: http::Uri = "https://example.test/open?old=1".parse().unwrap();
+        let rewritten = rewrite_uri(&current, "/%2fprivate/a/../secret").unwrap();
+        assert_eq!(rewritten.authority().unwrap().as_str(), "example.test");
+        assert_eq!(rewritten.path(), "/private/secret");
+        assert_eq!(rewritten.query(), Some("old=1"));
+        assert_eq!(rewrite_uri(&rewritten, "/other?new=2").unwrap().query(), Some("new=2"));
+        assert_eq!(rewrite_uri(&rewritten, "/other?").unwrap().query(), None);
+        assert!(rewrite_uri(&current, "https://other.test/x").is_none());
+        assert!(rewrite_uri(&current, "relative").is_none());
+    }
+
+    #[test]
     fn normalising_the_path_keeps_the_authority_that_carries_the_h2_host() {
         // An h2 request carries its host in the URI's authority (`:authority`) and sends no `Host`
         // header, so dropping the authority during a path rewrite sends the request to the default
@@ -2477,7 +2583,7 @@ mod tests {
         headers
             .append_header(header::CONTENT_LENGTH, plain.to_string())
             .unwrap();
-        encoder.ctx.response_header_filter(&mut headers, false);
+        encoder.filter_header(&mut headers, false);
         assert!(
             headers.headers.contains_key(header::CONTENT_ENCODING),
             "the encoder took the job"
@@ -2485,8 +2591,9 @@ mod tests {
         let last = chunks.len() - 1;
         let mut out = Vec::new();
         for (i, chunk) in chunks.iter().enumerate() {
-            let body = Bytes::from(chunk.to_string());
-            if let Some(bytes) = encoder.encode(Some(&body), i == last) {
+            let mut body = Some(Bytes::from(chunk.to_string()));
+            encoder.filter_body(&mut body, i == last);
+            if let Some(bytes) = body {
                 out.extend_from_slice(&bytes);
             }
         }
@@ -2496,6 +2603,70 @@ mod tests {
     /// A body over the encoder's own floor and over one brotli block.
     fn body() -> String {
         "orbweb compresses on the way out ".repeat(24)
+    }
+
+    #[test]
+    fn an_empty_terminal_chunk_closes_each_encoded_stream() {
+        let plain = "small chunk ".repeat(12);
+        for (coding, codings) in [
+            ("gzip", Codings { gzip: Some(6), ..Default::default() }),
+            ("br", Codings { br: Some(4), ..Default::default() }),
+            ("zstd", Codings { zstd: Some(3), ..Default::default() }),
+        ] {
+            let mut encoder = compressor(codings, &request(coding)).unwrap();
+            let mut headers = ResponseHeader::build(200, Some(2)).unwrap();
+            headers.insert_header(header::CONTENT_TYPE, "text/plain").unwrap();
+            headers.insert_header(header::CONTENT_LENGTH, plain.len().to_string()).unwrap();
+            encoder.filter_header(&mut headers, false);
+            let mut data = Some(Bytes::copy_from_slice(plain.as_bytes()));
+            encoder.filter_body(&mut data, false);
+            let mut encoded = data.map(|bytes| bytes.to_vec()).unwrap_or_default();
+            let mut end = None;
+            encoder.filter_body(&mut end, true);
+            if let Some(bytes) = end { encoded.extend_from_slice(&bytes); }
+            let mut decoded = Vec::new();
+            match coding {
+                "gzip" => { flate2::read::GzDecoder::new(&encoded[..]).read_to_end(&mut decoded).unwrap(); }
+                "br" => { brotli::Decompressor::new(&encoded[..], 4096).read_to_end(&mut decoded).unwrap(); }
+                "zstd" => { decoded = zstd::stream::decode_all(&encoded[..]).unwrap(); }
+                _ => unreachable!(),
+            }
+            assert_eq!(decoded, plain.as_bytes(), "{coding}");
+        }
+    }
+
+    #[test]
+    fn existing_encoding_is_not_modified_or_given_a_brotli_footer() {
+        let mut encoder = compressor(Codings { br: Some(4), ..Default::default() }, &request("br")).unwrap();
+        let mut response = ResponseHeader::build(200, Some(3)).unwrap();
+        response.insert_header(header::CONTENT_TYPE, "text/plain").unwrap();
+        response.insert_header(header::CONTENT_LENGTH, "100").unwrap();
+        response.insert_header(header::CONTENT_ENCODING, "gzip").unwrap();
+        encoder.filter_header(&mut response, false);
+        let mut body = Some(Bytes::from_static(b"already encoded"));
+        encoder.filter_body(&mut body, true);
+        assert_eq!(body, Some(Bytes::from_static(b"already encoded")));
+    }
+
+    #[test]
+    fn small_chunks_decode_without_raw_bytes_for_every_coding() {
+        let chunks = vec!["tiny chunk "; 128];
+        let expected = chunks.concat();
+        for (coding, codings) in [
+            ("gzip", Codings { gzip: Some(6), ..Default::default() }),
+            ("br", Codings { br: Some(4), ..Default::default() }),
+            ("zstd", Codings { zstd: Some(3), ..Default::default() }),
+        ] {
+            let encoded = compress(codings, coding, &chunks);
+            let mut plain = Vec::new();
+            match coding {
+                "gzip" => { flate2::read::GzDecoder::new(&encoded[..]).read_to_end(&mut plain).unwrap(); }
+                "br" => { brotli::Decompressor::new(&encoded[..], 4096).read_to_end(&mut plain).unwrap(); }
+                "zstd" => { plain = zstd::stream::decode_all(&encoded[..]).unwrap(); }
+                _ => unreachable!(),
+            }
+            assert_eq!(plain, expected.as_bytes(), "{coding}");
+        }
     }
 
     #[test]

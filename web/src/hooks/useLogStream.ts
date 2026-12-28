@@ -34,6 +34,7 @@ export interface LogStream {
   problem: string | null;
   /** 这次连接里被告知丢掉的行数(环形缓冲写满,或者这条流读不过来) */
   dropped: number;
+  generationReset: boolean;
   hello: LogHello | null;
   /** 立刻重连:接着上次的行号要,所以既不重复也不漏 */
   restart: () => void;
@@ -45,6 +46,15 @@ interface Frame {
   event: string;
   id: string | null;
   data: string;
+}
+
+/** New servers include a process generation; old numeric ids remain readable during upgrades. */
+export function parseLogId(id: string | null): { generation: string; seq: number } | null {
+  if (!id) return null;
+  const match = /^(?:([0-9a-f]{32}):)?([0-9]+)$/.exec(id);
+  if (!match) return null;
+  const seq = Number(match[2]);
+  return Number.isSafeInteger(seq) ? { generation: match[1] ?? "", seq } : null;
 }
 
 /** 一帧 SSE。注释帧(`: ping`)与没有 data 的帧返回 null */
@@ -69,7 +79,8 @@ export function parseFrame(raw: string): Frame | null {
 
 /** 按空行切帧;换行符可能是 CRLF,所以先统一。第二个返回值是没切完的半帧 */
 export function splitFrames(buffer: string): [string[], string] {
-  const text = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  // A CR at the end of a chunk might be the first half of CRLF; keep it until the next chunk.
+  const text = buffer.replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
   const frames = text.split("\n\n");
   return [frames.slice(0, -1), frames[frames.length - 1]];
 }
@@ -95,18 +106,20 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
   const [state, setState] = useState<StreamState>("idle");
   const [problem, setProblem] = useState<string | null>(null);
   const [dropped, setDropped] = useState(0);
+  const [generationReset, setGenerationReset] = useState(false);
   const [hello, setHello] = useState<LogHello | null>(null);
   const [nonce, setNonce] = useState(0);
-  /** 已经显示到第几行:重连时作为 `Last-Event-ID` 交回去 */
-  const lastSeq = useRef(0);
+  /** 完整游标包含进程代际,不能只用进程内序号重连。 */
+  const lastId = useRef<string | null>(null);
 
   // 换一种日志就是换一条流:上一种的行留在屏幕上,只会让人以为它们属于这一种
   useEffect(() => {
     setLines([]);
     setHello(null);
     setDropped(0);
+    setGenerationReset(false);
     setProblem(null);
-    lastSeq.current = 0;
+    lastId.current = null;
   }, [kind]);
 
   useEffect(() => {
@@ -132,7 +145,11 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
       }
       if (frame.event === "gap") {
         try {
-          const gap = JSON.parse(frame.data) as { dropped?: number };
+          const gap = JSON.parse(frame.data) as { dropped?: number; reason?: string };
+          if (gap.reason === "generation") {
+            setGenerationReset(true);
+            lastId.current = parseLogId(frame.id) ? frame.id : null;
+          }
           setDropped((held) => held + (gap.dropped ?? 0));
         } catch {
           setProblem("orbweb 的 gap 事件不是 JSON");
@@ -141,10 +158,12 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
       }
       // 事件名就是日志种类,所以这里不用猜一行日志属于哪一种(见 docs/07 的 /logs/stream)
       if (frame.event !== "access" && frame.event !== "error") return;
-      const seq = Number(frame.id);
-      if (!Number.isFinite(seq) || seq <= lastSeq.current) return;
-      lastSeq.current = seq;
-      const line: LogLine = { seq, kind: frame.event, text: frame.data };
+      const cursor = parseLogId(frame.id);
+      if (!cursor || !frame.id) return;
+      const previous = parseLogId(lastId.current);
+      if (previous && previous.generation === cursor.generation && cursor.seq <= previous.seq) return;
+      lastId.current = frame.id;
+      const line: LogLine = { id: frame.id, seq: cursor.seq, kind: frame.event, text: frame.data };
       // 每次都给 React 一个新数组:往当前那个数组上 push,引用没变,渲染就被跳过了
       // —— 行号一路前进,屏幕却停在旧行数,是最难看出来的一种坏法。
       setLines((held) => {
@@ -157,7 +176,7 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
       setState("connecting");
       const headers: Record<string, string> = { accept: "text/event-stream" };
       // 只有重连才带:第一次打开要的是尾巴,不是从进程写下的第一行开始
-      if (lastSeq.current > 0) headers["last-event-id"] = String(lastSeq.current);
+      if (lastId.current) headers["last-event-id"] = lastId.current;
       const query = new URLSearchParams({ kind, tail: String(tail) });
       if (!follow) query.set("follow", "0");
       try {
@@ -216,5 +235,5 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
   }, []);
   const clear = useCallback(() => setLines([]), []);
 
-  return { lines, state, problem, dropped, hello, restart, clear };
+  return { lines, state, problem, dropped, generationReset, hello, restart, clear };
 }

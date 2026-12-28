@@ -1,10 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { parseFrame, splitFrames } from "./useLogStream";
+import { parseFrame, parseLogId, splitFrames } from "./useLogStream";
 
 /**
  * 这两个函数只有一件事可错:**一帧日志不能凭空消失,也不能变成半行**。而它们读的正是
  * `/logs/stream` 的字节,所以后端一改事件名、浏览器一-个 chunk 切在帧中间,都在这里见分晓。
  */
+
+describe("parseLogId", () => {
+  it("keeps generation-qualified cursors distinct and accepts legacy numeric cursors", () => {
+    expect(parseLogId("0123456789abcdef0123456789abcdef:42")).toEqual({ generation: "0123456789abcdef0123456789abcdef", seq: 42 });
+    expect(parseLogId("42")).toEqual({ generation: "", seq: 42 });
+    expect(parseLogId("bad:42")).toBeNull();
+  });
+});
 describe("parseFrame", () => {
   it("读出一行日志的事件名、行号与正文", () => {
     const frame = parseFrame('event: access\nid: 42\ndata: [2026-12-24 20:21:53 +0800] 127.0.0.1 - - "GET /x HTTP/1.1" 404 23 "-" "curl/8.7.1"');
@@ -57,5 +65,13 @@ describe("splitFrames", () => {
   it("认 CRLF 换行", () => {
     const [frames] = splitFrames("event: access\r\nid: 7\r\ndata: crlf\r\n\r\n");
     expect(parseFrame(frames[0])).toEqual({ event: "access", id: "7", data: "crlf" });
+  });
+
+  it("does not split a CRLF pair across chunks into an empty line", () => {
+    const [first, rest] = splitFrames("event: access\r");
+    expect(first).toEqual([]);
+    const [frames, tail] = splitFrames(rest + "\nid: 7\r\ndata: crlf\r\n\r\n");
+    expect(frames.map(parseFrame)).toEqual([{ event: "access", id: "7", data: "crlf" }]);
+    expect(tail).toBe("");
   });
 });

@@ -66,6 +66,18 @@ pub struct ServerConfig {
     /// The same for *downstream* TLS handshakes: the knob for a TLS edge whose handshakes crowd
     /// request handling out of the worker threads. Absent means the workers do them.
     pub downstream_tls_offload: Option<OffloadPools>,
+    /// Maximum time to read request headers on a downstream connection.
+    #[serde(with = "humantime_serde")]
+    pub downstream_header_timeout: Duration,
+    /// Maximum downstream request-body read time.
+    #[serde(with = "humantime_serde")]
+    pub downstream_body_timeout: Duration,
+    /// Maximum downstream response-write time.
+    #[serde(with = "humantime_serde")]
+    pub downstream_write_timeout: Duration,
+    /// Maximum downstream keepalive idle time.
+    #[serde(with = "humantime_serde")]
+    pub downstream_idle_timeout: Duration,
     /// Close a downstream keepalive connection after this many requests on it, sending
     /// `Connection: close` on the last one -- the same count as nginx's `keepalive_requests`. The
     /// point is not the connection but what it holds: a downstream connection keeps its read buffer
@@ -126,6 +138,10 @@ impl Default for ServerConfig {
             upstream_keepalive_pool_size: 128,
             upstream_connect_offload: None,
             downstream_tls_offload: None,
+            downstream_header_timeout: Duration::from_secs(30),
+            downstream_body_timeout: Duration::from_secs(60),
+            downstream_write_timeout: Duration::from_secs(60),
+            downstream_idle_timeout: Duration::from_secs(60),
             keepalive_requests: 1000,
             keepalive_time: Duration::from_secs(3600),
             watch_config: None,
@@ -272,15 +288,12 @@ impl AutoTlsConfig {
     }
 }
 
-/// `server.admin`: the HTTP control API the Web UI talks to. It changes the running
-/// configuration, so it is off unless configured. Configured, its default is a page reachable from
-/// anywhere: `0.0.0.0:18080` with `allow` unset, which then means every source address. What stands
-/// between the internet and a config write is the password, so the generated one is 24 characters
-/// and `check` warns below 12 — narrow `allow` to a net when that is not the trade you want.
+/// `server.admin`: the control API. It is disabled unless configured and binds loopback by default.
+/// Non-loopback HTTP must be protected by a trusted TLS proxy and a network boundary.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AdminConfig {
-    /// Numeric `IP:port` to bind, same form as a `listen` address (`0.0.0.0:18080` by default), or
+    /// Numeric `IP:port` to bind (`127.0.0.1:18080` by default), or
     /// `unix:/path` for a socket only this machine can reach.
     pub listen: String,
     /// The name of the one admin account: `orbweb` unless written. It is a label, not a credential --
@@ -300,9 +313,12 @@ pub struct AdminConfig {
     /// `allow` gets to guess at, and a `--upgrade` would change it under the operator's fingers.
     #[serde(default)]
     pub password: Option<String>,
+    /// Independent bearer credential restricted to GET/HEAD /metrics.
+    pub metrics_token: Option<String>,
+    /// Upstreams whose health is required for instance readiness. Empty by default.
+    pub ready_upstreams: Vec<String>,
     /// Which source addresses may talk to the API: `127.0.0.0/8`, `10.0.3.7`, `all`. Unset means
-    /// every address, which is the pair the default bind is meant to have: a public port you cannot
-    /// reach from your own laptop is not a management port. It is an application-layer gate, not a
+    /// every address. It is an application-layer gate, not a
     /// firewall -- the TCP connection completes and an unlisted address gets `403 is not in
     /// `server.admin.allow``, which is the same flat refusal whether or not a password is set, so a
     /// scan learns neither that an API lives there nor which password fits. Name one net to narrow
@@ -330,9 +346,11 @@ pub struct AdminConfig {
 impl Default for AdminConfig {
     fn default() -> Self {
         AdminConfig {
-            listen: "0.0.0.0:18080".into(),
+            listen: "127.0.0.1:18080".into(),
             account: crate::account::ACCOUNT.into(),
             password: None,
+            metrics_token: None,
+            ready_upstreams: Vec::new(),
             allow: None,
             real_ip_from: Vec::new(),
             audit_log: None,
@@ -699,9 +717,14 @@ pub struct UpstreamConfig {
     pub algorithm: LbAlgorithm,
     /// Talk HTTP/TLS to the backends.
     pub tls: bool,
-    /// SNI and certificate name for TLS upstreams; defaults to the first backend host.
+    /// DNS name used for TLS SNI and certificate verification.
     pub sni: Option<String>,
     pub verify_cert: bool,
+    /// Optional PEM CA bundle, relative to the file declaring this upstream.
+    pub ca_file: Option<PathBuf>,
+    /// CA bytes captured with the configuration; never accepted from YAML.
+    #[serde(skip)]
+    pub ca_pem: Option<Arc<str>>,
     /// Allow HTTP/2 to the backends.
     pub h2: bool,
     #[serde(with = "humantime_serde")]
@@ -723,7 +746,9 @@ impl Default for UpstreamConfig {
             algorithm: LbAlgorithm::default(),
             tls: false,
             sni: None,
-            verify_cert: false,
+            verify_cert: true,
+            ca_file: None,
+            ca_pem: None,
             h2: false,
             connect_timeout: Some(Duration::from_secs(3)),
             read_timeout: Some(Duration::from_secs(30)),
@@ -1343,6 +1368,15 @@ impl Config {
         path: &Path,
         read: &dyn Fn(&Path) -> std::io::Result<String>,
     ) -> Result<Config, Vec<String>> {
+        Self::load_with_mapped(path, read, &|_| Ok(()))
+    }
+
+    /// Load from a snapshot, mapping verified resource paths before semantic validation.
+    pub(crate) fn load_with_mapped(
+        path: &Path,
+        read: &dyn Fn(&Path) -> std::io::Result<String>,
+        map: &dyn Fn(&mut Config) -> Result<(), Vec<String>>,
+    ) -> Result<Config, Vec<String>> {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         // Set when a file could not be read, parsed, or expanded: whatever it declared is
@@ -1437,7 +1471,10 @@ impl Config {
                     out.listen.push(l);
                 }
             }
-            for (name, u) in parsed.upstreams {
+            for (name, mut u) in parsed.upstreams {
+                if let Some(ca_file) = &mut u.ca_file {
+                    *ca_file = absolutize(ca_file, Some(&dir));
+                }
                 if out.upstreams.insert(name.clone(), u).is_some() {
                     errors.push(format!("{}: duplicate upstream `{name}`", file.display()));
                 }
@@ -1507,24 +1544,54 @@ impl Config {
         } else {
             let p = absolutize(Path::new(named), Some(&entry_dir(path)));
             let is_default = p == Path::new(DEFAULT_MIME_TYPES);
-            match MimeTable::load(&p) {
-                Ok(table) => Arc::new(table),
-                Err(e) => {
-                    if p.exists() {
-                        errors.extend(e);
-                    } else if !is_default {
-                        errors.push(format!(
-                            "server.mime_types: {} does not exist ({}); write an empty string to \
-                             use only the table compiled into the binary",
-                            p.display(),
-                            e.first().map(String::as_str).unwrap_or_default()
-                        ));
+            match read(&p) {
+                Ok(text) => match MimeTable::from_text(&text, &p) {
+                    Ok(table) => Arc::new(table),
+                    Err(parse_errors) => {
+                        errors.extend(parse_errors);
+                        MimeTable::builtin_arc()
                     }
-                    // 默认那个路径不在 = 容器与开发机的日常:用编进来的那份,不吭声。
+                },
+                Err(e) if is_default && e.kind() == std::io::ErrorKind::NotFound => {
+                    MimeTable::builtin_arc()
+                }
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        errors.push(format!(
+                            "server.mime_types: {} does not exist ({e}); write an empty string to \
+                             use only the table compiled into the binary", p.display()
+                        ));
+                    } else {
+                        errors.push(format!("server.mime_types: {}: {e}", p.display()));
+                    }
                     MimeTable::builtin_arc()
                 }
             }
         };
+
+        // Read each CA through the same source as its configuration, once per distinct path.
+        // The captured bytes, not a later filesystem read, are the trust bundle for this generation.
+        let mut ca_pems: HashMap<PathBuf, Arc<str>> = HashMap::new();
+        for (name, upstream) in &mut out.upstreams {
+            if let Some(path) = &upstream.ca_file {
+                let pem = match ca_pems.get(path) {
+                    Some(pem) => Arc::clone(pem),
+                    None => {
+                        let text = read(path).map_err(|e| vec![format!(
+                            "upstream `{name}`: cannot read CA file {}: {e}", path.display()
+                        )])?;
+                        let pem: Arc<str> = Arc::from(text);
+                        ca_pems.insert(path.clone(), Arc::clone(&pem));
+                        pem
+                    }
+                };
+                upstream.ca_pem = Some(pem);
+            }
+        }
+
+        // Recovery can only validate certificates and CA files after their original paths have
+        // been checked against the manifest and mapped to immutable snapshot copies.
+        map(&mut out)?;
 
         // Merge problems (duplicate names) and semantic problems are reported together: one
         // `check` run should surface everything that is wrong.
@@ -1555,6 +1622,16 @@ impl Config {
         }
         if self.sites.is_empty() {
             err("no `sites` defined".into());
+        }
+        for (field, timeout) in [
+            ("downstream_header_timeout", self.server.downstream_header_timeout),
+            ("downstream_body_timeout", self.server.downstream_body_timeout),
+            ("downstream_write_timeout", self.server.downstream_write_timeout),
+            ("downstream_idle_timeout", self.server.downstream_idle_timeout),
+        ] {
+            if timeout.is_zero() {
+                err(format!("server.{field} must be greater than zero"));
+            }
         }
         if self.server.max_retries < 1 {
             // Pingora's loop is `while retries < max_retries`, so 0 means "never contact an
@@ -1739,10 +1816,24 @@ impl Config {
                     "upstream `{name}`: algorithm `ip_hash` with a single server"
                 ));
             }
-            if u.tls && u.verify_cert && u.sni.is_none() {
+            if u.tls && u.verify_cert && u.sni.as_deref().is_none_or(|sni| !valid_tls_name(sni)) {
                 err(format!(
-                    "upstream `{name}`: `verify_cert` needs an explicit `sni` to check against"
+                    "upstream `{name}`: TLS certificate verification is now enabled by default; \
+                     configure a DNS `sni` matching the certificate before upgrading"
                 ));
+            }
+            if u.tls && !u.verify_cert {
+                warnings.push(format!(
+                    "upstream `{name}`: TLS certificate and hostname verification are disabled; \
+                     the upstream identity is not authenticated"
+                ));
+            }
+            if let Some(ca_file) = &u.ca_file {
+                if !u.tls || !u.verify_cert {
+                    err(format!("upstream `{name}`: `ca_file` requires `tls: true` and `verify_cert: true`"));
+                } else if !ca_file.is_file() {
+                    err(format!("upstream `{name}`: CA file not found: {}", ca_file.display()));
+                }
             }
             if u.tls && u.sni.is_none() {
                 warnings.push(format!(
@@ -2672,6 +2763,29 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             ));
         }
 
+        if socket.is_none() && admin.listen.parse::<SocketAddr>().is_ok_and(|a| !a.ip().is_loopback()) {
+            warnings.push("server.admin: non-loopback HTTP exposes credentials and management data; \
+                restrict network access and use a trusted TLS proxy that cannot be bypassed".into());
+        }
+        if admin.audit_log.is_none() {
+            warnings.push("server.admin: audit logging is disabled; configuration changes have no durable audit record".into());
+        } else {
+            warnings.push("server.admin: audit logging is fail-open; write failures are logged but do not prevent changes; monitor and archive the audit log externally".into());
+        }
+        if let Some(token) = &admin.metrics_token {
+            if token.is_empty() {
+                errors.push("server.admin: `metrics_token` must not be empty".into());
+            } else if admin.password.as_ref() == Some(token) {
+                errors.push("server.admin: `metrics_token` must differ from the admin password".into());
+            } else if token.chars().count() < 12 {
+                warnings.push("server.admin: `metrics_token` is shorter than 12 characters".into());
+            }
+        }
+        for name in &admin.ready_upstreams {
+            if !cfg.upstreams.contains_key(name) {
+                errors.push(format!("server.admin: `ready_upstreams` names unknown upstream `{name}`"));
+            }
+        }
         // The name goes into a start-up line, a `/whoami` string, and every audit row, and a login is
         // typed against it, so the shape is checked rather than tidied: a name with a space in it
         // reads as two names the moment it reaches a log.
@@ -2731,6 +2845,9 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                         .into(),
                 );
             }
+        }
+        if socket.is_some() && !admin.real_ip_from.is_empty() {
+            warnings.push("server.admin: `real_ip_from` is ignored for Unix sockets because they have no IP peer; forwarded identity and HTTPS claims cannot be authenticated".into());
         }
         for entry in &admin.real_ip_from {
             if crate::access::parse_networks(entry).is_none() {
@@ -2856,10 +2973,19 @@ fn validate_limits(limits: &LimitsConfig, at: &str, errors: &mut Vec<String>) {
 /// matched leniently: a stray space here is a warning plus the error the parser already raises,
 /// not a silently dropped warning.
 fn trusts_all_warning(at: &str, entries: &[String], consequence: &str) -> Option<String> {
-    entries
-        .iter()
-        .any(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "all" | "any"))
-        .then(|| format!("{at}: `real_ip_from` trusts `all`, so {consequence}"))
+    if entries.iter().any(|entry| matches!(entry.trim().to_ascii_lowercase().as_str(), "all" | "any")) {
+        return Some(format!("{at}: `real_ip_from` trusts `all`, so {consequence}"));
+    }
+    let broad = entries.iter().any(|entry| {
+        crate::access::parse_networks(entry).is_some_and(|nets| nets.iter().any(|net| {
+            match net {
+                ipnet::IpNet::V4(net) => net.prefix_len() < 24,
+                ipnet::IpNet::V6(net) => net.prefix_len() < 64,
+            }
+        }))
+    });
+    broad.then(|| format!("{at}: `real_ip_from` trusts a broad network; \
+        use only actual proxy addresses, because {consequence}"))
 }
 
 fn or_unknown(s: &str) -> &str {
@@ -2941,6 +3067,19 @@ pub(crate) fn issuable_name(name: &str, dns01: bool) -> bool {
     !name.starts_with('~') && (!name.starts_with("*.") || dns01)
 }
 
+/// DNS name used for certificate verification and SNI (not a wildcard or IP literal).
+fn valid_tls_name(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    !name.is_empty() && name.len() <= 253 && name.parse::<std::net::IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            !bytes.is_empty() && bytes.len() <= 63
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        })
+}
+
 fn valid_host_value(host: &str) -> bool {
     !host.is_empty()
         && host.len() < 254
@@ -2975,6 +3114,82 @@ mod tests {
             files: Vec::new(),
             includes: Vec::new(),
             mime: MimeTable::builtin_arc(),
+        }
+    }
+
+    #[test]
+    fn snapshot_resource_mapping_precedes_validation() {
+        let dir = std::env::temp_dir().join(format!("orbweb-mapped-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("config.yaml");
+        let cert = dir.join("snapshot-cert.pem");
+        let key = dir.join("snapshot-key.pem");
+        let ca = dir.join("snapshot-ca.pem");
+        let original_ca = dir.join("missing-ca.pem");
+        fs::write(&cert, "snapshot cert").unwrap();
+        fs::write(&key, "snapshot key").unwrap();
+        fs::write(&ca, "different disk contents").unwrap();
+        let yaml = format!(
+            "server:\n  mime_types: ''\nlisten:\n  - id: web\n    addr: 127.0.0.1:8080\n    tls:\n      cert: {}\n      key: {}\nupstreams:\n  backend:\n    servers: ['127.0.0.1:9000']\n    tls: true\n    sni: upstream.example.test\n    ca_file: {}\nsites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n    locations:\n      - path: /\n        upstream: backend\n",
+            dir.join("missing-cert.pem").display(), dir.join("missing-key.pem").display(), original_ca.display()
+        );
+        let read = |path: &Path| {
+            if path == entry.as_path() { Ok(yaml.clone()) }
+            else if path == original_ca.as_path() { Ok("captured CA".into()) }
+            else { Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not in snapshot")) }
+        };
+        assert!(Config::load_with(&entry, &read).is_err());
+        let loaded = Config::load_with_mapped(&entry, &read, &|cfg| {
+            let tls = cfg.listen[0].tls.as_mut().unwrap();
+            assert_eq!(tls.cert, dir.join("missing-cert.pem"));
+            assert_eq!(tls.key, dir.join("missing-key.pem"));
+            tls.cert = cert.clone();
+            tls.key = key.clone();
+            let upstream = cfg.upstreams.get_mut("backend").unwrap();
+            assert_eq!(upstream.ca_file.as_ref(), Some(&original_ca));
+            assert_eq!(upstream.ca_pem.as_deref(), Some("captured CA"));
+            upstream.ca_file = Some(ca.clone());
+            Ok(())
+        }).expect("mapped snapshot resources are validated instead of deleted originals");
+        assert_eq!(loaded.listen[0].tls.as_ref().unwrap().cert, cert);
+        assert_eq!(loaded.upstreams["backend"].ca_pem.as_deref(), Some("captured CA"));
+        assert_eq!(
+            Config::load_with_mapped(&entry, &read, &|_| Err(vec!["manifest mismatch".into()])).unwrap_err(),
+            vec!["manifest mismatch"]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mime_table_is_read_from_the_configuration_snapshot() {
+        let entry = std::env::temp_dir().join("orbweb-mime-snapshot-test.yaml");
+        let mime = entry.parent().unwrap().join("orbweb-virtual-snapshot.types");
+        let yaml = "server:\n  mime_types: orbweb-virtual-snapshot.types\n\
+listen:\n  - id: web\n    addr: 127.0.0.1:8080\n\
+sites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n    locations:\n      - path: /\n        return: 200\n";
+        let load = |present: bool| Config::load_with(&entry, &|path| {
+            if path == entry.as_path() { return Ok(yaml.to_string()); }
+            if path == mime.as_path() && present { return Ok("application/x-snapshot snapshot;\n".to_string()); }
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not in snapshot"))
+        });
+        let config = load(true).expect("MIME data came from the snapshot reader");
+        assert_eq!(config.mime.content_type(Path::new("x.snapshot")), "application/x-snapshot");
+        assert_eq!(config.mime.origin.as_deref(), Some(mime.as_path()));
+        assert!(load(false).is_err(), "a missing explicitly configured MIME file must fail");
+    }
+
+    #[test]
+    fn security_defaults_and_proxy_warnings() {
+        let admin = AdminConfig::default();
+        assert_eq!(admin.listen, "127.0.0.1:18080");
+        assert!(admin.real_ip_from.is_empty());
+        assert!(UpstreamConfig::default().verify_cert);
+        assert!(trusts_all_warning("admin", &["0.0.0.0/0".into()], "spoofing").is_some());
+        assert!(trusts_all_warning("admin", &["10.0.0.0/8".into()], "spoofing").is_some());
+        assert!(trusts_all_warning("admin", &["192.0.2.4/32".into()], "spoofing").is_none());
+        assert!(valid_tls_name("upstream.example.test"));
+        for invalid in ["", "127.0.0.1", "*.example.test", "bad name", "bad/name", "-bad.test"] {
+            assert!(!valid_tls_name(invalid), "{invalid}");
         }
     }
 

@@ -87,8 +87,27 @@ pub struct HeaderEdit {
     pub value: HeaderValue,
 }
 
+/// Fingerprint the configuration that can affect cached responses. Management credentials are
+/// deliberately excluded; request-header values may still be sensitive, so the resulting cache
+/// metadata must remain protected along with the cache contents.
+pub fn cache_fingerprint(cfg: &Config) -> String {
+    let material = format!(
+        "{:?}",
+        (&cfg.server.cache, cfg.server.max_retries, &cfg.listen, &cfg.upstreams, &cfg.sites)
+    );
+    let digest = openssl::sha::sha256(material.as_bytes());
+    let mut fingerprint = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut fingerprint, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    fingerprint
+}
+
 pub struct Site {
     pub name: Arc<str>,
+    /// A durable publication generation, assigned before this table can serve cached responses.
+    pub cache_epoch: OnceLock<String>,
     pub patterns: Vec<NamePattern>,
     pub locations: Vec<Location>,
     /// `locations` as a matcher: one trie walk resolves the prefix half and decides which regexes
@@ -123,6 +142,7 @@ pub struct SiteTable {
     wildcard: Vec<(String, Arc<Site>)>,
     regex: Vec<(Regex, Arc<Site>)>,
     default: Option<Arc<Site>>,
+    sites: Vec<Arc<Site>>,
 }
 
 impl SiteTable {
@@ -187,6 +207,7 @@ impl SiteTable {
             ) {
                 Ok(site) => {
                     let site = Arc::new(site);
+                    table.sites.push(Arc::clone(&site));
                     for p in &site.patterns {
                         let key = match p {
                             NamePattern::Exact(n) => n.clone(),
@@ -226,6 +247,7 @@ impl SiteTable {
             }
         }
         table.wildcard.sort_by_key(|entry| Reverse(entry.0.len()));
+        table.sites.sort_by(|a, b| a.name.cmp(&b.name));
         if errors.is_empty() {
             Ok(table)
         } else {
@@ -254,44 +276,26 @@ impl SiteTable {
         self.default.clone()
     }
 
-    /// Every site this listener serves, for the metrics scrape. The same site can be reachable
-    /// both by name and as the listener's default, so each distinct one is reported once.
-    pub fn sites(&self) -> Vec<Arc<Site>> {
-        let mut seen: Vec<*const Site> = Vec::new();
-        let mut out: Vec<Arc<Site>> = Vec::new();
-        for site in self
-            .exact
-            .values()
-            .chain(self.wildcard.iter().map(|(_, site)| site))
-            .chain(self.default.iter())
-        {
-            let key = Arc::as_ptr(site);
-            if !seen.contains(&key) {
-                seen.push(key);
-                out.push(Arc::clone(site));
-            }
+    /// Install the cache publication generation on a freshly built table before it is served.
+    pub fn set_cache_epoch(&self, epoch: &str) -> Result<(), &'static str> {
+        if self.sites.iter().any(|site| site.cache_epoch.get().is_some()) {
+            return Err("cache generation has already been installed");
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out
+        for site in &self.sites {
+            site.cache_epoch
+                .set(epoch.to_owned())
+                .map_err(|_| "cache generation has already been installed")?;
+        }
+        Ok(())
+    }
+
+    /// Every enabled site on this listener, once each, including regex-only names.
+    pub fn sites(&self) -> Vec<Arc<Site>> {
+        self.sites.clone()
     }
 
     pub fn site_count(&self) -> usize {
-        let mut names: Vec<&str> = Vec::new();
-        for site in self.exact.values() {
-            names.push(site.name.as_ref());
-        }
-        for (_, site) in &self.wildcard {
-            names.push(site.name.as_ref());
-        }
-        for (_, site) in &self.regex {
-            names.push(site.name.as_ref());
-        }
-        if let Some(site) = &self.default {
-            names.push(site.name.as_ref());
-        }
-        names.sort_unstable();
-        names.dedup();
-        names.len()
+        self.sites.len()
     }
 }
 
@@ -363,6 +367,7 @@ fn build_site(
         .transpose()?;
     Ok(Site {
         name: sc.name.as_str().into(),
+        cache_epoch: OnceLock::new(),
         patterns,
         locations,
         routes: RouteTree::build(entries),
@@ -508,7 +513,6 @@ fn build_static(lc: &LocationConfig, mime: &Arc<MimeTable>) -> Option<StaticSite
             .flat_map(|chain| chain.candidates())
             .map(|rel| PathBuf::from(rel.trim_start_matches('/')))
             .collect(),
-        base_canon: OnceLock::new(),
         resolve_cache: ResolveCache::default(),
         header_cache: Default::default(),
         mime: Arc::clone(mime),
@@ -1018,6 +1022,50 @@ mod tests {
             &MimeTable::builtin_arc(),
         )
         .expect("the site builds")
+    }
+
+    #[test]
+    fn regex_only_sites_are_enumerated_once_and_cache_generation_tracks_configuration() {
+        let regex = SiteConfig {
+            name: "regex".into(),
+            server_names: vec!["~^regex\\.example$".into()],
+            listen: vec!["web".into()],
+            ..Default::default()
+        };
+        let mixed = SiteConfig {
+            name: "mixed".into(),
+            server_names: vec!["mixed.example".into(), "~^mixed\\.example$".into()],
+            listen: vec!["web".into()],
+            default_site: true,
+            ..Default::default()
+        };
+        let mut cfg = Config {
+            path: PathBuf::new(),
+            server: Default::default(),
+            listen: vec![crate::config::ListenConfig {
+                id: "web".into(),
+                ..Default::default()
+            }],
+            upstreams: Default::default(),
+            sites: vec![regex, mixed],
+            files: Vec::new(),
+            includes: Vec::new(),
+            mime: MimeTable::builtin_arc(),
+        };
+        let first = SiteTable::build(&cfg, "web").expect("the table builds");
+        assert_eq!(first.site_count(), 2);
+        assert_eq!(first.find("regex.example").unwrap().name.as_ref(), "regex");
+        assert_eq!(
+            first.sites().iter().map(|s| s.name.as_ref()).collect::<Vec<_>>(),
+            ["mixed", "regex"]
+        );
+        let fingerprint = cache_fingerprint(&cfg);
+        first.set_cache_epoch("epoch-one").unwrap();
+        assert_eq!(first.find("regex.example").unwrap().cache_epoch.get().map(String::as_str), Some("epoch-one"));
+        assert!(first.set_cache_epoch("epoch-two").is_err());
+        assert_eq!(cache_fingerprint(&cfg), fingerprint);
+        cfg.sites[0].redirect_https = true;
+        assert_ne!(cache_fingerprint(&cfg), fingerprint);
     }
 
     /// A location that writes none of the gates is guarded by its site's -- the same compiled list

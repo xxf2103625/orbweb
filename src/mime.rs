@@ -36,7 +36,7 @@ const TABLE: &str = include_str!("../conf/mime.types");
 static DEFAULT_TYPE_ARC: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(DEFAULT_TYPE));
 
 /// 一张表:扩展名(小写)→ 要发出去的 `Content-Type`。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MimeTable {
     map: HashMap<String, Arc<str>>,
     /// 从哪个文件读来的;`None` = [`TABLE`] 那份编进二进制的。
@@ -65,11 +65,9 @@ impl MimeTable {
         Arc::clone(builtin())
     }
 
-    /// 读一个文件并解析。读不到与解析不了都是错误,由调用方并进配置的报错里。
-    pub fn load(path: &Path) -> Result<Self, Vec<String>> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| vec![format!("{}: {e}", path.display())])?;
-        let mut table = parse(&text, &path.display().to_string())?;
+    /// Parse the exact bytes supplied by a configuration snapshot without rereading the file.
+    pub fn from_text(text: &str, path: &Path) -> Result<Self, Vec<String>> {
+        let mut table = parse(text, &path.display().to_string())?;
         table.origin = Some(path.to_path_buf());
         Ok(table)
     }

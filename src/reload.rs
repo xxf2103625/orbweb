@@ -138,6 +138,12 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
                     (s.upstream_connect_offload, s.downstream_tls_offload,),
                     // The writer thread takes its flush interval when it is spawned.
                     s.log_flush,
+                    (
+                        s.downstream_header_timeout,
+                        s.downstream_body_timeout,
+                        s.downstream_write_timeout,
+                        s.downstream_idle_timeout,
+                    ),
                 ),
                 // The watcher's interval is read when its service is built, so editing it is a
                 // restart, not a reload: refuse it by name instead of reporting a success that
@@ -175,9 +181,13 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
         // because that service owns the probe. Everything else in `upstreams:` — `servers:`,
         // weights, timeouts, TLS to the backend, retries, passive marking — is applied in place
         // by `Pools::apply`.
+        let probe_options = u.health_check.as_ref().filter(|h| h.enabled).map(|_| {
+            let ca_contents = u.ca_pem.as_ref().map(|pem| openssl::sha::sha256(pem.as_bytes()));
+            (u.verify_cert, &u.ca_file, ca_contents, &u.sni, u.connect_timeout, u.read_timeout, u.servers.first())
+        });
         parts.push((
             format!("upstream `{name}`"),
-            format!("{:?}", (&u.algorithm, &u.health_check)),
+            format!("{:?}", (&u.algorithm, &u.health_check, probe_options)),
         ));
     }
     parts
@@ -227,6 +237,11 @@ pub(crate) fn config_paths(cfg: &Config, entry: &Path) -> Vec<PathBuf> {
 struct WatchState {
     paths: Vec<PathBuf>,
     key: Vec<(PathBuf, u64, i64)>,
+    mime: Vec<PathBuf>,
+    mime_key: Vec<(PathBuf, u64, i64)>,
+    resources: Vec<PathBuf>,
+    resource_key: Vec<(PathBuf, u64, i64)>,
+    ca_mismatch: bool,
     /// The `include:` entries as the running configuration spells them, sorted.
     includes: Vec<PathBuf>,
     /// Each of those expanded against the disk as it looked when `key` was taken.
@@ -240,8 +255,16 @@ impl WatchState {
         let paths = config_paths(cfg, entry);
         let includes = cfg.includes.clone();
         let listing = expand_includes(&includes);
+        let mime: Vec<_> = mime_path(cfg, entry).into_iter().collect();
+        let resources = snapshot_resources(cfg);
+        let ca_mismatch = read_resources(&resources) != captured_resource_baseline(cfg, &resources);
         WatchState {
             key: stat_key(&paths),
+            ca_mismatch,
+            mime_key: stat_key(&mime),
+            resource_key: stat_key(&resources),
+            resources,
+            mime,
             paths,
             includes,
             listing,
@@ -255,6 +278,11 @@ impl WatchState {
         WatchState {
             paths: self.paths.clone(),
             key: stat_key(&self.paths),
+            mime: self.mime.clone(),
+            mime_key: stat_key(&self.mime),
+            resources: self.resources.clone(),
+            resource_key: stat_key(&self.resources),
+            ca_mismatch: false,
             includes: self.includes.clone(),
             listing: expand_includes(&self.includes),
         }
@@ -417,8 +445,94 @@ pub enum IfMatch {
 /// One `Applier` serves both reload paths — `SIGHUP` re-reads the entry file, the Admin API
 /// writes a new text to it first — so a Web UI change and an edit-and-reload cannot drift apart
 /// in what they accept.
+/// One stable read of all editable files and its corresponding process version.
+pub struct ConfigSnapshot {
+    pub version: u64,
+    pub files: Vec<(PathBuf, String)>,
+    /// Disk differs from the accepted or staged generation; versioned writes will be rejected.
+    pub pending: bool,
+    /// MIME source and its bytes, or a missing default source. Not an editable YAML fragment.
+    pub mime: Option<(PathBuf, Option<String>)>,
+    /// CA files read from the same disk snapshot as the editable YAML.
+    pub ca_files: Vec<(PathBuf, String)>,
+    resources: Vec<(PathBuf, Result<[u8; 32], String>)>,
+    includes: Vec<PathBuf>,
+    listing: Vec<(PathBuf, Vec<PathBuf>)>,
+}
+
+struct EditBaseline {
+    files: Vec<(PathBuf, Result<String, String>)>,
+    mime: Option<(PathBuf, Result<Option<String>, String>)>,
+    ca_paths: Vec<PathBuf>,
+    resources: Vec<(PathBuf, Result<[u8; 32], String>)>,
+    includes: Vec<PathBuf>,
+    listing: Vec<(PathBuf, Vec<PathBuf>)>,
+}
+
+impl EditBaseline {
+    fn taken(cfg: &Config, entry: &Path) -> Self {
+        let paths = config_paths(cfg, entry);
+        Self {
+            files: read_edit_files(&paths),
+            mime: read_mime(mime_path(cfg, entry).as_deref()),
+            ca_paths: cfg.upstreams.values().filter_map(|u| u.ca_file.clone())
+                .collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
+            resources: captured_resource_baseline(cfg, &snapshot_resources(cfg)),
+            includes: cfg.includes.clone(),
+            listing: expand_includes(&cfg.includes),
+        }
+    }
+}
+
+fn mime_path(cfg: &Config, entry: &Path) -> Option<PathBuf> {
+    let name = cfg.server.mime_types.as_deref()?.trim();
+    if name.is_empty() { return None; }
+    let path = PathBuf::from(name);
+    if path.is_absolute() { Some(path) } else {
+        let parent = entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(parent.join(path))
+    }
+}
+
+fn read_mime(path: Option<&Path>) -> Option<(PathBuf, Result<Option<String>, String>)> {
+    path.map(|path| {
+        let content = match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        };
+        (path.to_path_buf(), content)
+    })
+}
+
+fn captured_resource_baseline(cfg: &Config, paths: &[PathBuf]) -> Vec<(PathBuf, Result<[u8; 32], String>)> {
+    let mut resources = read_resources(paths);
+    for upstream in cfg.upstreams.values() {
+        if let (Some(path), Some(pem)) = (&upstream.ca_file, &upstream.ca_pem)
+            && let Some((_, digest)) = resources.iter_mut().find(|(resource, _)| resource == path)
+        {
+            *digest = Ok(openssl::sha::sha256(pem.as_bytes()));
+        }
+    }
+    resources
+}
+
+fn read_resources(paths: &[PathBuf]) -> Vec<(PathBuf, Result<[u8; 32], String>)> {
+    paths.iter().map(|path| {
+        (path.clone(), std::fs::read(path).map(|bytes| openssl::sha::sha256(&bytes))
+            .map_err(|e| format!("{}: {e}", path.display())))
+    }).collect()
+}
+
+fn read_edit_files(paths: &[PathBuf]) -> Vec<(PathBuf, Result<String, String>)> {
+    paths.iter().map(|path| {
+        (path.clone(), std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display())))
+    }).collect()
+}
+
 pub struct Applier {
     path: PathBuf,
+    editable: Mutex<EditBaseline>,
     tables: Vec<Arc<ReloadableTable>>,
     /// Backend pools to move along with the tables. They outlive every reload; only the data
     /// they read changes.
@@ -474,90 +588,251 @@ pub fn last_good_dir(entry: &Path) -> PathBuf {
     entry.with_file_name(name)
 }
 
-/// Where one configuration file's copy lives inside the snapshot. Files outside the entry file's own
-/// tree have no relative name to carry, so they are not snapshotted and are read from disk.
-fn snapshot_name(entry: &Path, file: &Path) -> Option<PathBuf> {
-    let rel = file.strip_prefix(entry.parent()?).ok()?.to_path_buf();
-    (!rel.as_os_str().is_empty()).then_some(rel)
-}
-
-/// Copy one file into the snapshot with the source's own mode: a configuration can carry the admin
-/// password, and a fresh copy made through `fs::write` comes out at `0666 & ~umask` -- world-readable
-/// under a normal umask.
-fn copy_snapshot(from: &Path, to: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt, PermissionsExt as _};
-
-    let text = std::fs::read_to_string(from).map_err(|e| format!("{}: {e}", from.display()))?;
-    let meta = std::fs::metadata(from).ok();
-    let mode = meta
-        .as_ref()
-        .map(|m| m.permissions().mode() & 0o7777)
-        .unwrap_or(0o600);
-    if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+/// Restrict old snapshots as well as the new generation before writing any secrets.
+fn secure_snapshot_tree(root: &Path, dir: &Path, entry: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(format!("{}: snapshot directory is not a real directory", dir.display()));
     }
-    // `create_new` first so the mode is on the `open`, then the atomic write copies it forward.
-    if !to.exists() {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(to)
-        {
-            Ok(file) => {
-                drop(file);
-                if let Some(meta) = &meta {
-                    let _ = std::os::unix::fs::chown(to, Some(meta.uid()), Some(meta.gid()));
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let sources: Option<Vec<PathBuf>> = std::fs::read(dir.join("manifest.json")).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    for item in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let item = item.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = item.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.is_dir() {
+            secure_snapshot_tree(root, &path, entry)?;
+        } else if meta.is_file() {
+            let mut mode = meta.permissions().mode() & 0o600;
+            if let Some(sources) = &sources
+                && let Some(index) = item.file_name().to_str().and_then(|name| name.parse::<usize>().ok())
+            {
+                mode &= sources.get(index).and_then(|source| std::fs::metadata(source).ok())
+                    .map(|source| source.permissions().mode()).unwrap_or(0o600);
+            } else if sources.is_none()
+                && let Ok(relative) = path.strip_prefix(root)
+                && relative != Path::new("current")
+                && !relative.components().next().is_some_and(|part| part.as_os_str().to_string_lossy().starts_with("generation-"))
+            {
+                let base = entry.parent().unwrap_or(Path::new("."));
+                if let Ok(source) = std::fs::metadata(base.join(relative)) {
+                    mode &= source.permissions().mode();
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("{}: {e}", to.display())),
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
-    write_atomic(to, &text)
+    Ok(())
 }
 
-/// Snapshot every file the configuration that just applied was built from. Called only after the
-/// tables have swapped: a snapshot of something that failed to apply would become the thing the next
-/// bad start falls back to.
+/// TLS inputs belong to the generation too: restoring a config against a later CA or key would
+/// silently change the trust policy or certificate that was actually serving.
+fn snapshot_resources(cfg: &Config) -> Vec<PathBuf> {
+    let mut paths = std::collections::BTreeSet::new();
+    for listener in &cfg.listen {
+        if let Some(tls) = &listener.tls {
+            paths.insert(tls.cert.clone());
+            paths.insert(tls.key.clone());
+        }
+    }
+    for site in &cfg.sites {
+        if site.enabled && let Some(tls) = &site.tls {
+            paths.insert(tls.cert.clone());
+            paths.insert(tls.key.clone());
+        }
+    }
+    for upstream in cfg.upstreams.values() {
+        if let Some(path) = &upstream.ca_file { paths.insert(path.clone()); }
+    }
+    paths.into_iter().collect()
+}
+
+/// Save the complete source set into a fresh private generation, then atomically publish its name.
+/// Retired generations are kept: a concurrent fallback reader may still be using one.
 pub fn write_last_good(entry: &Path, files: &[PathBuf]) -> Result<(), String> {
-    let dir = last_good_dir(entry);
-    let mut failure: Option<String> = None;
-    for file in files {
-        let Some(rel) = snapshot_name(entry, file) else {
-            continue;
-        };
-        if let Err(e) = copy_snapshot(file, &dir.join(rel)) {
-            // Keep going: half a snapshot is still better than none, and the load below reads
-            // whatever is missing straight from disk.
-            failure = Some(e);
-        }
-    }
-    // The entry copy is the one that has to be there for a fallback to be possible at all.
-    if !dir.join(entry.file_name().unwrap_or_default()).is_file() {
-        return Err(format!("{}: 入口文件的缓存没写出来", dir.display()));
-    }
-    match failure {
-        Some(why) => Err(why),
-        None => Ok(()),
-    }
+    write_last_good_impl(entry, files, None)
 }
 
-/// Start from the snapshot: read the entry file's *cached* bytes (and each included file's cached
-/// bytes where there is a copy), while every path in them still resolves against the real
-/// configuration directory. That is why this goes through `load_with` with a read override rather
-/// than by loading the snapshot as if it were the configuration -- loading it from its own directory
-/// would point relative certificates and static roots inside the snapshot.
+/// Publish only if the copied files still parse to the configuration actually prepared.
+pub fn write_last_good_checked(entry: &Path, files: &[PathBuf], cfg: &Config) -> Result<(), String> {
+    write_last_good_impl(entry, files, Some(cfg))
+}
+
+fn write_last_good_impl(entry: &Path, files: &[PathBuf], expected: Option<&Config>) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let loaded;
+    let expected = match expected {
+        Some(cfg) => cfg,
+        None => {
+            loaded = Config::load(entry).map_err(|e| e.join("; "))?;
+            &loaded
+        }
+    };
+    let mut snapshot_files = files.to_vec();
+    if let Some(path) = &expected.mime.origin
+        && !snapshot_files.contains(path)
+    {
+        snapshot_files.push(path.clone());
+    }
+    for path in snapshot_resources(expected) {
+        if !snapshot_files.contains(&path) { snapshot_files.push(path); }
+    }
+    let files = snapshot_files.as_slice();
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
+    let dir = last_good_dir(entry);
+    match std::fs::create_dir(&dir) {
+        Ok(()) => {},
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    secure_snapshot_tree(&dir, &dir, entry)?;
+    if files.first().is_none_or(|path| path != entry) {
+        return Err("snapshot is missing its entry file".into());
+    }
+    let (name, generation) = loop {
+        let name = format!("generation-{}-{}", std::process::id(), GENERATION.fetch_add(1, Ordering::Relaxed));
+        let generation = dir.join(&name);
+        match std::fs::create_dir(&generation) {
+            Ok(()) => break (name, generation),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", generation.display())),
+        }
+    };
+    std::fs::set_permissions(&generation, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("{}: {e}", generation.display()))?;
+    for (index, path) in files.iter().enumerate() {
+        let captured_ca = expected.upstreams.values().find_map(|upstream| {
+            (upstream.ca_file.as_ref() == Some(path)).then_some(upstream.ca_pem.as_deref()).flatten()
+        });
+        let (source, mode) = match std::fs::File::open(path) {
+            Ok(source) => {
+                let mode = source.metadata().map_err(|e| format!("{}: {e}", path.display()))?
+                    .permissions().mode() & 0o600;
+                (Some(source), mode)
+            }
+            Err(e) if captured_ca.is_some() && e.kind() == std::io::ErrorKind::NotFound => (None, 0o600),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let destination = generation.join(index.to_string());
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(&destination).map_err(|e| format!("{}: {e}", destination.display()))?;
+        if let Some(pem) = captured_ca {
+            output.write_all(pem.as_bytes())
+                .map_err(|e| format!("{}: {e}", destination.display()))?;
+        } else {
+            std::io::copy(&mut std::io::BufReader::new(source.expect("uncaptured source was opened")), &mut output)
+                .map_err(|e| format!("{}: {e}", destination.display()))?;
+        }
+        output.set_permissions(std::fs::Permissions::from_mode(mode))
+            .and_then(|_| output.sync_all())
+            .map_err(|e| format!("{}: {e}", destination.display()))?;
+    }
+    let manifest = generation.join("manifest.json");
+    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    serde_json::to_writer(&mut output, files).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    output.flush().and_then(|_| output.sync_all()).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    std::fs::File::open(&generation).and_then(|f| f.sync_all())
+        .map_err(|e| format!("{}: {e}", generation.display()))?;
+    let mut copied = load_snapshot_generation(entry, &generation, files).map_err(|e| e.join("; "))?;
+    restore_original_resource_paths(&mut copied, &generation, files);
+    let identity = |cfg: &Config| format!("{:?}", (&cfg.server, &cfg.listen, &cfg.upstreams, &cfg.sites, &cfg.includes));
+    if identity(&copied) != identity(expected) || copied.mime.as_ref() != expected.mime.as_ref() {
+        return Err("configuration changed while preparing last-good snapshot".into());
+    }
+    write_atomic(&dir.join("current"), &name)?;
+    std::fs::File::open(&dir).and_then(|f| f.sync_all())
+        .map_err(|e| format!("{}: snapshot pointer was switched but could not be synced: {e}", dir.display()))
+}
+
+/// Load only from one published generation. Include expansion is still done by the configuration
+/// loader; if disk no longer has the same include topology, fail rather than silently mixing files.
 pub fn load_last_good(entry: &Path) -> Result<Config, Vec<String>> {
     let dir = last_good_dir(entry);
-    let copy = dir.join(entry.file_name().unwrap_or_default());
-    if !copy.is_file() {
-        return Err(vec![format!("{}: 没有可用的上一次配置", dir.display())]);
+    let name = std::fs::read_to_string(dir.join("current"))
+        .map_err(|e| vec![format!("{}: no complete snapshot: {e}", dir.display())])?;
+    if !name.starts_with("generation-") || name.contains('/') || name.contains('\\') {
+        return Err(vec![format!("{}: invalid snapshot generation", dir.display())]);
     }
-    let entry = entry.to_path_buf();
-    Config::load_with(&entry, &|file| match snapshot_name(&entry, file) {
-        Some(rel) if dir.join(&rel).is_file() => std::fs::read_to_string(dir.join(rel)),
-        _ => std::fs::read_to_string(file),
+    let generation = dir.join(name);
+    let manifest = std::fs::read(generation.join("manifest.json"))
+        .map_err(|e| vec![format!("{}: {e}", generation.display())])?;
+    let files: Vec<PathBuf> = serde_json::from_slice(&manifest)
+        .map_err(|e| vec![format!("{}: invalid snapshot manifest: {e}", generation.display())])?;
+    if files.first().is_none_or(|path| path != entry) {
+        return Err(vec![format!("{}: snapshot entry mismatch", generation.display())]);
+    }
+    load_snapshot_generation(entry, &generation, &files)
+}
+
+fn restore_original_resource_paths(cfg: &mut Config, generation: &Path, files: &[PathBuf]) {
+    let original = |path: &mut PathBuf| {
+        if let Some((index, _)) = files.iter().enumerate().find(|(index, _)| generation.join(index.to_string()) == *path) {
+            *path = files[index].clone();
+        }
+    };
+    for listener in &mut cfg.listen {
+        if let Some(tls) = &mut listener.tls { original(&mut tls.cert); original(&mut tls.key); }
+    }
+    for site in &mut cfg.sites {
+        if site.enabled && let Some(tls) = &mut site.tls { original(&mut tls.cert); original(&mut tls.key); }
+    }
+    for upstream in cfg.upstreams.values_mut() {
+        if let Some(path) = &mut upstream.ca_file { original(path); }
+    }
+}
+
+fn load_snapshot_generation(entry: &Path, generation: &Path, files: &[PathBuf]) -> Result<Config, Vec<String>> {
+    Config::load_with_mapped(entry, &|file| {
+        let index = files.iter().position(|path| path == file)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "file absent from snapshot"))?;
+        std::fs::read_to_string(generation.join(index.to_string()))
+    }, &|cfg| {
+        // Check the manifest while every path still has its original spelling. A new, deleted,
+        // or redirected include cannot silently change the configuration being recovered.
+        let mut expected_files = cfg.files.clone();
+        if let Some(path) = &cfg.mime.origin
+            && !expected_files.contains(path)
+        {
+            expected_files.push(path.clone());
+        }
+        let resources = snapshot_resources(cfg);
+        for path in &resources {
+            if !expected_files.contains(path) { expected_files.push(path.clone()); }
+        }
+        if expected_files.as_slice() != files {
+            return Err(vec![format!("{}: snapshot include topology changed on disk", generation.display())]);
+        }
+        // An incomplete generation is never handed to semantic validation, even for site
+        // certificates, whose source-path existence is normally checked only at installation.
+        for path in &resources {
+            let index = files.iter().position(|file| file == path).expect("resource listed above");
+            let saved = generation.join(index.to_string());
+            let file = std::fs::File::open(&saved)
+                .map_err(|e| vec![format!("{}: {e}", saved.display())])?;
+            if !file.metadata().map_err(|e| vec![format!("{}: {e}", saved.display())])?.is_file() {
+                return Err(vec![format!("{}: snapshot resource is not a file", saved.display())]);
+            }
+        }
+        let saved = |path: &mut PathBuf| {
+            let index = files.iter().position(|file| file == path).expect("resource listed above");
+            *path = generation.join(index.to_string());
+        };
+        for listener in &mut cfg.listen {
+            if let Some(tls) = &mut listener.tls { saved(&mut tls.cert); saved(&mut tls.key); }
+        }
+        for site in &mut cfg.sites {
+            if site.enabled && let Some(tls) = &mut site.tls { saved(&mut tls.cert); saved(&mut tls.key); }
+        }
+        for upstream in cfg.upstreams.values_mut() {
+            if let Some(path) = &mut upstream.ca_file { saved(path); }
+        }
+        Ok(())
     })
 }
 
@@ -572,8 +847,10 @@ impl Applier {
         audit: Option<PathBuf>,
     ) -> Arc<Self> {
         let seen = WatchState::taken(cfg, &path);
+        let editable = EditBaseline::taken(cfg, &path);
         Arc::new(Applier {
             path,
+            editable: Mutex::new(editable),
             tables,
             logs,
             pools,
@@ -598,6 +875,11 @@ impl Applier {
         WatchState {
             paths: state.paths.clone(),
             key: state.key.clone(),
+            mime: state.mime.clone(),
+            mime_key: state.mime_key.clone(),
+            resources: state.resources.clone(),
+            resource_key: state.resource_key.clone(),
+            ca_mismatch: state.ca_mismatch,
             includes: state.includes.clone(),
             listing: state.listing.clone(),
         }
@@ -623,7 +905,9 @@ impl Applier {
     /// ever read.
     pub fn config_changed(&self) -> bool {
         let state = self.watch_state();
-        stat_key(&state.paths) != state.key || expand_includes(&state.includes) != state.listing
+        state.ca_mismatch || stat_key(&state.paths) != state.key || stat_key(&state.mime) != state.mime_key
+            || stat_key(&state.resources) != state.resource_key
+            || expand_includes(&state.includes) != state.listing
     }
 
     /// The directories the watch has to see into: the ones holding the files this configuration came
@@ -632,6 +916,8 @@ impl Applier {
     pub fn watch_dirs(&self) -> Vec<PathBuf> {
         let state = self.watch_state();
         let mut dirs = crate::fswatch::directories(&state.paths);
+        dirs.extend(crate::fswatch::directories(&state.mime));
+        dirs.extend(crate::fswatch::directories(&state.resources));
         dirs.extend(
             state
                 .includes
@@ -646,28 +932,6 @@ impl Applier {
         let mut seen = std::collections::HashSet::new();
         dirs.retain(|dir| seen.insert(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())));
         dirs
-    }
-
-    /// Which of those files changed, named individually. `GET /sites` answers with this per site:
-    /// a block that is on disk but not in the live tables is a thing the operator has to see, not
-    /// discover when a request still gets the old behaviour.
-    pub fn stale_files(&self) -> Vec<PathBuf> {
-        let state = self.watch_state();
-        let now = stat_key(&state.paths);
-        state
-            .paths
-            .iter()
-            .filter(|path| {
-                let applied = state.key.iter().find(|(at, _, _)| at == *path);
-                let current = now.iter().find(|(at, _, _)| at == *path);
-                match (applied, current) {
-                    (Some(applied), Some(current)) => applied != current,
-                    // Unstatable now (deleted between the two stats): treat it as changed.
-                    _ => true,
-                }
-            })
-            .cloned()
-            .collect()
     }
 
     /// Validate "this file would hold this text" without applying anything and without writing
@@ -701,10 +965,7 @@ impl Applier {
                 std::fs::read_to_string(file)
             }
         }) {
-            Ok(cfg) => match SiteTable::build_all(&cfg) {
-                Ok(_) => Vec::new(),
-                Err(errors) => errors,
-            },
+            Ok(cfg) => Self::check_candidate(&cfg),
             Err(errors) => errors,
         }
     }
@@ -770,35 +1031,48 @@ impl Applier {
         names.len()
     }
 
+    /// Read all source files and the ETag under the same lock as writes. Out-of-band changes are
+    /// detected by comparing bytes, not timestamps. A changing include listing cannot be mapped
+    /// safely to the current source list and is reported as an error instead of returning a partial
+    /// editable configuration.
+    pub fn read_snapshot(&self) -> Result<ConfigSnapshot, String> {
+        let _lock = self.apply_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let baseline = self.editable.lock().unwrap_or_else(|e| e.into_inner());
+        let paths: Vec<_> = baseline.files.iter().map(|(p, _)| p.clone()).collect();
+        let listing = expand_includes(&baseline.includes);
+        if listing != baseline.listing {
+            return Err("configuration include list changed on disk; reload before editing".into());
+        }
+        let files = read_edit_files(&paths);
+        let mime = read_mime(baseline.mime.as_ref().map(|(path, _)| path.as_path()));
+        let resource_paths: Vec<_> = baseline.resources.iter().map(|(path, _)| path.clone()).collect();
+        let resources = read_resources(&resource_paths);
+        let ca_files = read_edit_files(&baseline.ca_paths);
+        if files != read_edit_files(&paths)
+            || mime != read_mime(baseline.mime.as_ref().map(|(path, _)| path.as_path()))
+            || resources != read_resources(&resource_paths)
+            || ca_files.iter().any(|(path, text)| {
+                let expected = resources.iter().find(|(resource, _)| resource == path);
+                match (text, expected) {
+                    (Ok(text), Some((_, Ok(digest)))) => openssl::sha::sha256(text.as_bytes()) != *digest,
+                    _ => true,
+                }
+            })
+            || listing != expand_includes(&baseline.includes) {
+            return Err("configuration changed while reading; retry".into());
+        }
+        let pending = files != baseline.files || mime != baseline.mime || resources != baseline.resources || self.fallback().is_some();
+        let files = files.into_iter().map(|(p, text)| text.map(|text| (p, text)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mime = mime.map(|(path, text)| text.map(|text| (path, text))).transpose()?;
+        let ca_files = ca_files.into_iter().map(|(path, text)| text.map(|text| (path, text)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ConfigSnapshot { version: self.version(), files, pending, mime, ca_files, resources, includes: baseline.includes.clone(), listing })
+    }
+
     /// The entry file as it is on disk right now.
     pub fn file_text(&self) -> Result<String, String> {
         std::fs::read_to_string(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))
-    }
-
-    /// Whether the entry file already holds exactly this text, in which case the answer is the
-    /// `NoChange` sentence for it. This is the entry-file twin of what [`Self::apply_file_edit`]
-    /// answers for a fragment, and exists because one write path -- `admin::write_file` on an entry
-    /// that lives in the entry file -- goes through `apply(Source::Text)` rather than a file edit:
-    /// without this question a byte-identical rewrite there rewrites the file, re-applies the whole
-    /// configuration and spends a version, an audit line and a rollback slot on nothing, and the
-    /// `unchanged` answer means "the entry happens to live in a fragment".
-    ///
-    /// "Already" is judged against the file, not against what is serving, so a pending out-of-band
-    /// edit stays pending. That is the rule `PUT /sites/{name}/enabled` already answers with
-    /// (`edited == text`) and the rule the fragment path answers with; surfacing the pending edit is
-    /// `GET /sites`'s `live: false` and `POST /reload` (or the watcher), not this branch's job.
-    pub fn already_holds(&self, text: &str) -> Option<String> {
-        // `apply_locked` appends a newline when the text lacks one, so a candidate that differs from
-        // the file only by that last newline *is* the file.
-        let normalized = if text.ends_with('\n') {
-            text.to_string()
-        } else {
-            format!("{text}\n")
-        };
-        self.file_text()
-            .ok()
-            .filter(|current| *current == normalized)
-            .map(|_| held_note(&self.path, &self.path))
     }
 
     /// The snapshot this process is running from instead of the entry file, if any.
@@ -820,12 +1094,17 @@ impl Applier {
     /// Validate a configuration text without applying anything.
     pub fn check_text(&self, text: &str) -> Vec<String> {
         match self.parse_text(text) {
-            Ok(cfg) => match SiteTable::build_all(&cfg) {
-                Ok(_) => Vec::new(),
-                Err(errors) => errors,
-            },
+            Ok(cfg) => Self::check_candidate(&cfg),
             Err(errors) => errors,
         }
+    }
+
+    fn check_candidate(cfg: &Config) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Err(found) = SiteTable::build_all(cfg) { errors.extend(found); }
+        if let Err(found) = crate::pool::validate_candidate(cfg) { errors.extend(found); }
+        if let Err(found) = crate::tls::prepare_site_certs(cfg) { errors.extend(found); }
+        errors
     }
 
     /// Parse a configuration text as if it were the entry file.
@@ -884,11 +1163,8 @@ impl Applier {
     /// `on` is the caller's `If-Match`, checked once this lock is held: the text goes into the file
     /// only while the version it was written against is still the one serving.
     ///
-    /// A fragment cannot be validated the way the entry file is: a probe copy of it would be
-    /// picked up by the same `include:` glob as the real file, and the configuration would then
-    /// contain that site twice. So the file moves first and comes back if `apply` refuses it.
-    /// The window in between is the one any out-of-band edit already has — the watcher may apply
-    /// the new text a moment early, which is the same content either way.
+    /// Fragment text is substituted into the loader in memory. All route, pool and certificate
+    /// preparation succeeds before the file is replaced or any runtime state is published.
     ///
     /// `note` is the caller's `X-Orbweb-Note`, for the audit row.
     pub fn apply_file_edit(
@@ -899,16 +1175,63 @@ impl Applier {
         actor: &str,
         note: Option<&str>,
     ) -> Result<Applied, EditError> {
-        // Write, apply, and -- when the apply refuses -- restore and re-baseline: one critical
-        // section. The watcher polls without the lock, so a poll landing between the restore and the
-        // re-baseline sees the restored file's fresh mtime, calls that a change, and applies text
-        // identical to what is already serving -- a version and an audit line spent on nothing, and
-        // every client's `ETag` invalidated for it.
+        // Serialize the candidate read, preparation, file replacement and publication.
         let _one_at_a_time = self
             .apply_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        self.apply_file_edit_locked(on, path, text, actor, note)
+    }
+
+    /// Apply a derived edit only if the complete snapshot used to construct it is still current.
+    /// This also protects read-modify-write with `If-Match: *` from concurrent changes after its
+    /// read while allowing it to start from a pending out-of-band edit.
+    pub fn apply_snapshot_edit(
+        &self,
+        snapshot: &ConfigSnapshot,
+        on: IfMatch,
+        path: &Path,
+        text: &str,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<Applied, EditError> {
+        let _lock = self.apply_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.version();
+        let paths: Vec<_> = snapshot.files.iter().map(|(p, _)| p.clone()).collect();
+        let files = read_edit_files(&paths);
+        let same_files = files.iter().zip(&snapshot.files)
+            .all(|((a, text), (b, expected))| a == b && text.as_ref().is_ok_and(|text| text == expected));
+        let current_mime = read_mime(snapshot.mime.as_ref().map(|(path, _)| path.as_path()));
+        let same_mime = match (&snapshot.mime, current_mime) {
+            (None, None) => true,
+            (Some((path, expected)), Some((actual_path, Ok(actual)))) => *path == actual_path && *expected == actual,
+            _ => false,
+        };
+        let resource_paths: Vec<_> = snapshot.resources.iter().map(|(path, _)| path.clone()).collect();
+        if current != snapshot.version || !same_files || !same_mime
+            || read_resources(&resource_paths) != snapshot.resources
+            || expand_includes(&snapshot.includes) != snapshot.listing
+        {
+            return Err(EditError::Stale(Reject::Stale {
+                current,
+                pending_edit: current == snapshot.version,
+            }));
+        }
+        if !paths.iter().any(|file| file == path) {
+            return Err(EditError::Io(format!("{}: not in configuration snapshot", path.display())));
+        }
+        self.apply_file_edit_locked(on, path, text, actor, note)
+    }
+
+    fn apply_file_edit_locked(
+        &self,
+        on: IfMatch,
+        path: &Path,
+        text: &str,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<Applied, EditError> {
         // Before the file is touched, not when the request arrived: a fragment edit that queued
         // behind a `SIGHUP` would otherwise delete what that reload just brought in.
         if let Some(stale) = self.stale(on) {
@@ -922,84 +1245,38 @@ impl Applier {
         if previous == text {
             return Err(EditError::NoChange(held_note(path, &self.path)));
         }
-        if let Err(e) = write_atomic(path, text) {
-            return Err(EditError::Io(e));
-        }
-        match self.apply_locked(Source::ApiEdit, actor, false, note) {
-            Ok(applied) => Ok(applied),
-            Err(reject) => {
-                // Back to what was there: the running configuration never moved, so the file
-                // must not have either.
-                let restored = write_atomic(path, &previous).is_ok();
-                if restored {
-                    // `rejected` re-baselined the watcher while the refused text was on disk; the
-                    // file no longer holds it. Left alone, the next poll would see a change, apply
-                    // the restored text as a brand-new version, bump the `ETag` every client holds,
-                    // and fill the audit log with a change nobody made.
-                    self.forgive_change();
+        let entry_text = if path == self.path { text.to_string() } else {
+            self.file_text().map_err(EditError::Io)?
+        };
+        let parsed = if path == self.path {
+            self.parse_text(text)
+        } else {
+            let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            Config::load_with(&self.path, &|file| {
+                if std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf()) == target {
+                    Ok(text.to_string())
+                } else {
+                    std::fs::read_to_string(file)
                 }
-                Err(EditError::Refused { reject, restored })
-            }
-        }
+            })
+        };
+        let cfg = parsed.map_err(|errors| EditError::Refused {
+            reject: Reject::Invalid(errors), restored: true,
+        })?;
+        self.apply_candidate_locked(Source::ApiEdit, actor, false, note, entry_text, cfg, Some((path, text)))
+            .map_err(|reject| EditError::Refused { reject, restored: true })
     }
 
     /// A rejection the file on disk caused: take what is there as seen, so the watcher does not
     /// report the same broken file on every poll. The running configuration is untouched either
     /// way, and the next edit to the file is noticed again like any other.
     fn rejected(&self, reject: Reject, source: &Source<'_>) -> Reject {
-        // Only a change that came off disk has been seen. A refused `Source::Text` never read the
-        // file, and re-baselining there would mark an edit that is still pending as seen and drop
-        // it without a word: the file and the running configuration would part ways for good. An
-        // `ApiEdit` did put its text on disk, so it counts as seen even though the write is about
-        // to be undone.
-        if matches!(source, Source::File | Source::ApiEdit) {
+        // Only a reload read the candidate from disk. Refused API candidates have not been
+        // written, so forgiving them could hide an unrelated pending disk edit.
+        if matches!(source, Source::File) {
             self.forgive_change();
         }
         reject
-    }
-
-    /// A refusal that arrived after the entry file had already been written: put the text it held
-    /// before back, so the disk never ends up holding a configuration this process refused to run.
-    /// Returns the rejection to hand back, with the file named in it when the text could not be put
-    /// back -- the one mess the caller cannot see from the status code, and the reason the refusal is
-    /// not simply swallowed on that path.
-    fn undo_entry_write(
-        &self,
-        previous: Option<&str>,
-        reject: Reject,
-        source: &Source<'_>,
-    ) -> Reject {
-        if !matches!(source, Source::Text(_)) {
-            // A fragment edit: the file that moved is the one [`Self::apply_file_edit`] writes back,
-            // and it re-baselines the watcher itself.
-            return self.rejected(reject, source);
-        }
-        let Reject::Invalid(errors) = reject else {
-            return reject;
-        };
-        let mut errors = errors;
-        match previous {
-            Some(text) => match write_atomic(&self.path, text) {
-                Ok(()) => {
-                    // The refused text is off the disk again, but the file's mtime is fresh and the
-                    // watcher reads that as somebody's edit: it would apply the restored text as a
-                    // brand-new version, invalidate every `ETag` out there, and log a change nobody
-                    // made. The running configuration never moved, so neither does the baseline.
-                    self.forgive_change();
-                }
-                Err(why) => errors.push(format!(
-                    "{} still holds the text that was refused: putting the previous text back failed \
-                     ({why})",
-                    self.path.display()
-                )),
-            },
-            None => errors.push(format!(
-                "{} now holds the text that was refused: the text it held before could not be read \
-                 back to be put there",
-                self.path.display()
-            )),
-        }
-        Reject::Invalid(errors)
     }
 
     /// Apply a change. Nothing is touched until the new configuration is known to be good.
@@ -1046,7 +1323,14 @@ impl Applier {
         }
         // The version only moves when something is applied, so an editor's save that nobody has
         // applied yet hides behind a version that still matches; the file fingerprint is what sees it.
-        if self.config_changed() {
+        let baseline = self.editable.lock().unwrap_or_else(|e| e.into_inner());
+        let paths: Vec<_> = baseline.files.iter().map(|(p, _)| p.clone()).collect();
+        if read_edit_files(&paths) != baseline.files
+            || self.fallback().is_some()
+            || read_mime(baseline.mime.as_ref().map(|(path, _)| path.as_path())) != baseline.mime
+            || read_resources(&baseline.resources.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>()) != baseline.resources
+            || expand_includes(&baseline.includes) != baseline.listing
+        {
             return Some(Reject::Stale {
                 current,
                 pending_edit: true,
@@ -1150,9 +1434,8 @@ impl Applier {
         stage: bool,
         note: Option<&str>,
     ) -> Result<Applied, Reject> {
-        let mut text = match source {
-            // An `ApiEdit` already put its text in the file, so from here it is a file read like
-            // any other; what it is stored in the audit log as differs, not what gets applied.
+        let text = match source {
+            // Direct disk reloads read the entry here; derived API edits use the candidate path.
             Source::File | Source::ApiEdit => {
                 self.file_text().map_err(|e| Reject::Invalid(vec![e]))?
             }
@@ -1162,6 +1445,19 @@ impl Applier {
             Ok(cfg) => cfg,
             Err(errors) => return Err(self.rejected(Reject::Invalid(errors), &source)),
         };
+        self.apply_candidate_locked(source, actor, stage, note, text, cfg, None)
+    }
+
+    fn apply_candidate_locked(
+        &self,
+        source: Source<'_>,
+        actor: &str,
+        stage: bool,
+        note: Option<&str>,
+        mut text: String,
+        cfg: Config,
+        edit: Option<(&Path, &str)>,
+    ) -> Result<Applied, Reject> {
         let next_key = structural_parts(&cfg);
         let previous_key = self
             .key
@@ -1173,6 +1469,12 @@ impl Applier {
             if !stage {
                 return Err(self.rejected(Reject::Structural(changed), &source));
             }
+            SiteTable::build_all(&cfg)
+                .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
+            crate::pool::validate_candidate(&cfg)
+                .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
+            crate::tls::prepare_site_certs(&cfg)
+                .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
             return self.staged_write(&mut text, &cfg, &source, actor, changed, note);
         }
         let built = match SiteTable::build_all(&cfg) {
@@ -1191,47 +1493,37 @@ impl Applier {
             ));
         }
 
-        // The file goes first: what is on disk must not lag behind what is serving, or the next
-        // start-up would silently roll the change back. And it keeps what was there, because the two
-        // steps after the write can still refuse: an entry file left holding a configuration this
-        // process refused to run is a restart that either fails outright or comes up from the
-        // last-good snapshot, and neither is what the caller was told when the write was refused.
-        let mut previous: Option<String> = None;
-        if matches!(source, Source::Text(_)) {
+        // All fallible preparation precedes both disk writes and live pool/certificate mutation.
+        let prepared_pools = self.pools.prepare(&cfg)
+            .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
+        let prepared_certs = crate::tls::prepare_site_certs(&cfg)
+            .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
+        let epoch = crate::cache::prepare_generation(&cfg)
+            .map_err(|error| self.rejected(Reject::Invalid(vec![error]), &source))?;
+        if let Some(epoch) = epoch.as_deref() {
+            for table in &built {
+                table.set_cache_epoch(epoch)
+                    .map_err(|error| self.rejected(Reject::Invalid(vec![error.to_string()]), &source))?;
+            }
+        }
+
+        // Once preparation succeeds, persist the candidate before publishing it. A crash in this
+        // window restarts from the new disk configuration; failed preparation never changes it.
+        if let Some((path, candidate)) = edit {
+            write_atomic(path, candidate).map_err(|e| Reject::Invalid(vec![e]))?;
+        } else if matches!(source, Source::Text(_)) {
             // A request body is not obliged to end in a newline; without one the file we write
             // would glue the next appended line onto the last one.
             if !text.ends_with('\n') {
                 text.push('\n');
             }
-            previous = std::fs::read_to_string(&self.path).ok();
             if let Err(e) = write_atomic(&self.path, &text) {
                 return Err(Reject::Invalid(vec![e]));
             }
         }
 
-        // Backends and per-upstream options move in place, and `Pools::apply` refuses before it
-        // touches anything, so a configuration it dislikes still leaves this one intact. It runs
-        // after the write, and the write is put back when it refuses: the pools and the entry file
-        // move together or not at all, which is the same rule a refused fragment edit already
-        // follows. A file that leads the running configuration is what an out-of-band edit and a
-        // staged write (`X-Orbweb-Stage`) create on purpose; a refused write is not that.
-        if let Err(errors) = self.pools.apply(&cfg) {
-            return Err(self.undo_entry_write(
-                previous.as_deref(),
-                Reject::Invalid(errors),
-                &source,
-            ));
-        }
-        // `sites[].tls` moves with the same rule as the pools: it can refuse, one unreadable
-        // certificate leaves the store holding exactly what it held, and the file goes back to
-        // whatever the store is actually serving.
-        if let Err(errors) = crate::tls::install_site_certs(&cfg, &self.certs) {
-            return Err(self.undo_entry_write(
-                previous.as_deref(),
-                Reject::Invalid(errors),
-                &source,
-            ));
-        }
+        prepared_pools.commit();
+        crate::tls::commit_site_certs(&self.certs, prepared_certs);
 
         let mut sites_before = 0;
         let mut sites_after = 0;
@@ -1258,7 +1550,7 @@ impl Applier {
         // write does not undo an applied configuration; it only means the next bad start has less to
         // fall back on, and the operator hears about it in the log.
         let watched_now = config_paths(&cfg, &self.path);
-        if let Err(why) = write_last_good(&self.path, &watched_now) {
+        if let Err(why) = write_last_good_checked(&self.path, &watched_now, &cfg) {
             log::warn!("上一次能用的配置没写全({why})");
         }
         *self
@@ -1299,6 +1591,7 @@ impl Applier {
         // write must not look like an out-of-band edit a moment later. Doing it after the swap
         // also picks up fragments a new `include:` brought in.
         self.set_watch_state(WatchState::taken(&cfg, &self.path));
+        *self.editable.lock().unwrap_or_else(|e| e.into_inner()) = EditBaseline::taken(&cfg, &self.path);
         self.record(actor, version, &source, note);
         Ok(Applied {
             version,
@@ -1329,6 +1622,7 @@ impl Applier {
             return Err(Reject::Invalid(vec![e]));
         }
         self.set_watch_state(WatchState::taken(cfg, &self.path));
+        *self.editable.lock().unwrap_or_else(|e| e.into_inner()) = EditBaseline::taken(cfg, &self.path);
         let version = self.version.fetch_add(1, Ordering::AcqRel) + 1;
         self.record(actor, version, source, note);
         let count = self.tables.iter().map(|t| t.site_count()).sum();
@@ -2159,6 +2453,222 @@ sites:
             &cfg,
             None,
         )
+    }
+
+    #[test]
+    fn editable_snapshot_and_conditional_write_do_not_lose_disk_edits() {
+        let dir = Dir::new("snapshot-cas");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).unwrap();
+        let applier = applier(&path);
+        let first = applier.read_snapshot().unwrap();
+        assert_eq!(first.files[0].1, BASE);
+        assert_eq!(first.version, 1);
+        assert!(!first.pending);
+        std::fs::write(&path, body("out-of-band")).unwrap();
+        applier.forgive_change();
+        assert!(applier.apply_snapshot_edit(&first, IfMatch::Any, &path, &body("lost"), "test", None).is_err());
+        let pending = applier.read_snapshot().unwrap();
+        assert!(pending.pending);
+        assert!(pending.files[0].1.contains("out-of-band"));
+        assert!(applier.apply_snapshot_edit(&pending, IfMatch::Version(pending.version), &path, &body("lost"), "test", None).is_err());
+        applier.apply_snapshot_edit(&pending, IfMatch::Any, &path, &body("explicit"), "test", None).unwrap();
+        let after = applier.read_snapshot().unwrap();
+        assert_eq!(after.version, first.version + 1);
+        assert!(!after.pending);
+        assert!(after.files[0].1.contains("explicit"));
+    }
+
+    #[test]
+    fn snapshot_reads_are_paired_with_the_published_version() {
+        let dir = Dir::new("snapshot-concurrent");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).unwrap();
+        let applier = applier(&path);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let writer = {
+            let applier = Arc::clone(&applier);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                applier.apply(Source::Text(&body("new generation")), "test", None).unwrap();
+            })
+        };
+        barrier.wait();
+        let read = applier.read_snapshot().unwrap();
+        match read.version {
+            1 => assert_eq!(read.files[0].1, BASE),
+            2 => assert!(read.files[0].1.contains("new generation")),
+            other => panic!("unexpected version {other}"),
+        }
+        writer.join().unwrap();
+        if read.version == 1 {
+            assert!(applier.apply_snapshot_edit(&read, IfMatch::Any, &path, &body("stale"), "test", None).is_err());
+        }
+    }
+
+    #[test]
+    fn failed_snapshot_generation_preserves_the_previous_complete_generation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new("snapshot-generation");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_last_good(&path, &[path.clone()]).unwrap();
+        let snapshot = last_good_dir(&path);
+        let old = std::fs::read_to_string(snapshot.join("current")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, body("secret")).unwrap();
+        let missing = dir.0.join("missing.yaml");
+        assert!(write_last_good(&path, &[path.clone(), missing]).is_err());
+        assert_eq!(std::fs::read_to_string(snapshot.join("current")).unwrap(), old);
+        assert!(load_last_good(&path).is_ok());
+        write_last_good(&path, &[path.clone()]).unwrap();
+        let current = std::fs::read_to_string(snapshot.join("current")).unwrap();
+        assert_ne!(old, current);
+        assert_eq!(std::fs::metadata(&snapshot).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(std::fs::metadata(snapshot.join(current).join("0")).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(std::fs::metadata(snapshot.join(old).join("0")).unwrap().permissions().mode() & 0o077, 0);
+    }
+
+    #[test]
+    fn prior_generation_is_tightened_when_source_mode_is_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new("snapshot-tighten");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_last_good(&path, &[path.clone()]).unwrap();
+        let root = last_good_dir(&path);
+        let old = std::fs::read_to_string(root.join("current")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        write_last_good(&path, &[path.clone()]).unwrap();
+        let current = std::fs::read_to_string(root.join("current")).unwrap();
+        assert_eq!(std::fs::metadata(root.join(old).join("0")).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(std::fs::metadata(root.join(current).join("0")).unwrap().permissions().mode() & 0o777, 0o400);
+    }
+
+    #[test]
+    fn last_good_keeps_the_loaded_mime_table_and_rejects_mixed_generations() {
+        let dir = Dir::new("snapshot-mime");
+        let path = dir.0.join("orbweb.yaml");
+        let mime = dir.0.join("mime.types");
+        std::fs::write(&mime, "text/old sample;\n").unwrap();
+        std::fs::write(&path, BASE.replace("  daemon: false\n", "  daemon: false\n  mime_types: mime.types\n")).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        write_last_good_checked(&path, &config_paths(&cfg, &path), &cfg).unwrap();
+        let snapshot = last_good_dir(&path);
+        let old = std::fs::read_to_string(snapshot.join("current")).unwrap();
+        std::fs::write(&mime, "text/new sample;\n").unwrap();
+        assert!(write_last_good_checked(&path, &config_paths(&cfg, &path), &cfg).is_err());
+        assert_eq!(std::fs::read_to_string(snapshot.join("current")).unwrap(), old);
+        let restored = load_last_good(&path).unwrap();
+        assert_eq!(restored.mime.content_type(Path::new("one.sample")), "text/old");
+        std::fs::remove_file(&mime).unwrap();
+        let restored = load_last_good(&path).unwrap();
+        assert_eq!(restored.mime.content_type(Path::new("one.sample")), "text/old");
+    }
+
+    #[test]
+    fn last_good_restores_the_snapshotted_upstream_ca() {
+        let dir = Dir::new("snapshot-ca");
+        let path = dir.0.join("orbweb.yaml");
+        let ca = dir.0.join("ca.pem");
+        let mut params = rcgen::CertificateParams::new(vec!["test-ca.example".into()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let old_pem = params.self_signed(&key).unwrap().pem();
+        std::fs::write(&ca, &old_pem).unwrap();
+        std::fs::write(&path, format!("{BASE}\nupstreams:\n  app:\n    servers: ['127.0.0.1:19090']\n    tls: true\n    verify_cert: true\n    sni: app.test\n    ca_file: {}\n", ca.display())).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.upstreams["app"].ca_pem.as_deref(), Some(old_pem.as_str()));
+        // A later replacement must not change the CA copied from the parsed configuration.
+        std::fs::write(&ca, "a different CA").unwrap();
+        let tables = SiteTable::build_all(&cfg).unwrap().into_iter().map(|table| {
+            Arc::new(ReloadableTable::new("web".into(), "127.0.0.1:18099".into(), table, false, false, 1))
+        }).collect();
+        let applier = Applier::new(path.clone(), tables, Arc::new(Pools::empty()),
+            Arc::new(crate::tls::CertStore::empty()), crate::logging::LogFiles::new(), &cfg, None);
+        assert!(applier.config_changed(), "a CA changed during preparation must remain pending");
+        let editable = applier.read_snapshot().unwrap();
+        assert!(editable.pending);
+        assert_eq!(editable.ca_files[0].1, "a different CA");
+        write_last_good_checked(&path, &config_paths(&cfg, &path), &cfg).unwrap();
+        let restored = load_last_good(&path).unwrap();
+        let saved = restored.upstreams["app"].ca_file.as_ref().unwrap();
+        assert_ne!(saved, &ca);
+        assert_eq!(std::fs::read_to_string(saved).unwrap(), old_pem);
+        std::fs::remove_file(&ca).unwrap();
+        write_last_good_checked(&path, &config_paths(&cfg, &path), &cfg)
+            .expect("the CA was already captured before the source was removed");
+        let restored = load_last_good(&path).expect("the original CA is no longer needed");
+        let saved = restored.upstreams["app"].ca_file.as_ref().unwrap();
+        let bundle = std::fs::read(saved).unwrap();
+        assert_eq!(openssl::x509::X509::stack_from_pem(&bundle).unwrap().len(), 1);
+        std::fs::remove_file(saved).unwrap();
+        assert!(load_last_good(&path).is_err(), "an incomplete generation must not be used");
+    }
+
+    #[test]
+    fn last_good_loads_certificates_after_original_files_are_deleted() {
+        let dir = Dir::new("snapshot-certificate");
+        let path = dir.0.join("orbweb.yaml");
+        let cert_path = dir.0.join("cert.pem");
+        let key_path = dir.0.join("key.pem");
+        let mut params = rcgen::CertificateParams::new(vec!["one.test".into()]).unwrap();
+        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(30);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        let tls = format!("    tls:\n      cert: {}\n      key: {}\n", cert_path.display(), key_path.display());
+        let text = BASE.replace("    addr: 127.0.0.1:18099\n", &format!("    addr: 127.0.0.1:18099\n{tls}"))
+            .replace("    listen: [web]\n", &format!("    listen: [web]\n{tls}"));
+        std::fs::write(&path, text).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        write_last_good_checked(&path, &config_paths(&cfg, &path), &cfg).unwrap();
+        std::fs::remove_file(&cert_path).unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+
+        let restored = load_last_good(&path).expect("the snapshot contains both pairs");
+        let listener_tls = restored.listen[0].tls.as_ref().unwrap();
+        let site_tls = restored.sites[0].tls.as_ref().unwrap();
+        assert_eq!(listener_tls.cert, site_tls.cert);
+        assert_eq!(listener_tls.key, site_tls.key);
+        assert_ne!(site_tls.cert, cert_path);
+        let pair = crate::tls::CertPair::from_files(&site_tls.cert, &site_tls.key, crate::tls::Origin::Config).unwrap();
+        assert!(pair.names.iter().any(|name| name == "one.test"));
+    }
+
+    #[test]
+    fn mime_edits_invalidate_editable_snapshots() {
+        let dir = Dir::new("editable-mime");
+        let path = dir.0.join("orbweb.yaml");
+        let mime = dir.0.join("mime.types");
+        std::fs::write(&mime, "text/old sample;\n").unwrap();
+        std::fs::write(&path, BASE.replace("  daemon: false\n", "  daemon: false\n  mime_types: mime.types\n")).unwrap();
+        let applier = applier(&path);
+        let snapshot = applier.read_snapshot().unwrap();
+        assert_eq!(snapshot.mime.as_ref().and_then(|(_, text)| text.as_deref()), Some("text/old sample;\n"));
+        std::fs::write(&mime, "text/new sample;\n").unwrap();
+        assert!(applier.config_changed());
+        assert!(applier.apply_snapshot_edit(&snapshot, IfMatch::Any, &path, &body("stale"), "test", None).is_err());
+        assert!(applier.read_snapshot().unwrap().pending);
+    }
+
+    #[test]
+    fn missing_external_include_never_mixes_live_and_snapshot_files() {
+        let dir = Dir::new("snapshot-external");
+        let external = dir.0.join("outside.yaml");
+        std::fs::write(&external, "sites: []\n").unwrap();
+        let config_dir = dir.0.join("config");
+        std::fs::create_dir(&config_dir).unwrap();
+        let path = config_dir.join("orbweb.yaml");
+        std::fs::write(&path, format!("include: [{}]\n{}", external.display(), BASE)).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        write_last_good(&path, &config_paths(&cfg, &path)).unwrap();
+        std::fs::remove_file(external).unwrap();
+        assert!(load_last_good(&path).is_err());
     }
 
     /// A new `upstreams:` entry needs a service of its own, so no reload can bring it up -- and if

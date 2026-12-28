@@ -59,6 +59,7 @@ server:
   admin:
     listen: 127.0.0.1:18092
     password: metrics-check-pass
+    ready_upstreams: [app-a]
 
 listen:
   - id: web
@@ -212,6 +213,10 @@ want "the store reports the bytes it holds" \
   "$(curl -sS -m 5 -H "$AUTH" "$ADMIN/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cache"]["bytes_held"])')"
 want "and the budget it was built with" \
   "$(value_of 'orbweb_cache_budget_bytes')" "1048576"
+want "completed fills release their byte reservation" \
+  "$(value_of 'orbweb_cache_fill_bytes')" "0"
+want "completed fills release their active slot" \
+  "$(value_of 'orbweb_cache_fills_active')" "0"
 
 # --- limit rejections ---------------------------------------------------------
 codes=""

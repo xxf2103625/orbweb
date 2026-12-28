@@ -6,11 +6,8 @@
 //! directory into the bytes of an nginx style listing. Nothing here touches a pingora session,
 //! writes a response, or awaits.
 //!
-//! Containment is proven by [`StaticSite::decide`] against the canonicalised base, and the caller
-//! then opens that one path and reads its metadata from the resulting descriptor, so size,
-//! validators and bytes all describe the same file. What no step can promise is that the tree is
-//! unmoved between the check and the open: a served sub-directory swapped for a symlink to
-//! outside the root in that window is followed, as it is under nginx.
+//! The caller opens resolved paths component by component beneath the canonical root, refusing
+//! symlinks encountered during that descriptor walk. Metadata and bytes come from that descriptor.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -46,16 +43,6 @@ pub struct StaticSite {
     /// and only once through the list: 请求没命中文件时按顺序试的那几个名字,空 = 不回落。
     /// 见 [`Self::fallback_decision`]。
     pub fallback: Vec<PathBuf>,
-    /// `canonicalize` of the base directory, resolved on the first request that needs it and kept.
-    ///
-    /// The containment check has to compare against the *resolved* base on every request, and
-    /// `canonicalize` walks the path component by component -- one `readlinkat` each, every one of
-    /// them `ENOENT` on a tree with no symlinks in it. Resolved lazily because a doc root that
-    /// does not exist yet is not a configuration error (it may be created before the first
-    /// request); a lookup the cached base refuses is retried against a freshly resolved one before
-    /// it becomes a 404, so repointing a `current -> release-2` symlink between deploys costs the
-    /// walk again, not the files.
-    pub base_canon: OnceLock<PathBuf>,
     /// 这个 location 的「请求路径 → 磁盘上的哪个文件」缓存,见 [`ResolveCache`]。
     pub resolve_cache: ResolveCache,
     /// 同一个文件的响应头排版,见 [`HeaderTemplate`]。
@@ -308,6 +295,36 @@ pub enum Decision {
 }
 
 impl StaticSite {
+    /// Open a resolved path without following any component after the containment check.
+    pub fn open_beneath(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::path::Component;
+        let base = self.root.as_ref().or(self.alias.as_ref())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        let base = std::fs::canonicalize(base)?;
+        let target = std::fs::canonicalize(path)?;
+        if !target.starts_with(&base) {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
+        let mut current = std::fs::File::open("/")?;
+        let components: Vec<_> = target.components().filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        }).collect();
+        for (index, component) in components.iter().enumerate() {
+            let name = std::ffi::CString::new(component.as_bytes())
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+            if index + 1 != components.len() { flags |= libc::O_DIRECTORY; }
+            // Each lookup is relative to an already-open directory; no later component can
+            // redirect the descriptor through a concurrently replaced symlink.
+            let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+            if fd < 0 { return Err(std::io::Error::last_os_error()); }
+            current = unsafe { std::fs::File::from_raw_fd(fd) };
+        }
+        Ok(current)
+    }
+
     /// Map `req` onto the filesystem.
     ///
     /// The request path is percent-decoded (`+` stays a literal plus) and any `.` or `..`
@@ -339,17 +356,10 @@ impl StaticSite {
         };
         // The configured base may itself be relative or symlinked; the containment check needs
         // the resolved form, while the path we hand back keeps the configured spelling.
-        let base_canon: &Path = match self.base_canon.get() {
-            Some(canon) => canon,
-            None => {
-                let Ok(canon) = std::fs::canonicalize(base) else {
-                    return Decision::NotFound;
-                };
-                // A concurrent first request resolves it again; either answer is the same path.
-                let _ = self.base_canon.set(canon);
-                self.base_canon.get().expect("just resolved")
-            }
+        let Ok(base_canon) = std::fs::canonicalize(base) else {
+            return Decision::NotFound;
         };
+        let base_canon = base_canon.as_path();
 
         // `alias` drops the matched location prefix, `root` keeps the whole path. A request the
         // router did not match by prefix keeps its whole path, which is nginx's behaviour too.
@@ -371,7 +381,10 @@ impl StaticSite {
         } else {
             decoded.as_slice()
         };
-        if let Some(hit) = self.resolve_cache.get(tail) {
+        let mut resolve_key = base_canon.as_os_str().as_bytes().to_vec();
+        resolve_key.push(0);
+        resolve_key.extend_from_slice(tail);
+        if let Some(hit) = self.resolve_cache.get(&resolve_key) {
             return hit.into_decision(req.path);
         }
         let mut path = PathBuf::from(base);
@@ -385,15 +398,7 @@ impl StaticSite {
             path.push(OsStr::from_bytes(comp));
         }
 
-        let Some(meta) = inside(base_canon, &path).or_else(|| {
-            // The cached base can be behind the filesystem: the root itself, or a directory above
-            // it, was swapped for another symlink target. Resolve again before refusing.
-            let fresh = std::fs::canonicalize(base).ok()?;
-            if fresh == *base_canon {
-                return None;
-            }
-            inside(&fresh, &path)
-        }) else {
+        let Some(meta) = inside(base_canon, &path) else {
             return self.fallback_decision(base, base_canon);
         };
         let resolved = if !meta.is_dir {
@@ -412,7 +417,7 @@ impl StaticSite {
             // 而「回落到的那个文件」记在请求路径名下就会把它盖住。
             return self.fallback_decision(base, base_canon);
         };
-        self.resolve_cache.put(tail.to_vec(), resolved.clone());
+        self.resolve_cache.put(resolve_key, resolved.clone());
         resolved.into_decision(req.path)
     }
 
@@ -505,6 +510,9 @@ fn inside(base_canon: &Path, candidate: &Path) -> Option<FileMeta> {
     } else {
         link
     };
+    if !meta.is_file() && !meta.is_dir() {
+        return None;
+    }
     Some(FileMeta {
         len: meta.len(),
         mtime: meta.modified().unwrap_or(UNIX_EPOCH),
@@ -688,9 +696,9 @@ fn template_key(served: &Path, described_as: &Path) -> Vec<u8> {
     key
 }
 
-/// Strong `ETag` for a file: `"<size>-<mtime-seconds>"`.
+/// A metadata-derived validator is weak: neither size nor mtime proves byte identity.
 pub fn etag(meta: &FileMeta) -> String {
-    format!("\"{}-{}\"", meta.len, epoch_seconds(meta.mtime))
+    format!("W/\"{}-{}\"", meta.len, epoch_seconds(meta.mtime))
 }
 
 /// `Last-Modified` value: the modification time in IMF-fixdate form, which has second
@@ -779,9 +787,11 @@ fn new_header(status: StatusCode, size_hint: usize) -> ResponseHeader {
 
 /// Conditional-`GET` answer, with `If-None-Match` in charge whenever the client sent it: a
 /// stale `ETag` must not be talked into a `304` by a fresh `If-Modified-Since`.
-fn not_modified(etag: &str, meta: &FileMeta, req: &RequestInfo) -> bool {
+fn not_modified(_etag: &str, meta: &FileMeta, req: &RequestInfo) -> bool {
     if let Some(given) = condition(req, "if-none-match") {
-        return etag_matches(given, etag);
+        // Metadata may be deliberately preserved across replacement. Only the existence
+        // precondition can be answered without comparing the actual representation bytes.
+        return given.split(',').any(|tag| tag.trim() == "*");
     }
     match condition(req, "if-modified-since").and_then(parse_http_date) {
         Some(since) => since >= epoch_seconds(meta.mtime),
@@ -810,13 +820,10 @@ fn precondition_fails(etag: &str, meta: &FileMeta, req: &RequestInfo) -> bool {
 fn etag_matches_strongly(given: &str, etag: &str) -> bool {
     // A weak tag on either side fails the strong comparison, however alike the two look after
     // the prefix comes off: `W/"x"` and `"x"` are deliberately different validators.
-    if weak(etag) {
-        return false;
-    }
     given
         .split(',')
         .map(str::trim)
-        .any(|tag| tag == "*" || (tag == etag && !weak(tag)))
+        .any(|tag| tag == "*" || (!weak(etag) && tag == etag && !weak(tag)))
 }
 
 /// A weak validator (`W/"…"`), which is the one spelling the strong comparison rejects.
@@ -830,37 +837,10 @@ fn condition<'a>(req: &'a RequestInfo, name: &str) -> Option<&'a str> {
     (!value.trim().is_empty()).then_some(value)
 }
 
-/// `true` when an `If-Range` validator still describes this file. The strong comparison function
-/// is the only one allowed here, so a weak tag (`W/"…"`) never matches, and a date has to agree
-/// to the second with `Last-Modified`. Anything unparseable counts as a mismatch: sending the
-/// whole file is always safe, appending the wrong bytes to a cached prefix is not.
-fn if_range_matches(validator: &str, meta: &FileMeta) -> bool {
-    let validator = validator.trim();
-    if validator.starts_with('"') {
-        validator == etag(meta)
-    } else {
-        parse_http_date(validator).is_some_and(|at| at == epoch_seconds(meta.mtime))
-    }
-}
-
-/// `true` when the client's `If-None-Match` covers `etag`: a `*`, or the tag itself in the
-/// comma-separated list. A weak tag compares equal to its strong form, which is what a
-/// conditional `GET` asks for. Tags are split on `,`, safe because the `"<size>-<mtime>"`
-/// format never contains one.
-fn etag_matches(given: &str, etag: &str) -> bool {
-    let ours = without_weakness(etag);
-    given
-        .split(',')
-        .map(str::trim)
-        .any(|tag| tag == "*" || without_weakness(tag) == ours)
-}
-
-fn without_weakness(tag: &str) -> &str {
-    if tag.len() > 2 && tag[..2].eq_ignore_ascii_case("w/") {
-        &tag[2..]
-    } else {
-        tag
-    }
+/// Metadata alone cannot prove the identity required for a resumed range.
+fn if_range_matches(_validator: &str, _meta: &FileMeta) -> bool {
+    // Neither the weak ETag nor a second-resolution date proves byte identity.
+    false
 }
 
 /// Parse an HTTP date: the preferred IMF-fixdate plus the obsolete RFC 850 and two-digit-year
@@ -1029,45 +1009,97 @@ struct Entry {
     size: Option<u64>,
 }
 
+/// Owns the descriptor transferred to `fdopendir`.
+struct DirectoryStream(*mut libc::DIR);
+
+impl Drop for DirectoryStream {
+    fn drop(&mut self) {
+        // The stream owns its descriptor, including on an early return from enumeration.
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+/// The platform's thread-local errno slot, used to distinguish EOF from a `readdir` error.
+fn errno_slot() -> *mut libc::c_int {
+    #[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "hurd", target_os = "emscripten", target_os = "redox"))]
+    unsafe { libc::__errno_location() }
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    unsafe { libc::__error() }
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd", target_os = "cygwin", target_os = "nuttx"))]
+    unsafe { libc::__errno() }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    unsafe { libc::___errno() }
+    #[cfg(target_os = "aix")]
+    unsafe { libc::_Errno() }
+    #[cfg(target_os = "haiku")]
+    unsafe { libc::_errnop() }
+}
+
 /// nginx style directory listing: one row per entry with a relative link, the modification time
 /// in UTC and the size in bytes, names HTML-escaped, directories suffixed with `/` in both the
 /// link text and the target, rows sorted by name, a `../` row above them all, and the page
 /// closed by a footer naming the request path's listing.
 ///
+/// `dir` is the already-authorized directory descriptor and is consumed by this function.
 /// `request_path` is only used for the title and to decide whether the `../` row belongs there
 /// (not at the site root). A directory that cannot be read returns its `io::Error` for the
 /// caller to map onto a status; only an entry that vanishes while the listing is built is
 /// skipped.
-pub fn render_autoindex(dir: &Path, request_path: &str) -> std::io::Result<Vec<u8>> {
+pub fn render_autoindex(dir: std::fs::File, request_path: &str) -> std::io::Result<Vec<u8>> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    // On failure `dir` retains ownership; on success the stream owns the descriptor.
+    let stream = unsafe { libc::fdopendir(dir.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _ = dir.into_raw_fd();
+    let stream = DirectoryStream(stream);
+    let fd = unsafe { libc::dirfd(stream.0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
     let mut entries: Vec<Entry> = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let raw = entry.file_name();
-        // A link whose target is gone still belongs in the listing: it is the only visible clue
-        // that a deploy left a dead link in the doc root, so fall back to the link's own
-        // metadata rather than hiding it.
-        let meta = match std::fs::metadata(entry.path()) {
-            Ok(meta) => meta,
-            Err(_) => match std::fs::symlink_metadata(entry.path()) {
-                Ok(meta) => meta,
-                Err(_) => continue,
-            },
-        };
-        let is_dir = meta.is_dir();
-        // The link has to name the bytes the file is really made of; the display name may only
-        // stand in for them with U+FFFD.
-        let href = format!(
-            "{}{}",
-            href_encode(&os_bytes(&raw)),
-            if is_dir { "/" } else { "" }
-        );
-        let name = raw.to_string_lossy().into_owned();
+    loop {
+        // POSIX leaves errno unchanged at EOF; clear it before every call.
+        let errno = errno_slot();
+        unsafe { *errno = 0 };
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = unsafe { *errno };
+            if error != 0 {
+                return Err(std::io::Error::from_raw_os_error(error));
+            }
+            break;
+        }
+        // `d_name` is NUL-terminated and remains valid until the next `readdir` call.
+        let raw = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = raw.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // Look up the entry relative to the open directory without following a symlink.
+        if unsafe { libc::fstatat(fd, raw.as_ptr(), meta.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(error);
+        }
+        let meta = unsafe { meta.assume_init() };
+        let is_dir = meta.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        // The link uses the actual bytes; the display may use U+FFFD for invalid UTF-8.
+        let href = format!("{}{}", href_encode(bytes), if is_dir { "/" } else { "" });
+        let name = String::from_utf8_lossy(bytes).into_owned();
         entries.push(Entry {
             name: if is_dir { format!("{name}/") } else { name },
-            modified: DateTime::<Utc>::from(meta.modified().unwrap_or(UNIX_EPOCH))
+            modified: DateTime::<Utc>::from_timestamp(meta.st_mtime as i64, 0)
+                .unwrap_or_else(|| DateTime::<Utc>::from(UNIX_EPOCH))
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string(),
-            size: (!is_dir).then_some(meta.len()),
+            size: (!is_dir).then_some(meta.st_size as u64),
             href,
         });
     }
@@ -1157,19 +1189,6 @@ fn href_encode(name: &[u8]) -> String {
     out
 }
 
-/// Raw bytes of an OS file name; only unix keeps arbitrary bytes there.
-fn os_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        name.as_bytes().to_vec()
-    }
-    #[cfg(not(unix))]
-    {
-        name.to_string_lossy().into_owned().into_bytes()
-    }
-}
-
 fn href_safe(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
@@ -1247,7 +1266,6 @@ mod tests {
             autoindex,
             index: indexed(index),
             fallback: Vec::new(),
-            base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1330,11 +1348,11 @@ mod tests {
             range_for(&meta, &request("/f", &map))
         };
         let part = RangeOutcome::Partial(Range { start: 1, end: 4 });
-        assert_eq!(asked(&etag(&meta)), part);
+        assert_eq!(asked(&etag(&meta)), RangeOutcome::Full);
         assert_eq!(
             asked(&http_date(DateTime::<Utc>::from(meta.mtime))),
-            part,
-            "the date has to agree to the second with `Last-Modified`"
+            RangeOutcome::Full,
+            "a date with second resolution cannot prove byte identity"
         );
         assert_eq!(asked("\"1-1\""), RangeOutcome::Full);
         assert_eq!(
@@ -1343,10 +1361,11 @@ mod tests {
             ))),
             RangeOutcome::Full
         );
+        let weak = etag(&meta);
         assert_eq!(
-            asked(&format!("W/{}", etag(&meta))),
+            asked(weak.strip_prefix("W/").expect("metadata validator is weak")),
             RangeOutcome::Full,
-            "a weak tag cannot prove the bytes are identical"
+            "even the same opaque value spelled as a strong tag cannot match the weak validator"
         );
         assert_eq!(asked("not a validator"), RangeOutcome::Full);
         // Without `If-Range` the range stands on its own.
@@ -1377,7 +1396,6 @@ mod tests {
             autoindex: false,
             index: Vec::new(),
             fallback: Vec::new(),
-            base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1416,7 +1434,6 @@ mod tests {
             autoindex: false,
             index: Vec::new(),
             fallback: Vec::new(),
-            base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1474,7 +1491,6 @@ mod tests {
             autoindex: true,
             index: Vec::new(),
             fallback: Vec::new(),
-            base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1599,7 +1615,6 @@ mod tests {
             autoindex: true,
             index: indexed(&index),
             fallback: Vec::new(),
-            base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1808,6 +1823,88 @@ mod tests {
     }
 
     #[test]
+    fn fifo_is_not_a_servable_file() {
+        let sandbox = Sandbox::new("fifo");
+        let fifo = sandbox.dir.join("pipe");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let site = site_at(&sandbox.dir, false, &[]);
+        assert!(matches!(site.decide("/", &request("/pipe", &HeaderMap::new())), Decision::NotFound));
+    }
+
+    #[test]
+    fn a_checked_path_cannot_be_swapped_for_an_outside_symlink() {
+        use std::os::unix::fs::symlink;
+        let sandbox = Sandbox::new("swap-link");
+        let base = sandbox.dir.join("root");
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("file");
+        fs::write(&path, "inside").unwrap();
+        let secret = sandbox.write("secret", "outside");
+        let site = site_at(&base, false, &[]);
+        assert!(matches!(site.decide("/", &request("/file", &HeaderMap::new())), Decision::Serve { .. }));
+        fs::remove_file(&path).unwrap();
+        symlink(secret, &path).unwrap();
+        assert!(site.open_beneath(&path).is_err());
+    }
+
+    #[test]
+    fn switching_root_updates_direct_index_and_fallback() {
+        use std::io::Read;
+        use std::os::unix::fs::symlink;
+        let sandbox = Sandbox::new("root-switch");
+        sandbox.write("a/direct.txt", "old direct");
+        sandbox.write("a/dir/index.html", "old index");
+        sandbox.write("a/index.html", "old fallback");
+        sandbox.write("b/direct.txt", "new direct");
+        sandbox.write("b/dir/index.html", "new index");
+        sandbox.write("b/index.html", "new fallback");
+        sandbox.write("secret", "outside");
+        symlink(sandbox.dir.join("secret"), sandbox.dir.join("b/outside")).unwrap();
+        let current = sandbox.dir.join("current");
+        symlink(sandbox.dir.join("a"), &current).unwrap();
+        let mut site = site_at(&current, false, &["index.html"]);
+        site.fallback.push(PathBuf::from("index.html"));
+        let none = HeaderMap::new();
+        let read = |path: &str| {
+            let Decision::Serve { path } = site.decide("/", &request(path, &none)) else { panic!("missing path"); };
+            let mut result = String::new();
+            site.open_beneath(&path).unwrap().read_to_string(&mut result).unwrap();
+            result
+        };
+        assert_eq!(read("/direct.txt"), "old direct");
+        assert_eq!(read("/dir/"), "old index");
+        assert_eq!(read("/missing"), "old fallback");
+        let next = sandbox.dir.join("next");
+        symlink(sandbox.dir.join("b"), &next).unwrap();
+        fs::rename(next, &current).unwrap();
+        assert_eq!(read("/direct.txt"), "new direct");
+        assert_eq!(read("/dir/"), "new index");
+        assert_eq!(read("/missing"), "new fallback");
+        assert!(site.open_beneath(&current.join("outside")).is_err());
+    }
+
+    #[test]
+    fn same_timestamp_replacement_cannot_validate_or_resume() {
+        let sandbox = Sandbox::new("same-time");
+        let path = sandbox.write("data.txt", "first");
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let set_time = || fs::OpenOptions::new().write(true).open(&path).unwrap()
+            .set_times(fs::FileTimes::new().set_modified(when)).unwrap();
+        set_time();
+        let old_tag = etag(&meta_of(&path));
+        fs::write(&path, "other").unwrap();
+        set_time();
+        let meta = meta_of(&path);
+        let conditions = headers(&[("if-none-match", &old_tag)]);
+        assert_eq!(header_for(&path, &meta, &request("/data.txt", &conditions), None).status, StatusCode::OK);
+        let conditions = headers(&[("if-match", &old_tag)]);
+        assert_eq!(header_for(&path, &meta, &request("/data.txt", &conditions), None).status, StatusCode::PRECONDITION_FAILED);
+        let conditions = headers(&[("range", "bytes=1-"), ("if-range", &old_tag)]);
+        assert_eq!(range_for(&meta, &request("/data.txt", &conditions)), RangeOutcome::Full);
+    }
+
+    #[test]
     fn only_get_and_head_are_served() {
         let sandbox = Sandbox::new("method");
         sandbox.write("a.txt", "hello");
@@ -1920,8 +2017,8 @@ mod tests {
 
         assert_eq!(
             ask(&[("if-match", &ours)]).status,
-            StatusCode::OK,
-            "the tag a client holds matches its own file"
+            StatusCode::PRECONDITION_FAILED,
+            "a weak metadata tag cannot satisfy a strong precondition"
         );
         assert_eq!(
             ask(&[("if-match", "*")]).status,
@@ -1942,11 +2039,10 @@ mod tests {
             "and it says what is actually here"
         );
 
-        // The strong comparison function: a weak tag does not satisfy `If-Match` however alike
-        // the two look once the prefix comes off.
-        let weak = format!("W/{ours}");
+        // Even a strong request tag with the same opaque value cannot match a weak validator.
+        let strong = ours.strip_prefix("W/").expect("metadata validator is weak");
         assert_eq!(
-            ask(&[("if-match", &weak)]).status,
+            ask(&[("if-match", strong)]).status,
             StatusCode::PRECONDITION_FAILED
         );
 
@@ -1977,7 +2073,7 @@ mod tests {
         // matching `If-Match` does not fail anything.
         assert_eq!(
             ask(&[
-                ("if-match", &ours),
+                ("if-match", "*"),
                 ("if-unmodified-since", "Thu, 01 Jan 1970 00:00:00 GMT")
             ])
             .status,
@@ -2037,23 +2133,18 @@ mod tests {
     #[test]
     fn etag_format_and_freshness() {
         let meta = fixed_meta();
-        assert_eq!(etag(&meta), "\"5-1700000000\"");
+        assert_eq!(etag(&meta), "W/\"5-1700000000\"");
         let path = Path::new("/x/page.html");
 
-        for given in [
-            "\"5-1700000000\"",
-            "W/\"5-1700000000\"",
-            "w/\"5-1700000000\"",
-            "*",
-            "\"other-0\", \"5-1700000000\"",
-            "  \"5-1700000000\"  ",
-        ] {
+        let star = headers(&[("if-none-match", "*")]);
+        let resp = header_for(path, &meta, &request("/x/page.html", &star), None);
+        assert_eq!(resp.status, StatusCode::NOT_MODIFIED);
+        assert!(resp.headers.get("Content-Length").is_none());
+        assert_eq!(header_of(&resp, "ETag"), Some("W/\"5-1700000000\""));
+        for given in ["\"5-1700000000\"", "W/\"5-1700000000\""] {
             let headers = headers(&[("if-none-match", given)]);
             let resp = header_for(path, &meta, &request("/x/page.html", &headers), None);
-            assert_eq!(resp.status, StatusCode::NOT_MODIFIED, "{given}");
-            // A 304 has no body, so it must not claim a length.
-            assert!(resp.headers.get("Content-Length").is_none());
-            assert_eq!(header_of(&resp, "ETag"), Some("\"5-1700000000\""));
+            assert_eq!(resp.status, StatusCode::OK, "{given}");
         }
         for given in [
             "\"5-1699999999\"",
@@ -2231,7 +2322,8 @@ mod tests {
         sandbox.write("real.txt", "x");
         symlink("gone.txt", sandbox.dir.join("broken.txt")).expect("symlink");
 
-        let listing = String::from_utf8(render_autoindex(&sandbox.dir, "/f/").expect("list"))
+        let dir = fs::File::open(&sandbox.dir).expect("open directory");
+        let listing = String::from_utf8(render_autoindex(dir, "/f/").expect("list"))
             .expect("utf-8 listing");
         assert!(
             listing.contains("broken.txt"),
@@ -2247,7 +2339,8 @@ mod tests {
         sandbox.write("<script>.html", "x");
         fs::create_dir_all(sandbox.dir.join("sub dir")).expect("create directory");
 
-        let listing = String::from_utf8(render_autoindex(&sandbox.dir, "/files/").expect("list"))
+        let dir = fs::File::open(&sandbox.dir).expect("open directory");
+        let listing = String::from_utf8(render_autoindex(dir, "/files/").expect("list"))
             .expect("utf-8 listing");
         assert!(listing.contains("Index of /files/"));
         assert!(listing.contains("&lt;script&gt;.html"));
@@ -2272,23 +2365,54 @@ mod tests {
         assert!(sub_row.ends_with(&format!("{:>14}", "-")), "{sub_row}");
 
         // At the site root there is nothing above to link to.
-        let root = String::from_utf8(render_autoindex(&sandbox.dir, "/").expect("list"))
+        let dir = fs::File::open(&sandbox.dir).expect("open directory");
+        let root = String::from_utf8(render_autoindex(dir, "/").expect("list"))
             .expect("utf-8 listing");
         assert!(!root.contains("<a href=\"../\">../</a>"));
 
         // Names that would break the link or the markup are encoded.
         sandbox.write("a&b c?q#d", "x");
         sandbox.write("100%.txt", "x");
-        let listing =
-            String::from_utf8(render_autoindex(&sandbox.dir, "/f/").expect("list")).expect("utf-8");
+        let dir = fs::File::open(&sandbox.dir).expect("open directory");
+        let listing = String::from_utf8(render_autoindex(dir, "/f/").expect("list")).expect("utf-8");
         assert!(listing.contains("a%26b%20c%3Fq%23d"));
         assert!(listing.contains("100%25.txt"));
+    }
 
-        let missing = render_autoindex(&sandbox.dir.join("nope"), "/nope/").err();
-        assert_eq!(
-            missing.map(|e| e.kind()),
-            Some(std::io::ErrorKind::NotFound)
-        );
+    #[test]
+    fn autoindex_uses_open_directory_after_path_replacement() {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = Sandbox::new("listing-replaced");
+        fs::create_dir(sandbox.dir.join("listed")).unwrap();
+        fs::write(sandbox.dir.join("listed/original.txt"), b"original").unwrap();
+        fs::create_dir(sandbox.dir.join("outside")).unwrap();
+        fs::write(sandbox.dir.join("outside/replacement.txt"), b"replacement").unwrap();
+        symlink("../outside", sandbox.dir.join("listed/link")).unwrap();
+        let site = site_at(&sandbox.dir, true, &[]);
+        let dir = site.open_beneath(&sandbox.dir.join("listed")).unwrap();
+        fs::rename(sandbox.dir.join("listed"), sandbox.dir.join("moved")).unwrap();
+        symlink("outside", sandbox.dir.join("listed")).unwrap();
+
+        let listing = String::from_utf8(render_autoindex(dir, "/listed/").unwrap()).unwrap();
+        assert!(listing.contains("original.txt"), "{listing}");
+        assert!(!listing.contains("replacement.txt"), "{listing}");
+        assert!(listing.contains("<a href=\"link\" title=\"link\">link</a>"), "{listing}");
+        assert!(!listing.contains("<a href=\"link/\""), "{listing}");
+        assert!(!listing.contains("<a href=\".\""), "{listing}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn autoindex_links_invalid_utf8_filename() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let sandbox = Sandbox::new("listing-bytes");
+        fs::write(sandbox.dir.join(OsStr::from_bytes(b"bad\xffname.txt")), b"x").unwrap();
+        let dir = fs::File::open(&sandbox.dir).unwrap();
+        let listing = String::from_utf8(render_autoindex(dir, "/").unwrap()).unwrap();
+        assert!(listing.contains("href=\"bad%FFname.txt\""), "{listing}");
+        assert!(listing.contains("bad\u{fffd}name.txt"), "{listing}");
     }
 
     /// 没落上的解析不进缓存,所以部署新建的文件下一个请求就看得见。
@@ -2451,8 +2575,11 @@ mod tests {
                 .expect("cached")
                 .write()
                 .unwrap();
-            // 键是解码后的请求路径(root 站点不剥前缀),这里就是 `/current/`
-            let entry = table.get_mut(b"/current/".as_slice()).expect("one entry");
+            // The canonical root is part of the key so switching the configured root misses.
+            let mut key = sandbox.dir.canonicalize().unwrap().as_os_str().as_bytes().to_vec();
+            key.push(0);
+            key.extend_from_slice(b"/current/");
+            let entry = table.get_mut(&key).expect("one entry");
             entry.1 = Instant::now() - CACHE_TTL;
         }
         assert!(matches!(

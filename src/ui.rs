@@ -2,9 +2,8 @@
 //!
 //! The page itself is a React app built by pnpm + vite (see `web/`); what lives here is only the
 //! part that has to be Rust: putting the built files in the binary, and answering for them.
-//! A tree that never ran `pnpm build` still compiles — `build.rs` creates an empty `web/dist` for
-//! exactly that case — and then `/ui/` says what is missing instead of serving an empty directory
-//! as if it were a page.
+//! A build with the `ui` feature requires the frontend bundle in `web/dist`; `build.rs` refuses a
+//! missing bundle. API-only builds can use `--no-default-features` without a frontend build.
 
 /// Whether this build carries the page at all. `server.admin.ui` is the runtime switch; this is the
 /// compile-time one, and the two disagreeing is worth a line at start-up.

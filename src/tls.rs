@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
@@ -48,7 +48,7 @@ use crate::tlsalpn::{self, Answers};
 /// Who put a certificate in the store, which is the only thing that says who may take it away
 /// again. A reload replaces the sites it read `tls:` for and must not touch what ACME issued; the
 /// renewal sweep renews what it issued and must not touch what a configuration file points at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Origin {
     /// `listen[].tls` -- the listener's default, filed under the names printed on it.
     Listener,
@@ -281,6 +281,7 @@ fn key_matches(cert: &X509Ref, key: &PKey<Private>) -> bool {
 /// (`*.example.com`), because that is what an ACME order names them as.
 pub struct CertStore {
     by_name: ArcSwap<BTreeMap<String, Arc<CertPair>>>,
+    write_lock: Mutex<()>,
     /// Handshakes that asked for a name the store has nothing for, which is to say handshakes that
     /// failed. Usually a site was added and its name never got a certificate -- the counter is how
     /// that shows up in `/certs` instead of in a support ticket.
@@ -291,6 +292,7 @@ impl CertStore {
     pub fn empty() -> CertStore {
         CertStore {
             by_name: ArcSwap::from_pointee(BTreeMap::new()),
+            write_lock: Mutex::new(()),
             unmatched: AtomicU64::new(0),
         }
     }
@@ -305,8 +307,20 @@ impl CertStore {
     /// As [`CertStore::insert`], for a name that is already normalized (an ACME order's
     /// identifiers come back from the CA in the form they were sent in).
     pub fn insert_normalized(&self, name: &str, pair: Arc<CertPair>) {
+        self.insert_many(std::iter::once(name), pair);
+    }
+
+    /// Publish all names of one certificate together. Explicit site certificates take precedence
+    /// over ACME, which takes precedence over listener defaults; same-origin writes are last-wins.
+    pub(crate) fn insert_many<'a>(&self, names: impl IntoIterator<Item = &'a str>, pair: Arc<CertPair>) {
+        let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = (**self.by_name.load()).clone();
-        map.insert(name.to_ascii_lowercase(), pair);
+        for name in names {
+            let name = normalize_host(name).into_owned();
+            if map.get(&name).is_none_or(|old| old.origin <= pair.origin) {
+                map.insert(name, Arc::clone(&pair));
+            }
+        }
         self.by_name.store(Arc::new(map));
     }
 
@@ -329,11 +343,15 @@ impl CertStore {
         owner: Origin,
         entries: Vec<(String, Arc<CertPair>)>,
     ) -> Vec<String> {
+        let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = (**self.by_name.load()).clone();
         let mut keep: BTreeSet<String> = BTreeSet::new();
         for (name, pair) in entries {
+            let name = normalize_host(&name).into_owned();
             keep.insert(name.clone());
-            map.insert(name, pair);
+            if map.get(&name).is_none_or(|old| old.origin <= pair.origin) {
+                map.insert(name, pair);
+            }
         }
         let gone: Vec<String> = map
             .iter()
@@ -413,11 +431,16 @@ fn covers_name(pair: &CertPair, name: &str) -> bool {
 /// `listen[].tls` is structural: the store is a table a handshake reads, not material baked into an
 /// acceptor.
 ///
-/// Two situations are warned about rather than refused, because both leave a server that works and
-/// answers less than intended: a site name the certificate does not carry (that name keeps whatever
-/// else the store holds, usually nothing, so its handshake fails), and a site switched off, whose
-/// files are not read at all.
+/// Enabled sites with an explicit name not covered by the certificate are rejected before the
+/// store changes. Disabled sites are skipped; listener defaults and pending ACME sites do not
+/// supply a `sites[].tls` pair and are not subject to this check.
 pub fn install_site_certs(cfg: &Config, store: &CertStore) -> Result<(), Vec<String>> {
+    let entries = prepare_site_certs(cfg)?;
+    commit_site_certs(store, entries);
+    Ok(())
+}
+
+pub(crate) fn prepare_site_certs(cfg: &Config) -> Result<Vec<(String, Arc<CertPair>)>, Vec<String>> {
     // Read every pair before touching the store: a configuration with one unreadable certificate
     // should leave the store as it was, not half-swapped, because the caller rejects the whole
     // change and keeps serving the old one.
@@ -449,13 +472,13 @@ pub fn install_site_certs(cfg: &Config, store: &CertStore) -> Result<(), Vec<Str
             if name.starts_with('~') || name == "*" {
                 continue;
             }
-            if !covers_name(&pair, name) {
-                log::warn!(
-                    "site {}: `{name}` is not on the certificate at {} -- a handshake for that name \
-                     gets whatever else the store holds",
+            if !covers_name(&pair, &normalize_host(name)) {
+                errors.push(format!(
+                    "site `{}`: `{name}` is not covered by the certificate at {}",
                     site.name,
                     cert_path.display()
-                );
+                ));
+                continue;
             }
             entries.push((normalize_host(name).into_owned(), Arc::clone(&pair)));
         }
@@ -467,13 +490,16 @@ pub fn install_site_certs(cfg: &Config, store: &CertStore) -> Result<(), Vec<Str
             pair.names.len()
         );
     }
-    // Whatever the previous configuration pointed at and this one does not is withdrawn: a site
-    // that dropped its `tls:`, or a name that left `server_names`, must stop answering with the
-    // certificate it no longer claims.
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(entries)
+}
+
+pub(crate) fn commit_site_certs(store: &CertStore, entries: Vec<(String, Arc<CertPair>)>) {
     for name in store.replace_owned(Origin::Config, entries) {
         log::info!("certificate for {name} withdrawn: no enabled site points at it any more");
     }
-    Ok(())
 }
 
 /// What a handshake's SNI resolves to. Separate from the callback so the rule can be tested without
@@ -843,6 +869,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn concurrent_issuance_and_reload_preserve_ownership_and_atomic_names() {
+        let store = Arc::new(CertStore::empty());
+        let old = Arc::new(owned("old.test", 30, Origin::Config));
+        let configured = Arc::new(owned("same.test", 30, Origin::Config));
+        let issued = Arc::new(owned("issued.test", 30, Origin::Acme));
+        store.insert("old.test", old);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let writer = {
+            let store = Arc::clone(&store);
+            let pair = Arc::clone(&issued);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..100 { store.insert_many(["issued.test", "alias.test", "same.test"], Arc::clone(&pair)); }
+            })
+        };
+        let reloader = {
+            let store = Arc::clone(&store);
+            let pair = Arc::clone(&configured);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..100 { store.replace_owned(Origin::Config, vec![("same.test".into(), Arc::clone(&pair))]); }
+            })
+        };
+        barrier.wait();
+        for _ in 0..500 {
+            let snapshot = store.snapshot();
+            assert_eq!(snapshot.contains_key("issued.test"), snapshot.contains_key("alias.test"));
+        }
+        writer.join().unwrap();
+        reloader.join().unwrap();
+        assert!(store.lookup("old.test").is_none());
+        assert!(store.lookup("issued.test").is_some());
+        assert!(store.lookup("alias.test").is_some());
+        assert_eq!(store.lookup("same.test").unwrap().origin(), Origin::Config);
+    }
+
     /// A configuration file and self-signed pairs in a temporary directory: these tests start from
     /// YAML, because the point of the feature is that two paths in a site entry decide which
     /// certificate a name resolves to.
@@ -968,6 +1033,21 @@ mod tests {
         assert_eq!(b.names, vec!["b.test".to_string()]);
         assert_ne!(a.serial, b.serial, "two different certificates");
         assert_eq!(a.origin(), Origin::Config);
+    }
+
+    #[test]
+    fn uncovered_names_refuse_the_whole_certificate_update() {
+        let tree = Tree::new("san-refusal");
+        let (cert, key) = tree.cert("*.wild.test");
+        let store = CertStore::empty();
+        let good = tree.config(&site_yaml("wild", &["a.wild.test", "*.wild.test"], &cert, &key, ""));
+        install_site_certs(&Config::load(&good).unwrap(), &store).unwrap();
+        let previous = store.lookup("a.wild.test").unwrap();
+        let bad = tree.config(&site_yaml("wild", &["deep.a.wild.test"], &cert, &key, ""));
+        let error = install_site_certs(&Config::load(&bad).unwrap(), &store).unwrap_err();
+        assert!(error.iter().any(|e| e.contains("deep.a.wild.test")));
+        assert!(Arc::ptr_eq(&previous, &store.lookup("a.wild.test").unwrap()));
+        assert!(store.lookup("deep.a.wild.test").is_none());
     }
 
     /// A reload replaces what the configuration points at: drop a site's `tls:` and its name stops
