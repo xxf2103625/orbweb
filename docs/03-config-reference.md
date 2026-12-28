@@ -49,7 +49,7 @@
 
 ```text
 orbweb: conf/orbweb.yaml: unknown field `servr`, expected one of `server`, `include`, `listen`, `upstreams`, `sites`
-orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `mime_types`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `keepalive_time`, `watch_config`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
+orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `mime_types`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `keepalive_time`, `watch_config`, `log_flush`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
 orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of `rate`, `burst`, `key`, `concurrent`, `status`, `retry_after` at line 4 column 7
 ```
 
@@ -80,6 +80,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `keepalive_requests` | 整数 | `1000` | 无校验;`0` = 不限(pingora 自己的默认)。数的是**下游**一条连接总共服务多少个请求,与 nginx 的 `keepalive_requests` 同义:第 N 个响应带 `Connection: close`。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
 | `keepalive_time` | 时长 | `1h` | 无校验;`0` = 不限。一条**下游**连接的总寿命,从 `accept()` 算起:跨过这条线的请求正常答完,响应带 `Connection: close`,连接随后收尾 —— 与 nginx 的 `keepalive_time` 同义,也是它的默认值。判的是年龄而不是空闲:一条连接安静坐了一小时再来一个请求,那个请求就是最后一个。只有 HTTP/1 生效(HTTP/2 那边 pingora 没有 GOAWAY 的入口,`set_keepalive` 是空操作)。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
 | `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | `--upgrade` |
+| `log_flush` | 时长 | 未配 = `1s` | 无上下限校验。高压下队列不排空时,缓冲日志行的最大滞留时间(nginx 的 `flush=…`);空闲时队列排空即落盘,`tail -f` 不等它。写线程随服务构建启动,改动要 `--upgrade` | `--upgrade` |
 | `access_log` | 映射 | 见下 | 见下 | **热加载** |
 | `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` / `dir: ""` | 见 `server.cache` | `--upgrade` |
 | `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [WORKLOG.md](../WORKLOG.md) 的 6.18) | `--upgrade` |
@@ -405,7 +406,7 @@ YAML 里 IPv6 记得加引号:裸 `::1/128` 会被解析成隐式键(`mapping va
 orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expected a duration at line 2 column 17
 ```
 
-带时长字段(全部):`server.grace_period`、`server.keepalive_time`、`server.watch_config`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`/`stale_if_error`。
+带时长字段(全部):`server.grace_period`、`server.keepalive_time`、`server.watch_config`、`server.log_flush`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`/`stale_if_error`。
 
 ### 字节大小
 

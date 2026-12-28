@@ -1,29 +1,35 @@
-//! Access-log line building and per-site log files.
+//! Access-log line building and the asynchronous log writer.
 //!
 //! [`line`] renders one finished request into one line in the site's configured format - nginx
-//! `combined`-like text or a JSON object - and [`LogFiles`] appends those lines to one file per
-//! path, keeping the handles open for the life of the process.
+//! `combined`-like text or a JSON object - and [`LogFiles`] hands those lines (and every
+//! error-log line, through `logger`) to one dedicated writer thread, which appends them to one
+//! file per path and to stderr, keeping the handles open for the life of the process.
 //!
-//! Flush policy: a file is buffered in memory and handed to the OS once [`FLUSH_BYTES`] has
-//! piled up for it, the same trade nginx makes with `access_log … buffer=64k`. A `kill -9`
-//! can therefore lose at most the bytes still sitting in that in-memory buffer — the last
-//! ≤ 64 KiB of that one file, and only for it. One [`LogFiles`] is built at start-up and handed
-//! to whoever writes to it — the proxy, the reloader, the maintenance service — so nothing has to
-//! be reachable through a global in order to log. The maintenance service flushes every second and
-//! drains once more on shutdown: pingora stops it before the proxy stops answering, and the last
-//! requests of a restart would otherwise exit still buffered.
-//! Nothing is `fsync`ed, so a kernel crash can lose whatever the OS had not written back.
-//! A caller can cap that loss by time instead of by bytes with [`LogFiles::flush`] (nginx's
-//! `flush=…`); [`LogFiles::reopen`] flushes and reopens every path, which is what logrotate
-//! needs after it moves a log away (nginx's `USR1`).
+//! Flush policy: a line is buffered and handed to the OS when [`FLUSH_BYTES`] has piled up for
+//! its file, when the queue has just drained (idle latency ≈ 0, so `tail -f` never waits for a
+//! timer), or after the `server.log_flush` interval — nginx's `access_log … buffer=64k flush=…`.
+//! A `kill -9` can therefore lose the queued lines plus the last ≤ 64 KiB of each file. Nothing
+//! is `fsync`ed, so a kernel crash can lose whatever the OS had not written back.
+//! [`LogFiles::shutdown`] drains the queue and flushes once more before a graceful exit or an
+//! upgrade handover, driven by the `onexit` registry; pingora ends the process with
+//! `process::exit`, which runs no destructors, so `Drop` is only the guarantee for tests and
+//! `--test`.
+//! A request never waits for a disk: a full queue drops the newest line and counts it, a broken
+//! path cools for [`RETRY_GAP`] with a warning every [`WARN_GAP`], and every drop shows up on
+//! `GET /metrics`. [`LogFiles::reopen`] flushes and reopens every path, which is what logrotate
+//! needs after it moves a log away (nginx's `USR1`). Design rationale: `docs/12-async-log-writer.md`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{
+    self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError,
+};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -36,8 +42,35 @@ use crate::config::LogFormat;
 /// the rest of the line is shaped after, but its stamp is not what anyone reads first.
 const TIME_STAMP: &str = "%Y-%m-%d %H:%M:%S %z";
 
-/// Bytes buffered per file before its lines are handed to the OS.
+/// Bytes buffered per file before its lines are handed to the OS. Also the ceiling on what one
+/// failed write can lose, so it stays even with the timer below it covering the same ground.
 const FLUSH_BYTES: usize = 64 * 1024;
+
+/// Longest a buffered line waits when traffic keeps the queue from ever draining.
+/// `server.log_flush` overrides it; nginx's `flush=…`.
+const DEFAULT_FLUSH: Duration = Duration::from_secs(1);
+
+/// Queue depth in lines. 32 K lines of ~500 bytes is ~16 MiB: enough to ride out a disk stall
+/// without dropping, small enough that a disk that never comes back cannot grow the process.
+const QUEUE_LINES: usize = 32 * 1024;
+
+/// Byte ceiling for the error log's buffer. The per-file writers are capped by [`FLUSH_BYTES`];
+/// stderr has to be capped by hand, or an error log written to a full disk becomes an OOM.
+const ERR_BUF_CAP: usize = 1024 * 1024;
+
+/// How long a path that failed to write is left alone before it is opened again.
+const RETRY_GAP: Duration = Duration::from_secs(1);
+
+/// Minimum spacing between two warnings about the same failure.
+const WARN_GAP: Duration = Duration::from_secs(10);
+
+/// Longest a `flush`/`reopen` caller waits for the writer — and the longest `Bye` waits to be
+/// taken. A writer stuck in a hung `write(2)` must not add its stall to the caller's thread.
+const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest [`LogFiles::shutdown`] waits for the writer thread before leaving it alone: a log
+/// writer stuck in the kernel must not hold the whole process past its exit deadline.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Everything a finished request knows. The caller fills it; this module only formats it.
 pub struct AccessFields<'a> {
@@ -244,36 +277,91 @@ pub fn line(format: LogFormat, f: &AccessFields<'_>) -> String {
     }
 }
 
-/// One open append handle per path. `Arc` so the map lock is only held long enough to look
-/// the handle up, never while a request writes to the disk.
-///
-/// `dirty` lets the per-request [`LogFiles::flush`] skip the file's mutex entirely for a file
-/// with nothing buffered. It is only ever set while holding that mutex, so it cannot lag
-/// behind the buffer: `dirty == false` always means the buffer is empty.
-struct Entry {
-    writer: Mutex<BufWriter<File>>,
-    dirty: AtomicBool,
+/// Where a queued line is headed. `Stderr` is the error log — and the access log of a site
+/// with no `file`: one target, one buffer, one order, and the single writer thread keeps that
+/// order across both kinds.
+enum Sink {
+    File(PathBuf),
+    Stderr,
 }
 
-type Handle = Arc<Entry>;
+/// What the writer thread understands. Control messages ride the same channel as lines, which
+/// is what makes `Reopen` land *after* the lines buffered before it — logrotate's whole
+/// contract is queue order.
+enum Msg {
+    Line { sink: Sink, text: String },
+    /// Hand every buffered byte to the OS, then ack. The ack is what makes `flush`
+    /// deterministic for tests; the writer's own timer covers production, so only tests
+    /// construct this one.
+    #[cfg(test)]
+    Flush(mpsc::Sender<()>),
+    /// Flush and forget every handle so the next write reopens each path.
+    Reopen(mpsc::Sender<()>),
+    /// Drain what is queued, flush, exit. The last message a shutting-down process sends.
+    Bye,
+}
 
-/// Append-only access-log files: one mutex-guarded `BufWriter` per path, shared by every
-/// worker thread and kept open across requests.
+/// The counters the writer thread owns. Separate from `LogFiles` so the thread holds an `Arc`
+/// to *this* rather than to the registry that joins it: registry → thread → registry is a
+/// cycle whose `Drop` never runs, and `Drop` is how tests flush.
+#[derive(Default)]
+struct Stats {
+    /// Handles the writer currently holds open.
+    open_files: AtomicUsize,
+    /// Messages accepted and not yet applied. `SyncSender::len` reads as unstable here, and
+    /// the exit drain needs this number anyway, so the producer counts in and the writer
+    /// counts out.
+    queued: AtomicUsize,
+    /// Whether any buffer — a file's or stderr's — still holds bytes the OS has not been given.
+    dirty: AtomicBool,
+    /// Lines accepted and then thrown away, by why.
+    dropped_queue: AtomicU64,
+    dropped_disk: AtomicU64,
+    dropped_stderr: AtomicU64,
+}
+
+/// The one registry the process logs through, once [`spawn`] has run. `metrics::render` reads
+/// the counters through it; a process that never spawned one (tests, `--test`) renders nothing.
+static GLOBAL: OnceLock<Arc<LogFiles>> = OnceLock::new();
+
+/// One scrape's worth of writer counters.
+pub struct LogStats {
+    pub dropped_queue: u64,
+    pub dropped_disk: u64,
+    pub dropped_stderr: u64,
+    pub queue_depth: usize,
+    pub open_files: usize,
+}
+
+/// What a scrape sees of the log writer. `None` before [`spawn`] — and when the disk the logs
+/// go to is the thing that failed, these series are the only signal left that says so.
+pub fn stats() -> Option<LogStats> {
+    let files = GLOBAL.get()?;
+    Some(LogStats {
+        dropped_queue: files.stats.dropped_queue.load(Ordering::Relaxed),
+        dropped_disk: files.stats.dropped_disk.load(Ordering::Relaxed),
+        dropped_stderr: files.stats.dropped_stderr.load(Ordering::Relaxed),
+        queue_depth: files.stats.queued.load(Ordering::Relaxed),
+        open_files: files.stats.open_files.load(Ordering::Relaxed),
+    })
+}
+
+/// The access- and error-log writer: a bounded queue, one dedicated thread, and one
+/// `BufWriter` per path living on that thread. Every public method is safe to call from a
+/// request; none of them touches a disk, and none of them blocks on one.
 ///
-/// A write failure is returned, never panicked into — a full or rotated-away log file must
-/// not fail the request that tripped over it. [`LogFiles::warn_failure`] turns it into the
-/// warning, spaced out so a full disk cannot fill the error log with one line per request.
+/// A write failure can no longer reach the request that tripped over it — the request is long
+/// gone by the time the bytes are — so failures are the writer's to report: [`RETRY_GAP`]
+/// cools a path that failed, [`WARN_GAP`] spaces the warnings, and every discarded line is
+/// counted for `GET /metrics`. A line the disk refused still reaches `GET /logs`, because the
+/// live ring is published at acceptance.
 pub struct LogFiles {
-    files: Mutex<HashMap<PathBuf, Handle>>,
-    /// Last failure per path, so a broken path is retried on [`RETRY_GAP`] instead of on
-    /// every request, and so the warning above has something to space itself against.
-    failures: Mutex<HashMap<PathBuf, Failure>>,
-    /// Whether any path has failed since the process started. Every logged request asks
-    /// [`LogFiles::retry_now`] whether its path is in cooldown, and that question is a lock on
-    /// `failures` — which is a lock every worker takes per request to answer "no" for a disk
-    /// that has never failed. Once a path has failed the map is consulted again, and stays
-    /// consulted: a full disk is not going to fix itself between two requests.
-    any_failure: AtomicBool,
+    tx: SyncSender<Msg>,
+    stats: Arc<Stats>,
+    /// Taken by [`LogFiles::shutdown`] or `Drop` so only one caller joins the thread.
+    worker: Mutex<Option<JoinHandle<()>>>,
+    /// Spacing state for the queue-full warning, which the *producer* side has to own.
+    last_drop_warn: Mutex<Option<Instant>>,
 }
 
 struct Failure {
@@ -283,219 +371,184 @@ struct Failure {
     message: String,
 }
 
-/// How long a path that failed to write is left alone before it is opened again.
-const RETRY_GAP: Duration = Duration::from_secs(1);
-
-/// Minimum spacing between two warnings about the same path.
-const WARN_GAP: Duration = Duration::from_secs(10);
-
-impl Default for LogFiles {
-    fn default() -> Self {
-        LogFiles::new()
-    }
+/// Start the writer thread and return the registry every logger writes through.
+///
+/// Spawn *after* pingora has daemonized (`Server::bootstrap`): daemonization forks, and a
+/// thread that existed before the fork does not exist after it.
+pub fn spawn(flush_every: Option<Duration>) -> Arc<LogFiles> {
+    let files = spawn_with(flush_every.unwrap_or(DEFAULT_FLUSH), QUEUE_LINES);
+    let _ = GLOBAL.set(Arc::clone(&files));
+    files
 }
 
 impl LogFiles {
-    /// An empty registry; files are opened on their first write.
-    pub fn new() -> Self {
-        LogFiles {
-            files: Mutex::new(HashMap::new()),
-            failures: Mutex::new(HashMap::new()),
-            any_failure: AtomicBool::new(false),
-        }
+    /// A writer on the production defaults, not registered as the global one. Tests use
+    /// this; `cmd_run` uses [`spawn`] so `server.log_flush` applies and the counters reach
+    /// `GET /metrics`.
+    #[cfg(test)]
+    pub fn new() -> Arc<LogFiles> {
+        spawn_with(DEFAULT_FLUSH, QUEUE_LINES)
     }
 
-    /// Append `line` plus a newline to `path`, creating the file and its parent directories
-    /// on first use. Buffered per the module docs; the error is the caller's to report.
-    pub fn write(&self, path: &Path, line: &str) -> std::io::Result<()> {
-        if let Some(last) = self.retry_now(path) {
-            return Err(std::io::Error::other(last));
-        }
-        let handle = match self.handle(path) {
-            Ok(handle) => handle,
-            Err(e) => {
-                self.note_failure(path, &e);
-                return Err(e);
+    /// Accept one access line for `path` — "accepted", not "written": the disk is somebody
+    /// else's problem now, see the struct docs. The `String` moves in; the request has no
+    /// further use for it, and the writer must never look at a buffer a request thread owns.
+    pub fn write(&self, path: &Path, line: String) {
+        self.send(Sink::File(path.to_path_buf()), line);
+    }
+
+    /// Accept one error-log line. `Logger::log` calls this once `logger::attach` has run;
+    /// before that the error log goes to the terminal directly, which is where a line written
+    /// before daemonization belongs.
+    pub fn write_stderr(&self, line: String) {
+        self.send(Sink::Stderr, line);
+    }
+
+    fn send(&self, sink: Sink, text: String) {
+        match self.tx.try_send(Msg::Line { sink, text }) {
+            Ok(()) => {
+                self.stats.queued.fetch_add(1, Ordering::Relaxed);
             }
-        };
-        // A writer poisoned by some other thread's panic still owns a usable file.
-        let mut writer = handle
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut result = writer
-            .write_all(line.as_bytes())
-            .and_then(|()| writer.write_all(b"\n"));
-        if result.is_ok() && writer.buffer().len() >= FLUSH_BYTES {
-            result = writer.flush();
+            Err(TrySendError::Full(msg)) => {
+                // Full means the disk is slower than the traffic. Dropping the newest line is
+                // the nginx contract — a log never delays a request — and the counter is what
+                // an operator finds on `GET /metrics` when the files come up short.
+                self.stats.dropped_queue.fetch_add(1, Ordering::Relaxed);
+                self.warn_queue_full();
+                let _ = msg;
+            }
+            Err(TrySendError::Disconnected(msg)) => {
+                // Only reachable after `Bye`, while the process is on its way out: a line a
+                // finishing proxy still produces is written where it stands rather than lost.
+                if let Msg::Line { sink, text } = msg {
+                    match sink {
+                        Sink::File(path) => {
+                            let _ = sync_append(&path, &text);
+                        }
+                        Sink::Stderr => eprintln!("{text}"),
+                    }
+                }
+            }
         }
-        // Anything still unflushed has to be picked up by `flush` or by the drop.
-        handle.dirty.store(
-            result.is_err() || !writer.buffer().is_empty(),
-            Ordering::Relaxed,
-        );
-        drop(writer);
-        if let Err(e) = &result {
-            self.discard(path, &handle);
-            self.note_failure(path, e);
-        }
-        result
     }
 
-    /// Report a failed write, at most once per [`WARN_GAP`] for this path. The error log is
-    /// the only diagnostic left when the disk is full or the log directory went away; one
-    /// line per request would bury everything else in it.
-    pub fn warn_failure(&self, path: &Path, error: &std::io::Error) {
-        let mut failures = self
-            .failures
+    /// Say "the queue is full" at most once per [`WARN_GAP`]. Direct to fd 2 plus the live
+    /// ring, for the same reason the writer's own warnings are: the ring is memory, and when
+    /// the disk is the failure it is the only reader left.
+    fn warn_queue_full(&self) {
+        let mut last = self
+            .last_drop_warn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
-        let fresh = failures
-            .get(path)
-            .and_then(|f| f.last_warn)
-            .is_some_and(|at| at.elapsed() < WARN_GAP);
-        if fresh {
+        if last.is_some_and(|at| now.duration_since(at) < WARN_GAP) {
             return;
         }
-        log::warn!("{}: access log write failed: {error}", path.display());
-        failures
-            .entry(path.to_path_buf())
-            .and_modify(|f| f.last_warn = Some(now))
-            .or_insert(Failure {
-                last_try: now,
-                last_warn: Some(now),
-                message: error.to_string(),
-            });
+        *last = Some(now);
+        let line = format!(
+            "orbweb: log queue full ({} lines dropped so far): the disk cannot keep up with the traffic",
+            self.stats.dropped_queue.load(Ordering::Relaxed)
+        );
+        eprintln!("{line}");
+        crate::live::publish(crate::live::ERROR, &line);
     }
 
-    /// `Some(last message)` while a failure is too recent to retry; marks the path as tried
-    /// again once the gap has passed, so the next write touches the file system.
-    fn retry_now(&self, path: &Path) -> Option<String> {
-        if !self.any_failure.load(Ordering::Relaxed) {
-            return None;
-        }
-        let mut failures = self
-            .failures
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = failures.get_mut(path)?;
-        if entry.last_try.elapsed() < RETRY_GAP {
-            return Some(entry.message.clone());
-        }
-        entry.last_try = Instant::now();
-        None
-    }
-
-    /// Remember that `path` failed, keeping `last_warn` so a stream of failing requests does
-    /// not reset the spacing [`warn_failure`] is meant to hold.
-    fn note_failure(&self, path: &Path, error: &std::io::Error) {
-        self.any_failure.store(true, Ordering::Relaxed);
-        self.failures
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(path.to_path_buf())
-            .and_modify(|failure| {
-                failure.last_try = Instant::now();
-                failure.message = error.to_string();
-            })
-            .or_insert_with(|| Failure {
-                last_try: Instant::now(),
-                last_warn: None,
-                message: error.to_string(),
-            });
-    }
-
-    /// Whether any file still holds buffered lines. The shutdown drain uses it to stop as
-    /// soon as the proxy has gone quiet instead of waiting out a fixed window.
+    /// Whether any line is still waiting — in the queue or in a buffer. The exit drain polls
+    /// this to stop as soon as the proxy has gone quiet instead of waiting out a fixed window.
     pub fn dirty(&self) -> bool {
-        self.snapshot()
-            .iter()
-            .any(|entry| entry.dirty.load(Ordering::Relaxed))
+        self.stats.dirty.load(Ordering::Relaxed) || self.stats.queued.load(Ordering::Relaxed) > 0
     }
 
-    /// Hand every buffered line to the OS, keeping the handles open: nginx's `flush=…` for
-    /// the buffering policy described in the module docs, so a caller can cap how much a
-    /// `kill -9` loses by time instead of by bytes. Cheap enough to call per request — a file
-    /// with nothing buffered costs one atomic load. Failures are swallowed; the request that
-    /// writes to that file next gets the error.
+    /// Hand every buffered line to the OS, keeping the handles open. Blocks until the writer
+    /// has acked (or [`ACK_TIMEOUT`] passed against a hung disk); the ack round trip is what
+    /// makes the writer's async behavior testable. Production flushing is the writer
+    /// thread's own timer's job (`server.log_flush`), so this is a test seam.
+    #[cfg(test)]
     pub fn flush(&self) {
-        for entry in self.snapshot() {
-            if !entry.dirty.load(Ordering::Relaxed) {
-                continue;
-            }
-            if let Ok(mut writer) = entry.writer.lock()
-                && writer.flush().is_ok()
-            {
-                entry.dirty.store(false, Ordering::Relaxed);
-            }
-        }
+        self.control(Msg::Flush);
     }
 
     /// Flush and forget every handle so the next write reopens each path — what logrotate
-    /// needs after it has moved an access log away (nginx's `kill -USR1`). Requests already
-    /// holding a handle finish on the old inode; append mode means nothing written so far is
-    /// lost, and each fd closes when its last in-flight writer is done.
+    /// needs after it has moved an access log away (nginx's `kill -USR1`). The ack means the
+    /// old inode's bytes are the OS's by the time this returns; a rotation racing that window
+    /// loses nothing append mode would not have lost anyway.
     pub fn reopen(&self) {
-        let mut guard = self
-            .files
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for entry in std::mem::take(&mut *guard).into_values() {
-            if let Ok(mut writer) = entry.writer.lock() {
-                let _ = writer.flush();
+        self.control(Msg::Reopen);
+    }
+
+    fn control(&self, make: impl FnOnce(mpsc::Sender<()>) -> Msg) {
+        let (ack, done) = mpsc::channel();
+        if self.send_with_deadline(make(ack)) {
+            let _ = done.recv_timeout(ACK_TIMEOUT);
+        }
+    }
+
+    /// `SyncSender::send_timeout` is not a stable method; this is one with a `try_send`
+    /// loop. A control message that cannot get in within [`ACK_TIMEOUT`] is a writer stuck
+    /// on a hung disk, and its caller goes back to what it was doing.
+    fn send_with_deadline(&self, msg: Msg) -> bool {
+        let deadline = Instant::now() + ACK_TIMEOUT;
+        let mut msg = msg;
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => {
+                    self.stats.queued.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                Err(TrySendError::Full(m)) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    msg = m;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TrySendError::Disconnected(m)) => {
+                    // The writer is gone; dropping the ack releases the waiter at once.
+                    drop(m);
+                    return false;
+                }
             }
         }
     }
 
-    /// Distinct log files opened so far.
+    /// Distinct log files the writer holds open. Test seam; `GET /metrics` publishes the
+    /// same number through [`stats`].
+    #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.files
+        self.stats.open_files.load(Ordering::Relaxed)
+    }
+
+    /// Lines dropped since start-up: (queue full, disk, stderr). Test seam for the same
+    /// counters [`stats`] exposes.
+    #[cfg(test)]
+    pub fn dropped(&self) -> (u64, u64, u64) {
+        (
+            self.stats.dropped_queue.load(Ordering::Relaxed),
+            self.stats.dropped_disk.load(Ordering::Relaxed),
+            self.stats.dropped_stderr.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Hand over the tail and stop the writer: the last act of the `onexit` drain task, and
+    /// what `Drop` does for the processes that *do* run destructors (tests, `--test`) —
+    /// pingora's `process::exit` does not.
+    pub fn shutdown(&self) {
+        let _ = self.send_with_deadline(Msg::Bye);
+        let handle = self
+            .worker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
-    }
-
-    /// The handle for `path`, opening it if this is the first write to that path.
-    fn handle(&self, path: &Path) -> std::io::Result<Handle> {
-        let mut files = self
-            .files
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(handle) = files.get(path) {
-            return Ok(Arc::clone(handle));
-        }
-        let file = open_append(path)?;
-        let handle = Arc::new(Entry {
-            writer: Mutex::new(BufWriter::with_capacity(FLUSH_BYTES, file)),
-            dirty: AtomicBool::new(false),
-        });
-        files.insert(path.to_path_buf(), Arc::clone(&handle));
-        Ok(handle)
-    }
-
-    /// The open handles, so a flush does not hold the map lock across disk writes.
-    fn snapshot(&self) -> Vec<Handle> {
-        self.files
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-            .cloned()
-            .collect()
-    }
-
-    /// Forget a handle whose write failed: the file was probably rotated or unlinked, so the
-    /// next request must reopen the path instead of appending to a detached inode forever.
-    fn discard(&self, path: &Path, handle: &Handle) {
-        let mut files = self
-            .files
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if files
-            .get(path)
-            .is_some_and(|current| Arc::ptr_eq(current, handle))
-        {
-            files.remove(path);
+            .take();
+        if let Some(handle) = handle {
+            let deadline = Instant::now() + JOIN_TIMEOUT;
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // `join` on a finished thread is immediate; a hung one is left alone — a writer
+            // stuck in a kernel write must not hold the process past its exit deadline.
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -503,7 +556,263 @@ impl LogFiles {
 impl Drop for LogFiles {
     fn drop(&mut self) {
         // Hand over the buffered tail; a log that cannot be flushed must not panic on exit.
-        self.flush();
+        self.shutdown();
+    }
+}
+
+/// The exit registry's half of the writer: keep flushing while the proxy finishes its last
+/// requests, then send `Bye` and wait for the thread.
+pub struct LogDrain {
+    files: Arc<LogFiles>,
+}
+
+impl LogDrain {
+    pub fn new(files: Arc<LogFiles>) -> LogDrain {
+        LogDrain { files }
+    }
+}
+
+impl crate::onexit::DrainTask for LogDrain {
+    fn name(&self) -> &'static str {
+        "log writer"
+    }
+
+    fn drain(&self) -> bool {
+        !self.files.dirty()
+    }
+
+    fn finish(&self) {
+        self.files.shutdown();
+    }
+}
+
+fn spawn_with(every: Duration, capacity: usize) -> Arc<LogFiles> {
+    let (tx, rx) = mpsc::sync_channel(capacity);
+    let stats = Arc::new(Stats::default());
+    let writer = Writer {
+        files: HashMap::new(),
+        failures: HashMap::new(),
+        err_buf: Vec::with_capacity(FLUSH_BYTES),
+        err_lines: 0,
+        stats: Arc::clone(&stats),
+    };
+    let worker = std::thread::Builder::new()
+        .name("log-writer".to_string())
+        .spawn(move || writer.run(rx, every))
+        .expect("one thread per process is not a resource limit");
+    Arc::new(LogFiles {
+        tx,
+        stats,
+        worker: Mutex::new(Some(worker)),
+        last_drop_warn: Mutex::new(None),
+    })
+}
+
+/// One line, straight to the path, for the window after `Bye` where a finishing proxy still
+/// logs. Append mode, no buffer: this is a last word, not a stream.
+fn sync_append(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = open_append(path)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")
+}
+
+/// The writer thread's half: everything the disk touches, reachable only from that thread.
+/// The failure bookkeeping that used to sit behind two global locks — one lock per request to
+/// answer "no" for a disk that never failed — is thread-local state now.
+struct Writer {
+    files: HashMap<PathBuf, BufWriter<File>>,
+    /// Last failure per path: a broken path cools for [`RETRY_GAP`] instead of seeing one
+    /// `open` per line, and [`WARN_GAP`] spaces its warnings.
+    failures: HashMap<PathBuf, Failure>,
+    err_buf: Vec<u8>,
+    /// Lines inside `err_buf`, so a dropped buffer can be counted in lines, not bytes.
+    err_lines: usize,
+    stats: Arc<Stats>,
+}
+
+impl Writer {
+    fn run(mut self, rx: Receiver<Msg>, every: Duration) {
+        let mut bye = false;
+        while !bye {
+            // One message, or one tick of the flush timer. The timer is what bounds the age
+            // of buffered bytes when traffic keeps the queue from ever draining.
+            match rx.recv_timeout(every) {
+                Ok(msg) => bye = self.apply(msg),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            // Then everything already queued, so a busy producer feeds one big batch per
+            // syscall round instead of one line at a time.
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => bye |= self.apply(msg),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        bye = true;
+                        break;
+                    }
+                }
+            }
+            // Queue empty: hand over what is buffered. Idle latency is ≈ 0 — `tail -f` never
+            // waits for the timer; batching only kicks in under sustained load, which is
+            // exactly nginx's `buffer=… flush=…` split.
+            self.flush_all();
+        }
+        // After `Bye` the lines accepted before it are already ahead in the channel; a line a
+        // finishing proxy adds behind it still gets this one last pass.
+        while let Ok(msg) = rx.try_recv() {
+            self.apply(msg);
+        }
+        self.flush_all();
+    }
+
+    /// One message. Returns whether this was `Bye`.
+    fn apply(&mut self, msg: Msg) -> bool {
+        self.stats.queued.fetch_sub(1, Ordering::Relaxed);
+        match msg {
+            Msg::Line { sink, text } => self.write_line(sink, &text),
+            #[cfg(test)]
+            Msg::Flush(ack) => {
+                self.flush_all();
+                let _ = ack.send(());
+            }
+            Msg::Reopen(ack) => {
+                self.flush_all();
+                self.files.clear();
+                // A rotation usually fixes the thing that failed — the directory came back,
+                // the disk found space. The next write must try the fresh path, not sit out a
+                // cooldown inherited from the file that just moved away.
+                self.failures.clear();
+                self.stats.open_files.store(0, Ordering::Relaxed);
+                let _ = ack.send(());
+            }
+            Msg::Bye => return true,
+        }
+        false
+    }
+
+    fn write_line(&mut self, sink: Sink, text: &str) {
+        match sink {
+            Sink::Stderr => {
+                if self.err_buf.len() + text.len() + 1 > ERR_BUF_CAP {
+                    // The disk the error log lives on is the thing that failed; growing the
+                    // buffer without bound for a disk that may never come back trades a stall
+                    // for an OOM. Oldest lines go first — the newest ones are the diagnosis.
+                    self.stats
+                        .dropped_stderr
+                        .fetch_add(self.err_lines as u64, Ordering::Relaxed);
+                    self.err_buf.clear();
+                    self.err_lines = 0;
+                }
+                self.err_buf.extend_from_slice(text.as_bytes());
+                self.err_buf.push(b'\n');
+                self.err_lines += 1;
+            }
+            Sink::File(path) => {
+                if self
+                    .failures
+                    .get(&path)
+                    .is_some_and(|f| f.last_try.elapsed() < RETRY_GAP)
+                {
+                    self.stats.dropped_disk.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                if !self.files.contains_key(&path) {
+                    match open_append(&path) {
+                        Ok(file) => {
+                            self.files
+                                .insert(path.clone(), BufWriter::with_capacity(FLUSH_BYTES, file));
+                        }
+                        Err(e) => {
+                            self.fail(&path, &e.to_string());
+                            self.stats.dropped_disk.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+                let Some(writer) = self.files.get_mut(&path) else {
+                    return;
+                };
+                let mut result = writer
+                    .write_all(text.as_bytes())
+                    .and_then(|()| writer.write_all(b"\n"));
+                if result.is_ok() && writer.buffer().len() >= FLUSH_BYTES {
+                    result = writer.flush();
+                }
+                if let Err(e) = result {
+                    // The handle goes away and its buffered bytes with it — a `BufWriter`
+                    // whose write failed discards its buffer — which is the same ≤ 64 KiB a
+                    // `kill -9` loses. The next write reopens: the file was probably rotated
+                    // or unlinked, and appending to a detached inode forever is the worse bug.
+                    self.files.remove(&path);
+                    self.fail(&path, &e.to_string());
+                    self.stats.dropped_disk.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn flush_all(&mut self) {
+        let mut failed: Vec<(PathBuf, String)> = Vec::new();
+        for (path, writer) in self.files.iter_mut() {
+            if !writer.buffer().is_empty() && writer.flush().is_err() {
+                failed.push((path.clone(), "flush failed".to_string()));
+            }
+        }
+        for (path, message) in failed {
+            self.files.remove(&path);
+            self.fail(&path, &message);
+            self.stats.dropped_disk.fetch_add(1, Ordering::Relaxed);
+        }
+        if !self.err_buf.is_empty() {
+            if std::io::stderr().write_all(&self.err_buf).is_err() {
+                // The error log's own target is what failed; there is nobody left to tell.
+                // The counter is the report.
+                self.stats
+                    .dropped_stderr
+                    .fetch_add(self.err_lines as u64, Ordering::Relaxed);
+            }
+            self.err_buf.clear();
+            self.err_lines = 0;
+        }
+        self.stats.open_files.store(self.files.len(), Ordering::Relaxed);
+        self.stats.dirty.store(
+            self.files.values().any(|w| !w.buffer().is_empty()),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Remember that `path` failed and say so, at most once per [`WARN_GAP`]. Not
+    /// `log::warn!`: the warning would ride the queue this very thread drains, and when the
+    /// error log shares the broken disk every warning fails into another one. fd 2 directly,
+    /// plus the live ring so `GET /logs` still sees it when the error log cannot.
+    fn fail(&mut self, path: &Path, message: &str) {
+        let now = Instant::now();
+        let spaced_out = self
+            .failures
+            .get(path)
+            .and_then(|f| f.last_warn)
+            .is_some_and(|at| now.duration_since(at) < WARN_GAP);
+        self.failures
+            .entry(path.to_path_buf())
+            .and_modify(|f| {
+                f.last_try = now;
+                f.message = message.to_string();
+            })
+            .or_insert_with(|| Failure {
+                last_try: now,
+                last_warn: None,
+                message: message.to_string(),
+            });
+        if spaced_out {
+            return;
+        }
+        if let Some(failure) = self.failures.get_mut(path) {
+            failure.last_warn = Some(now);
+        }
+        let line = format!("{}: log write failed: {message}", path.display());
+        eprintln!("{line}");
+        crate::live::publish(crate::live::ERROR, &line);
     }
 }
 
@@ -744,19 +1053,22 @@ mod tests {
         let path = dir.join("sites").join("example.com").join("access.log");
         let files = LogFiles::new();
         assert_eq!(files.len(), 0);
-        files.write(&path, "first").expect("first write");
-        files.write(&path, "second").expect("second write");
+        files.write(&path, "first".into());
+        files.write(&path, "second".into());
+        // The ack round trip is the synchronization: when `flush` returns, the bytes are the
+        // OS's, and what the file holds is what the writer promised.
+        files.flush();
         assert_eq!(files.len(), 1);
-        // Buffered lines reach the file when the registry is dropped.
-        drop(files);
         assert_eq!(
             std::fs::read_to_string(&path).expect("log file"),
             "first\nsecond\n"
         );
+        drop(files);
 
-        // A fresh registry appends instead of truncating.
+        // A fresh registry appends instead of truncating, and `Drop` hands the tail over
+        // without an explicit flush.
         let files = LogFiles::new();
-        files.write(&path, "third").expect("append after reopen");
+        files.write(&path, "third".into());
         drop(files);
         assert_eq!(
             std::fs::read_to_string(&path).expect("log file"),
@@ -766,41 +1078,20 @@ mod tests {
     }
 
     #[test]
-    fn log_files_flush_hands_the_buffer_to_the_os() {
-        let dir = temp_dir("flush");
-        let path = dir.join("flush.log");
-        let files = LogFiles::new();
-        files.write(&path, "buffered").expect("write");
-        assert_eq!(std::fs::metadata(&path).map_or(0, |m| m.len()), 0);
-        files.flush();
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("log file"),
-            "buffered\n"
-        );
-        // Nothing is dirty after a successful flush, so a second one changes nothing.
-        files.flush();
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("log file"),
-            "buffered\n"
-        );
-        drop(files);
-        std::fs::remove_dir_all(&dir).expect("cleanup");
-    }
-
-    #[test]
     fn log_files_reopen_reopens_paths_for_logrotate() {
         let dir = temp_dir("reopen");
         let path = dir.join("access.log");
         let files = LogFiles::new();
-        files.write(&path, "before").expect("write");
+        files.write(&path, "before".into());
         files.reopen();
         assert_eq!(files.len(), 0, "reopen must forget every handle");
         std::fs::rename(&path, dir.join("access.log.1")).expect("rotate the log away");
-        files.write(&path, "after").expect("write after rotation");
+        files.write(&path, "after".into());
         drop(files);
         assert_eq!(
             std::fs::read_to_string(dir.join("access.log.1")).expect("rotated log"),
-            "before\n"
+            "before\n",
+            "the ack means the old inode's bytes were the OS's before the rename"
         );
         assert_eq!(std::fs::read_to_string(&path).expect("new log"), "after\n");
         std::fs::remove_dir_all(&dir).expect("cleanup");
@@ -812,39 +1103,60 @@ mod tests {
         let path = dir.join("big.log");
         let files = LogFiles::new();
         let big = "x".repeat(FLUSH_BYTES);
-        files.write(&path, &big).expect("oversized line");
+        files.write(&path, big);
+        files.flush();
         // The writer never holds more than the buffer for one file: with a line as big as
-        // the buffer, those bytes are already on disk while the handle is still open.
-        let on_disk = std::fs::metadata(&path).expect("log file").len();
-        assert!(
-            on_disk >= FLUSH_BYTES as u64,
-            "only {on_disk} bytes reached the file"
-        );
-        drop(files);
+        // the buffer, those bytes are on disk while the handle is still open.
         let total = std::fs::metadata(&path).expect("log file").len();
         assert_eq!(
             total,
             FLUSH_BYTES as u64 + 1,
-            "the newline must survive the flush"
+            "the oversized line and its newline both reach the file"
+        );
+        drop(files);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_broken_path_drops_lines_and_counts_them_instead_of_failing_the_writer() {
+        let dir = temp_dir("error");
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, b"x").expect("placeholder file");
+        let path = blocker.join("access.log");
+        let files = LogFiles::new();
+        files.write(&path, "line".into());
+        files.flush();
+        assert!(!path.exists(), "a path whose parent is a file never opens");
+        assert_eq!(
+            files.len(),
+            0,
+            "a path that never opened must not be cached"
+        );
+        assert_eq!(
+            files.dropped(),
+            (0, 1, 0),
+            "the line was accepted, then dropped with its path, and counted"
         );
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]
-    fn log_files_reports_a_write_error_instead_of_panicking() {
-        let dir = temp_dir("error");
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        let blocker = dir.join("not-a-directory");
-        std::fs::write(&blocker, b"x").expect("placeholder file");
+    fn shutdown_hands_the_queued_tail_over() {
+        let dir = temp_dir("bye");
+        let path = dir.join("access.log");
         let files = LogFiles::new();
-        let err = files
-            .write(&blocker.join("access.log"), "line")
-            .expect_err("parent is a file");
-        assert!(!err.to_string().is_empty(), "the caller reports: {err}");
-        assert_eq!(
-            files.len(),
-            0,
-            "a path that never opened must not be cached"
+        for i in 0..100 {
+            files.write(&path, format!("line {i}"));
+        }
+        // `Bye` rides the queue behind everything accepted before it, and the join inside
+        // `shutdown` means the tail is on disk by the time it returns.
+        files.shutdown();
+        let text = std::fs::read_to_string(&path).expect("log file");
+        assert_eq!(text.lines().count(), 100);
+        assert!(
+            text.starts_with("line 0\n") && text.ends_with("line 99\n"),
+            "queue order survives the drain"
         );
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }

@@ -75,7 +75,7 @@ curl -s -X PUT -H "$H" -H 'Content-Type: application/json' \
 - 配了 `file` → 直接追加到该文件,**不经过 `RUST_LOG`**。每个站点可以写自己的文件;站点只写 `file` 时 `format`/`slow` 等字段继承 `server.access_log`。
 - `slow` 阈值命中时,同一行还会以 target `slow` 再记一次 warn,所以慢请求总能从 error log 里看到,即使访问日志写进了文件。
 
-写入是缓冲的:每行先进进程内 `BufWriter`,`Maintenance` 服务每秒 flush 一次(`tail -f` 因此最多滞后一秒,崩溃最多丢一秒)。停机时会在最长 15 秒的窗口里继续冲刷,直到没有缓冲内容为止,所以优雅停机期间的最后几个请求不会掉。写日志失败**不会让请求失败**:该路径在一秒内不再重试,同一文件的告警至少间隔 10 秒,磁盘满不会淹掉 error log。
+写入是异步的:每行进一条有界队列,由专用写线程落盘;队列瞬时排空就 flush(`tail -f` 空闲时几乎不滞后),持续高压下最多滞留 `server.log_flush`(默认 1 s)。停机与 `--upgrade` 前,`onexit` 注册表会把队列排空、最终 flush 再退出(grace 耗尽为止),所以优雅停机期间的最后几个请求不会掉。写日志失败**不会让请求失败**:该路径在一秒内不再重试并丢弃期间的行,同一文件的告警至少间隔 10 秒,磁盘满不会淹掉 error log;丢弃计数在 `GET /metrics` 的 `orbweb_log_dropped_total` 上。设计见 [12-async-log-writer.md](12-async-log-writer.md)。
 
 ### 轮转
 

@@ -1239,22 +1239,18 @@ impl ProxyHttp for Orbweb {
         // The slow copy goes out *after* the access line, which is the order the pair has always
         // had in the error log and in `GET /logs/stream` -- `docs/04-features.md` describes it as
         // the same line logged 再打一次, and an operator reading the file top down expects the
-        // request first. The line itself is moved into the ring below, so the copy is taken here:
-        // one clone, paid only by a request slow enough to be worth a second look.
+        // request first. The line itself is moved into the writer's queue below, so the copy is
+        // taken here: one clone, paid only by a request slow enough to be worth a second look.
         let slow_copy = slow.then(|| line.clone());
         match &settings.file {
             Some(path) => {
-                if let Err(e) = self.logs.write(path, &line) {
-                    // A log that cannot be written must not fail the request; the warning
-                    // is spaced out so a full disk does not drown the error log.
-                    self.logs.warn_failure(path, &e);
-                } else {
-                    // Offered to `GET /logs/stream` only once the write succeeded: a line the file
-                    // refused would otherwise sit in the page and never appear in the log. (The
-                    // writer batches, so the file can still be a few lines behind the stream.)
-                    // The line is moved in: the file has its copy, and nothing here reads it again.
-                    live::publish_owned(live::ACCESS, line);
-                }
+                // Offered to `GET /logs/stream` at acceptance: an async writer cannot say by
+                // the time the request ends whether the disk took the line, and a line the
+                // disk later drops (full, warned, counted on `GET /metrics`) is still worth
+                // showing the page. The line is moved into the queue: the writer has its copy,
+                // and nothing here reads it again.
+                live::publish(live::ACCESS, &line);
+                self.logs.write(path, line);
             }
             None => log::info!(target: "access", "{line}"),
         }

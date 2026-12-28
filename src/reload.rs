@@ -136,6 +136,8 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
                     s.keepalive_time,
                     // Both offload pairs are read when the services and their listeners are built.
                     (s.upstream_connect_offload, s.downstream_tls_offload,),
+                    // The writer thread takes its flush interval when it is spawned.
+                    s.log_flush,
                 ),
                 // The watcher's interval is read when its service is built, so editing it is a
                 // restart, not a reload: refuse it by name instead of reporting a success that
@@ -2153,7 +2155,7 @@ sites:
             tables,
             Arc::new(Pools::empty()),
             Arc::new(crate::tls::CertStore::empty()),
-            Arc::new(crate::logging::LogFiles::new()),
+            crate::logging::LogFiles::new(),
             &cfg,
             None,
         )

@@ -111,6 +111,16 @@ static LEVELS: OnceLock<Arc<Levels>> = OnceLock::new();
 fn levels() -> Arc<Levels> {
     Arc::clone(LEVELS.get_or_init(|| Arc::new(Levels::new(LevelFilter::Info, Vec::new()))))
 }
+/// The async writer the error log rides on, installed by [`attach`]. `None` until then --
+/// start-up lines (before `Server::bootstrap`, before daemonization) belong on the terminal
+/// the operator is watching, not in a queue whose thread a `fork` would drop on the floor.
+static SINK: OnceLock<Arc<crate::logging::LogFiles>> = OnceLock::new();
+
+/// Route the error log through the async writer thread. Called from `cmd_run` once the
+/// writer exists, which is after daemonization by construction.
+pub fn attach(logs: Arc<crate::logging::LogFiles>) {
+    let _ = SINK.set(logs);
+}
 
 struct Logger {
     levels: Arc<Levels>,
@@ -158,7 +168,12 @@ impl log::Log for Logger {
             },
             &line,
         );
-        eprintln!("{line}");
+        // The line is the writer's to hand to the OS from here; before `attach` -- and in
+        // every test -- there is no writer, and stderr directly is what there always was.
+        match SINK.get() {
+            Some(sink) => sink.write_stderr(line),
+            None => eprintln!("{line}"),
+        }
     }
 
     fn flush(&self) {}

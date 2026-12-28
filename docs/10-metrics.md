@@ -27,6 +27,9 @@
 | `orbweb_cert_expiry_days` | gauge | `domain` | 证书仓库里每张证书的 `seconds_left/86400`,可为负 |
 | `orbweb_config_version` | gauge | — | 正在服务的配置版本号(= Admin API 的 `ETag`) |
 | `orbweb_config_last_apply_success` | gauge 0/1 | — | 上一次应用配置是否成功 |
+| `orbweb_log_dropped_total` | counter | `reason` | 写线程受理后又丢掉的日志行:`queue_full`(盘跟不上流量)、`disk`(路径冷却)、`stderr`(错误日志缓冲溢出)。日志盘满时这是仅剩的信号之一,见 [12-async-log-writer.md](12-async-log-writer.md) |
+| `orbweb_log_queue_depth` | gauge | — | 正在写线程队列里排队的日志行数 |
+| `orbweb_log_open_files` | gauge | — | 写线程当前持有的访问日志文件数 |
 
 命中率不单独设指标:Prometheus 侧用 `rate(orbweb_cache_responses_total{verdict="HIT"}[5m]) / rate(orbweb_cache_responses_total[5m])` 算,存两个 counter 就够,存「命中率」会在抓取间隔上出错。两边都加上 `{site="…"}` 就是那一个站点的命中率。一次缓存响应都没发出去的站点**根本不发这一族序列**(发了零会被读成「只会 MISS 的缓存」),所以那种站点上 `rate()` 是空,不是 0。
 

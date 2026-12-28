@@ -17,6 +17,7 @@ mod logger;
 mod logging;
 mod metrics;
 mod mime;
+mod onexit;
 mod pool;
 mod proxy;
 mod reload;
@@ -317,6 +318,12 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         Ok(shared) => shared,
         Err(errors) => return fail(errors),
     };
+    // From here the error log rides the writer thread too -- the thread was spawned after
+    // `bootstrap`'s daemonization fork, so it survives into the serving process -- and the
+    // exit registry gets the same handle, so the last lines of a graceful stop or an upgrade
+    // handover reach the files instead of dying in a queue `process::exit` never drains.
+    logger::attach(Arc::clone(&shared.logs));
+    onexit::register(Arc::new(logging::LogDrain::new(Arc::clone(&shared.logs))));
     let reloadable = match build_listeners(&mut server, &cfg, &shared) {
         Ok(reloadable) => reloadable,
         Err(errors) => return fail(errors),
@@ -518,9 +525,12 @@ impl Shared {
     fn build(cfg: &Config, server: &mut Server) -> Result<Shared, Vec<String>> {
         let pools = build_pools(cfg, server)?;
         let limits = Arc::new(Limiters::new());
-        // One set of open access-log handles for the process, handed to whoever writes to or rotates
-        // them: every listener's proxy, the reloader (logrotate) and the maintenance service (flush).
-        let logs = Arc::new(logging::LogFiles::new());
+        // One writer thread for the process, handed to whoever logs or rotates: every listener's
+        // proxy, the reloader (logrotate) and the exit drain (`onexit`). Spawned here because
+        // `bootstrap`'s daemonization fork has already happened -- a thread born before it would
+        // not survive -- and `server.log_flush` sets how long a buffered line may wait for a
+        // disk that busy traffic keeps the queue from ever draining.
+        let logs = logging::spawn(cfg.server.log_flush);
         // One store for the whole process, sized by `server.cache`, on the medium that key names:
         // memory, or the files under `server.cache.dir`. Like the other `server:` settings it is read
         // once: `structural_parts` refuses a reload that changes either.
@@ -809,8 +819,18 @@ fn add_background_services(
         "maintenance",
         Maintenance {
             limits: shared.limits.clone(),
-            logs: shared.logs.clone(),
         },
+    ));
+    // Every normal exit -- SIGTERM, SIGINT, and the old process of an `--upgrade` -- goes
+    // through the same shutdown broadcast, so one service driving the `onexit` registry
+    // covers the flush-everything-before-we-exit duty for all three.
+    server.add_service(background_service(
+        "onexit",
+        onexit::ExitService::new(
+            cfg.server
+                .grace_period
+                .unwrap_or(Duration::from_secs(15)),
+        ),
     ));
 }
 
@@ -878,30 +898,23 @@ fn write_pid_file(path: &str) -> std::io::Result<()> {
     std::fs::write(path, std::process::id().to_string())
 }
 
-/// Periodic upkeep. Buffered access-log lines go to the OS every second, so `tail -f` keeps
-/// up and a crash loses at most a second of them; rate limit buckets no client has touched
-/// for ten minutes are forgotten once a minute, so a stream of distinct addresses cannot
-/// grow the table without bound.
+/// Periodic upkeep: rate limit buckets no client has touched for ten minutes are forgotten
+/// once a minute, so a stream of distinct addresses cannot grow the table without bound.
+/// The access-log flush timer lives on the writer thread itself (`server.log_flush`) and the
+/// exit drain in `onexit`: pingora stops background services at the *start* of shutdown,
+/// while the proxy keeps answering, so anything that owes the last requests a flush cannot
+/// be driven from here.
 struct Maintenance {
     limits: Arc<Limiters>,
-    /// The same access-log registry the proxies write through; this is the half that gets those
-    /// buffered bytes to the OS.
-    logs: Arc<logging::LogFiles>,
 }
-
-/// Longest the shutdown drain keeps flushing after the signal, in case a slow upstream keeps
-/// requests finishing forever. Normal drains stop as soon as nothing is buffered.
-const DRAIN_WINDOW: Duration = Duration::from_secs(15);
 
 #[async_trait]
 impl BackgroundService for Maintenance {
     async fn start(&self, mut shutdown: ShutdownWatch) {
-        let mut flush = tokio::time::interval(Duration::from_secs(1));
         let mut sweep = tokio::time::interval(Duration::from_secs(60));
         loop {
             tokio::select! {
                 _ = shutdown.changed() => break,
-                _ = flush.tick() => self.logs.flush(),
                 _ = sweep.tick() => {
                     let dropped = self.limits.rate.evict_idle(Duration::from_secs(600));
                     let at_cap = self.limits.rate.at_cap();
@@ -916,26 +929,13 @@ impl BackgroundService for Maintenance {
                             String::new()
                         };
                         log::debug!(
-                            "limits: forgot {dropped} idle bucket(s), {} left{}, {} log file(s) open",
+                            "limits: forgot {dropped} idle bucket(s), {} left{cap}",
                             self.limits.rate.len(),
-                            cap,
-                            self.logs.len(),
                         );
                     }
                 }
             }
         }
-        // pingora stops this service at the *start* of shutdown, while the proxy keeps
-        // answering for the grace period, and nothing drops the log registry on the way out:
-        // without this the last requests of every restart are buffered when the process exits
-        // and never reach the file. Flush until the traffic stops, capped in case a slow
-        // upstream keeps requests alive, then hand over whatever is left.
-        let deadline = tokio::time::Instant::now() + DRAIN_WINDOW;
-        while self.logs.dirty() && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            self.logs.flush();
-        }
-        self.logs.flush();
     }
 }
 

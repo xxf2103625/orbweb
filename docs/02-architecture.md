@@ -8,7 +8,9 @@
 | --- | --- | --- | --- |
 | `http_proxy_service` | 每个 `listen` 一个 | `main.rs` 按 `cfg.listen` 循环建 | 持有该 listener 的路由表,处理请求 |
 | 后端池后台服务 | 每个 `upstream` 至少一个 | `pool.rs::build_pools` | pingora `LoadBalancer` 的后端集合首次 `update()`、之后按 `update_frequency` 重跑 discovery(热加载换后端就是靠它)+ 主动健康检查循环 |
-| `Maintenance` | 一个 | `main.rs` | 每秒把缓冲的访问日志落盘、每分钟回收十分钟没动过的限速桶 |
+| `Maintenance` | 一个 | `main.rs` | 每分钟回收十分钟没动过的限速桶(访问日志落盘归写线程自己的定时器,退出排空归 `ExitService`) |
+| `ExitService` | 一个 | `onexit.rs` | 等 shutdown 广播(SIGTERM/SIGINT/`--upgrade` 旧进程同一条),轮询退出任务注册表到全部完成或 grace 耗尽,再按注册序 `finish`;第一个任务是日志写线程的收尾 |
+| 日志写线程 | 一个(非 pingora 服务) | `logging.rs::spawn` | 访问/错误日志落盘的唯一接触者:有界队列 + 每文件 64 KiB 缓冲 + `server.log_flush` 兜底,设计见 [12-async-log-writer.md](12-async-log-writer.md) |
 | `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,把入口文件交给 `Applier`:换路由表 + 原地更新后端池 |
 | `ConfigWatcher` | 零或一个 | `reload.rs` | 配了 `server.watch_config` 才有:按周期比对该配置来源文件的 size+mtime,变了交给同一个 `Applier`;Linux 上目录的 `inotify` 事件(`fswatch.rs`)会提前触发同一次比对 |
 | `AdminService` | 零或一个 | `admin.rs` | 配了 `server.admin` 才有的控制 API:读写配置、状态视图、日志级别、清缓存 |

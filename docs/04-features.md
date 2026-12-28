@@ -791,16 +791,16 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 配置 | 行为 |
 | --- | --- |
 | `access_log.file` 未配 | 每行以 `log::info!(target: "access")` 进错误日志 |
-| `access_log.file` 配了 | 每个路径一个常驻追加句柄,内存缓冲 64 KiB 后交给 OS;`Maintenance` 每秒 flush 一次全部脏文件,退出前最多再排空 15 秒 |
+| `access_log.file` 配了 | 专用写线程代劳:每路径缓冲 64 KiB 后交给 OS,队列瞬时排空即 flush,`server.log_flush`(默认 1 s)只在持续高压下兜底;停机/升级前由 `onexit` 排空队列再退出(见 [12-async-log-writer.md](12-async-log-writer.md)) |
 | `access_log.slow` | 某请求 `total_ms >= slow` 时,**同一行**额外用 `log::warn!(target: "slow")` 再打一次到错误日志;`101` 除外 —— 升级之后 `total_ms` 是连接的寿命,不是延迟 |
 
 `101` 为什么除外:WebSocket 握手成功就是 101,`rt` 量的是这条连接活了多久,不是这一笔请求有多慢(`ut=0.000`、`attempts=1` 的后端瞬间应答,配上 `rt=1.025` 是「客户端 1 秒后断了」)。阈值抓的是慢请求,不除外就成了「每个开得比阈值久的房间都告警一次」—— 一台真跑 WebSocket 的机器上实测 3 条 `slow` 全是 101、0 条是真慢请求,信噪比为零。指标那边早就把它单独归类了(`status_class="upgrade"`),这里跟上。同一把尺子还漏流式 200(`text/event-stream` 的 `rt` 也是寿命),但那个要先有「这次是流式」的信号,不像 101 一眼可判。
 
 `slow` 那一行在错误日志里**不带前缀时间戳**:访问行自己就以时间打头(JSON 格式则是第一个键 `time`),同一秒再写一遍只是多剥一层,所以那一行的前缀只剩 `[WARN  slow]`,时间由被复读的那一行自己带。别的目标照旧是 `[时间 等级 target]`。
 
-`slow` 与 `file` 无关:配了 `file` 时慢请求行既进文件也进错误日志,便于 `RUST_LOG=warn` 只盯慢请求。`kill -9` 最多丢掉那个文件缓冲区里没落盘的 ≤ 64 KiB;没有 `fsync`,内核崩溃会丢掉 OS 还没回写的内容。
+`slow` 与 `file` 无关:配了 `file` 时慢请求行既进文件也进错误日志,便于 `RUST_LOG=warn` 只盯慢请求。`kill -9` 丢的是写线程队列里没处理的行加每文件缓冲区里没落盘的 ≤ 64 KiB;没有 `fsync`,内核崩溃会丢掉 OS 还没回写的内容。写不进盘的行只丢不堵请求,计数在 `orbweb_log_dropped_total` 上(见 [12-async-log-writer.md](12-async-log-writer.md))。
 
-写日志失败不影响请求:失败的路径 1 秒内不再重试,同一文件两次告警至少间隔 10 秒(`access log write failed`)。logrotate 移走文件后要重开句柄(对应 nginx 的 `USR1`):`orbweb reload` 与 `SIGHUP` 的处理第一步就是重开全部日志文件,**即使这次变更随后被拒绝**也会重开,否则轮转会把日志永久留在旧 inode 上。
+写日志失败不影响请求:失败的路径 1 秒内不再重试(期间的行丢弃并计入 `orbweb_log_dropped_total`),同一文件两次告警至少间隔 10 秒(`log write failed`,同时进 live ring,盘满时 `GET /logs` 仍能看到)。logrotate 移走文件后要重开句柄(对应 nginx 的 `USR1`):`orbweb reload` 与 `SIGHUP` 的处理第一步就是重开全部日志文件,**即使这次变更随后被拒绝**也会重开,否则轮转会把日志永久留在旧 inode 上。
 
 ## 未实现
 

@@ -358,6 +358,48 @@ pub fn render(snapshot: &Snapshot) -> String {
         &format!("version=\"{}\"", escape(env!("CARGO_PKG_VERSION"))),
         1.0,
     );
+    // The log writer's counters live in `logging`; a scrape is the only place they surface
+    // when the disk the logs go to is the thing that failed -- the warnings about it are
+    // exactly the lines that disk cannot write.
+    if let Some(logs) = crate::logging::stats() {
+        family(
+            &mut out,
+            "orbweb_log_dropped_total",
+            "counter",
+            "Log lines accepted and then dropped, by reason.",
+        );
+        for (reason, value) in [
+            ("queue_full", logs.dropped_queue),
+            ("disk", logs.dropped_disk),
+            ("stderr", logs.dropped_stderr),
+        ] {
+            sample(
+                &mut out,
+                "orbweb_log_dropped_total",
+                &format!("reason=\"{reason}\""),
+                value as f64,
+            );
+        }
+        family(
+            &mut out,
+            "orbweb_log_queue_depth",
+            "gauge",
+            "Log lines queued for the writer thread right now.",
+        );
+        sample(&mut out, "orbweb_log_queue_depth", "", logs.queue_depth as f64);
+        family(
+            &mut out,
+            "orbweb_log_open_files",
+            "gauge",
+            "Access-log files the writer thread holds open.",
+        );
+        sample(
+            &mut out,
+            "orbweb_log_open_files",
+            "",
+            logs.open_files as f64,
+        );
+    }
 
     family(
         &mut out,

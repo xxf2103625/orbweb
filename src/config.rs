@@ -87,6 +87,12 @@ pub struct ServerConfig {
     /// manager that owns the files should say when it changed them rather than be watched.
     #[serde(with = "humantime_serde")]
     pub watch_config: Option<Duration>,
+    /// Longest a buffered log line waits for the disk when traffic never lets the writer's
+    /// queue drain — nginx's `access_log … flush=…`. Idle logs flush the moment the queue is
+    /// empty, so this only bounds the busy case; a `kill -9` additionally loses whatever the
+    /// 64 KiB per-file buffers still hold. Absent means 1 s.
+    #[serde(with = "humantime_serde")]
+    pub log_flush: Option<Duration>,
     /// Default access log for every site; a site can override it.
     pub access_log: AccessLog,
     /// Budget for the in-memory response cache; locations opt in with `cache:`.
@@ -123,6 +129,7 @@ impl Default for ServerConfig {
             keepalive_requests: 1000,
             keepalive_time: Duration::from_secs(3600),
             watch_config: None,
+            log_flush: None,
             access_log: AccessLog::default(),
             cache: CacheConfig::default(),
             admin: None,
