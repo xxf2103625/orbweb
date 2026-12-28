@@ -3000,14 +3000,14 @@ sites:
             fs::write(&entry, format!("{head}{entry_text}")).expect("write entry file");
         };
 
-        // 指到自己那份:站点拿到的就是它,连它没写的扩展名也一并按 octet-stream 发。
+        // 指到自己那份:站点拿到的就是它,连它没写的扩展名也一并按默认类型发。
         fs::write(&table, "text/plain txt;\n").expect("write table");
         write(&format!("server:\n  mime_types: {}\n", table.display()));
         let cfg = Config::load(&entry).expect("the named table loads");
         assert_eq!(cfg.mime.content_type(Path::new("a.txt")), "text/plain");
         assert_eq!(
             cfg.mime.content_type(Path::new("a.html")),
-            crate::mime::FALLBACK
+            crate::mime::DEFAULT_TYPE
         );
         assert_eq!(cfg.mime.origin.as_deref(), Some(table.as_path()));
 

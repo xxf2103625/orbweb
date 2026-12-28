@@ -250,9 +250,9 @@ sites:
 
 ### 扩展名 → `Content-Type`
 
-类型不看文件内容,只看**扩展名**,而那张表是一个可以拿在手里改的文件:默认 `/etc/orbweb/mime.types`,格式与 nginx 的 `/etc/nginx/mime.types` 一致(一行一个类型,后面跟它的所有扩展名,分号结束;`types { }` 外壳、`#` 注释、`.css` 与 `css` 等价、大小写不敏感都认)。仓库里 `conf/mime.types` 就是编进二进制的那一份,部署时抄到默认路径;改完 `orbweb reload` 就换表,不必 `--upgrade`。三条口径是刻意的:
+类型不看文件内容,只看**扩展名**,而那张表是一个可以拿在手里改的文件:默认 `/etc/orbweb/mime.types`,格式与 nginx 的 `/etc/nginx/mime.types` 一致(一行一个类型,后面跟它的所有扩展名,分号结束;`types { }` 外壳、`#` 注释、`.css` 与 `css` 等价、大小写不敏感都认)。仓库里 `conf/mime.types` 就是编进二进制的那一份,部署时抄到默认路径;改完 `orbweb reload` 就换表,不必 `--upgrade`。三条口径都是刻意的(第一条与 nginx 相同,后两条这里独有):
 
-- 表里没有的扩展名(以及没有扩展名的文件)一律 `application/octet-stream`,让浏览器下载而不是替你猜。nginx 的 `default_type` 默认 `text/plain`,那是个**会渲染**的猜测:一个改名成 `.html` 的上传文件会被当页面跑。
+- 表里没有的扩展名(以及没有扩展名的文件)发 `text/plain`,与 nginx `default_type` 的默认值一致:同一份静态目录在两边发出来的头一样,迁过来不必再对一遍。代价也一样 —— 浏览器会把不认识的字节**当纯文本显示**而不是下载,要那个 location 老实点就加一条 `response_headers: {X-Content-Type-Options: nosniff}`,要某类文件直接下载就在表里写 `application/octet-stream xxx;`。
 - 类型串原样进响应头,所以 `text/plain; charset=utf-8 txt;` 直接可用;nginx 要靠另一个指令 `charset` 加 `charset_types` 才做到同一件事,这里没有那两个指令。
 - 同一个扩展名写两遍,后面那行赢。
 

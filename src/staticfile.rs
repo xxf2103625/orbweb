@@ -1857,8 +1857,9 @@ mod tests {
             ("style.css", "text/css"),
             ("notes.txt", "text/plain"),
             ("archive.tar.gz", "application/gzip"),
-            ("mystery.qqqzzz", "application/octet-stream"),
-            ("noextension", "application/octet-stream"),
+            // 表里没有的名字退成默认类型,与 nginx 的 `default_type` 同一句。
+            ("mystery.qqqzzz", "text/plain"),
+            ("noextension", "text/plain"),
         ] {
             let path = sandbox.write(name, "x");
             let resp = header_for(&path, &meta_of(&path), &request("/x", &none), None);

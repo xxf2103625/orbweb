@@ -1674,3 +1674,12 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 现网实测(debug 二进制 + `/tmp` 一份表,`check` 报 `mime types /tmp/mimesrv/mime.types (127 extension(s))`):`a.html` → `text/html`,`a.css` → `text/css`,`a.qqq` → `application/octet-stream`,`a.wasm` → `application/wasm`,`a.CSS` 与 `a.css` 同一条(大小写不敏感)。改表 + `reload` → `a.css` 变 `text/plain`;把 `text/html` 那行的分号删掉 → reload 被拒并打 `mime.types:21: missing ';' -- a line is 'type ext1 ext2;'`,进程存活、旧表继续服务;补回分号再 reload 恢复 `text/html`。
 - 顺手补了 nginx 那份文件缺的压缩/归档类型(`gz`/`zst`/`br`/`bz2`/`xz`/`tar` 一个都没有,而预压缩边车除了当替身也会被直接下载,那时类型说的是文件自己),并修好这份文件里 9 行被生成器挤坏的行(长类型与扩展名粘在一起、`octet-stream` 的扩展名被折成没有类型的下一行)—— 现在整份文件过自己的解析器,内置表在 `MimeTable::builtin()` 里解析一次,解析不过直接 panic。
 - 没验的:`/etc/orbweb/mime.types` 在部署机 部署机 上的实际读取(这一轮只在 macOS 上跑过;`ProtectSystem=strict` 下 `/etc` 可读是默认,但没在那台机器上量);Linux 容器里的 `cargo test` 没为这一轮重跑。
+### 6.58 默认类型与 nginx 对齐:未知扩展名发 `text/plain`(已改)
+
+**结论:表里没有的扩展名(以及没有扩展名的文件)从此发 `text/plain`,`src/mime.rs:29` 的 `DEFAULT_TYPE` 就是 nginx `default_type` 的默认值 —— 同一份静态目录在两边发出来的响应头一样,迁过来的人不必再逐条对。原来那个 `application/octet-stream` 是我自己选的口径,按「与 nginx 一致」改掉。**
+
+- 不用加新键:表里写什么就发什么,所以「某类文件要下载而不是显示」仍然是改文件 —— `application/octet-stream exe dmg;` 加一行就够,等价于 nginx 的 `default_type application/octet-stream` 但按扩展名分得更细。
+- 代价与 nginx 相同:浏览器会把不认识的字节**当纯文本显示**而不是下载。要一个 location 老实点就给它 `response_headers: {X-Content-Type-Options: nosniff}`。这一条写进了 `conf/mime.types` 的表头、`docs/03` 与 `docs/04` 的「扩展名 → `Content-Type`」。
+- 跟着改的断言:`src/mime.rs` 的两条(测试改名成 `an_unlisted_extension_gets_the_default_type`)、`src/staticfile.rs:1860` 的 `mystery.qqqzzz` / `noextension` 两格、`src/config.rs:3010` 用常量而非字面量,以后再改口径只有一处。
+- 压缩判定不受影响:`COMPRESSIBLE_MIME`(`src/staticfile.rs:129`)本来就吃 `text/` 与 `application/` 两个前缀,两种默认值都在「可压」那一侧。
+- 实测(debug 二进制 + `/tmp` 一份表):`a.qqq` → `Content-Type: text/plain`,`a.html` 仍是 `text/html`,`check` 与 283 项单测全过。

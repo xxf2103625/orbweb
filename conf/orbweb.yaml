@@ -16,7 +16,8 @@ server:
   # Extension -> Content-Type table for static files, in nginx's `mime.types` format. When that
   # file is not there the binary's own copy (compiled in from conf/mime.types) answers, so nothing
   # has to be installed for a container to work. Edit the file, then `orbweb reload` -- no
-  # `--upgrade`. An extension the table does not list is served as application/octet-stream.
+  # `--upgrade`. An extension the table does not list gets `text/plain`, the same default nginx
+  # uses; write `application/octet-stream xxx;` in the table to make one download instead.
   # `orbweb check` prints which table is in use.
   mime_types: /etc/orbweb/mime.types
   error_log: /tmp/orbweb_error.log
