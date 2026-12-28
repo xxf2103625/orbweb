@@ -49,6 +49,10 @@ const FLUSH_BYTES: usize = 64 * 1024;
 /// Longest a buffered line waits when traffic keeps the queue from ever draining.
 /// `server.log_flush` overrides it; nginx's `flush=…`.
 const DEFAULT_FLUSH: Duration = Duration::from_secs(1);
+/// How long the writer stays awake after the queue drains. Sized against the inter-line
+/// gap of a busy proxy (~16 µs at 60k lines/s), not against human latency; an idle process
+/// pays it once per burst.
+const SPIN_WINDOW: Duration = Duration::from_micros(200);
 
 /// Queue depth in lines. 32 K lines of ~500 bytes is ~16 MiB: enough to ride out a disk stall
 /// without dropping, small enough that a disk that never comes back cannot grow the process.
@@ -657,6 +661,18 @@ impl Writer {
             // waits for the timer; batching only kicks in under sustained load, which is
             // exactly nginx's `buffer=… flush=…` split.
             self.flush_all();
+            if !bye {
+                // Sleeping here is free once per burst and expensive once per line: the
+                // wake costs the first producer of the next batch a futex syscall, and
+                // under sustained logging the gap between lines is only microseconds
+                // wide. Spin the gap out on the producer's counter — an atomic load, not
+                // the queue's lock, so spinning never delays a sender — and sleep only
+                // once traffic has actually stopped.
+                let until = Instant::now() + SPIN_WINDOW;
+                while self.stats.queued.load(Ordering::Relaxed) == 0 && Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+            }
         }
         // After `Bye` the lines accepted before it are already ahead in the channel; a line a
         // finishing proxy adds behind it still gets this one last pass.

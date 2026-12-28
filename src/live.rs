@@ -81,6 +81,11 @@ fn gated(kind: &str) -> bool {
 /// Hand a line to the ring and to whoever is watching. Never fails, never blocks: a log line that
 /// cannot be buffered is dropped from the stream, not from the log.
 pub fn publish(kind: &'static str, text: &str) {
+    // The gate first, the copy second: with nobody watching `/logs` — the default — the
+    // ring must cost the publishing thread nothing but an atomic load.
+    if gated(kind) {
+        return;
+    }
     publish_owned(kind, text.to_string());
 }
 

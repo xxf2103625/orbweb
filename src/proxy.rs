@@ -1247,8 +1247,10 @@ impl ProxyHttp for Orbweb {
                 // Offered to `GET /logs/stream` at acceptance: an async writer cannot say by
                 // the time the request ends whether the disk took the line, and a line the
                 // disk later drops (full, warned, counted on `GET /metrics`) is still worth
-                // showing the page. The line is moved into the queue: the writer has its copy,
-                // and nothing here reads it again.
+                // showing the page. It also keeps the pair's order — the `slow` copy below
+                // publishes on this same thread, and the page must see the request before
+                // its repeat (`tmp/logs_check.sh` asserts it). With no control API nobody can
+                // read the ring, and `live::publish` then costs one atomic load.
                 live::publish(live::ACCESS, &line);
                 self.logs.write(path, line);
             }

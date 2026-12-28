@@ -1733,3 +1733,13 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 实现:`logging.rs` 重写为 `sync_channel(32 K)` + `log-writer` 线程(在 `Shared::build` 里 spawn,晚于 `bootstrap` 的 daemonize fork,线程不会丢);落盘三触发点 = 64 KiB 字节阈值(保留,`kill -9` 兜底)| 队列瞬时排空(空闲延迟≈0)| `server.log_flush`(默认 1 s,结构性键,已进 `structural_parts`)。`Flush`/`Reopen` 带 ack 同步等待(≤5 s),logrotate 的 `Reopen` 靠队列序排在旧行之后。`logger.rs` 加 `attach()`,bootstrap 后错误日志改投通道,之前直写终端。`RETRY_GAP`/`WARN_GAP` 随迁为写线程本地状态,告警直写 fd 2 + live ring(不走 `log::warn!`,防 error_log 同盘满时自放大)。`onexit.rs` 新模块:`DrainTask{name/drain/finish}` 注册表 + `ExitService` 后台服务,日志任务是第一个注册者。
 - 语义变化(已写进 `docs/03`/`04`/`05`/`10`/`README`):`LogFiles::write` 从「已写入」变「已受理」,`src/proxy.rs` 的失败分支删除;live ring 在受理时发布,盘故障丢弃的行仍在 `GET /logs`;新增 `orbweb_log_dropped_total{reason}`/`orbweb_log_queue_depth`/`orbweb_log_open_files` 三个序列作盘满时的带外信号;写线程 panic 时生产者拿 `Disconnected` 退化为同步直写,日志不会静默停摆。
 - 复验:`cargo check` 零告警;`cargo test` 284/284(新增 `shutdown_hands_the_queued_tail_over`(Bye 后排空且保序)、`a_broken_path_drops_lines_and_counts_them_instead_of_failing_the_writer`(坏路径丢行计数),改写 5 个旧 `LogFiles` 测试为 ack 同步语义);`./tmp/m2_check.sh` 325/325,其中「buffered lines are flushed on shutdown」走的就是新路径;手工 SIGTERM 用例(`log_flush: 300s` 下 3 请求 → TERM):3/3 行落盘,`BG onexit` 在 grace 内报 exited,进程 exit 0。`--upgrade` 旧进程路径本机(macOS)不可测,靠同一广播 + 单测覆盖。
+
+### 6.68 异步写线程的第九轮 nginx 基准:`logged` 格先回退 23% 再修回,根因是睡醒 futex(已执行)
+
+**结论:6.67 的异步写线程在 `logged` keepalive 格上比旧同步写器慢 23%(同日同容器对照:旧 78.8k 对新 60.4k),两处修复后 82.4k——反超旧基线 5.5%,六格全部与上一轮齐平。教训:把「挪出 syscall」当成全部工作不够,跨线程交接本身有唤醒成本,它会摊到每一行上。**
+
+- 复测口径:同容器(`orbweb-linux`,10 核)、同夹具、`ab -n 20000 -c 50` 三轮中位,`JOBS=logged` 快跑 + 最终全表(`RUN=/work/bench-final`);**基线用当天重跑的 `d4ad3c8`(改造前)而不是历史轮数字**——nginx 当天在 153.7k–193.6k 之间漂,历史轮只能看方向。
+- 回退定位分两段。第一段:live ring 的访问行「受理即发布」让请求线程每行多付一次 `to_string` 拷贝 + `Arc` 分配 + 全局环锁(旧路径是写线程移动 `String`,零拷贝无竞争),而 `live::publish` 先拷贝再查门控——没配 admin 的进程也在白拷贝。修复:`publish` 门控前置(无 admin 时每行只剩一次原子读)。60.4k 只回到 60.4k→…实测 53.4k→60.4k。第二段才是大头:写线程排空即睡在 `recv_timeout`,高压下行间隔十几 µs,几乎每行都让生产者替全员付一次 `futex_wake` + 唤醒。修复:排空后先在 `queued` 原子计数上自旋 200 µs(`SPIN_WINDOW`,不碰队列锁、不挡发送方),真空闲才睡。60.4k→83.2k。
+- 中途把 ring 发布整体挪去写线程试过:吞吐上去了,但 `slow` 复读行(请求线程发布)会抢在访问原件前面进页,`tmp/logs_check.sh` 的「the slow copy comes after the access line it repeats」当场抓住——这条序是文档契约,发布必须留在请求线程,靠门控前置降成本。
+- 最终数字(第九轮,`bench-final`):logged keepalive 82.4k(旧写器同日 78.8k,nginx 193.6k)、logged 新建 44.1k(nginx 41.8k,反超)、static keepalive 95.4k、cache keepalive 50.5k 对 nginx 3.6k、RSS 32–55 MiB;hey P99 全格 ≤2.6 ms。`docs/11` 基准行改成九轮并记本回合。
+- 复验:`cargo test` 284/284;`tmp/logs_check.sh` 39/39(顺序断言恢复);`tmp/m2_check.sh` 325/325(最终二进制);`docs/12` 补 `SPIN_WINDOW` 的 why 与「发布留在请求线程」的契约。
