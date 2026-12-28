@@ -1605,4 +1605,24 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 可点名而**没点**的(等拍板,要再来一次 `--upgrade`):`web` 口上 6 个站点里 `book`/`manju`/`rust-ws` 都是 `redirect_https: true`(只答 301),按 6.53 的用法给它 `threads: 1`、`web-tls` 拿 3 是标准形状。
 - 探针脚本改了(「全绿但期望写错」的那种红下次会被当噪声):p80 原来不带 `Host` 头而期望写 301 —— 裸 IP 对不上任何 `server_names`,落默认站点就是 404。现在四条:`p80host`(带 `Host: backrun.cn`,期望 301)、`p80ip`(裸 IP,期望 404,证明 80 上有人回答)、`p443`(200)、`p18080`(200),结束按「期望 vs 实到」各打一行结论,`IP`/`DOMAIN`/`SAMPLES` 可用环境变量改。复验:`SAMPLES=12` 跑过,四条 12/12。
 - 顺手补了两个漏跟踪的脚本:`tmp/deploy_probe.sh` 与 `tmp/proxy_profile.sh` 都不在 `.gitignore` 的 `!tmp/…` 白名单里(`/tmp/*` 是整目录忽略),所以从没进过仓库 —— 而 `docs/06` 两处指着 `proxy_profile.sh`,新克隆的人跑不了。现在两条都加进白名单并跟踪。`docs/05` 的交接一节补两条:交接期间从公网打那几个口(就是这次用的探针,含「裸 IP 期望 404 而不是 301」的理由),以及**接棒的老进程松手之后不会立刻消失**不是没交接干净(判断只看 `ss -tlnp`,别去 `kill`)。
-- 交接后那个手工接棒进程没有立刻消失(14:41:47 松手,约一分多钟后才退出):它排空的是 WebSocket 与 keepalive 长连接,`grace_period: 15s` 是排空上限而不是长连接的强制断线;期间 `ss` 上三个口都已在新 pid 手里,老进程不再接任何新连接,流量无影响。这也侧面是 `docs/11` 那条「下游空闲连接不超时」的账单。
+- 交接后接棒进程还要几十秒才退出(它 14:41:47 松手),**这一条我当场给的因果是错的**(写成「在排空长连接」),逐行对日志之后的正确解释见 6.58。期间 `ss` 上三个口都已在新 pid 手里,老进程不再接任何新连接,流量无影响。
+
+### 6.58 「交接为什么要等这么久」:40 秒里有 20 秒是两次无条件睡眠(已查清)
+
+**结论:6.57 里我写「接棒的进程在排空 WebSocket/keepalive 长连接,所以要等一分多钟」是错的。逐行对旧进程(3245947)的 journald 与接棒进程(3269500)的自有日志:从收到 `SIGQUIT` 到进程消失是 40 秒,其中 20 秒是 pingora 的两次无条件 `sleep`,与有没有存量请求无关 —— 那 15 秒里根本没有东西在排空。**
+
+- 时间线(2026-12-28 14:41,部署机):
+
+| 时刻 | 事件 | 段长 |
+| --- | --- | --- |
+| 14:41:22 | 新进程 `SIGQUIT sent to pid 3245947`;旧进程同一秒 `SIGQUIT received, sending socks` → `Trying to send socks` → `listener sockets sent` | fd 交接 0 秒 |
+| 14:41:24 | 我那条 `systemctl kill -s QUIT` 才到(systemd 记 `Sent signal SIGQUIT to main process`),旧进程没有第二行 `SIGQUIT received` —— 这一枪是多余的 | — |
+| 14:41:27 | `Broadcasting graceful shutdown` → 9 个 service 全立刻 `exited`(`Shutting down 0.0.0.0:80` / `:443` 同秒)→ `grace period 15s starts` | **+5s** |
+| 14:42:02 | `Graceful shutdown: grace period ends` → 逐个 runtime `exited after 0.25–2.5 ms` → `All runtimes exited, exiting now` | **+15s** |
+
+- 两段时间在代码里都是硬睡眠:`CLOSE_TIMEOUT: u64 = 5` 与 fd 交完之后的 `sleep(Duration::from_secs(CLOSE_TIMEOUT))`(`pingora-core-0.9.1/src/server/mod.rs:66,307`,相位名 `GracefulUpgradeCloseTimeout`);`grace_period_seconds` 走的是 `thread::sleep(Duration::from_secs(exit_timeout))`(`:805-813`)。之后 `rt.shutdown_timeout(graceful_shutdown_timeout_seconds 默认 5)`(`:816-836`)才是「等不到就 abort」,实测每个 runtime 用掉 0.25–2.5 ms。`run_forever() -> !` 直接 `process::exit(0)`(`:626-629`),所以日志最后一行就是进程最后一刻。
+- **`server.grace_period` 是下限不是上限**:orbweb 把它原样传给 pingora(`src/main.rs:389`),而 pingora 的实现是睡满,不因请求多而延长、也不因没请求而缩短。长连接真正能活到的是 `grace_period + 5s`,超过被 abort,不是优雅关闭。
+- 我那句「一分多钟」是读宽了一次 `pgrep`:它同时列出了 `runuser` 包装进程(3269497)与接棒进程(3269500),而后者自己的日志在 14:42:02 就结束了 —— 那次 `pgrep` 就在 14:42:0x,赶在回收之前。真实数字是 40 秒(从收到信号算),不是 70+。
+- 顺带纠正 `systemctl kill -s QUIT` 在 `docs/05` 那套顺序里的定位:带 `--upgrade` 的新进程自己就会发那一枪(`orbweb::reload`),所以手工再起一枪是**重复**,这次被旧进程吸收了(没有第二行 `SIGQUIT received`)。它并非无用 —— 接棒的人若是被别的信号或旧版流程带起来的,那一枪仍是「让在跑的推 fd」的唯一入口;但按文档现写的顺序执行时,它是冗余的。
+- 改了五处口径(都写着「上限」,与实现相反):`docs/05` 零停机升级开头那句、systemd 一节 `KillSignal=SIGTERM` 那条、调优表 `server.grace_period` 那行、`docs/04` WebSocket「隧道跟着旧进程走完 `grace_period`」、`deploy/orbweb.service` 的 `TimeoutStopSec` 注释(改成要大于 `grace_period + 5s`;unit 现值 45s,`grace_period` 默认 15s → 余量充足)。新增 `docs/05` 的「交接为什么要等这么久」一节放这张表与出处。
+- 没做的:把 `graceful_shutdown_timeout_seconds` 暴露成配置键。它现在是 pingora 的默认 5s,能改(`ServerConf` 有字段),但除非有人抱怨「隧道在交接时被切」,多一个键只是多一个要解释的数。

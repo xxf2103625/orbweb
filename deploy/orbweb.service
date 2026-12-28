@@ -47,7 +47,8 @@ RestartSec=2s
 # sockets to an upgrade that is not coming, and log two ERROR lines about it.
 KillSignal=SIGTERM
 TimeoutStopSec=45s
-# Must be longer than `server.grace_period`, or systemd sends SIGKILL mid-drain.
+# Must be longer than `server.grace_period` + 5s (pingora's per-runtime shutdown budget), or systemd
+# sends SIGKILL mid-drain. The grace period itself is a fixed sleep: it is a floor, not a cap.
 LimitNOFILE=1048576
 NoNewPrivileges=true
 PrivateTmp=true

@@ -545,7 +545,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 - **日志与指标**:隧道没有响应体,`101` 就是这次会话的全部 HTTP,所以访问日志的 `status` 是 101,指标落在 `status_class="upgrade"` 而不是 `err`(见 [10-metrics.md](10-metrics.md))。`sent`/`recv` 是隧道字节数,`total_ms` 是整条隧道的长度 —— 这一行在隧道结束时才写,不是握手时。
 - **空闲会被 `read_timeout` 掐断**:后端方向的空闲就是一次不来的读,所以 `upstreams.*.read_timeout`(默认 30s)对隧道生效。WebSocket 站点的这个值必须大于客户端的 ping 间隔,否则一条安静的连接会在 30 秒被拆掉。同一批后端上隧道与 API 想要两个值时,给隧道那条 location 写 `read_timeout` 就行(它盖过 upstream 的那一份),不必再挂一个指向同一批后端的 upstream 名字。
-- **热加载不断已有隧道**:站点改动 reload 之后,旧隧道继续搬字节,新请求用新表(实测,`tmp/ws_check.sh`)。零停机升级时隧道跟着旧进程走完 `grace_period`。
+- **热加载不断已有隧道**:站点改动 reload 之后,旧隧道继续搬字节,新请求用新表(实测,`tmp/ws_check.sh`)。零停机升级时隧道跟着旧进程走:它能活到 `grace_period` 再加每个 runtime 的 5s 收尾(`graceful_shutdown_timeout_seconds`,未暴露),超过就被 abort 而不是优雅关闭(时长的逐段拆解见 [05-operations.md](05-operations.md) 的「交接为什么要等这么久」)。
 - `cache:` 的位置照常隧道:1xx 不可缓存,握手不会被当成一个可以复用的响应。
 
 **HTTP/2 上没有这件事**:`Connection` 与 `Upgrade` 是连接专用头,h2 里不允许出现,所以 h2 连接上一个写着 `Upgrade: websocket` 的请求就是普通 GET(后端看到什么就回什么,orbweb 不报错也不隧道)。浏览器为 `wss://` 在 ALPN 里给的是 `http/1.1`,orbweb 的 ALPN 是 `h2, http/1.1`,所以 wss 落在 HTTP/1.1 上正常工作;在 h2 上跑 WebSocket 的 RFC 8441(extended CONNECT)未实现,列在 [11-roadmap.md](11-roadmap.md)。

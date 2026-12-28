@@ -218,7 +218,7 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 
 ## 零停机升级
 
-`orbweb run --upgrade` 起新进程:新进程先绑住 `server.upgrade_sock`,再给旧进程发 `SIGQUIT`;旧进程停止接受新连接、把监听 fd 顺着那个 socket 交过来、排空存量请求(上限 `server.grace_period`)后退出。
+`orbweb run --upgrade` 起新进程:新进程先绑住 `server.upgrade_sock`,再给旧进程发 `SIGQUIT`;旧进程停止接受新连接、把监听 fd 顺着那个 socket 交过来、排空存量请求后退出。排空窗口是 `server.grace_period`,**它是下限不是上限** —— 到点之前一路睡满,哪怕早就没东西在排了,见下面「交接为什么要等这么久」。
 
 ```sh
 orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
@@ -264,8 +264,24 @@ rm -f /etc/systemd/system/orbweb.service.d/upgrade.conf && systemctl daemon-relo
 - **`--upgrade` 的 ExecStart 要留到最后一次交接之后再删**。删早了,systemd 那次 start 会当冷启动去 bind,撞上还没排空的旧进程,管理口只能靠 `bind_waiting` 等。
 - **最后一次交接之后别再照 pid 文件补一枪 QUIT**。带 `--upgrade` 起来的进程自己会读 pid 文件发 QUIT(日志里那句 `SIGQUIT sent to pid …`),而它一启动就把 pid 文件写成了自己的 pid —— 这时 `kill -QUIT "$(cat /run/orbweb/orbweb.pid)"` 打中的是**刚接棒的新进程**:它发完 fd 就干净退出,`Restart=on-failure` 不管,80/443 从此没人听,直到有人手工 restart。2026-12-25 04:13 在部署机上实测:交接本身是成功的(`upgrading from pid 3030913`、同一个 pid 同时持有 80/443),补的这一枪之后 `SIGQUIT received, sending socks` → `All runtimes exited`,端口空了 40 秒。
 - **交接期间从公网打着那几个口**,别只在本机 `curl`:交接动的就是公网那几个监听口,而管理口不在 fd 交接名单里(它要等新进程重新 bind)。`tmp/deploy_probe.sh` 干这个 —— 四条并行循环(80 带 `Host` 头期望 301、80 裸 IP 期望 404、443 期望 200、管理口 `/healthz` 期望 200),结束按「期望 vs 实到」各打一行。要盯的是 `000`(端口空了)与 5xx。裸 IP 那条只能证明「有人回答」:Host 是裸 IP 时对不上任何 `server_names`,落默认站点就是 404,想验 `redirect_https` 得带上 `Host`。
-- **接棒的老进程松手之后不会立刻消失**,这不是没交接干净。它在排空的是 WebSocket 与 keepalive 长连接,`server.grace_period` 是排空上限而不是长连接的强制断线(2026-12-28 14:41 部署实测:14:41:47 让出监听口,一分多钟之后才退出)。判断标准是 `ss -tlnp` —— 监听口已经在新 pid 手里,老进程就再也接不到新连接了,别去 `kill` 它。
+- **接棒的老进程松手之后还要几十秒才退出**,这不是没交接干净,判断标准是 `ss -tlnp`:监听口已经在新 pid 手里,老进程就再也接不到新连接了,别去 `kill` 它。为什么这么久见下面一节。
 - 交接之后核对三件事:`systemctl show -p MainPID --value orbweb` 等于 `cat /run/orbweb/orbweb.pid`、`ss -tlnp` 上 80/443/管理口是同一个 pid、`pgrep -a orbweb` 只剩这一个。
+
+### 交接为什么要等这么久
+
+2026-12-28 14:41 在部署机上把旧进程(3245947)的日志逐行对过,从收到 `SIGQUIT` 到进程消失是 **40 秒**,其中 **20 秒是两次无条件睡眠**,与有没有存量请求无关:
+
+| 段 | 用时 | 出处 |
+| --- | --- | --- |
+| 收到 `SIGQUIT` → `listener sockets sent`(fd 交出去) | 同一秒 | 日志三连,交接本身不花时间 |
+| fd 交完 → `Broadcasting graceful shutdown` | **+5s** | pingora 常量 `CLOSE_TIMEOUT = 5`,`server/mod.rs:66,307`,`sleep` 无条件 |
+| 广播 shutdown → `grace period ends` | **+15s** | `server.grace_period` 传成的 `grace_period_seconds`,`server/mod.rs:806-811` 是 `thread::sleep`,**睡满为止** |
+| 逐个 runtime `shutdown_timeout(graceful_shutdown_timeout_seconds)` | 实测每个 0.25–2.5 ms | 默认 5s 上限;orbweb 没暴露这个键 |
+| `All runtimes exited, exiting now` → `process::exit(0)` | — | `server/mod.rs:626-629` |
+
+- 那 15 秒里**没有任何东西在排空**:14:41:27 广播 shutdown 的那一刻,9 个 service 全立刻报 `exited`(`Shutting down 0.0.0.0:80` / `:443` 也在同一秒),后面的 runtime 收尾是 µs–ms 级。
+- 所以 `server.grace_period` 的语义是「**至少**等这么久」:它给存量请求让路,但不会因为有请求在跑而延长,也不会因为没请求而缩短。长连接真正能活多久是 `grace_period + graceful_shutdown_timeout_seconds`(默认 5s,未暴露),超过就被 `shutdown_timeout` **abort**,不是优雅关闭。
+- 想让交接的尾巴短,就降 `server.grace_period`(静态与 API 请求都在毫秒级,5s 足够);反过来,WebSocket 多的场景放大它才有意义 —— 反正那 15 秒救不了一条比它更长的隧道。`TimeoutStopSec` 要大于 `grace_period + 5s`(unit 里是 `45s`,`grace_period` 若放大到 40s 以上要一起动)。
 
 ## systemd
 
@@ -287,7 +303,7 @@ TimeoutStopSec=45s
 - `Type=simple` + 配置里 `daemon: false`:systemd 保持 supervisor 身份。
 - `ExecReload=/bin/kill -HUP $MAINPID`:`systemctl reload orbweb` 直接给主进程发 `SIGHUP`,**不读 pid 文件**,因此不受 pid 文件路径影响。unit 的注释也说明:等价的 `orbweb reload -c ...` 会先校验文件再发信号,所以 `ExecStartPre` 不需要为 reload 兜底。
 - `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
-- `KillSignal=SIGTERM` 是优雅停机:pingora 收到 SIGTERM 就停止接受新连接、排空存量请求(上限 `server.grace_period`)再退出,只是**不发监听 fd** —— 发 fd 是 SIGQUIT 独有的 graceful upgrade。要让 unit 完成交接就显式发一枪 `systemctl kill -s QUIT orbweb`。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
+- `KillSignal=SIGTERM` 是优雅停机:pingora 收到 SIGTERM 就停止接受新连接、排空存量请求(等 `server.grace_period`,那是**下限**:固定睡满,见「交接为什么要等这么久」)再退出,只是**不发监听 fd** —— 发 fd 是 SIGQUIT 独有的 graceful upgrade。要让 unit 完成交接就显式发一枪 `systemctl kill -s QUIT orbweb`。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
 - `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
@@ -376,7 +392,7 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 | `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。pingora 0.9 起是**所有线程共用的一个全局 LRU**,容量按 `这个值 × server.threads` 算,所以它和线程数是一根绳上的两个刻度。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | `--upgrade` |
 | `server.max_retries` | `3` | **总尝试次数(含第一次)**,pingora 的循环是 `while retries < max_retries`;`0` 被 `check` 拒(会导致空回复)。upstream 的 `retries` 超过它时会被全局上限压住并告警。 | `--upgrade` |
 | `server.watch_config` | 未设 = 关 | 配置文件轮询周期。开了就不用记得发 `SIGHUP`,代价是每秒/每几秒 `stat` 一遍配置文件、外加每个 `include:` 目录一次 `read_dir` 的开销(可忽略)与「两个写入者」的风险。Linux 上目录事件会提前触发同一次检查,周期只兜底;其它平台的延迟等于周期本身。 | `--upgrade` |
-| `server.grace_period` | `15s` | 优雅停机排空存量请求的上限,也是 `TimeoutStopSec` 必须大于的数。WebSocket 等长连接多的场景要放大,同时放大 systemd 的 `TimeoutStopSec`。 | `--upgrade` |
+| `server.grace_period` | `15s` | 优雅停机留给存量请求的窗口,**但它是下限不是上限**:pingora 到点之前一路睡满,所以它同时是「交接/停机至少要这么久」的时长。超过它之后再给每个 runtime 5s(`graceful_shutdown_timeout_seconds`,pingora 常量,未暴露),还没跑完的请求与隧道就被 abort。`TimeoutStopSec` 要大于 `grace_period + 5s`。WebSocket 等长连接多的场景要放大,同时放大 `TimeoutStopSec`。 | `--upgrade` |
 | `server.cache.max_bytes` | `256m` | 响应缓存的总字节预算,满了按 LRU 淘汰。`0` 全局关掉响应缓存。条目数 ≈ 预算 / 平均对象大小,预算打满时淘汰扫描才成为热点。 | `--upgrade` |
 | `server.cache.max_object_size` | `4m` | 超过它的响应照常流式转发,只是不存储。调大它前先确认对象分布,否则只是把预算喂给少数大对象。 | `--upgrade` |
 | `limits.rate` / `limits.burst` | `rate` 无(不限);`burst` 默认取 `rate` | 每 key 的令牌桶。`burst` 决定能容忍多大的突发,`rate` 是稳态上限。 | 热加载 |
