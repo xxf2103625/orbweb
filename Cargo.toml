@@ -49,6 +49,7 @@ openssl = "0.10"
 mimalloc = "0.1"
 
 [dev-dependencies]
+h2 = "0.4"
 # The tests sign throwaway certificates with these.
 time = "0.3"
 # Decoders that insist a coded body is a *closed* stream, which `curl --compressed` does not: the
@@ -61,6 +62,10 @@ zstd = "0.14"
 # already in the tree through `openssl`.
 foreign-types = "0.3"
 openssl-sys = "0.9"
+
+# The downstream transport hooks are not exposed by Pingora 0.9.1.
+[patch.crates-io]
+pingora-core = { path = "vendor/pingora-core" }
 
 [profile.release]
 lto = "thin"
