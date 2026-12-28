@@ -1838,3 +1838,17 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - h2 的每请求均值也是 orbweb 高(静态 1.590 对 0.760 ms,反代 2.420 对 1.650 ms),min 同样(0.060 / 0.114 对 0.038 / 0.080 ms)。RSS 仍是 orbweb 省:h2 静态 76.1 MiB 对 nginx 158.9 MiB。
 - 并发抬到 200 之后 hey 的 P99 关系没翻面:8 个对照格里 orbweb 低 5 格(新建 6.1~7.0 对 7.6~7.7;keepalive 3.5~3.6 对 3.7~3.9),反代两格 nginx 低。
 - 没验的:h2 的并发流上限差(nginx 128 对 pingora/h2 的 100)没单独量 —— 200 条连接每条只用得到个位数流,撞不到上限;TLS 握手与新建 TLS 连接的成本没测(这一版夹具只测稳态打流);`http2_read_timeout` / `write_timeout` 这些 pingora 默认值在场,但这一轮没造慢客户端。
+
+### 6.71 部署机源码改成 git 跟踪、二进制换到净化后的 `main`,配置同步后交接上线(已部署)
+
+**结论:部署机的 `/root/orbweb-src` 从「rsync 出来的裸树」变成 git 跟踪的 `main`@`0ff9d62`,线上二进制从 `ed5a1755a1cf6e7e`(6.66 那次)换到 `08b12d724de12999`,配置只加了一条 `server.admin.audit_log`;三轮换进程 + 一次 reload,业务口 80 全程 480/480,443 掉 3 次采样,管理口掉 1 次(已知空窗)。**
+
+- **源码同步的方式**:部署机直连 GitHub 是 `Permission denied (publickey)`,它自己 fetch 不动。所以在那边 `git init -b main` + `receive.denyCurrentBranch ignore`,由本机 `git push xg:/root/orbweb-src main`,再在部署机 `git reset --hard main` —— 从部署机的角度看仍然是「只拉不提交」,它不产生任何提交。推完 `git status` 只剩一个 `?? .github/`(净化历史删掉的目录留在盘上),删掉后工作区干净。
+- **`web/dist` 是 gitignore 的,得单独带**:`pnpm build`(bundle 仍是 `orbweb-B63xrWKi.js`,说明前端自 6.46 起没变)→ `rsync -a --delete` 到部署机,否则 `include_dir!` 会把上一版的资源编进去。
+- **构建**:部署机 `cargo build --release --locked` 5m00s,无告警。换法照旧:备份 `/usr/local/bin/orbweb.prev-20261229-0148` → `install` 成 `.new` → `mv -f`。
+- **配置同步的实际结论是「几乎不用改」**:自 6.66 的构建之后新增的键全部可选 —— `server.log_flush`(未配 = 1s)、四个下游期限(30/60/60/60s)、`server.admin.metrics_token`、`server.admin.ready_upstreams`(空 = `/readyz` 恒 200);管理口默认从 `0.0.0.0:18080` 挪到 `127.0.0.1:18080`,线上是显式写着的 `0.0.0.0:18080`,不受默认影响;`conf/mime.types` 与线上那份**有效行 md5 相同**(`0204409e1cd7794a7175c9af6df9b9d6`),差的只是注释;`deploy/orbweb.service` 与线上 unit 去掉注释后只差一行 `Documentation=`。
+- **唯一真加的一条**:`server.admin.audit_log: /var/log/orbweb/audit.jsonl`(缺它新版 `check` 会告警)。它是 `server.admin` 里的启动时键,改了要换新进程。端到端验过:一次 `orbweb reload` 之后落了一行 `{"actor":"sighup","from_file":true,"ts":"2026-12-28T17:53:20Z","version":2}`,文件 `644 orbweb:orbweb`。`PUT /log/level` 两次 200 但**不产生审计行**(它不是配置应用),这与 `docs/07` 的「只在应用成功后追加」一致。
+- **交接**:线上那版是支持 `SIGQUIT` 发 fd 的(6.66 就是它交接过两次),新版 `f3e08c2` 把接收侧也修回来了,所以走 `docs/05` 的 systemd 二次交接:drop-in 加 `--upgrade` → `runuser -u orbweb -- setsid …` 手工接棒 → 等旧进程排空、unit 转 inactive → `systemctl start`(systemd 起的进程再从手工进程接一次)→ 删 drop-in + `daemon-reload`。最终 `MainPID` = pid 文件 = **3311938**,80/443/18080 同一个 pid,`pgrep` 只剩一个。为了 `audit_log` 又重复了一轮同样的两步。
+- **探针**(`tmp/deploy_probe.sh`,公网四条):第一轮盖住前两次交接,**四条各 300/300 全中,管理口一次空窗都没有**(6.47/6.48 两次部署各复现过 1~2 次 `000`)。第二轮盖住后两次交接 + 那次 reload:80 **480 次全中**;443 **3 次 `000`**(01:52:12 在 fd 转移窗口内、01:52:40 在下一次交接、01:53:20 正好是 reload 那一刻而服务端日志只有正常的 apply 行);18080 **1 次 `000`**(01:52:31,管理口不在 fd 交接名单里、只能等旧进程松手 —— 这个空窗第三次复现)。比 6.66 的 240/240 差一点,差在 443 的 3 个采样(≈1.5 s),没到能骗过 Cloudflare 重试的量,但**它不是零**。
+- **复验**:`/healthz` 200;80 不带 Host 404、带 `Host: backrun.cn` → `301 https://backrun.cn/`;443 `backrun.cn` 200/90 B、`www.backrun.cn` 与 `www/book/ws/mj.rust-doc.com` 都 200;`18080/` → `307 /ui/`,`/ui/` 200,`/status` 无密码 401。`last-good` 换成了新的代际格式并确实写进去了(`generation-3311938-2` 被 `current` 指着,旧格式的 `orbweb.yaml` 还躺在同一个目录里被新代码忽略)。
+- **没动的**:管理口仍是 `0.0.0.0:18080` + `allow: ["all"]`,新版 `check` 会为它告警(公网明文 HTTP 上摆着口令),收不收窄是策略,不替用户改;`ready_upstreams` 留空,`/readyz` 恒 200;`rust-doc.com` 裸域**没有 DNS 记录也没有证书**(`getent` 空、ACME 目录里只有 `www/book/mj/ws` 四个 + `backrun.cn`),所以 `https://rust-doc.com/` 是 `000` —— 本轮之前就如此,不是升级弄坏的。
