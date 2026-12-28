@@ -43,7 +43,7 @@ export interface UpstreamRow {
 export interface ListenerRow {
   listen: string;
   /** 这个服务**正在听**的地址。监听口页靠它把「文件里写的 :8080」和「在听的是 :80」分开 ——
-   *  差的那一截就是等 `orbweb run --upgrade` 的那部分 */
+   *  差的那一截就是等 重启服务 的那部分 */
   addr: string;
   sites: number;
   /** 这个口是不是 TLS 口(`listen[].tls`);新建站点靠它说「勾 https」是勾哪个口 */
@@ -57,7 +57,7 @@ export interface ListenerRow {
    * 这个口的 runtime **现在实际有**几个 worker 线程。文件里写了 `listen[].threads` 就是那个数,没写就是
    * `server.threads` 摊出来的份额 —— 摊法是后端 `Config::worker_shares()` 的唯一真相(写了数的口先从预算
    * 里扣掉自己那份,剩下的按口数摊给没写的口,余数给前几个,每人最少 1),页面不要自己再算一遍。
-   * `listen[].threads` 与 `addr`、`tls.h2` 同属结构性项,改了要 `orbweb run --upgrade`:文件里写的与这里
+   * `listen[].threads` 与 `addr`、`tls.h2` 同属结构性项,改了要 重启服务:文件里写的与这里
    * 对不上,就是那一行还没生效。
    */
   threads: number;
@@ -102,7 +102,7 @@ export interface SiteRow {
 
 export interface SitesList {
   sites: SiteRow[];
-  /** 文件里写了、但还没有池在服务它们的后端:新建的后端要 `orbweb run --upgrade` 才接流量 */
+  /** 文件里写了、但还没有池在服务它们的后端:新建的后端要 重启服务 才接流量 */
   pending_upstreams: string[];
 }
 
@@ -177,7 +177,7 @@ export interface ApplyResult {
   /** 只有带 `X-Orbweb-Stage: 1` 的 `PUT /config` 会给。`false` = 文件写进去了但没生效,要重启 */
   applied?: boolean;
   restart_required?: boolean;
-  /** 那些要 `--upgrade` 的东西,后端原话(`upstream \`shop-api\` (added)`),页面上照抄给用户看 */
+  /** 那些要 重启 的东西,后端原话(`upstream \`shop-api\` (added)`),页面上照抄给用户看 */
   structural?: string[];
   note?: string;
   site?: string;

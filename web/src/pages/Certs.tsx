@@ -178,13 +178,13 @@ function Issued({
               const site = siteOfHost.get(row.name.toLowerCase());
               if (row.source !== "acme") {
                 // 不是 ACME 签的就没有「重签」这回事:`config` 那张是站点指的文件,换文件之后 reload
-                // 就换证;`listener` 那张要 `--upgrade`。按钮放在这儿只会点出一个 404。
+                // 就换证;`listener` 那张要 重启。按钮放在这儿只会点出一个 404。
                 return (
                   <Hint
                     title={
                       row.source === "config"
                         ? "sites[].tls 指的文件:orbweb 不续它,换掉文件再 reload 就是换证"
-                        : "listen[].tls 那份:换它要 orbweb run --upgrade"
+                        : "listen[].tls 那份:换它要 重启服务"
                     }
                   >
                     <Typography.Text type="secondary">手工</Typography.Text>

@@ -4,7 +4,7 @@
  * 为什么这些在页面里动 YAML 而不是后端开一个 `PUT /listen/{id}`:监听口是**结构性**项 —— 一个口一个
  * pingora 服务,`Server::run(self)` 之后没有再登记服务的入口(`src/reload.rs` 的 `structural_parts`
  * 逐条给 `listen[]` 打指纹就是为了让热加载点名拒它)。所以这里的写必然是「写进文件、等
- * `orbweb run --upgrade`」,与「新建后端」同一类 —— 那一个也是页面拼块 + `PUT /config` 带
+ * 重启服务」,与「新建后端」同一类 —— 那一个也是页面拼块 + `PUT /config` 带
  * `X-Orbweb-Stage`(见 `newUpstream.ts`)。改地址只换那一条的 `addr:` 一行,注释与邻居一个字不动。
  */
 
@@ -60,7 +60,7 @@ export interface NewListener {
  * 名字里带端口:`listen[].id` 是站点的 `listen:` 要引用的东西,叫 `web` 看不出它听哪儿,叫 `80端口` 一眼
  * 就知道。中文可以用 —— 后端只查「非空」与「不重名」(`src/config.rs` 的 `duplicate listen id`),没有字符
  * 集限制,pingora 那边的服务名也不含它。唯一要记住的是改名等于换一条监听口(结构性),`sites[].listen:`
- * 里的引用得一起改,而且要 `orbweb run --upgrade` 才生效。
+ * 里的引用得一起改,而且要 重启服务 才生效。
  */
 export const DEFAULT_LISTENERS: NewListener[] = [
   { id: "80端口", addr: "0.0.0.0:80", tls: false },
@@ -408,7 +408,7 @@ export interface PendingListener {
 
 /**
  * 差在哪:`/status.listeners[].addr` 是**这个进程正握着的那个 socket**,`listen:` 段是文件里写的。
- * 两者对不上就是「写了没生效」,要 `orbweb run --upgrade`。删掉的那一条要等重启才真的停 ——
+ * 两者对不上就是「写了没生效」,要 重启服务。删掉的那一条要等重启才真的停 ——
  * 老 socket 还在听,这是最容易看漏的一条。
  */
 export function pendingListeners(defs: ListenerDef[], live: ListenerRow[]): PendingListener[] {

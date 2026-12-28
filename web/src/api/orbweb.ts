@@ -42,7 +42,7 @@ export const checkSite = (name: string, text: string) =>
 /**
  * 写整份入口文件。`stage` 是给「新建后端」那种改动用的:新增一个 `upstreams:` 条目要一个新服务,
  * 热应用不上,不带这个头就会被 `409` 挡在门外、文件一个字都不动。带上它,校验过就写文件,
- * 响应里 `applied: false` + `structural` 说清哪些东西要 `orbweb run --upgrade`。
+ * 响应里 `applied: false` + `structural` 说清哪些东西要 重启服务。
  */
 /**
  * 「为什么改」.`X-Orbweb-Note`,值是 `encodeURIComponent` 过的文本(HTTP 头只能装 Latin-1,

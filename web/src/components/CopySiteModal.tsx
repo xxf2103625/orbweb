@@ -138,7 +138,7 @@ export default function CopySiteModal({
           <Space direction="vertical" size={8}>
             <div>
               {pendingUpgrade
-                ? "写进文件了;文件里还有等 `orbweb run --upgrade` 的改动,这条要一起等它生效。"
+                ? "写进文件了;文件里还有等 重启服务 的改动,这条要一起等它生效。"
                 : sameHosts
                   ? "Host 还是原来那些:同一个监听口上,先定义的那条站点说话,这个副本现在接不到流量。"
                   : "Host 换过了,现在就能用它打到这个副本。"}

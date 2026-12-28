@@ -58,7 +58,7 @@ interface ServerRow {
  * 弹窗里就要在一次提交里发两种写,409 与「谁先写」的话都说不清。
  *
  * `h2` 是热加载键(改一个已有后端的选项不是结构性改动),所以写完就生效,不像新建后端那样要点
- * `--upgrade` —— 但 `applied: false` 真出现时仍按原话说,不改口。
+ * 重启 —— 但 `applied: false` 真出现时仍按原话说,不改口。
  */
 function UpstreamProtocolModal({
   row,
@@ -95,7 +95,7 @@ function UpstreamProtocolModal({
       const result = await putConfig(candidate, config.etag ?? etagOf(version ?? 0), { stage: true, note });
       message.success(
         result.applied === false
-          ? `已把后端「${row.name}」的协议写进 ${configPath};它要 \`orbweb run --upgrade\` 才生效`
+          ? `已把后端「${row.name}」的协议写进 ${configPath};它要 重启服务 才生效`
           : h2
             ? `已让后端「${row.name}」可以走 h2(ALPN \`h2,http/1.1\`)`
             : `已让后端「${row.name}」只走 h1`,
@@ -145,7 +145,7 @@ function UpstreamProtocolModal({
             <Typography.Text>{"允许对后端讲 HTTP/2(`upstreams.<name>.h2`)"}</Typography.Text>
           </Space>
           <Typography.Text type="secondary" style={{ display: "block", maxWidth: 520, fontSize: 12.5 }}>
-            这一改是热加载的:写进 {configPath} 就生效,不用 `orbweb run --upgrade`。已经在跑的旧连接不会
+            这一改是热加载的:写进 {configPath} 就生效,不用 重启服务。已经在跑的旧连接不会
             被拆,新连接才用新协议。
           </Typography.Text>
         </Space>
@@ -290,7 +290,7 @@ export default function Upstreams() {
                 showIcon
                 style={{ marginTop: 12 }}
                 title={`文件里还写了 ${pending.length} 个没生效的后端:${pending.join("、")}`}
-                description="一个后端是一个独立服务(带自己的健康检查),热加载建不出它来。`orbweb run --upgrade` 之后它们才会出现在这张表里;在那之前站点还不能引用它们,校验会说 unknown upstream。"
+                description="一个后端是一个独立服务(带自己的健康检查),热加载建不出它来。重启服务 之后它们才会出现在这张表里;在那之前站点还不能引用它们,校验会说 unknown upstream。"
               />
             ) : null}
           </Card>
@@ -325,7 +325,7 @@ export default function Upstreams() {
  * 这一步从前只能在文件里做:新增 `upstreams.<name>` 是结构性改动(每个后端有自己的服务与健康检查),
  * 热加载应用不上,而普通的 `PUT /config` 遇到结构性改动是 409 —— 文件一个字都不动,于是页面上永远
  * 建不出后端。所以这里带 `X-Orbweb-Stage: 1`:校验过就写进文件,响应说 `applied: false` 时 toast
- * 与表底下那句黄条一起讲清「写好了,但要 `--upgrade` 才接流量」。
+ * 与表底下那句黄条一起讲清「写好了,但要 重启 才接流量」。
  */
 function NewUpstreamModal({
   open,
@@ -371,7 +371,7 @@ function NewUpstreamModal({
       const result = await putConfig(candidate, config.etag ?? etagOf(version ?? 0), { stage: true, note });
       message.success(
         result.applied === false
-          ? `已把后端「${upstream.name}」写进 ${configPath};它要 \`orbweb run --upgrade\` 才接流量`
+          ? `已把后端「${upstream.name}」写进 ${configPath};它要 重启服务 才接流量`
           : `已新建后端「${upstream.name}」`,
       );
       await client.invalidateQueries({ queryKey: ["status"] });
@@ -403,7 +403,7 @@ function NewUpstreamModal({
         showIcon
         style={{ marginBottom: 12 }}
         title="新后端要重启才接流量"
-        description={`这里写的是 ${configPath} 里的 \`upstreams:\`。一个后端是一个独立服务(带自己的健康检查),热加载建不出它来 —— 写完要点 \`orbweb run --upgrade\`。在那之前站点还不能引用它。`}
+        description={`这里写的是 ${configPath} 里的 \`upstreams:\`。一个后端是一个独立服务(带自己的健康检查),热加载建不出它来 —— 写完要重启服务。在那之前站点还不能引用它。`}
       />
       <Form form={form} layout="vertical" initialValues={{ servers: [{ addr: "" }] }}>
         <Form.Item

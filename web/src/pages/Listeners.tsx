@@ -25,15 +25,15 @@ import QueryState from "../components/QueryState";
 import Hint from "../components/Hint";
 import ErrorList from "../components/ErrorList";
 import NoteInput from "../components/NoteInput";
+import RestartNotice from "../components/RestartNotice";
 
 /**
  * 监听口页:`listen:` 段里定义了哪几个口,以及哪几个此刻真的在听。
  *
  * 这一页与别的页有一处根本差别:监听口是**结构性**的。一个 `listen[]` 条目是一个 pingora 服务,
  * `Server::run(self)` 之后进程里再没有登记新服务的入口,所以新建、改地址、开关 TLS 全都不能热应用
- * —— 写进文件之后要 `orbweb run --upgrade`(Linux 上 fd 交接、不掉连接)。因此这里所有的写入都带
- * `X-Orbweb-Stage: 1`(不带就是 409,文件一个字不动),而且写完不是 toast 三秒了事,是把命令原文留在
- * 屏幕上让人复制。
+ * —— 写进文件之后要重启服务。因此这里所有的写入都带
+ * `X-Orbweb-Stage: 1`(不带就是 409,文件一个字不动),写完会提示重启。
  *
  * 「在听」那一列来自 `GET /status.listeners[].addr`,是本进程正握着的那个 socket;「文件里」那一列是
  * 盘上写的。两者不一样就是这次改动还没生效 —— 这是这一页存在的理由,也是它必须比配置文件多一列的理由。
@@ -47,9 +47,9 @@ interface Row {
 /** 四态里三种都意味着「等重启」,但话要说准:新加的没人听、搬家的还在旧地址听、删掉的还赖着不走 */
 const stateOf = (row: Row): { tag: string; tone: "green" | "warning"; note: string } => {
   if (row.file === undefined)
-    return { tag: "文件里删了", tone: "warning", note: "socket 还开着,要 `orbweb run --upgrade` 才真的停" };
+    return { tag: "文件里删了", tone: "warning", note: "socket 还开着,要 重启服务 才真的停" };
   if (row.live === undefined)
-    return { tag: "只在文件里", tone: "warning", note: `还没有人听 ${row.file.addr},要 \`orbweb run --upgrade\`` };
+    return { tag: "只在文件里", tone: "warning", note: `还没有人听 ${row.file.addr},要 重启服务` };
   if (row.live.addr !== row.file.addr)
     return {
       tag: "地址没生效",
@@ -61,7 +61,7 @@ const stateOf = (row: Row): { tag: string; tone: "green" | "warning"; note: stri
     return {
       tag: "线程数没生效",
       tone: "warning",
-      note: `这个口现在有 ${row.live.threads} 个线程,文件里写的是 ${row.file.threads},要 \`orbweb run --upgrade\``,
+      note: `这个口现在有 ${row.live.threads} 个线程,文件里写的是 ${row.file.threads},要 重启服务`,
     };
   return { tag: "在听", tone: "green", note: "文件与 socket 一致" };
 };
@@ -96,7 +96,6 @@ export default function Listeners() {
             .map((row) => ({ id: row.listen, live: row })),
         ];
         const pending = rows.filter((row) => stateOf(row).tone === "warning");
-        const command = `orbweb run --upgrade -c ${data.config}`;
         return (
           <Card
             size="small"
@@ -166,7 +165,7 @@ export default function Listeners() {
                       <Hint
                         title={
                           stale
-                            ? `在听的是 ${liveProto},文件里写的是 ${fileProto} —— \`tls.h2\` 与 \`listen:\` 一起算结构性,要 \`orbweb run --upgrade\``
+                            ? `在听的是 ${liveProto},文件里写的是 ${fileProto} —— \`tls.h2\` 与 \`listen:\` 一起算结构性,要 重启服务`
                             : file.tls
                               ? "ALPN 里给不给 `h2`(`tls.h2`,没写 = 默认给);客户端不接 h2 自己退回 h1"
                               : "明文口没有 ALPN 可谈:h1 与 h2c(prior knowledge)两种客户端都收,没有开关"
@@ -193,7 +192,7 @@ export default function Listeners() {
                       <Hint
                         title={
                           stale
-                            ? `现在有 ${running} 个,文件里写的是 ${written} —— \`threads\` 与 \`addr\`、\`tls.h2\` 同一类结构性项,要 \`orbweb run --upgrade\``
+                            ? `现在有 ${running} 个,文件里写的是 ${written} —— \`threads\` 与 \`addr\`、\`tls.h2\` 同一类结构性项,要 重启服务`
                             : written !== undefined
                               ? `文件里 \`threads:\` 点的就是 ${running} 个;各口线程只服务自己那个口`
                               : `没写 \`threads:\`,这 ${running} 个是 \`server.threads\` 摊到这一口的那份(点了名的口先从预算里扣掉自己那份)。要单独给它点名就点「改线程」`
@@ -252,24 +251,7 @@ export default function Listeners() {
                 showIcon
                 style={{ marginTop: 12 }}
                 title={`有 ${pending.length} 个监听口与文件对不上,要重启才生效`}
-                description={
-                  <Space direction="vertical" size={6}>
-                    <div>
-                      {pending.map((row) => `${row.id}:${stateOf(row).note}`).join("；")}。
-                    </div>
-                    <div>
-                      一个监听口是一个 pingora 服务,跑起来之后进程里再没有登记新服务的入口 —— 所以热加载
-                      建不出也搬不动它。跑这条(Linux 上把监听 socket 交给新进程,不掉连接):
-                    </div>
-                    <Typography.Text copyable code>
-                      {command}
-                    </Typography.Text>
-                    <Typography.Text type="secondary">
-                      非 Linux 上它会在启动前退出并说明原因(pingora 只在 Linux 支持 fd 交接),那时普通重启
-                      等效,会掉连接。
-                    </Typography.Text>
-                  </Space>
-                }
+                description={<RestartNotice changes={pending.map((row) => `${row.id}:${stateOf(row).note}`)} />}
               />
             ) : null}
             <Typography.Text type="secondary" style={{ display: "block", marginTop: 12, fontSize: 12.5 }}>
@@ -289,19 +271,16 @@ export default function Listeners() {
             <EditAddrModal
               row={editing}
               onClose={() => setEditing(null)}
-              configPath={data.config}
               version={data.version}
             />
             <EditProtocolModal
               row={protocol}
               onClose={() => setProtocol(null)}
-              configPath={data.config}
               version={data.version}
             />
             <EditThreadsModal
               row={threads}
               onClose={() => setThreads(null)}
-              configPath={data.config}
               version={data.version}
             />
           </Card>
@@ -396,16 +375,7 @@ function NewListenerModal({
       onClose();
       notification.success({
         message: `已把监听口「${listener.id}」写进 ${configPath}`,
-        description: (
-          <Space direction="vertical" size={6}>
-            <div>
-              监听口建不出来也搬不动:它得由一个新进程去 bind。现在跑这条,在那之前 {listener.addr} 上没人听。
-            </div>
-            <Typography.Text copyable code>
-              {`orbweb run --upgrade -c ${configPath}`}
-            </Typography.Text>
-          </Space>
-        ),
+        description: `请重启服务以应用改动;在那之前 ${listener.addr} 上没人听。重启会中断连接。`,
         duration: 0,
         placement: "bottomRight",
       });
@@ -443,7 +413,7 @@ function NewListenerModal({
         showIcon
         style={{ marginBottom: 12 }}
         title="新监听口要重启才接流量"
-        description={`这里写的是 ${configPath} 里的 \`listen:\`。写完要点 \`orbweb run --upgrade\`(Linux 上把监听 socket 交给新进程,不掉连接)。`}
+        description={`这里写的是 ${configPath} 里的 \`listen:\`。写完请重启服务;重启会中断连接。`}
       />
       <Space size={8} style={{ marginBottom: 12 }}>
         <Typography.Text type="secondary">常用:</Typography.Text>
@@ -491,7 +461,7 @@ function NewListenerModal({
         <Form.Item
           name="threads"
           label="线程数"
-          extra="留空 = 不写这一行,这一口去摊 `server.threads` 剩下的那份(`server.threads` 是所有 listener 加起来的预算)。只做跳转的口点名给 1,别的口就多拿;改它要 `orbweb run --upgrade`"
+          extra="留空 = 不写这一行,这一口去摊 `server.threads` 剩下的那份(`server.threads` 是所有 listener 加起来的预算)。只做跳转的口点名给 1,别的口就多拿;改它要 重启服务"
         >
           <InputNumber min={1} precision={0} placeholder="摊 server.threads" style={{ width: 220 }} />
         </Form.Item>
@@ -515,7 +485,7 @@ function NewListenerModal({
               name="h2"
               label="HTTP/2(ALPN 里给 h2)"
               valuePropName="checked"
-              extra="关掉就只报 http/1.1。`tls.h2` 与 `listen:` 一起算结构性,改它要 `orbweb run --upgrade`"
+              extra="关掉就只报 http/1.1。`tls.h2` 与 `listen:` 一起算结构性,改它要 重启服务"
             >
               <Switch />
             </Form.Item>
@@ -558,12 +528,10 @@ function NewListenerModal({
 function EditAddrModal({
   row,
   onClose,
-  configPath,
   version,
 }: {
   row: Row | null;
   onClose: () => void;
-  configPath: string;
   version: number | null;
 }) {
   const { notification } = App.useApp();
@@ -604,11 +572,8 @@ function EditAddrModal({
         description: (
           <Space direction="vertical" size={6}>
             <div>
-              在听的还是 {row.live?.addr ?? "(没人听)"} —— 移动一个 socket 只能由新进程去 bind。现在跑这条:
+              在听的还是 {row.live?.addr ?? "(没人听)"}。请重启服务以应用新地址;重启会中断连接。
             </div>
-            <Typography.Text copyable code>
-              {`orbweb run --upgrade -c ${configPath}`}
-            </Typography.Text>
           </Space>
         ),
         duration: 0,
@@ -639,7 +604,7 @@ function EditAddrModal({
           showIcon
           style={{ marginBottom: 12 }}
           title={`此刻在听的是 ${row.live.addr}`}
-          description="改完写的是文件;要 `orbweb run --upgrade` 才会换成新地址。"
+          description="改完写的是文件;要 重启服务 才会换成新地址。"
         />
       ) : null}
       <Form form={form} layout="vertical" initialValues={{ addr: from }}>
@@ -680,18 +645,16 @@ function EditAddrModal({
  * 改协议:只换那一条的 `tls.h2` —— ALPN 里给不给 `h2`。
  *
  * 为什么这个能改而「开关 TLS」不能:开关 TLS 要写整块 `tls:`,证书是文件路径、页面猜不出来;这个
- * 键只是块里的一个布尔值,写哪一行、缩进几格都能算准。为什么写完还是要 `--upgrade`:`listen[]` 整段
+ * 键只是块里的一个布尔值,写哪一行、缩进几格都能算准。为什么写完还是要 重启:`listen[]` 整段
  * 在 `reload.rs` 的结构性指纹里,口上的协议自然也在 —— 文件写得进去,ALPN 要新进程才换得过来。
  */
 function EditProtocolModal({
   row,
   onClose,
-  configPath,
   version,
 }: {
   row: Row | null;
   onClose: () => void;
-  configPath: string;
   version: number | null;
 }) {
   const { notification } = App.useApp();
@@ -729,11 +692,8 @@ function EditProtocolModal({
           <Space direction="vertical" size={6}>
             <div>
               在听的还是 {row.live ? protocolOf({ tls: row.live.tls, h2: row.live.h2 }) : "(没人听)"} ——
-              ALPN 写在 TLS 握手里,要新进程才换。现在跑这条:
+              ALPN 写在 TLS 握手里,请重启服务以应用改动;重启会中断连接。
             </div>
-            <Typography.Text copyable code>
-              {`orbweb run --upgrade -c ${configPath}`}
-            </Typography.Text>
           </Space>
         ),
         duration: 0,
@@ -805,18 +765,16 @@ function EditProtocolModal({
  * 而各口的活差得远 —— `:80` 只做 `redirect_https`,和 `:443` 平分预算等于让 443 少一半忙时。点了名的口
  * 先从预算里扣掉自己那份,剩下的才摊给没写的口(余数给前几个,每人最少 1);摊法只有后端
  * `Config::worker_shares` 说得准,所以页面不重算,只把 `/status` 报的那个数原样摆出来。为什么写完还是
- * 要 `--upgrade`:`listen[]` 整段在 `reload.rs` 的结构性指纹里,而线程数是建服务时定下的,进程跑起来之后
+ * 要 重启:`listen[]` 整段在 `reload.rs` 的结构性指纹里,而线程数是建服务时定下的,进程跑起来之后
  * 没有改它的地方 —— 热加载会被整次拒绝,与 `addr`、`tls.h2` 同一类。
  */
 function EditThreadsModal({
   row,
   onClose,
-  configPath,
   version,
 }: {
   row: Row | null;
   onClose: () => void;
-  configPath: string;
   version: number | null;
 }) {
   const { notification } = App.useApp();
@@ -859,11 +817,8 @@ function EditThreadsModal({
           <Space direction="vertical" size={6}>
             <div>
               这个口的 runtime 现在还是{row.live ? ` ${row.live.threads} 个线程` : "没人听"} —— 线程数是建服务时定下的,
-              要新进程才改得过来。现在跑这条:
+              请重启服务以应用改动;重启会中断连接。
             </div>
-            <Typography.Text copyable code>
-              {`orbweb run --upgrade -c ${configPath}`}
-            </Typography.Text>
           </Space>
         ),
         duration: 0,

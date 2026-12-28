@@ -96,7 +96,7 @@ export default function NewSiteModal({
       const config = await getConfig();
       const candidate = appendSite(config.text, site);
       await checkConfig(candidate);
-      // 带 stage:文件里可能正躺着一个等 `--upgrade` 的新后端(后端页建的),那时"应用"必然被拒,
+      // 带 stage:文件里可能正躺着一个等 重启 的新后端(后端页建的),那时"应用"必然被拒,
       // 不带这个头就变成「你建不了站点,因为别人建了个后端没重启」。写进去是对的,生效一起等重启。
       const result = await putConfig(candidate, config.etag ?? etagOf(status.data?.version ?? 0), {
         stage: true,
@@ -113,7 +113,7 @@ export default function NewSiteModal({
           <Space direction="vertical" size={8}>
             <div>
               {pendingUpgrade
-                ? "写进文件了;文件里还有等 `orbweb run --upgrade` 的改动,这条要一起等它生效。"
+                ? "写进文件了;文件里还有等 重启服务 的改动,这条要一起等它生效。"
                 : needsCert
                   ? "挂在 HTTPS 监听口上,但这个 Host 还没有证书 —— 现在用 https 打它会握手失败。"
                   : `在 ${site.listen.join("、") || "(没选监听口)"} 上,现在就能用。`}
@@ -195,7 +195,7 @@ export default function NewSiteModal({
         <Form.Item
           name="listen"
           label="监听口"
-          extra="选项末尾那个「N 线程」是这个口现在有几个 worker 线程,只读 —— 要给它单独点名去监听口页,那是结构性改动,写完要 `orbweb run --upgrade`"
+          extra="选项末尾那个「N 线程」是这个口现在有几个 worker 线程,只读 —— 要给它单独点名去监听口页,那是结构性改动,写完要 重启服务"
           rules={[{ required: true, message: "要挂在哪个监听口上" }]}
         >
           <Select
@@ -236,7 +236,7 @@ export default function NewSiteModal({
           <Form.Item
             name="upstream"
             label="后端"
-            extra="下拉是空的?去「后端」页点「新建后端」—— 一个后端是一个独立服务,新写的要 `orbweb run --upgrade` 之后才会出现在这里。"
+            extra="下拉是空的?去「后端」页点「新建后端」—— 一个后端是一个独立服务,新写的要 重启服务 之后才会出现在这里。"
           >
             <Select
               allowClear

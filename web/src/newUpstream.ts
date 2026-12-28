@@ -4,7 +4,7 @@
  * 为什么这要走一次特别的写入:一个后端是一个独立服务(带自己的健康检查),`upstreams.<name>` 在
  * `reload.rs` 的结构性指纹里,所以新增一个既不能热应用、又不该被 409 挡在门外 —— 那样页面上就
  * 永远建不出后端了。写入带 `X-Orbweb-Stage: 1`(见 `api/orbweb.ts` 的 `putConfig`),文件写得进去,
- * 生效要 `orbweb run --upgrade`,在那之前 `GET /sites` 会把它列在 `pending_upstreams` 里。
+ * 生效要 重启服务,在那之前 `GET /sites` 会把它列在 `pending_upstreams` 里。
  */
 
 import { appendEntry } from "./appendEntry";
@@ -55,7 +55,7 @@ export function appendUpstream(config: string, upstream: NewUpstream): string {
  * 缩进四格的那几行里 —— 换已有的 `h2:` 或在该条目末尾插一行,别的一个字不动(与
  * `listeners.ts` 的 `setListenH2` 同一套规矩)。
  *
- * 这个键是**热加载**的(不像 `listen[]` 那样要 `--upgrade`),所以写完就能生效;但它只在
+ * 这个键是**热加载**的(不像 `listen[]` 那样要 重启),所以写完就能生效;但它只在
  * `upstreams.<name>.tls: true` 时改行为:ALPN 是 TLS 的东西,明文后端走不了 h2。
  */
 export function setUpstreamH2(text: string, name: string, h2: boolean): string {
