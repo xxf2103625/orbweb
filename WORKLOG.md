@@ -1879,3 +1879,16 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **本机也能验了**:本机 `rustc 1.100.1` 编不过这棵树(别人的代码里 5 处 E0308/E0599,`rustfmt` 口径也不一致),之前 fmt/clippy/test 只能上真机跑;装了 `1.101.0`(`rustup toolchain install 1.101.0 --profile minimal -c rustfmt -c clippy`,11 秒)之后本机就是可信环境,这一轮的 fmt/clippy/test/e2e 全在本机完成。
 - **没做的**:周期性重发的配置告警没收敛(`audit logging is disabled` 这类每 60 秒又一条,25 行的环里占了 11 行;`real_ip_from` 过宽那条同理,要不要每个进程只说一次是策略,等用户定);`level` 不写回配置也不影响 `PUT /log/level` 那个进程级开关(两件事:一个是读侧筛选,一个是写侧音量)。
 
+### 6.74 6.73 那三项上线:两轮 fd 交接,业务口零丢失(已部署)
+
+**结论:`8501750` 推到 GitHub 后同步到部署机并重编换进程,两轮交接(3323910 → 手工 3329833 → systemd 3330027),公网探针 300 次采样里 80/443 一次没掉,只有管理页那条 502×1 —— 管理口不在 fd 交接名单里,是已知空窗。三项功能都在真流量上取到了证据。**
+
+- **同步方式照 6.71**:`git push origin main` → `git push xg:/root/orbweb-src main` → 部署机 `git reset --hard main`(它仍然只拉不提交,不产生提交);`web/dist` 是 gitignore 的,单独 `rsync -a --delete`,否则 `include_dir!` 会把上一版资源编进去。
+- **构建与换法**:部署机 `cargo build --release --locked` 5m30s 无告警;新二进制 `33472e1018bc431a`,旧的那份备份成 `orbweb.prev-20261229-0406`(`08b12d724de12999`);`install` 成 `.new` 再 `mv -f`。换之前用新二进制 `check`:9 站点 / 4 上游 / 2 监听口 valid,**没有新增告警**。
+- **交接**:drop-in 让下一次 `start` 带 `--upgrade` → `runuser -u orbweb -- setsid …--upgrade` 手工接棒(40 个 0.5s 之后旧 unit 转 inactive)→ `systemctl start` 二次接管(手工进程 41 个 0.5s 后排空退出)→ 删 drop-in + `daemon-reload`。`MainPID` = pid 文件 = **3330027**,80/443/18080 同一个 pid,`pgrep` 只剩一个;`sha256sum /proc/<pid>/exe` 是 `33472e1018bc431a`,证明跑的就是新镜像。运行中进程的 `argv` 里还留着 `--upgrade`(它继承自那次 `start` 的 drop-in),drop-in 已删,下次正常重启是干净的 `ExecStart`。
+- **探针**(`tmp/deploy_probe.sh`,`SAMPLES=300`,盖住两次交接):p80host **300/300**、p80ip **300/300**、p443 **300/300**、pui **299/300**(那 1 次 `502` 是管理口空窗,6.47/6.48/6.71/6.72 各复现过)、p18080 **300/300**(期望就是 `000`)。业务口零丢失,比 6.72 那轮 p443 掉 5 个采样好。
+- **压缩的线上证据**(打 `https://orbweb.backrun.cn/ui/assets/index-DvLZPQav.js`,走它自己的反代):不发 `Accept-Encoding` → 217 629 B 原样;`gzip` → `content-encoding: gzip` 72 734 B;`gzip, br` → `content-encoding: br` **66 966 B**(-69%),`vary: accept-encoding` 与 `immutable` 都还在,前置那一跳没有二次压缩。
+- **等级筛选的线上证据**:`?kind=error&level=warn` 回 16 行(14 WARN + 2 ERROR,INFO 全没了),不带 `level` 回 53 行(37 INFO + 14 WARN + 2 ERROR);`?level=worn` → `400 {"error":"`worn` is not a level; …"}`。
+- **降级的线上证据**:公网那条 SSE 流读两秒掐掉,留下 `WARN  orbweb::proxy] Fail to proxy (client side): Downstream H2Error context: Peer: addr: 127.0.0.1:18080 …` —— 就是原来那条 `ERROR pingora_proxy`。换二进制之前最近 2000 行 journald 里有 **19 条** `ERROR pingora_proxy] Fail to proxy`(12 条 `Downstream H2Error`、6 条 `Downstream ReadTimedout`、1 条 `Downstream ConnectionClosed`,全是下游来源);换完之后同一时间窗里剩的 2 条 `ERROR` 都是 `Upstream`(交接瞬间的 `ConnectionClosed` 与一次 `ConnectRefused`),该降的一条都没漏,该留的一条没少。
+- **没做的**:6.73 那条待定项还在(周期性重发的配置告警没收敛)。
+
