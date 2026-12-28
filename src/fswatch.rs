@@ -274,8 +274,11 @@ mod tests {
             .expect("runtime");
         runtime.block_on(async {
             // Registering needs the reactor, so the watch goes up inside the runtime -- and before
-            // the write, which is the whole point of the test.
-            let events = FileEvents::for_paths(std::slice::from_ref(&file));
+            // the write, which is the whole point of the test. The watch is on the directory, because
+            // that is what the caller hands the backend: `IN_CLOSE_WRITE` for a file in it is what
+            // wakes this (`for_paths` was the pre-directory API, and this test is the only thing that
+            // still named it -- which it could do unnoticed, since it compiles on Linux only).
+            let events = FileEvents::for_dirs(std::slice::from_ref(&dir));
             assert!(
                 events.watching(),
                 "the kernel refused to watch {}",
