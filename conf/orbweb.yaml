@@ -12,7 +12,8 @@ server:
   threads: 4
   daemon: false
   pid_file: /tmp/orbweb.pid
-  # Reserved for compatibility. --upgrade is disabled; restart normally instead.
+  # Linux --upgrade hands listeners over through this socket. The handover does not authenticate
+  # peers: use a service-account-only directory and restrict same-account processes as well.
   upgrade_sock: /tmp/orbweb.sock
   # Extension -> Content-Type table for static files, in nginx's `mime.types` format. When that
   # file is not there the binary's own copy (compiled in from conf/mime.types) answers, so nothing

@@ -8,9 +8,17 @@
 # `orbweb reload -c ...` is the equivalent of the kill below and additionally validates the
 # file before signalling, so `ExecStartPre` does not have to guard against a bad reload.
 #
-# The legacy fd handover is unauthenticated and `--upgrade` is disabled. To change the binary or
-# structural configuration, use `systemctl restart orbweb`; this has a short service interruption.
-# Do not use SIGQUIT or an older binary to bypass the restriction.
+# On Linux, `orbweb run -c /etc/orbweb/orbweb.yaml --upgrade` hands listening fds over: the new
+# process signals the old one with SIGQUIT after its receiver is ready. This handover does not
+# authenticate peers; use a service-account-only socket directory and restrict same-account
+# processes. The current version with SIGQUIT handover disabled needs one normal restart before
+# upgrades can hand over; other version compatibility needs operator confirmation. See
+# docs/05-operations.md.
+#
+# A manually started successor is not supervised by this unit. `systemctl restart` is not a
+# handover. PrivateTmp isolates the default /tmp pid file and upgrade socket from host processes;
+# configure shared paths accessible to both generations before attempting a handover. Never send
+# a second SIGQUIT after --upgrade has signalled: the pid file may already name the successor.
 
 [Unit]
 Description=orbweb reverse proxy
@@ -27,7 +35,8 @@ ExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
-# SIGTERM stops accepting and drains existing requests; SIGQUIT no longer hands off sockets.
+# SIGTERM drains without handing off sockets; SIGQUIT sends them to a waiting upgrade receiver.
+# Keep SIGTERM for ordinary stops; SIGQUIT attempts a listener handover.
 KillSignal=SIGTERM
 TimeoutStopSec=45s
 # Must be longer than `server.grace_period` + 5s (pingora's per-runtime shutdown budget), or systemd

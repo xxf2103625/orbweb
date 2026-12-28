@@ -9,7 +9,7 @@
 | 标记 | 含义 |
 | --- | --- |
 | 热加载 | `SIGHUP` / `orbweb reload` / Admin API 换表即生效,存量连接下一个请求就看到新值 |
-| 正常重启 | 在结构指纹里,reload 会拒绝并点名是哪几项;必须正常重启(见 [05-operations.md](05-operations.md))。`--upgrade` 因缺少可信认证不可用 |
+| 正常重启 | 在结构指纹里,reload 会拒绝并点名是哪几项;需换新进程。可正常重启,也可在 Linux 使用 `--upgrade` 交接(有对端身份风险及迁移兼容边界,见 [05-operations.md](05-operations.md)) |
 | 启动 | **不在**结构指纹里,但承载它的服务对象只在启动时建立 —— reload 既不拒绝也不生效,只有新进程会读到它 |
 
 ## 文件与 include
@@ -67,7 +67,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `threads` | 整数 | `4`(`DEFAULT_THREADS`) | 无上下限校验;超过**这个进程能用到的 CPU 数**会 warn(`available_parallelism` 取亲和性掩码与 cgroup 配额里较小的那个,不是宿主机核数)。含义是**所有 listener 加起来**的预算:写了 `listen[].threads` 的口先从这里扣掉自己的份额,剩下的才按口数摊(`Config::worker_shares`,余数从前几个起每人 +1,每人最少 1),后台服务另各占 1 个。`0` 不报错,运行期按 1 用。为什么别超配额见 [05-operations.md](05-operations.md) 的默认值表 | 正常重启 |
 | `daemon` | bool | `false` | 无 | 正常重启 |
 | `pid_file` | 路径 | 未配 = `/tmp/orbweb.pid`(`DEFAULT_PID_FILE`) | 无校验;`orbweb reload` 靠它找进程 | 正常重启 |
-| `upgrade_sock` | 路径 | 未配 = `/tmp/orbweb.sock`(`DEFAULT_UPGRADE_SOCK`) | 兼容保留;由于交接缺少可信认证,当前不使用此路径进行交接 | 正常重启 |
+| `upgrade_sock` | 路径 | 未配 = `/tmp/orbweb.sock`(`DEFAULT_UPGRADE_SOCK`) | Linux 监听 fd 交接使用;新旧进程须看到同一路径,仅服务账号可访问的目录可缩小暴露面,但不能认证对端 | 正常重启 |
 | `mime_types` | 路径 | 未配 = `/etc/orbweb/mime.types`(`DEFAULT_MIME_TYPES`) | 那个文件**不存在**时安静地用编进二进制的同一份(`conf/mime.types`,127 个扩展名),所以容器与开发机上什么都不用配;**自己指的路径**不存在 → error(写了路径却读了另一张表,就是「写了没生效」);读得到但解析不过 → error 并点名行号;空串 = 只用编进来的那份。相对路径按入口文件的目录算。格式与三条口径见下面「扩展名 → `Content-Type`」 | 热加载 |
 | `error_log` | 路径 | 未配 = stderr | 无校验;只在 `daemon: true` 时被 pingora 读,前景模式会 warn | 正常重启 |
 | `user` | 字符串 | 未配 = 不换账号 | 无校验;只在 `daemon: true` 时生效 | 正常重启 |

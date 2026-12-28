@@ -9,8 +9,8 @@
 - `/readyz` 默认只要求存在站点,不再因任一业务上游故障摘掉整实例;需要全局依赖时在 `server.admin.ready_upstreams` 列出关键池。抓取器可使用只读 `metrics_token`。
 - 登录和直接 Bearer 鉴权失败共享每来源 10 次/60 秒预算。代理后应精确设置 `server.admin.real_ip_from`,否则同一代理后的用户共享预算;管理 `allow` 始终检查 socket 对端。
 - 审计未配置时告警;已配置但写入失败时也只告警、不会阻止管理操作。监控该告警并把审计文件送往外部归档。
-- 新增下游 header/body/write/idle 超时,默认分别为 30s、60s、60s、60s,修改后须正常重启。TLS 握手、HTTP/2 头帧及共享 socket 写入也受相应期限限制;公网部署仍应配置不可绕过的可信前置代理和连接限额。
-- fd 交接缺少可信认证,`--upgrade` 不可用;不要使用 SIGQUIT 或旧版交接绕过。首次从旧版迁移也须停机重启。
+- 新增下游 header/body/write/idle 超时,默认分别为 30s、60s、60s、60s,修改后须换新进程,可正常重启或在 Linux 使用 `--upgrade`。TLS 握手、HTTP/2 头帧及共享 socket 写入也受相应期限限制;公网部署仍应配置不可绕过的可信前置代理和连接限额。
+- Linux fd 交接缺少可信对端认证,应将 `server.upgrade_sock` 和锁放在仅服务账号可访问的专用目录,并限制同账号进程;目录权限不能代替身份认证。现行禁用版首次迁移须正常重启一次,其他版本的交接兼容性需集成方确认。
 - 热 reload 拒绝新配置时保留旧运行状态;成功时各 listener 路由、上游选择器与证书作为一个运行代发布,每个请求固定自己的代。TLS 握手单独固定证书快照,已有 keepalive/HTTP/2 连接上的新请求可以使用较新的运行代,不保证握手与请求严格同代。
 - UI feature 构建前必须生成 `web/dist`;仅 API 可使用 `--no-default-features`。容器默认只开放业务监听,不启用管理 API。
 - last-good 改用私有的代际快照与当前代指针,旧格式不会被当成新快照读取。升级后先用有效配置正常启动并确认新快照写入成功,再依赖回退。
@@ -23,7 +23,7 @@
 | 命令 | 开关 | 行为 |
 | --- | --- | --- |
 | `orbweb check -c <file>` | `-c/--config`(默认 `conf/orbweb.yaml`) | 解析配置 + include 合并 + 全部语义校验,再解析每个 listener 的证书,打印 listener/upstream/站点摘要。**不绑端口**(运行中的实例已经占着)。 |
-| `orbweb run -c <file>` | `-c/--config`、`--daemon`、`--upgrade`、`--test` | 起服务。`--daemon` 与配置里的 `server.daemon` 取或;`--upgrade` 暂不可用,即使同时指定 `--test` 也拒绝。 |
+| `orbweb run -c <file>` | `-c/--config`、`--daemon`、`--upgrade`、`--test` | 起服务。`--daemon` 与配置里的 `server.daemon` 取或;Linux 的 `--upgrade` 可从运行中的进程接管监听 fd,受下述身份与兼容性限制。 |
 | `orbweb reload -c <file>` | `-c/--config` | 先按该文件校验一遍,再从 `server.pid_file` 读出 pid 发 `SIGHUP`。真正的重载由运行中的进程做。 |
 
 `-h/--help`、`-V/--version` 由 clap 提供。没有 `--workers`、`--reload`、`--stop` 这类参数。
@@ -33,7 +33,7 @@
 - **`check` 一次列出所有错误再退出 1**。错误行统一是 `orbweb: <位置>: <字段> <原因>`;校验是收集式的,不是 fail-fast(见 [06-development.md](06-development.md) 的约定)。
 - `check` 会解析证书但不绑端口;`run --test` 才绑端口。
 - **`--test` 是 orbweb 自己实现的预检**(`main.rs::preflight`):解析每个 listener 的 cert/key,`--test` 时再逐个 `TcpListener::bind` 试一遍,然后退出。原因是 pingora 的 `Opt.test` 在 `bootstrap()` 里建 socket 之前就 `exit(0)`,端口占用与证书解析错误都测不出来,详见 [02-architecture.md](02-architecture.md) 的「已知取舍」。
-- `--upgrade` 不可用,即使同时指定 `--test` 也会拒绝。
+- Linux 上 `--test --upgrade` 跳过绑端口,只做配置与证书预检,不发信号;非 Linux 不支持 `--upgrade`。
 - `reload` 的退出码只表示「信号发出去了」:配置读不出 pid_file、pid 文件缺失/内容不是数字、进程不存在 → 退出 1;信号已送达但运行中的进程**拒绝**应用新配置 → 仍然退出 0,原因写在 error log 里(见「热加载」)。唯一提前拦下的一种:发信号之前 `reload` 会先在入口文件旁边试写一个探针再删掉,写不进去就退 1 并说明原因 —— 那种 reload 是注定被拒的,不该让人去 error log 里找。
 
 上线前的推荐顺序:
@@ -153,11 +153,11 @@ server:
 - 应用失败(文件写坏、结构改动)只报一次 `watched configuration change refused`,同一份文件不会每秒重报;它再变一次就重新判。失败期间旧配置继续服务。
 - 与 Admin API 同时开不冲突:API 写完文件会刷新指纹,watcher 不会紧接着再应用一次。被拒的那笔同理 —— 它把原文写回去并重新对齐指纹,而「写 → 应用 → 被拒就还原 → 对齐」是一个临界区,轮询挤在中间也看不到自相矛盾的中间态;否则 watcher 会把那次还原当成一次新改动应用掉:版本 +1、审计多一行、每个客户端的 `ETag` 白换,而配置一个字没变。
 - 默认关的原因:配置由 Ansible/consul-template 这类工具持有时,两个写入者会互相覆盖。要么用 watcher,要么让工具自己 `orbweb reload`。
-- 生效方式本身是正常重启(它喂 `ServerConf`,启动读一次)。
+- 生效需要新进程(它喂 `ServerConf`,启动读一次):正常重启或 Linux `--upgrade`。
 
 验证:`tmp/watch_check.sh` 起真进程,改 fragment 断言无信号生效、写坏断言旧配置继续服务且错误不重复刷、修好断言下一次照样应用,**新落一个 fragment** 断言同样无信号生效(而一个 `include:` 不认的文件不算变更);另有五轮「被 API 拒掉的写入」,断言跑完之后应用过的版本数一个没多。
 
-| 能热加载 | 不能热加载(需正常重启) |
+| 能热加载 | 不能热加载(需正常重启或 Linux `--upgrade`) |
 | --- | --- |
 | `sites` 全部内容与增删(站点、location、限速、认证、`allow/deny`、`rewrite`、`return`、静态目录、`cache`、`max_body_size`、响应头改写) | `server.*` 其余字段:喂给 `ServerConf`,pingora 只在启动读一次;`server.cache` 的预算随服务一次性分配 |
 | `server.access_log`(含 `file`/`format`/`slow`):被 `SiteTable::build` 合并进每个站点,所以刻意**不在**结构指纹里 | `listen` 的增删、`addr`、`tls` 的 cert/key/h2 |
@@ -178,7 +178,7 @@ server:
 ```text
 [ERROR orbweb::reload] reload failed, keeping the running configuration:
   upstream `app` changed, listen `web-tls` (added) changed;
-  restart orbweb normally to apply structural changes
+  apply with `orbweb run --upgrade` on Linux or restart the service (a reload applies sites, backend membership and per-upstream options)
 ```
 
 旧配置原样继续服务,进程不受影响。改完站点想确认换没换成功,看这条 info:
@@ -251,11 +251,43 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 
 ## 升级与重启
 
-由于 fd 交接缺少可信的双向对端认证,`orbweb run --upgrade` 在发出任何信号前拒绝执行,包括 Linux、冷启动和同时指定 `--test`。`SIGQUIT` 不再触发交接;不要手工发送它或使用旧版交接绕过限制。旧版交接同样不可信,首次迁移也必须先停旧进程,再正常启动新版,并预留停机窗口。
+Linux 上可通过 fd 交接平滑更换二进制或应用需要新进程的结构性配置。先校验配置,确认旧进程仍在服务、两代进程使用相同且互相可见的 `server.pid_file` 和 `server.upgrade_sock`,再以服务账号及所需权限启动新进程:
 
-结构性配置变更须正常重启。先用 `orbweb check -c /etc/orbweb/orbweb.yaml` 校验,再由服务管理器停止旧进程并启动新版(例如 `systemctl restart orbweb`);这不是零停机操作。没有可信认证协议之前,安全的零停机升级尚未实现。
+```sh
+orbweb check -c /etc/orbweb/orbweb.yaml
+orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
+```
 
-历史 Linux 交接性能数据仅供参考,不代表当前能力:曾在 `grace_period: 5s` 的容器测试中记录 Bootstrap 0ms、BootstrapComplete 1005ms、Running 1071ms、admin_api 5085ms;另一次部署机测量从 SIGQUIT 到旧进程退出约 40 秒。那些测试使用已禁用的不可信交接路径。
+新进程绑定交接 socket 后自动向旧进程发 `SIGQUIT`;旧进程推送监听 fd,随后排空并退出。**不要再手工补发 `SIGQUIT`**:pid 文件可能已指向新进程,重复发信号会让接棒者退出。手工编排 `SIGQUIT` 时必须事先确保接收端已经就绪;没有接收端时旧进程仍会排空退出。`SIGTERM` 是正常优雅停机,不会发送 fd。没有旧进程时 `--upgrade` 会告警并按冷启动绑端口。非 Linux 不支持 `--upgrade`,应正常重启。
+
+交接前会检查 socket 父目录、路径长度和同名普通文件,并用 `<upgrade_sock>.lock` 排斥并发交接。**这不认证交接双方**:不可信本地进程可能抢占连接、取得 fd 或影响交接。不要在不受信的多用户主机直接使用默认 `/tmp/orbweb.sock`;将 socket 和锁放在仅服务账号可访问的专用目录,限制同账号进程,但不要把目录权限当成身份校验。可信双向身份与就绪确认尚未实现,S04 仍未解决。
+
+**首次从现行禁用版迁移须正常重启一次**:该旧进程不通过 `SIGQUIT` 发送监听 fd,新进程恢复功能并不能改变旧进程。预留停机窗口,先正常停止旧进程再启动新版;`systemctl restart orbweb` 本身不是零停机操作。此次迁移的部署路径以及后续版本之间的交接协议和兼容边界仍须由集成方确认,未确认前不要假定可以平滑切换。
+
+管理 API 的 TCP/Unix 监听不在 pingora 的 fd 交接名单中,新进程需等待旧进程释放后重新绑定,可能有短暂空窗;检查新进程日志和 `/status`。交接过程中的服务与连接应由部署方监控。旧版 Linux 测试曾记录容器中 `grace_period: 5s` 时 Bootstrap 0ms、BootstrapComplete 1005ms、Running 1071ms、admin_api 5085ms;另一次从 `SIGQUIT` 到旧进程退出约 40 秒,均为历史数据,不代表本次验证。
+
+### systemd 监管下的二次交接
+
+手工起的接棒进程不归原 unit 监管。要在 Linux 交接后重新由 systemd 管理,可进行两次交接;仅在旧版本确实支持交接且已接受上述身份风险时使用:
+
+1. 保持 `server.daemon: false`,确保两代进程使用相同、互相可见的 pid 和 socket 路径。默认 `/tmp` 被 unit 的 `PrivateTmp` 隔离,应提前将两者配置到服务账号可访问的共享专用目录,并让旧进程以该配置启动。核对新二进制、配置、证书与状态目录的权限;如需绑定新的特权端口,手工进程也需相应能力。更换二进制时使用同目录临时文件再原子替换,不要原地覆盖正在执行的文件,例如:
+
+   ```sh
+   install -m 0755 target/release/orbweb /usr/local/bin/orbweb.new
+   mv -f /usr/local/bin/orbweb.new /usr/local/bin/orbweb
+   ```
+
+2. 为 unit 创建临时 drop-in,让下一次 `start` 的 `ExecStart` 带 `--upgrade`,然后执行 `systemctl daemon-reload`。这一步不停止运行中的服务:
+
+   ```sh
+   mkdir -p /etc/systemd/system/orbweb.service.d
+   printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml --upgrade\n' \
+     > /etc/systemd/system/orbweb.service.d/upgrade.conf
+   systemctl daemon-reload
+   ```
+
+3. 在 unit 外以服务账号和所需权限启动新二进制:`runuser -u orbweb -- setsid /usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml --upgrade &`。它会自动向旧主进程发 `SIGQUIT`,不要补发。确认新进程已接管业务监听并健康应答,等待旧 unit 主进程排空退出、unit 变为 inactive;失败时先排查日志和实际监听者,不要盲目继续。
+4. 执行 `systemctl start orbweb`。临时 drop-in 使 systemd 启动的进程从手工进程再次接管;再次核对业务监听、管理口、日志以及 `systemctl show -p MainPID --value orbweb` 与 pid 文件,并等待手工进程排空退出。确认成功后删除临时 drop-in 并 `systemctl daemon-reload`,无需再重启。不要用 `systemctl restart` 代替任一次交接,也不要依据固定 sleep 猜测进程已就绪或退出。
 
 ## systemd
 
@@ -283,7 +315,8 @@ TimeoutStopSec=45s
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
 - **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin 密码,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。没写 `password` 时每次重启都换一个密码,那是缺省行为(见上面「密码与账号名从哪来,怎么换」),不是权限问题 —— orbweb 不在配置目录写凭据文件,`ReadWritePaths` 少给一格也改变不了它。`daemon: true` + `server.user` 那条路另有一坑:换账号发生在 pingora 的 `daemonize()` 里,发生在建服务之前,于是它建出来的东西(证书目录、日志、pid 文件)属主是 root、服务账号读不动 —— systemd 下保持 `daemon: false`,降权交给 unit 的 `User=`(见「前台与 daemon」)。
 - **`ProtectHome=true` 会吃掉 `/home` 下的静态根**:静态 `root`/`alias` 指到 `/home/...` 时(把站点放在用户家目录是很常见的临时做法),`ProtectHome=true` 给服务看到的是空的 `/home`,那些站点**全部 404**。`check` 与启动现在会 warn `site … location #N: /home/… cannot be read (No such file or directory), every request here will 404; under systemd, ProtectHome=true shows the service an empty /home`(根是一个文件时换成 `is not a directory`),但仍然是 warn 不是 error —— 部署还没落文件是合法状态。用 `ProtectHome=read-only`(仓库 unit 已改)。
-- 使用默认 `SIGTERM` 正常停机和重启。不要改成 `SIGQUIT` 或尝试旧版 fd 交接;首次从旧版迁移也须先停旧进程。
+- 普通停机保留 `SIGTERM`;Linux 交接由 `--upgrade` 自动发 `SIGQUIT`。手工启动的接棒进程不自动归原 unit 监管,旧主进程退出后 `Restart=on-failure` 不会接管它;恢复监管的二次交接见上节,不要把 `systemctl restart` 当成平滑交接。
+- `PrivateTmp=true` 也会隔离默认的 `/tmp/orbweb.sock`:宿主机启动的接棒进程看不到服务的私有路径。交接时将 pid 文件和 socket 配到两代进程都能访问的专用目录,并确保服务账号可写;改变路径本身需先让旧进程以该路径启动。目录访问限制不能替代对端认证。
 
 ## Docker
 
@@ -296,7 +329,7 @@ docker run --rm -p 8080:8080 orbweb
 
 镜像健康检查请求业务 `/healthz`,同时检查 HTTP 状态与响应体;它只证明该业务路由存活,不代表后端 readiness。挂载自定义配置时,将 `ORBWEB_HEALTH_URL` 与 `ORBWEB_HEALTH_BODY` 设成实际的专用存活响应,或覆盖容器健康检查。生产配置及持久状态应分别挂载,不要直接暴露明文管理口。
 
-UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责生成它们,缺少资源时编译失败,API-only 构建则用 `--no-default-features`。容器部署通常以新容器替换旧容器;不得使用不可信的 fd 交接。
+UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责生成它们,缺少资源时编译失败,API-only 构建则用 `--no-default-features`。容器部署通常以新容器替换旧容器;若在 Linux 容器间交接,还需确保 pid、信号和 socket 路径对两代进程可见,并遵守上述信任边界。
 
 ## pid 文件与 `orbweb reload` 怎么找进程
 
@@ -304,7 +337,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 - **daemon 模式由 pingora 在 daemonize 时写;前景模式由 orbweb 自己写**(`main.rs::write_pid_file`,会顺手建父目录)。原因:`orbweb reload` 两种模式都得找到进程,而 systemd 下进程一直在前景。写不进去只 `warn`(`cannot write …: …; \`orbweb reload\` will not find this process`),不影响启动。
 - `orbweb reload` 的动作:读该文件 → `parse::<i32>()` → `kill(pid, SIGHUP)`。失败报文分别是 `<path>: <io 错误>`、`<path> does not hold a pid`、`cannot signal pid <n>: <io 错误>`。
 - 它**不检查**这个 pid 是不是 orbweb;pid 被复用时会把 `SIGHUP` 发给别人。前景 + systemd 的环境用 `systemctl reload` 更稳。
-- `server.upgrade_sock` 是保留的兼容配置;当前不进行 fd 交接。
+- `server.upgrade_sock` 默认 `/tmp/orbweb.sock`,Linux 交接时供新旧进程传递监听 fd;两代必须看到同一路径,且交接不认证对端。
 
 ## 排障
 
@@ -324,7 +357,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | 进程起来了,但跑的不是我刚改的那份配置(页面顶部有黄条,启动 console 里有「改用上一次能正常启动的配置」) | 入口文件坏到来不及启动(读不出、解析错、或校验不过),进程改用 `<入口文件>.last-good/` 里那一份顶着 | 站点没停机,但**盘上那份才是该修的**:照 console / error log 点名的错误修 `<入口文件>`,再 `orbweb reload`(或页面上的「应用磁盘上的改动」);`GET /status` 的 `fallback` 回到 `null` 就回到正常。没有这份缓存(从没成功启动过,或目录被删了)就没有这个现象 —— 那时是直接启动失败,原因里会写「没有可用的上一次配置」。见 [07-admin-api.md](07-admin-api.md) 的「上一次能用的配置」 |
 | `X-Cache: MISS` 一直不 HIT | 上游说了不可缓存(`no-store`/`private`/`max-age=0`,或带了 location 没用 `cache.vary` 声明过的 `Vary`),或 `Expires` 已过期/无法解析(RFC 9111 要求按「已过期」处理),或响应超过 `server.cache.max_object_size`,或预算 `server.cache.max_bytes` 已被 LRU 挤满 | 按 [TODO.md](../TODO.md) 的缓存断言逐项排:先看上游 `Cache-Control`/`Expires`,再看大小,再看 reload 日志里 `cache: N of M bytes held`。 |
 | `X-Cache: STALE` | 条目已过期但还在窗口里,于是直接回旧 body:上游慢(`stale-while-revalidate`,同时有一个请求在后台重新拉),或上游报错(`stale-if-error`,这一次没有后台刷新,客户端拿到的就是旧的) | 不是错误,是故意的降级。两个窗口的数值都是上游的 `Cache-Control` 优先、location 的 `stale_while_revalidate`/`stale_if_error` 兜底;`must-revalidate`/`proxy-revalidate`/`s-maxage` 会把它们关掉。上游挂了却拿到 502,就是这条 URL 不在 `stale-if-error` 窗口里(或进程刚重启过,而 `server.cache.dir` 没配 —— 纯内存的存储重启即空)。要立刻见到新内容就 `POST /cache/purge`(见上面 [Admin API](#admin-api))。 |
-| reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项正常重启。 |
+| reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项正常重启或在 Linux 使用 `--upgrade`,见升级章节的风险与兼容边界。 |
 | 证书快到期了却没续上,`GET /certs` 的 `pending.error` 是 `… the CA did not answer within 1m` | CA 连上了却不回话:DNS 切过去被黑洞的地址、吞掉 socket 的出口代理、被压垮的私有 CA。每一次 CA 请求都有期限(单发 60s,两个轮询调用 240s) | 超时算一次失败,进退避(60s 起、封顶 6h),旧证继续服务,`pending.retry_in_secs` 说下一轮什么时候试。要查的是出口网络与 `ca` / `ca_root`,不是配置写法,见 [08-tls-acme.md](08-tls-acme.md) |
 | 启动卡约 30 秒后 panic | 端口被别的进程占着:pingora 的 `bind_tcp` 对 `EADDRINUSE` 重试 30×1s,然后在服务里 panic,此时别的 listener 已经在收流量 | 先 `orbweb run -c ... --test`,它自己会逐个试绑并报 `listen <id>: bind <addr>: Address already in use`。`check` 不绑端口,查不出这个。 |
 | `check` 通过但起不来 | 端口占用、证书文件权限、`pid_file` 目录不可写 | 用 `--test`;`ProtectSystem=strict` 下确认路径在 `ReadWritePaths` 里。 |

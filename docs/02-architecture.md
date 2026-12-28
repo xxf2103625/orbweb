@@ -95,7 +95,7 @@ flowchart LR
 2. 与当前配置比 `structural_parts()`:线程数、listener 列表、TLS 材料、upstream 拓扑。有差异就**整次拒绝**,并在日志里点名是哪几项(逐项指纹,不是整体哈希),旧配置继续服务。
 3. 无结构差异 → 为每个 listener 建新 `SiteTable` → `ArcSwap::store`。
 
-`server.access_log` 不在结构指纹里:它被 `SiteTable::build` 合并进每个站点,所以热加载就能生效。`server.*` 其余字段喂给 `ServerConf`,pingora 只在启动读一次,改了必须 正常重启。
+`server.access_log` 不在结构指纹里:它被 `SiteTable::build` 合并进每个站点,所以热加载就能生效。`server.*` 其余字段喂给 `ServerConf`,pingora 只在启动读一次,改了需要新进程(正常重启或 Linux `--upgrade`)。
 
 带外的文件编辑不必记得发信号:`server.watch_config: 5s` 多起一个 `ConfigWatcher`,对「当前配置来自哪些文件」取 size+mtime 指纹(入口文件 + 它 include 到的每个 fragment,列表在每次成功应用后按新配置重建),变了就走同一条 `apply(Source::File)`。比内容哈希便宜,而 reload 本来就要重读这些文件。默认关:Ansible 这类配置管理器持有文件时,不该有第二个写入者来抢。
 
@@ -105,7 +105,9 @@ flowchart LR
 
 ## 升级与重启
 
-`orbweb run --upgrade` 因缺少可信的双向对端认证而在发信号前拒绝;`SIGQUIT` 不再触发交接。旧版交接也不可信,首次迁移须先停旧进程再正常启动新版。结构性配置变更同样需要正常重启,安全零停机升级尚未实现。
+Linux 上 `orbweb run --upgrade` 的新进程先绑定 `server.upgrade_sock`,再向 `pid_file` 指向的旧进程发送 `SIGQUIT`;旧进程将监听 fd 发给新进程,停止接受新连接并排空后退出。`SIGTERM` 则只优雅停机,不发送 fd。非 Linux 不支持 fd 继承,`--upgrade` 会报错。
+
+交接缺少可信对端认证,目录权限不能代替身份校验,S04 尚未解决。现行禁用版旧进程不通过 `SIGQUIT` 交接,首次迁移须正常重启一次;其他版本之间的交接兼容性需集成方确认,不要假定可以平滑切换。操作细节见 [05-operations.md](05-operations.md)。
 
 ## 模块划分
 
