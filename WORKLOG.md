@@ -1961,3 +1961,13 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **端到端怎么改的**:握手探针挪到实例起来之后**第一件事**(限流按分钟,窗口必须先没被用过),三次裸关同一个地址断言 1 条、两次 preface 前断开断言 1 条。中途试过用第二个回环地址(127.0.0.2)当「新源」,macOS 上 `bind` 直接失败(lo0 只有 127.0.0.1),换成了顺序方案。
 - **`tmp/m3_check.sh` 那条 429 仍在**(6.79 记过):凭据预算被前面故意的 401 打满,与本次无关。
 
+### 6.82 6.81 上线:三类噪音在真流量上各自的证据(已部署)
+
+**换法照 6.74:`check` 先过(9 站点 / 4 上游 / 2 监听口 valid,而且整份配置只报 **1 条**警告)→ 旧镜像备份成 `orbweb.prev-20261229-0700`(旧的是 `2a56b80bae72`)→ `install`/`mv` → drop-in 加 `--upgrade` → 手工接棒 → `systemctl start` → 删 drop-in。新 `MainPID` = pid 文件 = **3342997**,`/proc/3342997/exe` = `b54684b1019b`,80/443/18080 同一个 pid,`pgrep -xc orbweb` = 1。xg 编译 5m05s(多了 vendored `pingora-proxy` 一个 crate)。**
+
+- **① 配置警告**:上线后 `systemctl reload` **两次**,`audit logging is fail-open` 一条没加 —— 该进程里只有启动时的 **2 条**(06:16:13.156 与 .269)。查过原因:pingora 会 fork 工作进程,**去重的粒度是进程**,主进程与工作进程各说一次;这条已写进 `docs/05`。对照:旧二进制每次 reload 都重报,48 小时 210 条。
+- **③ 握手限流**:四次裸关 443(同一来源)只留下 **1 条**(06:16:47);等窗口翻过再做一次,那条带着 **`(+3 more in the last 60s, not written)`**(06:18:23)—— 计数路径在生产上跑通了。
+- **② 客户端侧 `Fail to proxy`**:部署前 48 小时 `downstream session type` 那一路 **60+ 条全是 ERROR**;上线后连上 80/443 不发请求头、挂满 `downstream_header_timeout`(默认 **30 秒**)再断,拿到的就是
+  `[WARN pingora_proxy] Fail to proxy: Downstream ReadTimedout context: reading request header timed out, downstream session type: …` —— 同一路以前是 ERROR。注意「连上就断」造不出这一条:干净 EOF 走的是 `Ok(false)` 正常关闭,不进错误分支;必须让头读**超时**才进。
+- 探针 5 个端点各 60/60。
+

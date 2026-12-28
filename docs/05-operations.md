@@ -90,8 +90,9 @@ while sending response to client`、`client terminated stream 1 with status 5 �
 **同一句话不重复说,同一件事不重复写。** 两处:
 
 - **配置警告每进程一次**(`config.rs::first_saying`):同一份配置每次 apply/reload 都要重判一遍,但重复的那
-  一遍不写日志 —— 部署机 48 小时里 `audit logging is fail-open` 报了 210 次,期间审计日志什么都没变。代价是
-  某条警告修好之后又变坏不会重报,所以**第一条就是要处理的那条**;`check` 每次都是新进程,照旧全说。
+  一遍不写日志 —— 部署机 48 小时里 `audit logging is fail-open` 报了 210 次,期间审计日志什么都没变。去重的粒度
+  是**进程**:pingora 会 fork 工作进程,所以启动时主进程与工作进程各说一条(这台机器 2 条),之后 reload 一条
+  不加。代价是某条警告修好之后又变坏不会重报,所以**第一条就是要处理的那条**;`check` 每次都是新进程,照旧全说。
 - **握手失败按来源限流**(`vendor/pingora-core` 的 `services::listening::handshake_log_note`):每个源地址
   每分钟第一条照写,其余只计数,下一条放行时带上 `(+N more in the last 60s, not written)`;没有地址可记的
   (h2 preface 之前断开、握手超时)共用一个聚合窗口。要保的不是磁盘,是 `GET /logs` 那个 ring 的 500 条
