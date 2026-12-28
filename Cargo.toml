@@ -66,7 +66,10 @@ zstd = "0.14"
 foreign-types = "0.3"
 openssl-sys = "0.9"
 
-# The downstream transport hooks are not exposed by Pingora 0.9.1.
+# The downstream transport hooks are not exposed by Pingora 0.9.1. The patch also logs what nginx
+# logs at `info`: a peer that never finished the TLS handshake, or chose h2 and closed before the
+# preface, is a scanner rather than a server fault, so `services::listening` and `apps` warn about
+# it instead of erroring (see `docs/05-operations.md`, 日志).
 [patch.crates-io]
 pingora-core = { path = "vendor/pingora-core" }
 

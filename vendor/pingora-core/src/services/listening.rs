@@ -32,7 +32,7 @@ use crate::server::{RuntimeOpts, ShutdownWatch};
 use crate::services::Service as ServiceTrait;
 
 use async_trait::async_trait;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use pingora_error::Result;
 use pingora_runtime::current_handle;
 use pingora_timeout::timeout;
@@ -236,16 +236,25 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                                     Ok(io) => Self::handle_event(io, app, shutdown).await,
                                     Err(e) => {
                                         // TODO: Maybe IOApp trait needs a fn to handle/filter out this error
+                                        //
+                                        // A peer that never finished the handshake is a scanner, a
+                                        // port probe or a client that gave up: the server did
+                                        // nothing wrong, so this is a warning, not an error. nginx
+                                        // logs the same class at `info` (`client closed connection
+                                        // while SSL handshaking`), where the default threshold
+                                        // drops it entirely. `Accept() failed` below stays an
+                                        // error: that one is ours.
                                         if let Some(addr) = peer_addr {
-                                            error!("Downstream handshake error from {}: {e}", addr);
+                                            warn!("Downstream handshake error from {}: {e}", addr);
                                         } else {
-                                            error!("Downstream handshake error: {e}");
+                                            warn!("Downstream handshake error: {e}");
                                         }
                                     }
                                 }
                             }
                             Err(_) => {
-                                error!("Downstream handshake timeout");
+                                // Same class: a peer that started a handshake and went silent.
+                                warn!("Downstream handshake timeout");
                             }
                         }
                     });

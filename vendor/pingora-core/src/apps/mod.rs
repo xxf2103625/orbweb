@@ -19,7 +19,7 @@ pub mod http_app;
 use crate::server::ShutdownWatch;
 use async_trait::async_trait;
 use bytes::BytesMut;
-use log::{debug, error};
+use log::{debug, warn};
 use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
@@ -353,7 +353,10 @@ where
             };
             let h2_conn = match handshake_result {
                 Err(e) => {
-                    error!("H2 handshake error {e}");
+                    // The peer chose h2 and closed before writing the preface: a probe, a health
+                    // checker, a client that gave up. A warning, as the TLS handshake failures in
+                    // `services::listening` are -- the server did nothing wrong.
+                    warn!("H2 handshake error {e}");
                     return None;
                 }
                 Ok(c) => c,

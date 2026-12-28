@@ -64,12 +64,25 @@ orbweb run    -c /etc/orbweb/orbweb.yaml --test     # 再加证书解析 + 端�
 RUST_LOG=warn  orbweb run -c ...   # 只剩运行日志,访问日志(信息级)一起被关掉
 RUST_LOG=warn,access=info orbweb run -c ...   # 只放开访问日志
 RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 debug 细节
-RUST_LOG='info,pingora_proxy=off' orbweb run -c ...   # 只关掉扫描器噪音那一路,其它照打
+RUST_LOG='info,pingora_proxy=off' orbweb run -c ...   # 连撤流那一路 WARN 也不打
 ```
 
 实测(2026-12-25,`tmp/m2.yaml`,一次启停):默认级别下 `pingora_core::server` 51 行、其它 21 行;
 换成 `RUST_LOG='info,pingora_core::server=off'` 之后那一路 0 行,其它 21 行一字不少。`PUT /log/level`
 吃同样的 target(`{"level":"off","target":"pingora_core::server"}`),`GET /log/level` 能看回当前阈值。
+
+**客户端造成的失败不打 ERROR。** 判断口径与 nginx 一致:nginx 把「对端没把 TLS 讲完」「客户端中途放弃」整类打成
+`info`(实测 1.31.6:`client closed connection while SSL handshaking`、`client prematurely closed connection
+while sending response to client`、`client terminated stream 1 with status 5 …` 全是 `[info]`),默认阈值
+`error` 之下那些行根本不落盘;留在 `[error]` 的是 `connect() failed … while connecting to upstream` 这类
+服务端能动手的事。orbweb 对应两处:① 代理最终错误由 `src/proxy.rs` 的 `suppress_error_log` 按 `ErrorSource`
+分流,`Downstream`(客户端撤流)降 `WARN` 并加 `(client side)` 前缀,`Upstream`/`Internal` 留 `ERROR`;
+② 监听阶段的握手失败在 `vendor/pingora-core` 的调用点就是 `warn!`(`services::listening` 的
+`Downstream handshake error` / `Downstream handshake timeout`、`apps` 的 `H2 handshake error`),同一段里的
+`Accept() failed`、`shutdown_signal error` 仍是 `ERROR` —— 所以这不是把整个 target 静音,真故障照打。
+公开端口上这两路是量最大的一类(部署机 48 小时里 4726 条同一句 `unexpected eof while reading`,一次分布式
+扫描的六分钟里 2400+ 条),降到 `warn` 之后 `GET /logs`、`/logs/stream` 与页面的等级筛选就能把它们整段滤掉,
+不必再动 `RUST_LOG`。
 
 级别存在一个原子里,每条日志读它,所以**运行中就能调**、不需要重启也不需要 `RUST_LOG` 重来一遍:
 
