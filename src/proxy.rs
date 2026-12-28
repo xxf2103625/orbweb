@@ -172,6 +172,10 @@ pub struct Ctx {
     /// request URI: the access log has to report what was asked for, not the internal target
     /// it turned into (nginx logs `$request`, taken before any rewrite).
     orig_target: Option<Box<str>>,
+    /// The target exactly as the client sent it, kept only when URI normalisation rewrote it. The
+    /// access line reports the normalised spelling -- that is what the gates, the file lookup and
+    /// the backend acted on -- so without this the client's own `//admin` is nowhere to be found.
+    raw_target: Option<Box<str>>,
     /// The origin failed and the answer going out is a stored body that has expired. pingora's
     /// phase says `Expired` either way -- a refetch that succeeded looks the same -- so this is what
     /// keeps `X-Cache: STALE` true on the path where the store, not the origin, answered.
@@ -211,6 +215,7 @@ impl Default for Ctx {
             permit: None,
             inflight: None,
             orig_target: None,
+            raw_target: None,
             stale_on_error: false,
             _active: None,
             compress: None,
@@ -413,6 +418,12 @@ impl ProxyHttp for Orbweb {
         // guard written on a prefix cannot be stepped around by spelling the slash twice. See
         // [`staticfile::normalize_path`]; it returns `None` for the ordinary request.
         if let Some(path) = staticfile::normalize_path(session.req_header().uri.path()) {
+            // The client's spelling is being rewritten away here and nothing downstream ever sees
+            // it again, so take it for the access line. An ordinary request never gets here, so
+            // the field costs an allocation only on the paths that were not already normal.
+            if ctx.raw_target.is_none() {
+                ctx.raw_target = Some(request_target(session).into_boxed_str());
+            }
             replace_path(session, &path);
         }
 
@@ -1172,6 +1183,12 @@ impl ProxyHttp for Orbweb {
             Some(original) => original.as_ref().into(),
             None => request_target(session).into(),
         };
+        // Only worth a field when it differs from what is being reported: normalisation is the
+        // reason this is kept at all, and a target it did not touch says nothing.
+        let raw = ctx
+            .raw_target
+            .as_deref()
+            .filter(|raw| *raw != target.as_ref());
         let header = |name: http::HeaderName| {
             req.headers
                 .get(name)
@@ -1194,6 +1211,7 @@ impl ProxyHttp for Orbweb {
                 .unwrap_or("-"),
             method: req.method.as_str(),
             path: &target,
+            raw_target: raw,
             proto: version_of(req.version),
             status,
             upstream: ctx.group.as_ref().map(|g| g.name.as_str()).unwrap_or("-"),

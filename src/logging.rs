@@ -50,6 +50,10 @@ pub struct AccessFields<'a> {
     pub method: &'a str,
     /// Path plus query as requested.
     pub path: &'a str,
+    /// The target as the client sent it, present only when URI normalisation rewrote it. `path` is
+    /// what every gate, the file lookup and the backend acted on; this is the one place `//` and
+    /// `%2e` survive into the log, which is where an operator goes to ask what was actually sent.
+    pub raw_target: Option<&'a str>,
     /// `HTTP/1.1`, `HTTP/2.0`, …
     pub proto: &'a str,
     pub status: u16,
@@ -106,9 +110,10 @@ fn push_kv(dst: &mut String, key: &str, value: &str) {
 }
 
 /// `[time] client - user "METHOD path proto" status sent "referer" "ua"`, then a `key=value`
-/// tail (`listener= site= location= upstream= backend= rt= ut= recv= attempts=`, plus `err="…"`
-/// when the request failed). One line, no trailing newline; the timestamp is taken here, i.e.
-/// when the request finished.
+/// tail (`raw_target= listener= site= location= upstream= backend= rt= ut= recv= attempts=`, plus
+/// `err="…"` when the request failed). `raw_target=` is only there when normalisation changed the
+/// target. One line, no trailing newline; the timestamp is taken here, i.e. when the request
+/// finished.
 ///
 /// The timestamp leads, which is the one place the line leaves nginx's `combined` order: the
 /// JSON format's `time` is the first key too, and a log file is read, `tail`ed and `sort`ed by
@@ -129,6 +134,11 @@ pub fn format_text(f: &AccessFields<'_>) -> String {
     push_quoted(&mut line, f.referer.unwrap_or("-"));
     line.push(' ');
     push_quoted(&mut line, f.user_agent.unwrap_or("-"));
+    // First in the tail: it belongs to the request line just quoted, and a reader scanning for
+    // "what did the client send" finds it next to the answer.
+    if let Some(raw) = f.raw_target {
+        push_kv(&mut line, "raw_target", raw);
+    }
     push_kv(&mut line, "listener", f.listener);
     push_kv(&mut line, "site", f.site);
     push_kv(&mut line, "location", f.location);
@@ -188,7 +198,7 @@ pub fn format_json(f: &AccessFields<'_>) -> String {
     }
 }
 
-/// [`AccessFields`] as the twenty-key object, written as it is walked.
+/// [`AccessFields`] as the twenty-one-key object, written as it is walked.
 struct Line<'a>(&'a AccessFields<'a>);
 
 impl serde::Serialize for Line<'_> {
@@ -196,7 +206,7 @@ impl serde::Serialize for Line<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
         let f = self.0;
-        let mut map = serializer.serialize_map(Some(20))?;
+        let mut map = serializer.serialize_map(Some(21))?;
         map.serialize_entry("time", &Local::now().to_rfc3339())?;
         map.serialize_entry("listener", f.listener)?;
         map.serialize_entry("client", f.client)?;
@@ -204,6 +214,7 @@ impl serde::Serialize for Line<'_> {
         map.serialize_entry("location", f.location)?;
         map.serialize_entry("method", f.method)?;
         map.serialize_entry("path", f.path)?;
+        map.serialize_entry("raw_target", &f.raw_target)?;
         map.serialize_entry("proto", f.proto)?;
         map.serialize_entry("status", &f.status)?;
         map.serialize_entry("upstream", f.upstream)?;
@@ -521,6 +532,7 @@ mod tests {
             location: "/api",
             method: "GET",
             path: "/api/v1/items?page=2",
+            raw_target: None,
             proto: "HTTP/1.1",
             status: 200,
             upstream: "api",
@@ -535,6 +547,31 @@ mod tests {
             user_agent: Some("curl/8.0"),
             err: None,
         }
+    }
+
+    /// The log is the only place the client's own spelling can still be read, and only for the
+    /// requests where normalisation had something to change -- `//admin` is exactly the spelling an
+    /// operator is looking for when a guard did not fire the way they expected.
+    #[test]
+    fn the_clients_own_spelling_is_reported_only_when_it_was_changed() {
+        let plain = line(LogFormat::Text, &fields());
+        assert!(!plain.contains("raw_target"), "{plain}");
+
+        let mut f = fields();
+        f.raw_target = Some("//api/v1/items?page=2");
+        let text = line(LogFormat::Text, &f);
+        assert!(
+            text.contains(" raw_target=//api/v1/items?page=2 listener=http "),
+            "{text}"
+        );
+
+        let json: Value = serde_json::from_str(&line(LogFormat::Json, &f)).expect("json");
+        assert_eq!(json["raw_target"], "//api/v1/items?page=2");
+        let json: Value = serde_json::from_str(&line(LogFormat::Json, &fields())).expect("json");
+        assert!(
+            json["raw_target"].is_null(),
+            "the key is always there, so shippers keep one mapping"
+        );
     }
 
     /// A unique scratch directory below the system temp dir; tests run in parallel.
@@ -650,7 +687,7 @@ mod tests {
         assert_eq!(entry["err"], Value::Null);
         let time = want_str("time");
         chrono::DateTime::parse_from_rfc3339(time).expect("time is RFC 3339 with an offset");
-        assert_eq!(entry.len(), 20);
+        assert_eq!(entry.len(), 21);
 
         // The keys come out in the order the field table in `docs/04-features.md` lists them, not
         // in the order a `Map` sorts them into, so the line read left to right matches the table an

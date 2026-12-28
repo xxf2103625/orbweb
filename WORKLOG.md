@@ -1704,3 +1704,13 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 交接(`17:54:28` drop-in → `17:54:32` 接棒进程站好 + QUIT → `17:54:41` 三口已在手工接棒进程 3280827 → `17:54:48` systemd 接手 → `17:55:01` 删 drop-in):`MainPID` = pid 文件 = **3280919**,80/443/18080 同一个 pid。`/status` 的 `handover` 自己把耗时讲完:`Bootstrap 6ms` → `BootstrapComplete 1010ms`(监听 fd 到手)→ `Running 1423ms` → `admin_api 5056ms`(等旧进程排空才拿到管理口,`grace_period` 是下限)。
 - **这一轮探针把两次交接都盖住了**:`SAMPLES=240`(约 120 秒)的四条并行循环 `p80host 240/240`、`p80ip 240/240`、`p443 240/240`、`p18080 240/240`,0 个 `000`、0 个 5xx —— 6.63 那个「第二次交接没读数」的空档补上了。
 - 443 从 2 个 worker 变 3 个,部署机 是 4 核:80 口那一份算力几乎全给了 443,而 80 上六个站点里三个是 `redirect_https: true`,一条 301 用不满一个线程。要再核一次口径的话:`/status.listeners[].threads` 是在听的数,`orbweb check` 不打这个数。
+
+### 6.65 访问日志补回客户端原样的请求目标,`$request_uri` 的口径写清(已执行)
+
+**结论:归一化把 `//`、`%2e`、`..` 折掉之后,原始拼写在服务端一处都不剩 —— 排障时问「客户端到底发了什么」没处问。补一格 `raw_target=`,只在归一化真改过路径时出现;顺带把 `$request_uri` 与 nginx 同名变量的差别写进文档。**
+
+- 起因是核 `//` 的口径时把 nginx 读到了源码:它的 `$request`(访问日志)与 `$request_uri` 都是客户端原样,orbweb 这两处都是归一化之后。而「内部用归一化那份」这件事 nginx 今天也一样:请求行解析器在斜杠后再遇斜杠就置 `complex_uri`,合并动作在 `ngx_http_parse_complex_uri` 里(`merge_slashes` 开着就不写这一个斜杠),并且 `r->valid_unparsed_uri = r->empty_path_in_uri ? 0 : 1` 把原始串判成不可复用 —— 于是 `proxy_pass` 不带 URI 时回源用 `$uri`,默认缓存键也是 `$scheme$proxy_host$uri$is_args$args`。两边真正的差只剩「原始拼写留不留」这一件,orbweb 是丢了。
+- 修法:`Ctx::raw_target` 只在 `normalize_path` 返回 `Some` 的那一支里取一次 `request_target`(普通请求根本不进这一支,零分配),日志侧 `AccessFields::raw_target` 再过滤一次:与被记录的 `path` 相同就不带。text 格式把它放在 `key=value` 尾巴的第一格(紧跟引号里那条请求行,找「客户端发了什么」的人就在旁边);JSON 是 `path` 之后的 `raw_target`,没改过是 `null` —— 键数 20 → 21,每行形状照旧,采集端不用改映射。
+- 另一处与 nginx 的差**留在文档里而不是改代码**:`$request_uri` 这里是归一化后的那份,所以 `redirect_https` 的 301 会把 `//x//y` 写成 `/x/y`,nginx 会原样带过去。改成 nginx 那份反而要让 `$request_uri` 与缓存键、回源重新分家,正是 ctrl.blog 记的 BunnyCDN 无限重定向环的形状(缓存按归一化的存、回源按原始的发,后端对两者答案不同就永久错发)。口径定死:**内部一律归一化,原始拼写只留在日志这一格。**
+- 复验:单测 `the_clients_own_spelling_is_reported_only_when_it_was_changed`(没改过的请求 text 里不出现这一格、改过的出现在请求行旁边;JSON 两种情况分别是值与 `null`);真机两站点(text 与 json 两种格式)逐条对上 `/a/b`、`/a//b`、`//a/b`、`/%2e/a`、`/a/./b`、`/a/../b`、`/a/../../b`、`/a//./b`、`/a%2F%2Fb`、`//admin/./secret.txt`:原样的 `null`/无此格,改过的原样进 `raw_target`。**踩到一个探针自己的坑:curl 默认就吃掉 `.`/`..` 段,要 `--path-as-is` 才发得出来**(`//` 它不吃,所以斜杠那一类一直看得见)。`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features -- -D warnings` 无告警、`cargo test` 284 过 0 败。
+- 文档:`docs/04` 变量表(`$request_uri` 那格改成「归一化之后」并点名与 nginx 的差别)、归一化那一段、text 与 JSON 两张字段表、JSON 键数 20 → 21。

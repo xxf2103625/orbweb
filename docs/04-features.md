@@ -31,7 +31,7 @@ Host 取值顺序:`Host` 请求头 → 请求 URI 的 authority(H2 的 `:authori
 
 ## location 优先级
 
-匹配对象是**归一化之后的请求路径**,不含 query。`staticfile::normalize_path` 在查站点之前跑一次,做的是 nginx 在 find-config 之前那一步:percent-decode → 合并重复斜杠(`merge_slashes` 默认开)→ 解 `.`/`..`(`..` 到根就不动)→ 按 URI 规则重新转义写回请求。之后 location 匹配、静态文件映射、`rewrite` 目标、转发给后端的请求行与访问日志读的都是这一份,所以 `//admin/x`、`/%2fadmin/x`、`/x/../admin/x`、`/./admin/x` 全都落在 `/admin/` 那条 location 上,它身上的守卫绕不过去;而 `/admin//` 结尾的那个斜杠会保留下来,因为它决定的是重定向、目录首页还是普通文件。已经长成这个样子的请求(绝大多数)原样不动,不付解码与重新分配的代价;解码出来不是合法 UTF-8 的字节按 `%XX` 写回,所以一个乱码前缀也保不住它的重复斜杠。
+匹配对象是**归一化之后的请求路径**,不含 query。`staticfile::normalize_path` 在查站点之前跑一次,做的是 nginx 在 find-config 之前那一步:percent-decode → 合并重复斜杠(`merge_slashes` 默认开)→ 解 `.`/`..`(`..` 到根就不动)→ 按 URI 规则重新转义写回请求。之后 location 匹配、静态文件映射、`rewrite` 目标、转发给后端的请求行与访问日志读的都是这一份,所以 `//admin/x`、`/%2fadmin/x`、`/x/../admin/x`、`/./admin/x` 全都落在 `/admin/` 那条 location 上,它身上的守卫绕不过去;而 `/admin//` 结尾的那个斜杠会保留下来,因为它决定的是重定向、目录首页还是普通文件。原始拼写不因此丢掉:归一化真的改过路径时,访问行额外补一格 `raw_target=`(见下面的日志格式)。已经长成这个样子的请求(绝大多数)原样不动,不付解码与重新分配的代价;解码出来不是合法 UTF-8 的字节按 `%XX` 写回,所以一个乱码前缀也保不住它的重复斜杠。
 
 编码变体不绕过守卫的另一半原因是两边共用 `staticfile::decode_path`:`/%61dmin/secret.txt` 与 `/admin/…` 是同一条路径。`$uri` 仍是「解码后的路径再转义」(`proxy.rs::routing_path`),转义集合含 `%`,所以 `/a%25b` 走完一圈还叫同一个名字。
 
@@ -143,7 +143,7 @@ rewrite: {to: "https://$host/new", status: 301}   # 外部跳转,status 缺省 3
 | `$scheme` | `https`(该连接走了 TLS)或 `http` |
 | `$uri` / `$path` | 解码后的路径,再按 URI 规则重新转义(`$host` 用的小写形式;`/café` → `/caf%C3%A9`) |
 | `$query` | 客户端 query,不含 `?` |
-| `$request_uri` | `path?query` 原样拼接 |
+| `$request_uri` | **归一化之后**的 `path?query` 拼接。与 nginx 同名变量不同:nginx 的是客户端原样那一份,这里的是各道门禁、文件映射与后端实际读的那一份。所以 `redirect_https` 的 301 会把 `//x//y` 写成 `/x/y`,nginx 会原样带过去 |
 
 未知变量名(`$foo`)**原样留在目标里**,让拼写错误暴露在响应里而不是悄悄消失;结尾一个孤立的 `$` 当字面量。
 
@@ -742,6 +742,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `status` | 实际发给客户端的状态码 |
 | `sent` | 发给客户端的 body 字节数(不含响应头) |
 | `"referer"` `"user_agent"` | 请求头原值,缺失是 `-` |
+| `raw_target=` | **只在归一化改过请求路径时出现**:客户端原样发的 `path?query`(`//admin`、`/%2e/admin` 这类)。正文里引号那一格是归一化之后、rewrite 之前的形式,那才是门禁、文件映射与后端真正读到的;这一格保留原样,免得排障时看不见客户端到底发了什么 |
 | `listener=` | listener 的 `id` |
 | `site=` | 站点名,未命中站点是 `-` |
 | `location=` | 生效 location 的 `path`(**配置里的模式本身**,不是命中后的路径),未选是 `-` |
@@ -757,7 +758,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 
 ### JSON 格式
 
-一个对象,无缩进,固定 20 个键;可选字段缺失时是 `null`(每行形状一致,便于采集端建映射)。
+一个对象,无缩进,固定 21 个键;可选字段缺失时是 `null`(每行形状一致,便于采集端建映射)。
 
 | 键 | 类型 | 含义 |
 | --- | --- | --- |
@@ -768,6 +769,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `location` | string | 生效 location 的 `path` 或 `-` |
 | `method` | string | 请求方法 |
 | `path` | string | `path?query`,rewrite 前 |
+| `raw_target` | string\|null | 客户端原样发的 `path?query`,仅归一化改过时非 `null` |
 | `proto` | string | `HTTP/1.1`、`HTTP/2.0` 等 |
 | `status` | number | 发给客户端的状态码 |
 | `upstream` | string | upstream 组名或 `-` |
