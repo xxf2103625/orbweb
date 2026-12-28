@@ -3,40 +3,7 @@
 *.sock
 .DS_Store
 .idea/
-tmp/*.log
-tmp/*.out
-tmp/tls/
-# Scratch space for the end-to-end runs. The harness itself is tracked — the docs tell you to
-# run it — everything else in there (logs, generated fixtures, the live config copies) is not.
+# Everything under tmp/ is local: the end-to-end harness, the base configs it writes, and every
+# log, generated fixture and last-good copy a run leaves behind. docs/06 lists the harness
+# commands, but the directory does not ship with the repository -- copy it to a new machine.
 /tmp/*
-!tmp/m2_check.sh
-!tmp/m2.yaml
-!tmp/cache_check.sh
-!tmp/cache.yaml
-!tmp/m3_check.sh
-!tmp/m3.yaml
-!tmp/watch_check.sh
-!tmp/watch.yaml
-!tmp/watch.d/
-!tmp/watch.d/10-site.yaml
-!tmp/echo.py
-!tmp/acme_check.sh
-!tmp/dns01_check.sh
-!tmp/metrics_check.sh
-!tmp/logs_check.sh
-!tmp/m3.d/
-!tmp/m3.d/10-site.yaml
-!tmp/upgrade_check.sh
-!tmp/fb_check.sh
-!tmp/bench_linux.sh
-!tmp/x_alloc.sh
-!tmp/x_cost.sh
-!tmp/ws_check.sh
-!tmp/ws.yaml
-!tmp/ws_echo.py
-!tmp/ws_client.py
-!tmp/h2_check.sh
-!tmp/h2.yaml
-!tmp/ui-preview.yaml
-!tmp/proxy_profile.sh
-!tmp/deploy_probe.sh

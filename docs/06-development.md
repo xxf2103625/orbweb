@@ -13,6 +13,7 @@ cd web && pnpm install           # 前端依赖(只有 `web/` 需要 node)
 cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
 cd web && pnpm test              # 前端单元(vitest,214 项)
 cd web && pnpm lint              # oxlint
+# 下面这些 ./tmp/*.sh 不随仓库分发:`.gitignore` 用 `/tmp/*` 忽略整个 tmp/,换机器要先把它拷过去
 ./tmp/m2_check.sh                # 端到端:325 项 curl 断言,约 90 秒
 ./tmp/cache_check.sh             # 响应缓存:173 项断言,约 70 秒
 ./tmp/watch_check.sh             # 配置 watcher:31 项断言(Linux 与 macOS 各 31),约 70 秒
