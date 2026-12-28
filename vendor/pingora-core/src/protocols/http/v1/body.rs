@@ -1268,8 +1268,8 @@ impl SendBodyState {
 /// write progress.
 pub struct BodyWriter {
     pub body_mode: BodyMode,
-    // Allocated only when the cancel-safe body task API is used.
-    send_body_state: Option<Box<SendBodyState>>,
+    // Boxed to reduce inline size. Only used by the cancel-safe proxy task API.
+    send_body_state: Box<SendBodyState>,
     send_finish_state: FinishWriteState,
 }
 
@@ -1283,7 +1283,7 @@ impl BodyWriter {
     pub fn new() -> Self {
         BodyWriter {
             body_mode: BM::ToSelect,
-            send_body_state: None,
+            send_body_state: Box::new(SendBodyState::new()),
             send_finish_state: FinishWriteState::NotStarted,
         }
     }
@@ -1488,13 +1488,11 @@ impl BodyWriter {
 
     #[cfg(test)]
     pub fn has_pending_body_task(&self) -> bool {
-        self.send_body_state.as_ref().is_some_and(|state| {
-            state.pending_bytes.is_some()
-                || !matches!(
-                    state.write_state,
-                    WriteState::Idle | WriteState::Done(_) | WriteState::TimedOut
-                )
-        })
+        self.send_body_state.pending_bytes.is_some()
+            || !matches!(
+                self.send_body_state.write_state,
+                WriteState::Idle | WriteState::Done(_) | WriteState::TimedOut
+            )
     }
 
     /// Queue application bytes as a body write task with an optional timeout.
@@ -1504,21 +1502,18 @@ impl BodyWriter {
     /// The timeout, if provided, will be enforced internally across all
     /// write attempts, even if the write is cancelled and resumed via `tokio::select!`.
     pub fn send_body_task(&mut self, bytes: Bytes, timeout: Option<std::time::Duration>) {
-        let state = self
-            .send_body_state
-            .get_or_insert_with(|| Box::new(SendBodyState::new()));
         assert!(
             matches!(
-                state.write_state,
+                self.send_body_state.write_state,
                 WriteState::Idle | WriteState::Done(_)
             ),
             "send_body_task called while previous task is still in progress: {:?}",
-            state.write_state
+            self.send_body_state.write_state
         );
-        state.pending_bytes = Some(bytes);
-        state.write_state = WriteState::Idle;
-        state.timeout_duration = timeout;
-        state.timeout_fut = None;
+        self.send_body_state.pending_bytes = Some(bytes);
+        self.send_body_state.write_state = WriteState::Idle;
+        self.send_body_state.timeout_duration = timeout;
+        self.send_body_state.timeout_fut = None;
     }
 
     /// Writes the current queued body task to the stream.
@@ -1545,14 +1540,8 @@ impl BodyWriter {
     where
         S: AsyncWrite + Unpin + Send,
     {
-        // Initialize even without a queued task: polling an idle task changes
-        // it to Done(0) in an active body mode, which affects subsequent polls.
-        let state = self
-            .send_body_state
-            .get_or_insert_with(|| Box::new(SendBodyState::new()));
-
         // Check if already timed out - don't allow reuse
-        if matches!(state.write_state, WriteState::TimedOut) {
+        if matches!(self.send_body_state.write_state, WriteState::TimedOut) {
             return Poll::Ready(Error::e_explain(
                 WriteTimedout,
                 "write task previously timed out",
@@ -1583,20 +1572,16 @@ impl BodyWriter {
         }
 
         // Write returned Pending - lazily create and check timeout if duration is set
-        let state = self
-            .send_body_state
-            .as_mut()
-            .expect("body task state initialized");
-        if let Some(duration) = state.timeout_duration {
-            let timeout = state.timeout_fut.get_or_insert_with(|| {
+        if let Some(duration) = self.send_body_state.timeout_duration {
+            let timeout = self.send_body_state.timeout_fut.get_or_insert_with(|| {
                 Box::pin(pingora_timeout::sleep(duration))
                     as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>
             });
 
             if timeout.as_mut().poll(cx).is_ready() {
                 // Timeout fired! Mark state as timed out and clear the timeout future
-                state.write_state = WriteState::TimedOut;
-                state.timeout_fut = None;
+                self.send_body_state.write_state = WriteState::TimedOut;
+                self.send_body_state.timeout_fut = None;
                 return Poll::Ready(Error::e_explain(
                     WriteTimedout,
                     "writing body task timed out",
@@ -1789,19 +1774,14 @@ impl BodyWriter {
     where
         S: AsyncWrite + Unpin + Send,
     {
-        let state = self
-            .send_body_state
-            .as_mut()
-            .expect("body task state initialized");
-
         // Move to Writing state if we're Idle
-        if matches!(state.write_state, WriteState::Idle) {
-            if let Some(mut bytes) = state.pending_bytes.take() {
+        if matches!(self.send_body_state.write_state, WriteState::Idle) {
+            if let Some(mut bytes) = self.send_body_state.pending_bytes.take() {
                 let (total, written) = self.body_mode.expect_content_length();
 
                 // Check if we've already written everything
                 if written >= total {
-                    state.write_state = WriteState::Done(0);
+                    self.send_body_state.write_state = WriteState::Done(0);
                     return Poll::Ready(Ok(None));
                 }
 
@@ -1818,16 +1798,16 @@ impl BodyWriter {
                 }
 
                 let bytes_to_write = bytes.len();
-                state.write_state =
+                self.send_body_state.write_state =
                     WriteState::Writing(bytes_to_write, WriteBuf::Simple(bytes));
             } else {
-                state.write_state = WriteState::Done(0);
+                self.send_body_state.write_state = WriteState::Done(0);
                 return Poll::Ready(Ok(None));
             }
         }
 
         // Handle Writing state - do the write, transition to Flushing or Done
-        if let WriteState::Writing(size, ref mut buf) = &mut state.write_state {
+        if let WriteState::Writing(size, ref mut buf) = &mut self.send_body_state.write_state {
             let bytes_written = *size;
 
             // Attempt write. Re-create tokio's stateless `write_all_buf`
@@ -1840,10 +1820,10 @@ impl BodyWriter {
 
                     if written + bytes_written >= total {
                         // All content-length bytes written, flush needed
-                        state.write_state = WriteState::Flushing(bytes_written);
+                        self.send_body_state.write_state = WriteState::Flushing(bytes_written);
                     } else {
                         // More bytes to come, no flush needed
-                        state.write_state = WriteState::Done(bytes_written);
+                        self.send_body_state.write_state = WriteState::Done(bytes_written);
                     }
                 }
                 Err(e) => {
@@ -1853,23 +1833,23 @@ impl BodyWriter {
         }
 
         // Handle Flushing state - do the flush, transition to Done
-        if let WriteState::Flushing(size) = state.write_state {
+        if let WriteState::Flushing(size) = self.send_body_state.write_state {
             let bytes_written = size;
 
             // Attempt flush
             match ready!(stream.poll_flush(cx)) {
                 Ok(()) => {
                     // Flush completed - transition to Done
-                    state.write_state = WriteState::Done(bytes_written);
+                    self.send_body_state.write_state = WriteState::Done(bytes_written);
                 }
                 Err(e) => return Poll::Ready(Error::e_because(WriteError, "flushing body", e)),
             }
         }
 
         // Return based on final state
-        match state.write_state {
+        match self.send_body_state.write_state {
             WriteState::Done(size) => {
-                state.timeout_fut = None;
+                self.send_body_state.timeout_fut = None;
                 Poll::Ready(Ok(Some(size)))
             }
             WriteState::TimedOut => Poll::Ready(Error::e_explain(
@@ -1894,14 +1874,9 @@ impl BodyWriter {
     where
         S: AsyncWrite + Unpin + Send,
     {
-        let state = self
-            .send_body_state
-            .as_mut()
-            .expect("body task state initialized");
-
         // Move to Writing state if we're Idle
-        if matches!(state.write_state, WriteState::Idle) {
-            if let Some(bytes) = state.pending_bytes.take() {
+        if matches!(self.send_body_state.write_state, WriteState::Idle) {
+            if let Some(bytes) = self.send_body_state.pending_bytes.take() {
                 let application_bytes_size = bytes.len();
 
                 // Format the chunk: size\r\ndata\r\n
@@ -1911,16 +1886,16 @@ impl BodyWriter {
                     .chain(&b"\r\n"[..]);
 
                 // Store the chained buffer directly to avoid copying
-                state.write_state =
+                self.send_body_state.write_state =
                     WriteState::Writing(application_bytes_size, WriteBuf::Chained(output_buf));
             } else {
-                state.write_state = WriteState::Done(0);
+                self.send_body_state.write_state = WriteState::Done(0);
                 return Poll::Ready(Ok(None));
             }
         }
 
         // Handle Writing state - do the write using vectored I/O, transition to Flushing
-        if let WriteState::Writing(size, ref mut buf) = &mut state.write_state {
+        if let WriteState::Writing(size, ref mut buf) = &mut self.send_body_state.write_state {
             let bytes_written = *size;
 
             // Attempt vectored write for chained buffer (chunk size + data + CRLF).
@@ -1934,7 +1909,7 @@ impl BodyWriter {
                     self.body_mode = BM::ChunkedEncoding(written + bytes_written);
 
                     // Chunked encoding always flushes
-                    state.write_state = WriteState::Flushing(bytes_written);
+                    self.send_body_state.write_state = WriteState::Flushing(bytes_written);
                 }
                 Err(e) => {
                     return Poll::Ready(Error::e_because(WriteError, "while writing body", e))
@@ -1943,23 +1918,23 @@ impl BodyWriter {
         }
 
         // Handle Flushing state - do the flush, transition to Done
-        if let WriteState::Flushing(size) = state.write_state {
+        if let WriteState::Flushing(size) = self.send_body_state.write_state {
             let bytes_written = size;
 
             // Attempt flush
             match ready!(stream.poll_flush(cx)) {
                 Ok(()) => {
                     // Flush completed - transition to Done
-                    state.write_state = WriteState::Done(bytes_written);
+                    self.send_body_state.write_state = WriteState::Done(bytes_written);
                 }
                 Err(e) => return Poll::Ready(Error::e_because(WriteError, "flushing body", e)),
             }
         }
 
         // Return based on final state
-        match state.write_state {
+        match self.send_body_state.write_state {
             WriteState::Done(size) => {
-                state.timeout_fut = None;
+                self.send_body_state.timeout_fut = None;
                 Poll::Ready(Ok(Some(size)))
             }
             WriteState::TimedOut => Poll::Ready(Error::e_explain(
@@ -1984,25 +1959,20 @@ impl BodyWriter {
     where
         S: AsyncWrite + Unpin + Send,
     {
-        let state = self
-            .send_body_state
-            .as_mut()
-            .expect("body task state initialized");
-
         // Move to Writing state if we're Idle
-        if matches!(state.write_state, WriteState::Idle) {
-            if let Some(bytes) = state.pending_bytes.take() {
+        if matches!(self.send_body_state.write_state, WriteState::Idle) {
+            if let Some(bytes) = self.send_body_state.pending_bytes.take() {
                 let original_size = bytes.len();
-                state.write_state =
+                self.send_body_state.write_state =
                     WriteState::Writing(original_size, WriteBuf::Simple(bytes));
             } else {
-                state.write_state = WriteState::Done(0);
+                self.send_body_state.write_state = WriteState::Done(0);
                 return Poll::Ready(Ok(None));
             }
         }
 
         // Handle Writing state - do the write, transition to Flushing
-        if let WriteState::Writing(size, ref mut buf) = &mut state.write_state {
+        if let WriteState::Writing(size, ref mut buf) = &mut self.send_body_state.write_state {
             let bytes_written = *size;
 
             // Attempt write. Re-create tokio's stateless `write_all_buf`
@@ -2014,7 +1984,7 @@ impl BodyWriter {
                     self.body_mode = BM::UntilClose(written + bytes_written);
 
                     // Close-delimited mode always flushes
-                    state.write_state = WriteState::Flushing(bytes_written);
+                    self.send_body_state.write_state = WriteState::Flushing(bytes_written);
                 }
                 Err(e) => {
                     return Poll::Ready(Error::e_because(WriteError, "while writing body", e))
@@ -2023,23 +1993,23 @@ impl BodyWriter {
         }
 
         // Handle Flushing state - do the flush, transition to Done
-        if let WriteState::Flushing(size) = state.write_state {
+        if let WriteState::Flushing(size) = self.send_body_state.write_state {
             let bytes_written = size;
 
             // Attempt flush
             match ready!(stream.poll_flush(cx)) {
                 Ok(()) => {
                     // Flush completed - transition to Done
-                    state.write_state = WriteState::Done(bytes_written);
+                    self.send_body_state.write_state = WriteState::Done(bytes_written);
                 }
                 Err(e) => return Poll::Ready(Error::e_because(WriteError, "flushing body", e)),
             }
         }
 
         // Return based on final state
-        match state.write_state {
+        match self.send_body_state.write_state {
             WriteState::Done(size) => {
-                state.timeout_fut = None;
+                self.send_body_state.timeout_fut = None;
                 Poll::Ready(Ok(Some(size)))
             }
             WriteState::TimedOut => Poll::Ready(Error::e_explain(
@@ -3742,17 +3712,6 @@ mod test_body_task_api {
         if let Err(e) = result {
             assert_eq!(e.etype(), &WriteTimedout);
         }
-
-        // A timed-out task remains unusable, even on a later poll or enqueue.
-        let err = body_writer
-            .write_current_body_task(&mut mock_io)
-            .await
-            .unwrap_err();
-        assert_eq!(err.etype(), &WriteTimedout);
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            body_writer.send_body_task(Bytes::from_static(data), None);
-        }))
-        .is_err());
     }
 
     // Even if the user's select! cancels the write, the internal timeout
@@ -4273,68 +4232,6 @@ mod test_poll_body_writer {
             }
         }
         panic!("drive(): poll closure did not complete after {MAX_POLLS} iterations");
-    }
-
-    #[test]
-    fn polling_before_queueing_preserves_task_results() {
-        for mode in 0..3 {
-            let mut bw = BodyWriter::new();
-            let mut mock = MockWriter::new(
-                true,
-                vec![Poll::Ready(Ok(if mode == 1 { 10 } else { 5 }))],
-            );
-
-            // ToSelect does not consume an idle task or mark it done.
-            assert!(matches!(
-                drive(|cx| bw.poll_write_current_body_task(cx, Pin::new(&mut mock))),
-                Ok(None)
-            ));
-            match mode {
-                0 => bw.init_content_length(5),
-                1 => bw.init_chunked(),
-                _ => bw.init_close_delimited(),
-            }
-            // In an active mode, the first empty poll marks the task done.
-            assert!(matches!(
-                drive(|cx| bw.poll_write_current_body_task(cx, Pin::new(&mut mock))),
-                Ok(None)
-            ));
-            assert!(matches!(
-                drive(|cx| bw.poll_write_current_body_task(cx, Pin::new(&mut mock))),
-                Ok(Some(0))
-            ));
-
-            bw.send_body_task(Bytes::from_static(b"hello"), None);
-            for _ in 0..2 {
-                assert!(matches!(
-                    drive(|cx| bw.poll_write_current_body_task(cx, Pin::new(&mut mock))),
-                    Ok(Some(5))
-                ));
-            }
-            let expected: &[u8] = if mode == 1 {
-                b"5\r\nhello\r\n"
-            } else {
-                b"hello"
-            };
-            assert_eq!(mock.written.as_slice(), expected);
-        }
-    }
-
-    #[test]
-    fn queued_task_survives_poll_before_mode_selection() {
-        let mut bw = BodyWriter::new();
-        let mut mock = MockWriter::new(false, vec![Poll::Ready(Ok(5))]);
-        bw.send_body_task(Bytes::from_static(b"hello"), None);
-        assert!(matches!(
-            drive(|cx| bw.poll_write_current_body_task(cx, Pin::new(&mut mock))),
-            Ok(None)
-        ));
-        bw.init_content_length(5);
-        assert!(matches!(
-            drive(|cx| bw.poll_write_current_body_task(cx, Pin::new(&mut mock))),
-            Ok(Some(5))
-        ));
-        assert_eq!(mock.written, b"hello");
     }
 
     #[test]

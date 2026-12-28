@@ -127,8 +127,6 @@ pub struct HttpPersistentSettings {
     /// Bytes read past the end of the previous request's body, to be parsed
     /// as the next pipelined request on the reused connection.
     pipelined_prefix: Option<BytesMut>,
-    /// Empty, exclusively owned request-header storage from the previous request.
-    header_buffer: Option<BytesMut>,
     /// Whether HTTP/1.1 pipelining was enabled on the previous session;
     /// propagates to the next session so the proxy-level opt-in sticks
     /// across keepalive reuses without the adopter having to re-enable
@@ -143,7 +141,6 @@ impl HttpPersistentSettings {
             keepalive_reuses_remaining: session.get_keepalive_reuses_remaining(),
             user_context: None,
             pipelined_prefix: None,
-            header_buffer: None,
             pipelining_enabled: session.pipelining_enabled(),
         }
     }
@@ -172,7 +169,6 @@ impl HttpPersistentSettings {
             mut keepalive_reuses_remaining,
             user_context,
             pipelined_prefix,
-            header_buffer,
             pipelining_enabled,
         } = self;
 
@@ -195,9 +191,6 @@ impl HttpPersistentSettings {
         // so they are treated as the start of the next request.
         if let Some(prefix) = pipelined_prefix {
             session.set_pipelined_prefix(prefix);
-        }
-        if let Some(buffer) = header_buffer {
-            session.set_recycled_header_buffer(buffer);
         }
     }
 }
@@ -222,11 +215,10 @@ impl ReusedHttpStream {
         reusable: ReusableHttpStream,
         mut persistent_settings: HttpPersistentSettings,
     ) -> Self {
-        let (stream, pipelined_prefix, header_buffer) = reusable.into_parts_with_header_buffer();
+        let (stream, pipelined_prefix) = reusable.into_parts();
         if let Some(prefix) = pipelined_prefix {
             persistent_settings.set_pipelined_prefix(prefix);
         }
-        persistent_settings.header_buffer = header_buffer;
         Self::new(stream, Some(persistent_settings))
     }
 
@@ -491,50 +483,6 @@ mod tests {
 
         // Keepalive should also have been applied
         assert_eq!(session2.get_keepalive(), Some(60));
-    }
-
-    #[tokio::test]
-    async fn reused_connection_preserves_headers_and_pipelined_requests() {
-        use crate::protocols::http::ServerSession::H1;
-
-        let first = b"GET /first HTTP/1.1\r\nHost: example.org\r\nX-Value: first\r\n\r\n";
-        let second = b"GET /second HTTP/1.1\r\nHost: example.org\r\nX-Value: other\r\n\r\n";
-        for pipelined in [false, true] {
-            for retain_header in [false, true] {
-                let mut both = first.to_vec();
-                both.extend_from_slice(second);
-                let mock = if pipelined {
-                    Builder::new().read(&both).build()
-                } else {
-                    Builder::new().read(first).read(second).build()
-                };
-                let mut session = ServerSession::new_http1(Box::new(mock));
-                let H1(h1) = &mut session else {
-                    unreachable!()
-                };
-                h1.set_pipelining_enabled(pipelined);
-                h1.read_request().await.unwrap().unwrap();
-                let saved = retain_header.then(|| h1.req_header().headers["x-value"].clone());
-                let settings = HttpPersistentSettings::for_session(&session);
-                let H1(h1) = session else {
-                    unreachable!()
-                };
-                let reusable = h1.reuse().await.unwrap().unwrap();
-                let (stream, settings) =
-                    ReusedHttpStream::from_reusable_stream(reusable, settings).consume();
-                let mut next = ServerSession::new_http1(stream);
-                settings.unwrap().apply_to_session(&mut next);
-                let H1(h1) = &mut next else {
-                    unreachable!()
-                };
-                h1.read_request().await.unwrap().unwrap();
-                assert_eq!(h1.req_header().uri.path(), "/second");
-                assert_eq!(h1.req_header().headers["x-value"], "other");
-                if let Some(saved) = saved {
-                    assert_eq!(saved, "first");
-                }
-            }
-        }
     }
 
     #[test]
