@@ -13,8 +13,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -1765,6 +1765,172 @@ fn same_program(pid: i32) -> Option<bool> {
     )
 }
 
+/// A `sockaddr_un` carries the path in `sun_path`, which is 108 bytes on Linux (104 on the BSDs)
+/// including the trailing NUL. pingora's receiving end does `UnixAddr::new(path).unwrap()` then
+/// `bind(...).unwrap()`, so a longer path is a panic -- inside `bootstrap()`, after the old process
+/// has been told to drain.
+const SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+
+/// Refuse a `--upgrade` whose receiving end cannot come up, *before* anyone is signalled. pingora
+/// unlinks the socket path unconditionally (a regular file sitting there is deleted), and both
+/// `bind()` and `fchmodat()` are `unwrap()`, so a missing/unwritable directory or an over-long path
+/// does not fail the start-up cleanly -- it panics inside `bootstrap()` while the old process is
+/// already draining. Checking first means the old process simply keeps serving.
+pub fn check_upgrade_sock(path: &Path) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileTypeExt;
+
+    let len = path.as_os_str().as_bytes().len();
+    if len > SUN_PATH_MAX {
+        return Err(format!(
+            "server.upgrade_sock: {} is {len} bytes; a unix socket path must be {SUN_PATH_MAX} or fewer",
+            path.display()
+        ));
+    }
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if !dir.is_dir() {
+        return Err(format!(
+            "server.upgrade_sock: {} would be created in {}, which is not a directory",
+            path.display(),
+            dir.display()
+        ));
+    }
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| format!("server.upgrade_sock: {} has an embedded NUL", dir.display()))?;
+    // SAFETY: access(2) with W_OK only asks a question about the path.
+    if unsafe { libc::access(c_dir.as_ptr(), libc::W_OK) } != 0 {
+        return Err(format!(
+            "server.upgrade_sock: {} is not writable by uid {}: {}",
+            dir.display(),
+            // SAFETY: geteuid(2) takes nothing and always succeeds.
+            unsafe { libc::geteuid() },
+            std::io::Error::last_os_error()
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.file_type().is_socket()
+    {
+        return Err(format!(
+            "server.upgrade_sock: {} exists and is not a socket; the handover would unlink it",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The lock that keeps two handovers apart: the socket path with `.lock` next to it.
+pub fn upgrade_lock_path(sock: &Path) -> PathBuf {
+    let mut name = sock.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// One handover at a time. pingora's receiving end unlinks the socket path before binding it, so two
+/// `--upgrade` processes started together fight over that name: the second takes it, the first waits
+/// for descriptors that went to the other one and then exits -- after having signalled the old
+/// process. The caller holds the returned file until its own receiving end has run, which is exactly
+/// the window the fight lives in.
+pub fn upgrade_lock(sock: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = upgrade_lock_path(sock);
+    // Nothing is ever written into this file -- it exists to be locked -- so `truncate` here is not
+    // discarding anything, it just keeps the file empty, which is what `create` alone will not do.
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("server.upgrade_sock: cannot open {}: {e}", path.display()))?;
+    // SAFETY: flock(2) on a fd we just opened; LOCK_NB so a contended lock answers us instead of
+    // blocking a start-up.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(format!(
+                "{} is held by another `--upgrade`: only one handover can run at a time",
+                path.display()
+            ));
+        }
+        return Err(format!("cannot lock {}: {e}", path.display()));
+    }
+    Ok(file)
+}
+
+/// The inode of the socket file sitting at `path`, if there is one.
+pub fn sock_inode(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_socket().then(|| meta.ino())
+}
+
+/// Has our own receiving end appeared on `sock`?
+///
+/// pingora unlinks the path and binds it inside `bootstrap()`, so "there is a socket here and it is
+/// not the one that was here before" is the proof that the bind happened. Probing with `connect()`
+/// is not an option: the receiving end accepts exactly one connection and reads the descriptors off
+/// it, so a probe would eat the handover it was checking for.
+pub fn upgrade_receiver_ready(sock: &Path, before: Option<u64>, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(ino) = sock_inode(sock)
+            && Some(ino) != before
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a `--upgrade` costs, phase by phase. pingora publishes the transitions
+/// (`Server::watch_execution_phase`); this only stamps how far from "we decided to take over" each
+/// one arrived, so a deploy can be read back from `/status` instead of transcribed from journald.
+static HANDOVER: OnceLock<Mutex<Handover>> = OnceLock::new();
+
+struct Handover {
+    from_pid: i32,
+    started: Instant,
+    phases: Vec<(String, u64)>,
+}
+
+/// Start the clock. A no-op if it is already running (a process only upgrades once).
+pub fn handover_begins(from_pid: i32) {
+    let _ = HANDOVER.set(Mutex::new(Handover {
+        from_pid,
+        started: Instant::now(),
+        phases: Vec::new(),
+    }));
+}
+
+/// Stamp one handover phase, keeping the first time each name is seen. A no-op in a process that did
+/// not start with `--upgrade`, which is why the admin service can call it on every bind.
+pub fn handover_phase(name: &str) {
+    let Some(slot) = HANDOVER.get() else { return };
+    let mut trace = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let ms = trace.started.elapsed().as_millis() as u64;
+    if !trace.phases.iter().any(|(seen, _)| seen == name) {
+        trace.phases.push((name.to_string(), ms));
+    }
+}
+
+/// `(from_pid, [(phase, ms since we decided to take over)])`, or `None` for a cold start.
+pub fn handover_trace() -> Option<(i32, Vec<(String, u64)>)> {
+    HANDOVER.get().map(|slot| {
+        let trace = slot.lock().unwrap_or_else(|e| e.into_inner());
+        (trace.from_pid, trace.phases.clone())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1804,6 +1970,104 @@ mod tests {
         // Not a pid at all.
         std::fs::write(&file, "not-a-pid\n").expect("write pid");
         assert_eq!(upgrade_source(&file), None);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn an_upgrade_socket_that_cannot_be_bound_is_refused_first() {
+        // Why this check exists: pingora's receiving end does `UnixAddr::new(path).unwrap()`,
+        // `bind(...).unwrap()` and `fchmodat(...).unwrap()`, and unlinks whatever is on the path
+        // before any of that. Anything not caught here is a panic inside `bootstrap()` -- with the
+        // old process already draining because the signal goes out on its own thread.
+        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        // A directory that is not there: bind() would fail with ENOENT.
+        let missing = dir.join("nope/orbweb.sock");
+        assert!(
+            check_upgrade_sock(&missing).is_err(),
+            "a missing directory is refused"
+        );
+
+        // A regular file on the path, which the handover would delete on its way past.
+        let sock = dir.join("orbweb.sock");
+        std::fs::write(&sock, "not a socket").expect("write");
+        assert!(
+            check_upgrade_sock(&sock).is_err(),
+            "a regular file in the way is refused"
+        );
+        std::fs::remove_file(&sock).expect("remove");
+
+        // A free path is fine, and so is the socket file a crashed process left behind -- that one
+        // is what the handover is allowed to unlink.
+        assert!(check_upgrade_sock(&sock).is_ok(), "a free path is accepted");
+        std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        assert!(
+            check_upgrade_sock(&sock).is_ok(),
+            "a leftover socket is not a reason to refuse"
+        );
+
+        // Longer than `sun_path` holds: `UnixAddr::new` would panic on it.
+        let long = dir.join(format!("{}.sock", "l".repeat(120)));
+        assert!(
+            check_upgrade_sock(&long).is_err(),
+            "a path that cannot fit in a sockaddr_un is refused"
+        );
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn only_one_handover_runs_at_a_time() {
+        // Two `--upgrade` processes started together fight over the socket path pingora unlinks and
+        // rebinds; the loser exits after having signalled the old process.
+        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let sock = dir.join("orbweb.sock");
+        let first = upgrade_lock(&sock).expect("first lock");
+        assert!(
+            upgrade_lock_path(&sock).exists(),
+            "the lock lives next to the socket"
+        );
+        let err = upgrade_lock(&sock).expect_err("the second cannot get in");
+        assert!(
+            err.contains("another `--upgrade`"),
+            "says who holds it: {err}"
+        );
+        drop(first);
+        upgrade_lock(&sock).expect("the window closes and the lock is free again");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn the_receiving_end_is_ready_when_the_path_holds_a_new_socket() {
+        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let sock = dir.join("orbweb.sock");
+        // Nothing on the path: not ready, and the wait has to be waited out rather than skipped.
+        let started = std::time::Instant::now();
+        assert!(
+            !upgrade_receiver_ready(&sock, None, Duration::from_millis(120)),
+            "no socket is not ready"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the wait is honoured"
+        );
+        // A socket appears, which is what pingora's bootstrap does.
+        std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let inode = sock_inode(&sock).expect("a socket has an inode");
+        assert!(
+            upgrade_receiver_ready(&sock, None, Duration::from_secs(1)),
+            "a socket where there was none is the signal"
+        );
+        // The inode we already knew about is not: signalling on a leftover is signalling at nothing.
+        assert!(
+            !upgrade_receiver_ready(&sock, Some(inode), Duration::from_millis(120)),
+            "the same inode is not a new receiving end"
+        );
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 

@@ -355,42 +355,11 @@ impl AdminService {
     }
 
     async fn serve_socket(&self, path: PathBuf, mut shutdown: ShutdownWatch) {
-        // A live process owns the name: taking it would leave that one serving on an unlinked
-        // inode while this one answers on the path, which is two processes and one socket file.
-        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
-            log::error!(
-                "admin: something is already listening on {}; stop it first",
-                path.display()
-            );
+        let Some(listener) = bind_waiting_unix(&path, self.bind_wait, &mut shutdown).await else {
             return;
-        }
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_socket() => {
-                // Nothing answered the probe, so this is a file a crashed process left behind:
-                // removing it is what makes the next start-up work without someone logging in.
-                log::warn!("admin: removing the stale socket file {}", path.display());
-                if let Err(e) = std::fs::remove_file(&path) {
-                    log::error!("admin: cannot remove {}: {e}", path.display());
-                    return;
-                }
-            }
-            Ok(_) => {
-                log::error!("admin: {} exists and is not a socket", path.display());
-                return;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                log::error!("admin: cannot inspect {}: {e}", path.display());
-                return;
-            }
-        }
-        let listener = match UnixListener::bind(&path) {
-            Ok(listener) => listener,
-            Err(e) => {
-                log::error!("admin: cannot bind unix:{}: {e}", path.display());
-                return;
-            }
         };
+        // Part of a handover's cost, and the one a deploy actually measures with curl.
+        crate::reload::handover_phase("admin_api");
         // This API rewrites the configuration, so the socket is not another user's to talk to:
         // the file mode is the access control a unix listener has.
         if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
@@ -936,7 +905,10 @@ async fn bind_waiting(
     let mut waiting = false;
     loop {
         match TcpListener::bind(listen).await {
-            Ok(listener) => return Some(listener),
+            Ok(listener) => {
+                crate::reload::handover_phase("admin_api");
+                return Some(listener);
+            }
             Err(e) => {
                 if tokio::time::Instant::now() >= deadline {
                     // A management port we cannot bind must not take the proxy down with it.
@@ -944,7 +916,7 @@ async fn bind_waiting(
                     return None;
                 }
                 if !waiting {
-                    // Once, not every 500ms: the wait is expected during an upgrade.
+                    // Once, not on every attempt: the wait is expected during an upgrade.
                     log::warn!(
                         "admin: {listen} is still held ({}); waiting up to {}s for the process \
                          being upgraded to let go",
@@ -954,8 +926,92 @@ async fn bind_waiting(
                     waiting = true;
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    // Poll fast: the port comes free the moment the old process exits, and every
+                    // millisecond between that exit and our bind is a connection refused on the
+                    // address a deploy script is probing.
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                     // Stopped before the port came free: there is nothing to serve.
+                    _ = shutdown.changed() => return None,
+                }
+            }
+        }
+    }
+}
+
+/// Bind the management socket, waiting out the process a binary upgrade is retiring.
+///
+/// The fd handover moves pingora's own listener sockets; this path belongs to whoever binds it, so
+/// during an upgrade the old process still holds it -- and on most installs it is the *only* admin
+/// address, the one a deploy is measured against. So it waits exactly as the TCP port does; without
+/// this the upgrade looks broken for as long as the old process takes to drain. A name that exists
+/// fails `bind()` whether or not anyone is listening on it, so the wait has to tell the two cases
+/// apart: something answering is the process being upgraded (wait for it to let go), a file nothing
+/// answers is what a crash left behind (remove it and bind).
+async fn bind_waiting_unix(
+    path: &std::path::Path,
+    wait: Duration,
+    shutdown: &mut ShutdownWatch,
+) -> Option<UnixListener> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut waiting = false;
+    loop {
+        match UnixListener::bind(path) {
+            Ok(listener) => return Some(listener),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::AddrInUse {
+                    // The name is not merely taken; a missing directory will not fix itself by waiting.
+                    log::error!("admin: cannot bind unix:{}: {e}", path.display());
+                    return None;
+                }
+                if std::os::unix::net::UnixStream::connect(path).is_err() {
+                    // Nothing answers, so the name is in the way rather than held.
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_socket() => {
+                            // A file a crashed process left behind: removing it is what makes the
+                            // next start-up work without someone logging in.
+                            log::warn!("admin: removing the stale socket file {}", path.display());
+                            if let Err(removed) = std::fs::remove_file(path) {
+                                log::error!("admin: cannot remove {}: {removed}", path.display());
+                                return None;
+                            }
+                            continue;
+                        }
+                        Ok(_) => {
+                            log::error!("admin: {} exists and is not a socket", path.display());
+                            return None;
+                        }
+                        Err(looked) if looked.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(looked) => {
+                            log::error!("admin: cannot inspect {}: {looked}", path.display());
+                            return None;
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    // A live process owns the name and let nothing go: taking it would leave that one
+                    // serving on an unlinked inode while this one answers on the path.
+                    log::error!(
+                        "admin: something is still listening on {}; stop it first",
+                        path.display()
+                    );
+                    return None;
+                }
+                if !waiting {
+                    // Once, not on every attempt: the wait is expected during an upgrade.
+                    log::warn!(
+                        "admin: unix:{} is still held ({e}); waiting up to {}s for the process \
+                         being upgraded to let go",
+                        path.display(),
+                        wait.as_secs()
+                    );
+                    waiting = true;
+                }
+                tokio::select! {
+                    // Poll fast: the name comes free the moment the old process exits, and every
+                    // millisecond between that exit and our bind is a connection refused on the one
+                    // address a deploy script is probing.
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    // Stopped before the path came free: there is nothing to serve.
                     _ = shutdown.changed() => return None,
                 }
             }
@@ -1575,6 +1631,17 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         "listeners": listeners,
         "upstreams": state.pools.status(),
         "cache": cache,
+        // What the last `--upgrade` cost, in ms from the moment this process decided to take over;
+        // absent for a process that was cold-started. Read this instead of transcribing journald.
+        "handover": crate::reload::handover_trace().map(|(from_pid, phases)| {
+            serde_json::json!({
+                "from_pid": from_pid,
+                "phases": phases
+                    .into_iter()
+                    .map(|(phase, ms)| serde_json::json!({"phase": phase, "ms": ms}))
+                    .collect::<Vec<_>>(),
+            })
+        }),
     }))
     .into_response()
 }
@@ -2605,7 +2672,10 @@ async fn reload(
 
 #[cfg(test)]
 mod tests {
-    use super::{Note, bind_waiting, client_address, matches_token, note_text, served_over_https};
+    use super::{
+        Note, bind_waiting, bind_waiting_unix, client_address, matches_token, note_text,
+        served_over_https,
+    };
     use axum::extract::Request;
     use axum::extract::connect_info::ConnectInfo;
     use std::time::Duration;
@@ -2655,6 +2725,52 @@ mod tests {
             "the wait should end in a listener"
         );
         releasing.await.expect("the holder let go");
+    }
+
+    /// A path for the admin socket tests, unique per test so they cannot collide.
+    fn admin_sock_path(what: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("orbweb-admin-sock-{}-{what}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn a_socket_held_by_the_retired_process_is_taken_when_it_lets_go() {
+        // `listen: unix:/path` is often the only admin address there is, and during a binary upgrade
+        // the old process holds that name until it exits. Refusing on the spot would leave the new
+        // process with no management API at all, permanently, over a wait of a few seconds.
+        let path = admin_sock_path("held");
+        let _ = std::fs::remove_file(&path);
+        let holder = std::os::unix::net::UnixListener::bind(&path).expect("a free path");
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let releasing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(holder);
+        });
+        let bound = bind_waiting_unix(&path, Duration::from_secs(5), &mut rx)
+            .await
+            .expect("the path comes free while we wait");
+        assert!(
+            bound.local_addr().is_ok(),
+            "the wait should end in a listener"
+        );
+        releasing.await.expect("the holder let go");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_stale_socket_file_is_removed_rather_than_refused() {
+        // What a crash leaves behind: the name exists and nothing answers, so `bind()` fails with the
+        // same error a live listener gives. `std`'s listener is used because it certainly does not
+        // remove the name on drop -- that leftover is the case under test.
+        let path = admin_sock_path("stale");
+        let _ = std::fs::remove_file(&path);
+        drop(std::os::unix::net::UnixListener::bind(&path).expect("a free path"));
+        assert!(path.exists(), "std leaves the name behind");
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let bound = bind_waiting_unix(&path, Duration::from_secs(5), &mut rx)
+            .await
+            .expect("a leftover file is not a reason to refuse");
+        assert!(bound.local_addr().is_ok(), "the path is ours now");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

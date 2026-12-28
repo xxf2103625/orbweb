@@ -65,7 +65,9 @@ use crate::limits::{Limiters, MAX_BUCKETS};
 use crate::pool::{Pools, build_pools};
 use crate::proxy::Orbweb;
 use crate::reload::{
-    Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload, upgrade_source,
+    Applier, ConfigWatcher, ReloadService, ReloadableTable, check_upgrade_sock, handover_begins,
+    handover_phase, signal_reload, sock_inode, upgrade_lock, upgrade_receiver_ready,
+    upgrade_source,
 };
 use crate::router::SiteTable;
 use crate::tls::{AlpnPicker, CertPair, CertStore, Origin, SniSelector, install_site_certs};
@@ -274,11 +276,20 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         Err(errors) => return fail(errors),
     };
     let mut server = Server::new_with_opt_and_conf(Some(launch.opt), launch.conf);
+    // Held until `bootstrap()` returns: that is when our receiving end has run, which is the window
+    // in which a second `--upgrade` could take the socket path out from under us.
+    let handover_lock = launch.handover_lock;
     if let Some(pid) = launch.previous {
-        spawn_upgrade_signal(pid, &launch.upgrade_sock);
+        // Read before `bootstrap()` unlinks and rebinds the path: the file that is there now is
+        // either nothing or a leftover, and a *different* inode later is the proof we need.
+        let sock_before = sock_inode(Path::new(&launch.upgrade_sock));
+        handover_begins(pid);
+        watch_handover_phases(&server);
+        spawn_upgrade_signal(pid, &launch.upgrade_sock, sock_before);
     }
     // With `--test` pingora exits 0 right after bootstrap.
     server.bootstrap();
+    drop(handover_lock);
 
     log::info!(
         "config {}: {} listener(s), {} site(s), {} upstream(s), {} thread(s)",
@@ -360,6 +371,9 @@ struct Launch {
     /// The instance we are upgrading from, once we know there is one.
     previous: Option<i32>,
     upgrade_sock: String,
+    /// Held while the handover window is open, so a second `--upgrade` cannot start alongside this
+    /// one. Dropped as soon as our receiving end has run.
+    handover_lock: Option<std::fs::File>,
 }
 
 fn plan_launch(
@@ -425,6 +439,20 @@ fn plan_launch(
             pid_file
         );
     }
+    // A handover we cannot finish is worse than one we refuse to start: by the time the receiving
+    // end fails, the old process is already draining. Refuse first -- and refuse before our own pid
+    // goes into the pid file, so a refusal leaves nothing pointing at a process that never came up.
+    let handover_lock = if upgrade && !test {
+        if let Err(e) = check_upgrade_sock(Path::new(&upgrade_sock)) {
+            return Err(vec![e]);
+        }
+        match upgrade_lock(Path::new(&upgrade_sock)) {
+            Ok(lock) => Some(lock),
+            Err(e) => return Err(vec![e]),
+        }
+    } else {
+        None
+    };
     let opt = Opt {
         upgrade: previous.is_some(),
         daemon,
@@ -449,6 +477,7 @@ fn plan_launch(
         conf,
         previous,
         upgrade_sock,
+        handover_lock,
     })
 }
 
@@ -773,20 +802,29 @@ fn add_background_services(
     ));
 }
 
-/// Tell the process we are upgrading from that it may hand its listeners over.
+/// Tell the process we are upgrading from that it may hand its listeners over, once our own
+/// receiving end can be reached.
 ///
-/// It cannot be done inline: `Server::bootstrap()` blocks until the descriptors arrive, and they
-/// only arrive once the old process has been told to send them, so the signal has to come from a
-/// second thread. Signalling early is harmless and signalling late is not -- the sender retries
-/// `connect()` for several seconds while this process binds the upgrade socket, and the old process
-/// keeps accepting until the handover has actually happened, so nothing is dropped in the meantime.
+/// It cannot be done inline: `Server::bootstrap()` blocks until the descriptors arrive, and they only
+/// arrive once the old process has been told to send them, so the signal has to come from a second
+/// thread. The old process keeps accepting until the handover has actually happened, so nothing is
+/// dropped while this thread waits.
 ///
-/// The delay is not a guess at when that bind finishes; it is only so the log line below cannot
-/// precede `Bootstrap starting` and read as though the signal had gone out first.
-fn spawn_upgrade_signal(previous: i32, upgrade_sock: &str) {
+/// The old process retries its `connect()` five times at one-second intervals, so a receiver that is
+/// merely *late* is fine. What is not fine is signalling a receiver that never appears at all: the
+/// old process would drain and exit while we cold-bind behind it, and the ports go empty in between.
+/// So wait for the socket to be ours (`upgrade_receiver_ready`) and give up on the signal if it never
+/// is -- then the old process keeps serving and this start-up fails loudly instead.
+fn spawn_upgrade_signal(previous: i32, upgrade_sock: &str, sock_before: Option<u64>) {
     let sock = upgrade_sock.to_string();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
+        if !upgrade_receiver_ready(Path::new(&sock), sock_before, Duration::from_secs(5)) {
+            log::error!(
+                "--upgrade: no receiving end appeared on {sock} within 5s, so pid {previous} is not \
+                 signalled: it keeps the ports and this process will not take them over"
+            );
+            return;
+        }
         match crate::reload::signal_upgrade(previous) {
             Ok(()) => log::info!(
                 "upgrading from pid {previous}: it sends its listeners to {sock} and then exits; \
@@ -796,6 +834,26 @@ fn spawn_upgrade_signal(previous: i32, upgrade_sock: &str) {
                 "--upgrade cannot signal pid {previous}: {e}; it keeps the ports and this process \
                  gives up waiting for listeners nobody will send"
             ),
+        }
+    });
+}
+
+/// Log and stamp every phase pingora moves through, so a handover can be read back from `/status`
+/// rather than transcribed from journald. Only started when there is something to take over: in a
+/// cold start the phases say nothing the start-up log does not already say.
+fn watch_handover_phases(server: &Server) {
+    let mut phases = server.watch_execution_phase();
+    std::thread::spawn(move || {
+        loop {
+            match phases.blocking_recv() {
+                Ok(phase) => {
+                    let name = format!("{phase:?}");
+                    log::info!("handover: entering {name}");
+                    handover_phase(&name);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
         }
     });
 }

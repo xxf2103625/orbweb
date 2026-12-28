@@ -210,6 +210,137 @@ kill -HUP "$C"
 sleep 1
 want "and a reload of it is accepted" "$(code_of -H 'Host: one.test' "$BASE/")" "200"
 
+# --- what a handover reports, and the three ways it used to go wrong -----------
+# (1) The cost of the handover, read back from the process rather than transcribed from the log:
+#     pingora publishes its execution phases, the new process stamps those plus the moment its own
+#     management API came up, so a deploy is one curl.
+api() { curl -sS -m 5 -H 'Authorization: Bearer upgrade-check-pass' "$ADMIN/status" 2>/dev/null; }
+hand=$(api | python3 -c '
+import json, sys
+h = json.load(sys.stdin).get("handover")
+print("none" if not h else " ".join(p["phase"] for p in h["phases"]) + " from=" + str(h["from_pid"]))' )
+has "the process that took over reports the handover phases" "$hand" "Bootstrap"
+has "  including the moment the descriptors were in hand" "$hand" "BootstrapComplete"
+has "  and the moment it was serving" "$hand" "Running"
+has "  and the moment its management API came up" "$hand" "admin_api"
+has "  and names the process it took over from" "$hand" "from=$B"
+
+# (2) Two `--upgrade` processes at once. The receiving end unlinks the socket path and binds it, so
+#     the two used to fight over that name, and the one that lost exited *after* the old process had
+#     been told to drain. Now the second is refused before anyone is signalled.
+: > "$OUT"
+traffic & TRAFFIC=$!
+sleep 1
+"$BIN" run -c "$CFG" --upgrade > "$RUN/h1.log" 2>&1 & H1=$!
+"$BIN" run -c "$CFG" --upgrade > "$RUN/h2.log" 2>&1 & H2=$!
+for _ in $(seq 160); do
+  kill -0 "$C" 2>/dev/null || break
+  sleep 0.25
+done
+sleep 2
+kill "$TRAFFIC" 2>/dev/null
+wait "$TRAFFIC" 2>/dev/null
+TRAFFIC=
+refused=$(grep -l "only one handover can run at a time" "$RUN/h1.log" "$RUN/h2.log" 2>/dev/null | wc -l | tr -d ' ')
+want "one of two simultaneous upgrades is refused before it signals anyone" "$refused" "1"
+# Whichever log says it was refused is the one that stood down; the other finished the handover.
+loser=$H1; winner=$H2
+grep -q "only one handover can run at a time" "$RUN/h1.log" || { loser=$H2; winner=$H1; }
+kill -0 "$loser" 2>/dev/null && bad "the refused process exits instead of hanging" "pid $loser is alive" \
+  || ok "the refused process exits instead of hanging"
+want "and the survivor is the one the pid file names" "$(cat "$RUN/a.pid")" "$winner"
+want "no request failed while they fought" "$(grep -vc '^200 0$' "$OUT")" "0"
+
+# (3) A handover whose receiving end can never come up. pingora unwraps `UnixAddr::new`, `bind()` and
+#     `fchmodat()` inside `bootstrap()`, and unlinks whatever sits on the path -- all of that used to
+#     happen after the old process had been told to drain. Refusing first leaves it untouched.
+SERVE=$(cat "$RUN/a.pid")
+for what in bad-sock missing-dir long-path; do
+  case "$what" in
+    bad-sock)
+      target=$RUN/plain-file
+      printf 'do not delete me\n' > "$target"
+      reason="is not a socket"
+      ;;
+    missing-dir)
+      target=/no-such-dir/orbweb-upgrade.sock
+      reason="not a directory"
+      ;;
+    long-path)
+      target=$RUN/$(printf 'l%.0s' $(seq 130)).sock
+      reason="unix socket path"
+      ;;
+  esac
+  sed "s#^  upgrade_sock: .*#  upgrade_sock: $target#" "$CFG" > "$RUN/$what.yaml"
+  "$BIN" run -c "$RUN/$what.yaml" --upgrade > "$RUN/$what.log" 2>&1
+  rc=$?
+  [ "$rc" -ne 0 ] && ok "--upgrade with $what is refused" \
+    || bad "--upgrade with $what is refused" "exit 0, it tried the handover anyway"
+  has "  and says why ($what)" "$(cat "$RUN/$what.log")" "$reason"
+  kill -0 "$SERVE" 2>/dev/null && ok "  and the old process is still running ($what)" \
+    || bad "  and the old process is still running ($what)" "pid $SERVE is gone"
+  want "  and still serving ($what)" "$(code_of -H 'Host: one.test' "$BASE/")" "200"
+  want "  and the pid file still names it ($what)" "$(cat "$RUN/a.pid")" "$SERVE"
+  if [ "$what" = bad-sock ]; then
+    want "  and nobody deleted the file that was in the way" "$(cat "$target" 2>/dev/null)" \
+      "do not delete me"
+  fi
+done
+
+# (4) `admin.listen: unix:/path` across the drain window. The management socket is not one of the
+#     descriptors pingora hands over, so the old process holds the name until it exits -- and on a
+#     unix-only install it is the only admin address there is. Binding it used to be attempted once
+#     and refused outright, leaving the new process with no management API for the rest of its life.
+sed "s#^    listen: 127.0.0.1:18189#    listen: unix:$RUN/adm.sock#" "$CFG" > "$RUN/uds.yaml"
+grep -q "listen: unix:$RUN/adm.sock" "$RUN/uds.yaml" || { printf 'the uds fixture did not apply\n'; exit 2; }
+kill "$SERVE" 2>/dev/null
+wait "$SERVE" 2>/dev/null
+"$BIN" run -c "$RUN/uds.yaml" > "$RUN/uds-a.log" 2>&1 & U1=$!
+uds_code() {
+  curl -sS -m 2 -o /dev/null -w '%{http_code}' --unix-socket "$RUN/adm.sock" \
+    http://localhost/healthz 2>/dev/null
+}
+for _ in $(seq 60); do [ "$(uds_code)" = 200 ] && break; sleep 0.25; done
+want "the management socket answers on its own" "$(uds_code)" "200"
+: > "$RUN/uds-probes.txt"
+( while :; do printf '%s\n' "$(uds_code)" >> "$RUN/uds-probes.txt"; sleep 0.05; done ) & PROBE=$!
+: > "$OUT"
+traffic & TRAFFIC=$!
+sleep 1
+"$BIN" run -c "$RUN/uds.yaml" --upgrade > "$RUN/uds-b.log" 2>&1 & U2=$!
+for _ in $(seq 160); do
+  kill -0 "$U1" 2>/dev/null || break
+  sleep 0.25
+done
+sleep 1
+kill "$PROBE" 2>/dev/null
+wait "$PROBE" 2>/dev/null
+kill "$TRAFFIC" 2>/dev/null
+wait "$TRAFFIC" 2>/dev/null
+TRAFFIC=
+# The name belongs to the old process until it exits, and the new one rebinds it a poll later, so a
+# few hundred milliseconds of `000` is the honest shape of this. What used to happen, and what must
+# not come back, is the socket being given up on for the rest of the process's life.
+gap=$(python3 -c '
+import sys
+worst = run = 0
+for line in open(sys.argv[1]):
+    run = run + 1 if line.strip() != "200" else 0
+    worst = max(worst, run)
+print(worst)' "$RUN/uds-probes.txt")
+[ "$gap" -le 20 ] \
+  && ok "the management socket is quiet for at most $((gap * 50))ms across the handover" \
+  || bad "the management socket comes back promptly" "$gap probes in a row without an answer"
+want "  and the new process is the one answering it" "$(uds_code)" "200"
+want "  and no client request failed" "$(grep -vc '^200 0$' "$OUT")" "0"
+has "  the new process says where its management API is" "$(cat "$RUN/uds-b.log")" "admin api on unix:"
+case "$(cat "$RUN/uds-b.log")" in
+  *"still listening"*) bad "  and it never gave up on the socket" "$(tail -3 "$RUN/uds-b.log")";;
+  *) ok "  and it never gave up on the socket";;
+esac
+kill "$U2" 2>/dev/null
+wait "$U2" 2>/dev/null
+
 # --- --upgrade with nobody to upgrade from ------------------------------------
 # pingora waits a few seconds for descriptors and then exits 1, so a cold `--upgrade` used to look
 # like a broken start-up. Nothing is wrong with the configuration in that case: the listeners just
@@ -220,6 +351,8 @@ wait "$C" 2>/dev/null
 if wait_up "$BASE/"; then
   has "a cold --upgrade says there is nothing to take over from" "$(cat "$RUN/d.log")" "holds no running orbweb"
   want "and it binds fresh and serves" "$(code_of -H 'Host: one.test' "$BASE/")" "200"
+  want "and a process that bound fresh reports no handover" \
+    "$(api | python3 -c 'import json,sys; print(json.load(sys.stdin).get("handover"))')" "None"
 else
   bad "a cold --upgrade still starts" "it never came up"
   tail -20 "$RUN/d.log"

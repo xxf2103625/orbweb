@@ -224,7 +224,7 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
 ```
 
-- **交接是旧进程「推」过来的**:pingora 只在收到 `SIGQUIT` 时才发送 fd —— `SIGTERM` 是普通优雅停机,不发 fd。这一枪由新进程自己开:它在 `server.pid_file` 里找到旧进程,等自己开始监听之后把它 `SIGQUIT` 掉。少了这一枪,新进程等几秒拿不到 fd 就退出 1,旧进程完全不知道有人在等 —— 配置改了、新二进制也起了,流量一步没挪。
+- **交接是旧进程「推」过来的**:pingora 只在收到 `SIGQUIT` 时才发送 fd —— `SIGTERM` 是普通优雅停机,不发 fd。这一枪由新进程自己开:它在 `server.pid_file` 里找到旧进程,等**自己的接收端真的绑上了 `upgrade_sock`** 再打这一枪(判据是那个名字换成了新的 inode —— pingora 在 `bootstrap()` 里先 `unlink` 再 `bind`;不能用 `connect()` 去探,接收端只 accept 一次,探一下就把交接要用的那条连接吃掉)。晚一点没关系(旧进程 `connect` 失败会重试 5 次 × 1s),但**接收端根本起不来**时不能开枪:那一枪之后旧进程就开始排空,新进程却还没拿到端口。少了这一枪,新进程等几秒拿不到 fd 就退出 1,旧进程完全不知道有人在等 —— 配置改了、新二进制也起了,流量一步没挪。
 - **`pid_file` 里那个 pid 必须还活着,而且还得是个 orbweb**:`/proc/<pid>/exe` 的名字对不上就当没有旧进程。pid 会被回收,对着一个复用了同一个数字的数据库发 `SIGQUIT`,是拿别人的服务换自己一次重启。
 - 没有旧进程时 `--upgrade` 退化成普通启动(warn 一句 `holds no running orbweb`,然后自己 bind),不再卡在等 fd 上。`--test --upgrade` 只校验配置、不发信号,否则一次语法检查就把在跑的代理停了。
 - **fd 继承只在 Linux**(pingora 的实现限制)。非 Linux 上 orbweb 在启动前就退出 1 并说明原因,而不是等 `bootstrap()` 里冒出一个没有上下文的 `ECONNREFUSED`:
@@ -234,12 +234,13 @@ orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
   ```
 
 - 两个进程可以短暂同时持有监听口;`server.upgrade_sock`(默认 `/tmp/orbweb.sock`)必须对两者可见。
-- **`server.upgrade_sock` 有三条硬约束**,都在 pingora 里,orbweb 不预检:`unlink` 是**无条件**的(那个名字上若是普通文件,交接会把它删掉),`bind()` 与 `fchmodat()` 都是 `unwrap()`(父目录不存在或不可写、路径超过 107 字节 → panic,而 panic 发生时旧进程已经在排空),建出来的文件是 `0666`。所以:路径放在服务用户自己的目录下、长度留足余量、别把它指到任何有意义的文件上。
-- **同一时刻只跑一次交接**。接收端先 `unlink` 再 `bind`,所以第二个 `--upgrade` 会把第一个的 socket 文件抢走:第一个等不到 fd 就退出(而它可能已经发过那一枪 `SIGQUIT`,旧进程正在排空),第二个拿到 fd —— 结果是「新进程起了两个、活下来的是后一个」。`tmp/deploy_probe.sh` 在这种竞争里会红,别把它当探针误报。
-- **管理口若是 `unix:/path`,交接后新进程拿不到它**:它探一次,有人在听就让开(那是为冷启动定的规则),而交接期间旧进程一定还在听 —— 于是新进程整个进程寿命没有 API,只有一行 error。TCP 管理口会等(`admin::bind_waiting`,上限 `grace_period + 5s`),所以现网用 TCP。详见 [07-admin-api.md](07-admin-api.md) 与 [WORKLOG.md](../WORKLOG.md) 6.59。
-- **`server.admin` 的端口不在交接名单里**:fd 交接搬的是 pingora 自己的监听 socket,管理口是 axum 绑的,新进程只能重新 bind —— 而旧进程要到排空结束才松手。所以新进程等这个口(`admin::bind_waiting`,等 `server.grace_period` + 5s,先打一行 warn 说明在等谁),等到就用,等不到才记 error 放弃:一个代理了几周、直到有人去点 `/ui/` 才发现没有 API 的进程,不如多等十秒。
+- **`server.upgrade_sock` 的三条硬约束现在由 orbweb 在发信号之前预检**(pingora 自己一条都不查):父目录要存在且可写、路径 ≤107 字节(`sockaddr_un` 装不下就是 `UnixAddr::new().unwrap()` 的 panic)、那个名字上不能是普通文件(交接会**无条件 `unlink`** 它)。任何一条不满足 → 直接退出并点名是哪一条:旧进程原样继续服务,pid 文件不动,那个文件也没被删。建出来的 socket 仍是 pingora 给的 `0666`(本机任何用户都能连上去收走监听 fd),所以路径还是要放在服务用户自己的目录下、别指到任何有意义的文件上。
+- **同一时刻只跑一次交接**,现在有锁兜着:接棒期间独占 `<upgrade_sock>.lock`(0600、内容为空、只用来 `flock`,交接窗口一关就放),第二个 `--upgrade` 在发信号之前就退出并说 `... is held by another --upgrade: only one handover can run at a time`。以前是两个进程抢那个被 `unlink` 再 `bind` 的名字:拿到 fd 的是后起来的那个,而先起来的那个可能已经开过枪 —— 旧进程正在排空,fd 却发给了别人。`tmp/deploy_probe.sh` 在这种竞争里会红,别把它当探针误报。
+- **管理口是 `unix:/path` 也会等名字空出来**,与 TCP 同一套逻辑(`admin::bind_waiting_unix`,100ms 一轮,上限 `server.grace_period` + 5s):旧进程排空期间一直握着那个名字,而且它退出时不 `unlink`,所以新进程要等它松手、再把留下的空文件删掉重新 bind。以前是探一次「有人在听」就让开(那条规则是为冷启动写的),于是 `unix:` 管理口的实例在交接之后**整个进程寿命没有 API**,只有一行 error,现网因此只能用 TCP。名字从旧进程换手到新进程之间理论上会有零点几秒 `ECONNREFUSED`(旧进程退出到下一轮 bind 之间),50ms 一轮的探针实测一次没落空;要判断「是不是永远没了」,看新进程日志里有没有 `something is still listening`。
+- **`server.admin` 的端口不在交接名单里**:fd 交接搬的是 pingora 自己的监听 socket,管理口是 axum 绑的,新进程只能重新 bind —— 而旧进程要到排空结束才松手。所以新进程等这个口(`admin::bind_waiting`,等 `server.grace_period` + 5s,先打一行 warn 说明在等谁),等到就用,等不到才记 error 放弃:一个代理了几周、直到有人去点 `/ui/` 才发现没有 API 的进程,不如多等十秒。两个 `bind_waiting*` 都是 100ms 一轮 —— 端口与 socket 名在旧进程退出的那一刻就空出来,每慢一毫秒就是探针上多一次 `000`。
 - 交接要发 fd,所以手工停旧进程时发 `SIGQUIT`。排空本身两个信号都做 —— pingora 0.9.1 的语义是 `SIGQUIT` = graceful **upgrade**(停接受 → 发 fd → 排空),`SIGTERM` = graceful **terminate**(停接受 → 排空,不发 fd),见 `pingora-core/src/server/mod.rs` 的 `init_signals` 注释。
-- 验证:`tmp/upgrade_check.sh`(23 项)只能在 Linux 跑,容器口径见 [06-development.md](06-development.md)。断言的是升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那一项在新进程上开始监听,管理口在交接之后仍然应答(拿旧二进制跑会在这里红:新进程一次 bind 失败就走,管理口整个进程寿命都没了);另外断言冷启动的 `--upgrade` 会 warn 并自己 bind。
+- 验证:`tmp/upgrade_check.sh`(**55 项**)只能在 Linux 跑,容器口径见 [06-development.md](06-development.md)。原来那批断言的是升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那一项在新进程上开始监听,管理口在交接之后仍然应答,冷启动的 `--upgrade` 会 warn 并自己 bind。这一轮加上四组:①`/status` 的 `handover` 报出各阶段耗时与「从哪个 pid 接的」;②同时起两个 `--upgrade` —— 后到的那个在发信号之前就被拒、立刻退出,打流期间 0 掉流,pid 文件指向活下来的那个;③把 `upgrade_sock` 分别指到普通文件、不存在的目录、130 字节长的路径,三次 `--upgrade` 全部非零退出,旧进程毫发无损(还在服务、pid 文件不动、那个普通文件还在原地);④`admin.listen: unix:/path` 的实例做一次交接,50ms 一轮的 `/healthz` 探针与打流同时跑,交接之后新进程仍在回答那个 socket,日志里没有放弃那行。
+- **交接花了多久,一条 curl 就能读回来**:`GET /status` 的 `handover` 是 `{from_pid, phases:[{phase, ms}]}`,毫秒数从「这个进程决定接棒」那一刻起算。容器实测(`grace_period: 5s`,同机打流):`Bootstrap 0` → `BootstrapComplete 1005`(监听 fd 到手)→ `Running 1071`(开始服务)→ `admin_api 5085`。前三个就是流量真正换完手的时刻;最后一个要等旧进程排空完才拿得到管理口(`grace_period` 是下限),不是失联,见上面两条。冷启动的进程 `handover` 是 `null`,字段口径见 [07-admin-api.md](07-admin-api.md)。
 
 ### 换二进制的同时不丢 systemd 监管
 
