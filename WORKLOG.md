@@ -1941,3 +1941,12 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **代码面**:`config.rs::trusts_all_warning` 整个函数删掉(它是唯一用 `ipnet::` 的地方,但 `ipnet` 依赖被 `access.rs` 用着,不动),两个调用点(监听口、`server.admin`)换成一段说明为什么这里不评判的注释;`or_unknown` 还有别的调用点,留着。
 - **`tmp/m3_check.sh` 的既有失败(与本次无关)**:`deleting a site applies` 拿到 429 `too many credential attempts`(`retry_after: 55`)—— 管理口的凭据预算(`src/session.rs::attempt`,只对 Bearer 计数、成功会归还、失败累计到窗口翻)被前面几节故意的 401 打满,而 972 行那节没等窗口翻就继续发认证请求。这是脚本自己的节奏问题,与日志/警告无关,单独记在这儿,没顺手改。
 
+### 6.80 6.78 与 6.79 一起上线:两处都在真流量上取到证据(已部署)
+
+**换法照 6.74:`check` 先过(9 站点 / 4 上游 / 2 监听口 valid)→ 旧镜像备份成 `orbweb.prev-20261229-0637`(旧的是 `20f53d9f86f8443d`)→ `install` 成 `.new` 再 `mv -f` → drop-in 加 `--upgrade` + `daemon-reload` → 手工接棒 → `systemctl start` 二次接管 → 删 drop-in + `daemon-reload`。新 `MainPID` = pid 文件 = **3339378**,`/proc/3339378/exe` = `2a56b80bae72`,80/443/18080 同一个 pid。argv 里还留着 `--upgrade`(drop-in 已删,下次正常重启就干净)。**
+
+- **`real_ip_from` 的提醒确实没了**:上线后 `systemctl reload` 一次,`real_ip_from` 相关 **0 条**;同一台机器 48 小时里旧二进制报了 **398 条**。这次 reload 剩下的配置警告只有 `audit fail-open`(而且一次 reload 打了 3 条 —— 每进程一次的收敛还没做)。
+- **流式不再算慢请求**:新进程(05:49:11 起)之后,`/logs/stream` 的 `slow` 复读 **0 条**;自己打的一笔 SSE 在访问日志里是 `rt=1.421 ut=0.000`(远超 500 ms 阈值)而 WARN 侧没有它。窗口里唯一那条 stream 的 `slow`(05:49:05,`rt=212.741`)是**旧进程**写的,比新进程起来早 6 秒。
+- **上线后 ERROR 只有 1 条** = `No incoming socket transfer`(两轮接棒时带 `--upgrade` 启动、没有可继承套接字的正常产物)。探针 5 个端点各 60/60。
+- **造不出本机的慢请求**:回环上 `curl --limit-rate` 只拖应用层读,内核缓冲把 486 KB 整个吞掉,源站的 `rt` 还是毫秒级(试过 30k 走 CF、1 B/s 直连,都不触发)。所以「非流式的慢请求照旧报」这条只能靠夹具里那个真慢上游(`tmp/logs_check.sh` 的 `/slow`)来钉,不能靠本机 curl 限速。
+
