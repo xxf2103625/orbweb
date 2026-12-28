@@ -31,11 +31,15 @@
 #   docker run -d --name owlinux2 --cpus 2 --platform linux/arm64 -v "$PWD":/src:ro \
 #     -e CARGO_TARGET_DIR=/target-linux rust:1-bookworm sleep infinity
 #
-# and edit the fixture's `threads:` / `worker_processes` down to the quota before the run. The number
-# in orbweb's fixture is the total across its three listeners, so a 2-CPU quota means `threads: 2`
-# there and 1/1/1 on the floor -- `check` warns about exactly that (`2 worker thread(s) ... but this
-# process can run on 2 CPU(s)` reads fine, but the floor pushes a third thread in, so name them:
-# `listen[].threads: 1` on two of the three and the third takes the rest). Threads beyond the quota
+# and edit the fixture's `threads:` / `worker_processes` down to the quota before the run (a `sed`ed
+# copy of this script loses its +x, so run it with `bash ./tmp/bench-8.sh`). The number in orbweb's
+# fixture is the total across its three listeners, so a 2-CPU quota cannot be met by the main fixture
+# at all -- 1/1/1 is already 3 threads on the floor of one each, which is over quota and a `check`
+# warning. Measure the shape on the `logged` cell instead: it is one listener with one site, so
+# `threads: 2` there is genuinely the quota, and `threads: 8` is the same box asking for four times
+# what it is given. Measured that way (WORKLOG 6.56): 68 124 -> 53 306 RPS (-21.8%), fresh
+# connections -32%, hey P99 58.7 -> 76.9 ms, container `nr_throttled` 0 -> +164, while nginx's two
+# workers held 180k both times -- the drop is the thread count, not the box. Threads beyond the quota
 # buy nothing and show up as a fat p99 (CFS throttling), which is the thing the header line below
 # labels: it prints the budget the process is actually given, not `nproc`.
 #
