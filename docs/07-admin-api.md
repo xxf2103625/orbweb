@@ -47,7 +47,7 @@ server:
 
 `listen` 与某个 `listen.addr` 撞口、`allow` 里一项不像地址、`account` 不像账号(`server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`,空串同样)、`password` 写成空串(`server.admin: \`password\` is empty; drop the key to have a random one generated at start-up`),都在 `check` 阶段拒绝;`password` 短于 12 字符只警告(`server.admin: \`password\` is only 8 characters; a generated one is 24`)。监听失败只记 `error`,不把代理带下水。
 
-`unix:/path` 没有端口也没有来源地址:`allow` 用不上(`check` 会警告),访问控制是 socket 文件自己的权限 —— orbweb 建完就 `chmod 0600`。启动时如果那个名字上还有人在听,新进程**不抢**,记一行 error 走开:抢过来会让旧进程在一个已被 `unlink` 的 inode 上继续服务,而路径上换成了新进程,两台机器一台 API。文件在、没人应答(崩溃留下的)就删掉重建,下次启动不必有人登录来 `rm`。
+`unix:/path` 没有端口也没有来源地址:`allow` 用不上(`check` 会警告),访问控制是 socket 文件自己的权限 —— orbweb 建完就 `chmod 0600`。启动时如果那个名字上还有人在听,新进程**不抢**,记一行 error 走开:抢过来会让旧进程在一个已被 `unlink` 的 inode 上继续服务,而路径上换成了新进程,两台机器一台 API。文件在、没人应答(崩溃留下的)就删掉重建,下次启动不必有人登录来 `rm`。**但这条规则在零停机升级时会咬人**:旧进程要排空到 `grace_period + 5s` 才松手,而且退出时不 `unlink`,所以新进程启动时那个名字上必然有人在听 —— 它让开一次就再也不回来,新进程整个进程寿命没有管理 API。TCP 监听有 `admin::bind_waiting` 兜着(等 `grace_period + 5s`),`unix:` 没有。现网因此用 TCP;修法见 [WORKLOG.md](../WORKLOG.md) 6.59。
 
 操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权(写请求另有一个可选的 `X-Orbweb-Note` 头带「为什么」,见「审计」一节);没带这个头时,审计记的是配置里那个账号名(`server.admin.account`,默认 `orbweb`)—— 一个 CI 舰队共用这一个密码时,想分清「哪次是谁」就得带这个头,这是唯一的办法。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。cookie 登录的审计记的也是 `orbweb`,不是「某个浏览器」—— session 只是密码的另一种携带方式,审计里不该出现两种身份。
 

@@ -234,6 +234,9 @@ orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
   ```
 
 - 两个进程可以短暂同时持有监听口;`server.upgrade_sock`(默认 `/tmp/orbweb.sock`)必须对两者可见。
+- **`server.upgrade_sock` 有三条硬约束**,都在 pingora 里,orbweb 不预检:`unlink` 是**无条件**的(那个名字上若是普通文件,交接会把它删掉),`bind()` 与 `fchmodat()` 都是 `unwrap()`(父目录不存在或不可写、路径超过 107 字节 → panic,而 panic 发生时旧进程已经在排空),建出来的文件是 `0666`。所以:路径放在服务用户自己的目录下、长度留足余量、别把它指到任何有意义的文件上。
+- **同一时刻只跑一次交接**。接收端先 `unlink` 再 `bind`,所以第二个 `--upgrade` 会把第一个的 socket 文件抢走:第一个等不到 fd 就退出(而它可能已经发过那一枪 `SIGQUIT`,旧进程正在排空),第二个拿到 fd —— 结果是「新进程起了两个、活下来的是后一个」。`tmp/deploy_probe.sh` 在这种竞争里会红,别把它当探针误报。
+- **管理口若是 `unix:/path`,交接后新进程拿不到它**:它探一次,有人在听就让开(那是为冷启动定的规则),而交接期间旧进程一定还在听 —— 于是新进程整个进程寿命没有 API,只有一行 error。TCP 管理口会等(`admin::bind_waiting`,上限 `grace_period + 5s`),所以现网用 TCP。详见 [07-admin-api.md](07-admin-api.md) 与 [WORKLOG.md](../WORKLOG.md) 6.59。
 - **`server.admin` 的端口不在交接名单里**:fd 交接搬的是 pingora 自己的监听 socket,管理口是 axum 绑的,新进程只能重新 bind —— 而旧进程要到排空结束才松手。所以新进程等这个口(`admin::bind_waiting`,等 `server.grace_period` + 5s,先打一行 warn 说明在等谁),等到就用,等不到才记 error 放弃:一个代理了几周、直到有人去点 `/ui/` 才发现没有 API 的进程,不如多等十秒。
 - 交接要发 fd,所以手工停旧进程时发 `SIGQUIT`。排空本身两个信号都做 —— pingora 0.9.1 的语义是 `SIGQUIT` = graceful **upgrade**(停接受 → 发 fd → 排空),`SIGTERM` = graceful **terminate**(停接受 → 排空,不发 fd),见 `pingora-core/src/server/mod.rs` 的 `init_signals` 注释。
 - 验证:`tmp/upgrade_check.sh`(23 项)只能在 Linux 跑,容器口径见 [06-development.md](06-development.md)。断言的是升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那一项在新进程上开始监听,管理口在交接之后仍然应答(拿旧二进制跑会在这里红:新进程一次 bind 失败就走,管理口整个进程寿命都没了);另外断言冷启动的 `--upgrade` 会 warn 并自己 bind。

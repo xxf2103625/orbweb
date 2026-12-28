@@ -67,7 +67,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `threads` | 整数 | `4`(`DEFAULT_THREADS`) | 无上下限校验;超过**这个进程能用到的 CPU 数**会 warn(`available_parallelism` 取亲和性掩码与 cgroup 配额里较小的那个,不是宿主机核数)。含义是**所有 listener 加起来**的预算:写了 `listen[].threads` 的口先从这里扣掉自己的份额,剩下的才按口数摊(`Config::worker_shares`,余数从前几个起每人 +1,每人最少 1),后台服务另各占 1 个。`0` 不报错,运行期按 1 用。为什么别超配额见 [05-operations.md](05-operations.md) 的默认值表 | `--upgrade` |
 | `daemon` | bool | `false` | 无 | `--upgrade` |
 | `pid_file` | 路径 | 未配 = `/tmp/orbweb.pid`(`DEFAULT_PID_FILE`) | 无校验;`orbweb reload` 靠它找进程 | `--upgrade` |
-| `upgrade_sock` | 路径 | 未配 = `/tmp/orbweb.sock`(`DEFAULT_UPGRADE_SOCK`) | 无校验;只被 `--upgrade` 用 | `--upgrade` |
+| `upgrade_sock` | 路径 | 未配 = `/tmp/orbweb.sock`(`DEFAULT_UPGRADE_SOCK`) | orbweb 不校验,但 pingora 的接收端有三条硬约束:同名文件被**无条件 `unlink`**(普通文件也一样被删)、`bind()`/`fchmodat()` 都是 `unwrap()`(父目录要存在且可写、路径 ≤107 字节,否则 panic)、建出来是 `0666`(本机任何用户都能连上去收走监听 fd)。只被 `--upgrade` 用 | `--upgrade` |
 | `error_log` | 路径 | 未配 = stderr | 无校验;只在 `daemon: true` 时被 pingora 读,前景模式会 warn | `--upgrade` |
 | `user` | 字符串 | 未配 = 不换账号 | 无校验;只在 `daemon: true` 时生效 | `--upgrade` |
 | `group` | 字符串 | 未配 = 不换组 | 同上 | `--upgrade` |

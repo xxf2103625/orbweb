@@ -82,6 +82,9 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 客户端侧一个超时都没有 | 超时只存在于后端侧(`connect/read/write_timeout`):请求头读、请求体读、下游写、空闲 keepalive 四类都没有。实测每 2 秒挤一个合法字节、60 秒不写完请求头,服务端零反应;一个完整请求之后空闲 100 秒也不关(就是上一条)。慢客户端因此能无限期占着连接与它那条读缓冲(实测每条空闲连接 43.2 KiB)。绕过:请求数封顶(`server.keepalive_requests` 1000)与年龄封顶(`server.keepalive_time` 1h)都已落地,`limits.concurrent` 限并发**请求**数(半发着的头不计数,挡不住 slowloris 那种)。方案与代价见 [04-features.md](04-features.md) 的「抗流量攻击」 |
 | 默认没有任何 per-IP 防御(**已定:保持**) | `limits` 未配 = 不限速也不限并发,与 nginx 的 `limit_req`/`limit_conn` 默认关一致。这不是漏:默认值会误伤合法重客户端,而误伤的表现是 503。上线对外的站点按站点显式配 |
 | 头与 h2 的限额是别人的常量 | h1 的 1 MiB 头 / 256 个槽(`MAX_HEADER_SIZE`、`MAX_HEADERS`)、h2 的 64 KiB 解码后头上限 / 100 并发流 / 20 条待接流 RST 上限,全部来自 pingora 与 h2 crate,orbweb 没有键去改(`h2_options` 是公开字段,现在传 `None`)。默认值本身合理(头数量比 nginx 的 `max_headers 1000` 紧,头大小比 `large_client_header_buffers 4 8k` 松),但真出事故时没有旋钮 |
+| `--upgrade` 之后 unix 管理口失联 | `server.admin.listen: unix:/path` 时,新进程启动探一次那个名字:有人在听就不抢(这条规则是为冷启动写的 —— 抢过来会让旧进程在已 `unlink` 的 inode 上继续服务)。但交接期间旧进程**一定**还在听它(它要排空到 `grace_period + 5s` 才松手,而且退出时不 `unlink`),于是新进程记一行 error 就走开,整个进程寿命没有管理 API。TCP 管理口没有这个问题(`admin::bind_waiting` 会等 `grace_period + 5s`)。绕过:管理口用 TCP。修法见 [WORKLOG.md](../WORKLOG.md) 6.59 |
+| `--upgrade` 那一枪的时机是固定延时 | 新进程在 `bootstrap()` 之前起一个线程,睡 50ms 就给旧进程发 `SIGQUIT`(`src/main.rs:786-801`),不等「自己的接收端已经绑上 upgrade socket」。晚一点没事(旧进程 `connect` 失败会重试 5 次 × 1s),但接收端**起不来**就没人兜:pingora 的 `unlink` → `bind().unwrap()` → `fchmodat().unwrap()` 都在 `bootstrap()` 里(`transfer_fd/mod.rs:143-176`),父目录不可写、路径超 107 字节都会 panic —— 那时旧进程已经在排空,两边都没了。orbweb 现在也不预检这些(`preflight` 只在 `--test` 时试绑端口) |
+| fd 交接不校验对端,socket 还是 0666 | 接收端 `accept` 之后直接收 fd,不读 `SO_PEERCRED`;而且它把 socket 文件 `fchmodat` 成 `0666`(pingora 注释说是因为创建发生在改用户之前)。后果不只是本机用户能收走监听 fd:谁抢在真正的新进程之前 `connect` 上去,旧进程就把 fd 发给他,真新进程等 5 次放弃 → 端口空掉。把 `upgrade_sock` 放进 0700 的目录只挡住「预先 bind 那个名字」,挡不住 `connect` |
 
 ## 已拍板的选型
 

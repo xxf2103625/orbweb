@@ -1626,3 +1626,27 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 顺带纠正 `systemctl kill -s QUIT` 在 `docs/05` 那套顺序里的定位:带 `--upgrade` 的新进程自己就会发那一枪(`orbweb::reload`),所以手工再起一枪是**重复**,这次被旧进程吸收了(没有第二行 `SIGQUIT received`)。它并非无用 —— 接棒的人若是被别的信号或旧版流程带起来的,那一枪仍是「让在跑的推 fd」的唯一入口;但按文档现写的顺序执行时,它是冗余的。
 - 改了五处口径(都写着「上限」,与实现相反):`docs/05` 零停机升级开头那句、systemd 一节 `KillSignal=SIGTERM` 那条、调优表 `server.grace_period` 那行、`docs/04` WebSocket「隧道跟着旧进程走完 `grace_period`」、`deploy/orbweb.service` 的 `TimeoutStopSec` 注释(改成要大于 `grace_period + 5s`;unit 现值 45s,`grace_period` 默认 15s → 余量充足)。新增 `docs/05` 的「交接为什么要等这么久」一节放这张表与出处。
 - 没做的:把 `graceful_shutdown_timeout_seconds` 暴露成配置键。它现在是 pingora 的默认 5s,能改(`ServerConf` 有字段),但除非有人抱怨「隧道在交接时被切」,多一个键只是多一个要解释的数。
+### 6.59 不停机更新的审查与优化方案(已审查,未改代码)
+
+**结论:大方向是对的(6.57 实测交接全程零掉流),但账要算清 —— 40 秒尾巴里 20 秒是 pingora 的两次硬睡,而我们把重活放在了「拿到监听 fd 之后」,于是整个交接的安全余量就是 `CLOSE_TIMEOUT` 那 5 秒。三处缺陷已挂号(`docs/11` 三行、`TODO.md` 待决策一行),下面六条优化按性价比排序。**
+
+- 现状的账(部署机,2026-12-28 14:41,journald + 自有日志逐行对过):
+
+| 阶段 | 用时 | 出处 |
+| --- | --- | --- |
+| `SIGQUIT` → fd 到手 | 同一秒 | `SIGQUIT received` → `listener sockets sent` |
+| fd 到手 → 新进程 `Server starting` | 1s(6 张证、3 个 upstream、8 站点) | 14:41:22 `Bootstrap done` → 14:41:23 |
+| 旧进程仍在 accept 的窗口 | 5s | `CLOSE_TIMEOUT`(`server/mod.rs:66,307`),官方文档说这就是「给新实例时间初始化」 |
+| grace period | 15s **硬睡** | `server/mod.rs:805-813` |
+| 逐个 runtime 收尾 | µs–ms(默认上限 5s) | `:816-836` |
+| 管理口 | 新进程 14:41:47 才 bind 上(等了 20s = `grace_period + 5s` 上限) | `admin::bind_waiting` |
+| 合计 | **40s** | |
+
+1. **把重活挪到发信号之前**(结构性,收益最大)。`src/main.rs:277-300` 的顺序是 `spawn_upgrade_signal` → `server.bootstrap()`(在这里收 fd)→ `Shared::build`(缓存 store、后端池、证书与 SNI 表)→ `build_listeners`。也就是**fd 已经到手、旧进程的 accept 余量只剩 5 秒,我们才开始建证书和后端池**。部署机 上这段是 1s,余量 5×;站点与后端多起来(几百张证、几十个 upstream 的初始健康检查)就会把它吃掉 —— 溢出表现是新连接堆在 backlog 后被丢(部署机 上 `ss` 显示服务口 backlog 实际 4096,pingora 请求的是 65535(`listeners/l4.rs:65`),40k RPS 下 4096 只够排 100ms)。改法:把 `Shared::build(&cfg, &mut server)`(`src/main.rs:477`)拆成「纯数据构建(证书/池/路由/缓存 store)」与「向 server 注册服务」两半,前者提到 `bootstrap()` 之前。
+2. **发 `SIGQUIT` 之前先确认接收端已 bind**(小改,消掉赌一把)。`spawn_upgrade_signal` 现在是固定睡 50ms 就发(`src/main.rs:786-801`)。改成对 `upgrade_sock` 试连直到成功(上限 5s;超时就不发信号并记 error —— 让旧进程继续跑,比硬交接好),并把三条预检放在发信号之前:父目录存在且可写、路径 ≤107 字节、同名文件必须是 socket(pingora 的 `bind()`/`fchmodat()` 都是 `unwrap()`,`transfer_fd/mod.rs:143-176`,panic 时旧进程已在排空)。
+3. **给交接装上仪表**(小改,收益高)。pingora 有 `Server::watch_execution_phase()`(`server/mod.rs:235`,相位枚举 `:83`),**orbweb 一处都没用**。订阅它,把 `GracefulUpgradeTransferringFds` → `GracefulUpgradeCloseTimeout` → `Running` 的相位耗时打进日志,并在 `/status` 里给出 `upgrade: {from_pid, fd_taken_ms, services_up_ms, admin_up_ms}`。部署脚本就能断言「fd 到手 <1s、服务起来 <3s」,而不是像 6.57 那样手抄 journald 对时间。
+4. **`grace_period` 15s → 5s**(改配置就省 10s)。6.58 已证那 15 秒里没有任何东西在排空;静态与 API 都是毫秒级请求,WebSocket 也不受它保护(超过 `grace_period + 5s` 一律 abort)。顺带 `TimeoutStopSec=45s` 的余量更宽。
+5. **一把 `flock` 挡住并发交接**(小改)。接收端无条件 `unlink` 再 `bind`,两个 `--upgrade` 会互抢:第二个拿到 fd,第一个等不到而退出 —— 而它可能已经发过那一枪。仓库里已有现成写法(ACME 的 `flock(LOCK_EX|LOCK_NB)`,`src/acme.rs:403-417`),锁在 `<upgrade_sock>.lock` 上,第二个直接拒绝并说明「有人在交接」。
+6. **管理口的两件事**:①`unix:` 监听按 6.59 缺陷① 修(等新名字空出来,而不是探一次就走);②TCP 那条要先量清一件事再动 —— 旧进程的 `BG admin` 在 14:41:27 就报 `exited`,可新进程到 14:41:47 才拿到口,中间 20 秒谁在答 `18080` 需要实测(探针那 104 次全 200,说明有人在答,但答的是谁没记)。若确有代答空窗,把 `bind_wait` 从 `grace_period + 5s` 提到 `+15s`,并在拿到口之后打一行「等了 X 秒」。
+- 一个让我改口的细节:**冷 bind 撞口时 pingora 自己会重试 30 次 × 1s**(`listeners/l4.rs:63,273-286`,`{addr} is in use, will try again`)。所以「fd 交接失败」的后果不是永久下线,而是**空窗几秒**(旧进程约 20s 退出,新进程的下一次重试接上),`tmp/deploy_probe.sh` 会红,不会静默 —— 6.59 之前我在 docs/11 里写的「两边都没了」只适用于接收端 panic 那条路径。
+- **不做**:把管理口也塞进 fd 交接(要自己 `sendmsg`,收益只有几秒);给 pingora 提 `SO_PEERCRED` 校验(上游的事,已记 `docs/11`)。
