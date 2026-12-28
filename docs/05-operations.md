@@ -263,6 +263,8 @@ rm -f /etc/systemd/system/orbweb.service.d/upgrade.conf && systemctl daemon-relo
 - **接棒的手工进程要用服务账号起**(`runuser -u orbweb`)。用 root 起,它期间签出的证与写的状态文件会落在 root 手里,归位之后 unit 里的 `User=orbweb` 反而写不动。
 - **`--upgrade` 的 ExecStart 要留到最后一次交接之后再删**。删早了,systemd 那次 start 会当冷启动去 bind,撞上还没排空的旧进程,管理口只能靠 `bind_waiting` 等。
 - **最后一次交接之后别再照 pid 文件补一枪 QUIT**。带 `--upgrade` 起来的进程自己会读 pid 文件发 QUIT(日志里那句 `SIGQUIT sent to pid …`),而它一启动就把 pid 文件写成了自己的 pid —— 这时 `kill -QUIT "$(cat /run/orbweb/orbweb.pid)"` 打中的是**刚接棒的新进程**:它发完 fd 就干净退出,`Restart=on-failure` 不管,80/443 从此没人听,直到有人手工 restart。2026-12-25 04:13 在部署机上实测:交接本身是成功的(`upgrading from pid 3030913`、同一个 pid 同时持有 80/443),补的这一枪之后 `SIGQUIT received, sending socks` → `All runtimes exited`,端口空了 40 秒。
+- **交接期间从公网打着那几个口**,别只在本机 `curl`:交接动的就是公网那几个监听口,而管理口不在 fd 交接名单里(它要等新进程重新 bind)。`tmp/deploy_probe.sh` 干这个 —— 四条并行循环(80 带 `Host` 头期望 301、80 裸 IP 期望 404、443 期望 200、管理口 `/healthz` 期望 200),结束按「期望 vs 实到」各打一行。要盯的是 `000`(端口空了)与 5xx。裸 IP 那条只能证明「有人回答」:Host 是裸 IP 时对不上任何 `server_names`,落默认站点就是 404,想验 `redirect_https` 得带上 `Host`。
+- **接棒的老进程松手之后不会立刻消失**,这不是没交接干净。它在排空的是 WebSocket 与 keepalive 长连接,`server.grace_period` 是排空上限而不是长连接的强制断线(2026-12-28 14:41 部署实测:14:41:47 让出监听口,一分多钟之后才退出)。判断标准是 `ss -tlnp` —— 监听口已经在新 pid 手里,老进程就再也接不到新连接了,别去 `kill` 它。
 - 交接之后核对三件事:`systemctl show -p MainPID --value orbweb` 等于 `cat /run/orbweb/orbweb.pid`、`ss -tlnp` 上 80/443/管理口是同一个 pid、`pgrep -a orbweb` 只剩这一个。
 
 ## systemd

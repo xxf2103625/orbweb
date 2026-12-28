@@ -38,3 +38,5 @@ tmp/tls/
 !tmp/h2_check.sh
 !tmp/h2.yaml
 !tmp/ui-preview.yaml
+!tmp/proxy_profile.sh
+!tmp/deploy_probe.sh
