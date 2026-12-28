@@ -1743,3 +1743,98 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 中途把 ring 发布整体挪去写线程试过:吞吐上去了,但 `slow` 复读行(请求线程发布)会抢在访问原件前面进页,`tmp/logs_check.sh` 的「the slow copy comes after the access line it repeats」当场抓住——这条序是文档契约,发布必须留在请求线程,靠门控前置降成本。
 - 最终数字(第九轮,`bench-final`):logged keepalive 82.4k(旧写器同日 78.8k,nginx 193.6k)、logged 新建 44.1k(nginx 41.8k,反超)、static keepalive 95.4k、cache keepalive 50.5k 对 nginx 3.6k、RSS 32–55 MiB;hey P99 全格 ≤2.6 ms。`docs/11` 基准行改成九轮并记本回合。
 - 复验:`cargo test` 284/284;`tmp/logs_check.sh` 39/39(顺序断言恢复);`tmp/m2_check.sh` 325/325(最终二进制);`docs/12` 补 `SPIN_WINDOW` 的 why 与「发布留在请求线程」的契约。
+
+### 6.69 真机 x86 部署测试,第十轮 nginx 基准按口 8 线程(已执行)
+
+**结论:x86 真机(x86_64 真机)上从零跑通:clone → `pnpm build` → `cargo build --locked --release` 1m32s → `check` / `run --test` → 管理口 + 页面 + metrics + reload → `tmp/upgrade_check.sh` 55/55 → `cargo fmt` / `clippy -D warnings` / `cargo test --all-features` 全绿(285 项,Linux 比 macOS 多一项)。基准两边按口 8 线程:新建连接六格贴平 nginx(−4.2% ~ −7.4%),keepalive 四格是 nginx 的 57%~73%,「内存显著更小」与「P99 更低」这两条在真机上达成。**
+
+- 机器与工具链:Ubuntu 24.04.5、`Linux 7.0.0-56-generic`、AMD Ryzen 7 5800X(8C/16T)、62 GiB,`~/work/orbweb` 从 GitHub clone。rustc 1.101.0 走 rustup(在非登录 shell 的 PATH 里,**和部署机 一样**要自己 `export PATH=$HOME/.cargo/bin`),node 22.15.0 走 nvm,pnpm 10.34.10 由 corepack 按 `packageManager` 拉。`web/package.json` 的 `engines.node >=22.22.0` 比机器上的 22.15.0 高,`pnpm install --frozen-lockfile` 与 `pnpm build` 都不拦,产物 1 304 字节的 `dist/index.html` 编进二进制,起来之后 `/ui/` 与它引用的一个 asset 都是 200。
+- 环境两处坑,都不是代码:① `~/.cargo/registry/cache` 里 1735 个 `.crate` 有一批尾巴断了(`failed to unpack ... invalid gzip header`,6.66 在部署机 上撞过同类),`gzip -t` 全表清一遍再删 `registry/src`,之后 `cargo build --locked --release` 一次过;② 这台机器 `sudo` 要密码,装不了 `apache2-utils` 与 `hey`,`apt-get download` + `dpkg-deb -x` 解到 `~/tools/prefix`,`ab` 外面套一层带 `LD_LIBRARY_PATH` 的 wrapper(`hey` 是静态 Go 二进制,直接软链)。
+- 部署冒烟(`tmp/ub-deploy.yaml`:`threads: 8`、`admin` 挂 127.0.0.1:18090 开 `ui`、站点在 18091):`check` 与 `run --test` 都过,`/status` 报 `listeners[].threads: 8`;`/healthz` 不鉴权 200、`/status` 无 bearer 401、带 bearer 200;`POST /login` 换 cookie → `/whoami` 是 `via: session`;`PUT /log/level` 的 debug↔info 立刻生效;`/metrics` 92 行;`/logs?tail=2` 能看见刚打的访问行;`kill -HUP` 与 `orbweb reload` 之后进程仍在(配置版本 1 → 3)。`server.error_log` 在前景模式下那行 warn 也照打(见 `docs/05`),`/etc/orbweb/mime.types` 不在,读的是内嵌那张(127 extension(s))。
+- **零停机升级在真 x86 上第一次跑:`tmp/upgrade_check.sh` 55 项全绿**(此前是容器与部署机)。
+- **Linux 上 `cargo test --all-features` 原先根本编不过**:`src/fswatch.rs` 里那条 `#[cfg(target_os = "linux")]` 的 watcher 测试还在调早已删掉的 `FileEvents::for_paths`(现存的只有 `for_dirs`),macOS 上这一条被 cfg 掉,所以本地跑 284 项全绿看不见它,而 CI 是 ubuntu-latest —— `cargo clippy --all-targets` 与 `cargo test` 从 `044c8f4` 起就该红。改成 `for_dirs(&dir)`(盯目录,`IN_CLOSE_WRITE` 就是唤醒源)之后:fmt 干净、clippy `-D warnings` 无告警、`cargo test --locked --all-features` **285/285**,比 macOS 多的那一项正是这条 Linux-only 的测试。**教训:一条只在某个平台编译的测试,本地是零覆盖 —— 平台专属测试要在该平台上编一次。**
+- 夹具改法(`tmp/bench_linux.sh`):两边线程按口对齐这件事原先写死 2,现在换成 `THREADS`(默认 8)—— nginx `worker_processes 8`,orbweb 主夹具 `threads: $((THREADS * 3))`(三个口各 8),单口夹具(`logged` / `staticfc` / `cachedisk`)`threads: 8`。另一处真机才有的坑:Debian 的 nginx 把 `--http-proxy-temp-path=/var/lib/nginx/proxy` 焊成绝对路径且 mode 700 `www-data`,非 root 跑 `cache` 格就是 `open() ... failed (13: Permission denied) while reading upstream`,而 `-p` 挪不动一个编译期绝对路径 —— 夹具里显式写 `proxy_temp_path` / `client_body_temp_path` 才成。
+- 表(`ab -n 20000 -c 50` 三轮中位,`hey -z 3s -c 50`,原始输出在x86 真机 的 `tmp/bench-8t/`):
+
+| server | job | connections | RPS (median of 3) | mean ms/req | P99 ms | failed | hey P50/P95/P99 ms | RSS MiB | threads |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| nginx | static | one per request | 25 886 | 1.932 | 2 | 0 | 0.4 1.3 3.1 | 120.7 | 26 |
+| orbweb | static | one per request | 24 790 | 2.017 | 2 | 0 | 0.6 1.2 1.7 | 60.6 | 32 |
+| nginx | static | keepalive | 167 977 | 0.293 | 1 | 0 | 0.2 0.5 1.2 | 120.7 | 26 |
+| orbweb | static | keepalive | 120 036 | 0.412 | 1 | 0 | 0.3 0.5 0.8 | 64.6 | 32 |
+| orbweb | staticfc | one per request | 24 987 | 2.001 | 2 | 0 | 0.6 1.1 1.6 | 45.3 | 15 |
+| orbweb | staticfc | keepalive | 122 970 | 0.406 | 1 | 0 | 0.2 0.5 0.7 | 43.3 | 15 |
+| orbweb | cachedisk | one per request | 23 664 | 2.094 | 2 | 0 | 0.9 1.4 1.8 | 68.2 | 47 |
+| orbweb | cachedisk | keepalive | 106 547 | 0.469 | 1 | 0 | 0.5 0.8 1 | 66.9 | 47 |
+| nginx | logged | one per request | 26 083 | 1.895 | 2 | 0 | 0.5 1.3 3.1 | 121.4 | 26 |
+| orbweb | logged | one per request | 24 568 | 2.035 | 2 | 0 | 0.7 1.3 1.9 | 45.6 | 15 |
+| nginx | logged | keepalive | 164 018 | 0.298 | 1 | 0 | 0.2 0.4 1.2 | 121.4 | 26 |
+| orbweb | logged | keepalive | 119 900 | 0.411 | 1 | 0 | 0.3 0.6 0.9 | 43.6 | 15 |
+| nginx | cache | one per request | 26 244 | 1.905 | 2 | 0 | 0.5 1.3 3.1 | 122.5 | 26 |
+| orbweb | cache | one per request | 24 418 | 2.048 | 3 | 0 | 0.6 1.2 1.8 | 86.3 | 32 |
+| nginx | cache | keepalive | 163 534 | 0.303 | 1 | 0 | 0.2 0.4 1.2 | 122.5 | 26 |
+| orbweb | cache | keepalive | 119 175 | 0.409 | 1 | 0 | 0.3 0.5 0.8 | 84.5 | 32 |
+| nginx | proxy | one per request | 24 778 | 2.018 | 2 | 0 | 0.6 1.6 2.3 | 123.4 | 26 |
+| orbweb | proxy | one per request | 22 940 | 2.127 | 3 | 0 | 0.9 1.7 2.2 | 103.6 | 32 |
+| nginx | proxy | keepalive | 161 782 | 0.300 | 0 | 0 | 0.4 0.6 0.8 | 123.5 | 26 |
+| orbweb | proxy | keepalive | 92 961 | 0.470 | 1 | 0 | 0.5 1 1.4 | 99.9 | 32 |
+
+- 新建连接六格 −4.2%(静态)/ −5.8%(带日志)/ −7.0%(缓存)/ −7.4%(反代),两边都贴着同一把 ~26k RPS 的天花板:50 并发每请求新建连接,ab 自己与内核的 connect + TIME_WAIT 就是瓶颈,这一档量的不是两家的差。keepalive 四格 57%~73%,比第七轮 4 核 部署机 的 −45% ~ −59% 明显收窄,方向与 6.15 那句「这一格被每请求 CPU 顶住,不是一把锁」一致(同一格 threads 2 → 4 是 +48%)。
+- 唯一比容器那几轮更难看的是反代 keepalive:−42.5%(92 961 对 161 782),hey P99 1.4 ms 对 0.8 ms —— nginx 那侧 `upstream { keepalive 64 }` 与 orbweb 的上游复用都在场,差距就是 pingora 每请求建 session 那一段。
+- 「内存显著更小」在真机上是达成的:每一格 orbweb 43.3 ~ 103.6 MiB 对 nginx 8 worker + master 的 120.7 ~ 123.5 MiB(静态 60.6 对 120.7、带日志 43.6 对 121.4、缓存 84.5 对 122.5、反代 99.9 对 123.5),而且 orbweb 是一个进程、nginx 是 9 个。容器那轮「两边都是 ~51 MiB」是 2 worker 的口径,别拿它顶掉这一条。
+- 「P99 更低」6 格里赢 5 格(静态 1.7 对 3.1 新建、0.8 对 1.2 keepalive;带日志 1.9 对 3.1、0.9 对 1.2;缓存 1.8 对 3.1、0.8 对 1.2),只有反代 keepalive 输(1.4 对 0.8)。P50 仍是 nginx 低(0.2~0.6 对 0.3~0.9),与吞吐同源。
+- orbweb 对自己两格:`file_cache` 在静态上 +0.8%(新建)/ +2.4%(keepalive),比第五轮容器那轮的 +28% 小得多 —— 这台机器 16 线程、页缓存全热,`open`/`fstat`/`read` 那一档本来就摊薄了。`cache.dir` 那一格 −3.1% / −10.6%,与容器轮的 ±8% 散布同量级。
+- 没验的:systemd 托管(`deploy/orbweb.service` 那条路要 root,这台机器 `sudo` 要密码);TLS / ACME 两格(基准夹具全是明文口);`/etc/orbweb/mime.types` 的实际读取(6.63 在部署机上量过,这轮没装)。
+
+### 6.70 加压到 20 万请求 / 200 并发,并把 h2 拉进基准(已执行)
+
+**结论:同一台 x86 真机、同一个 GitHub `aa13c66` 二进制,`ab -n 200000 -c 200` 与 `h2load -n 200000 -c 200 -t 8` 各三轮中位。加压挪出来一个弱点:反代新建连接从 −7.4% 掉到 −36.8%。h2 是另一处:静态 h2 成了对 nginx 最差的一格(−40.7%),而它相对自己的 h1 掉 22.6%,nginx 只掉 5.3% —— 差在 h2 那一层,不在静态路径。**
+
+- 夹具(`tmp/bench_linux.sh`):`THREADS` 之外新增 `CERT` / `KEY` / `H2_THREADS` / `RUN_H2` / `FRESH_N`。nginx 侧加两个 `listen … ssl http2` 口(1.24 的写法,1.25.1 起改成 `http2 on;`),orbweb 侧单独一个进程两个 `listen[].tls.h2` 口(`threads: $((THREADS * 2))`,保持「按口 8 线程」的口径)。四个 h2 口在打流之前先 `curl --http2` 断言 ALPN 真协商到 h2,协商不到就退出 —— 否则「配了 h2 其实答的是 h1」会读成一组能看的数字。x86 真机 上那份 checkout 保持 GitHub 干净态,改过的夹具放 `~/bench/tmp/bench_h2.sh`,`BIN` 指向 GitHub 版二进制。
+- 新建连接那一档不能跟着加 `-n`:~25k conn/s × 60 s TIME_WAIT 要 150 万个临时端口,默认 `ip_local_port_range` 只有 ~28k,而 `tcp_tw_reuse` 是 root 的 sysctl。所以那一档固定在 `FRESH_N=20000`,keepalive 与 h2 吃 `N=200000`,表头把这件事打出来。
+- h2 只能由 `h2load` 打(`ab` 与 `hey` 都是 HTTP/1.1 生成器)。三处坑:h2load **没有 `-k`**(那是 `nghttp` 的短选项,h2load 直接报 invalid option),它本来就不校验对端证书,所以自签的 `conf/certs/example.*` 不用任何开关;1.59 的汇总**没有百分位表**,只有 min/max/mean/sd,所以 h2 表没有 P99 列,别拿 hey 的列去补(hey 也是 h1);`--http1` 在 1.59 里叫 **`--h1`**,写错是「无法识别的选项」,而调用失败被这一版脚本读成 0 RPS 而不是报错 —— 第一次跑就整列是 0。
+- h1-over-TLS 参照行用同一个 `h2load --h1` 打同样四个口,所以 h2 与 h1 的差里不夹压测器;它与上面 ab 那张表**不是同一口径**(h2load 比 ab 便宜得多:nginx 静态 keepalive 213.2k 对 ab 的 166.0k),别对撞。
+- 加压表(`ab -n 200000 -c 200`,新建连接档 20 000,三轮中位):
+
+| server | job | 连接 | RPS | 每请求均值 ms | hey P50/P95/P99 ms | RSS MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| nginx | static | 新建 | 26 067 | 7.673 | 1.9 5 7.7 | 129.9 |
+| orbweb | static | 新建 | 24 704 | 8.096 | 2.5 4.4 6.4 | 65.3 |
+| nginx | static | keepalive | 166 024 | 1.205 | 0.6 2.1 3.9 | 129.9 |
+| orbweb | static | keepalive | 119 659 | 1.664 | 1 2.1 3.6 | 66.0 |
+| orbweb | staticfc | 新建 | 24 836 | 8.087 | 2.4 4.2 6.3 | 50.6 |
+| orbweb | staticfc | keepalive | 120 858 | 1.649 | 0.8 1.8 3 | 49.1 |
+| orbweb | cachedisk | 新建 | 22 453 | 8.906 | 3.5 4.7 6.3 | 72.5 |
+| orbweb | cachedisk | keepalive | 104 847 | 1.908 | 1.7 3.5 4.5 | 78.4 |
+| nginx | logged | 新建 | 25 911 | 7.249 | 2 5 7.6 | 130.5 |
+| orbweb | logged | 新建 | 24 370 | 8.269 | 2.7 5 7 | 47.7 |
+| nginx | logged | keepalive | 163 947 | 1.198 | 0.7 2 3.7 | 130.5 |
+| orbweb | logged | keepalive | 117 424 | 1.714 | 1.2 2.4 3.9 | 50.2 |
+| nginx | cache | 新建 | 26 155 | 7.601 | 2.1 5 7.6 | 131.6 |
+| orbweb | cache | 新建 | 24 390 | 8.208 | 2.6 4.4 6.1 | 93.3 |
+| nginx | cache | keepalive | 165 283 | 1.201 | 0.7 2.1 3.7 | 131.6 |
+| orbweb | cache | keepalive | 120 185 | 1.675 | 1 2.1 3.5 | 93.2 |
+| nginx | proxy | 新建 | 24 828 | 8.055 | 2.4 5.6 8.1 | 133.8 |
+| orbweb | proxy | 新建 | **15 693** | 12.912 | 3.4 6.3 8.2 | 119.1 |
+| nginx | proxy | keepalive | 163 228 | 1.207 | 1.4 2.3 3.1 | 133.9 |
+| orbweb | proxy | keepalive | 95 452 | 2.099 | 1.8 3.5 4.7 | 111.6 |
+
+- h2 表(`h2load -n 200000 -c 200 -t 8`,同一批 TLS 口,`--h1` 是同一生成器的 HTTP/1.1 参照):
+
+| server | job | 协议 | RPS | min ms | mean ms | max ms | failed | RSS MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| nginx | static | h2 | 201 765 | 0.038 | 0.760 | 20.110 | 0 | 158.9 |
+| orbweb | static | h2 | 119 713 | 0.060 | 1.590 | 17.130 | 0 | 76.1 |
+| nginx | static | h1 | 213 215 | 0.043 | 0.738 | 23.840 | 0 | 159.4 |
+| orbweb | static | h1 | 154 550 | 0.051 | 1.250 | 21.380 | 0 | 73.2 |
+| nginx | proxy | h2 | 99 440 | 0.080 | 1.650 | 27.580 | 0 | 160.3 |
+| orbweb | proxy | h2 | 75 438 | 0.114 | 2.420 | 22.340 | 0 | 109.3 |
+| nginx | proxy | h1 | 122 505 | 0.068 | 1.440 | 34.700 | 0 | 160.2 |
+| orbweb | proxy | h1 | 90 770 | 0.114 | 2.120 | 23.520 | 0 | 104.2 |
+
+- keepalive 四格的比例**不随并发变**:静态 −27.9%(C=50 时 −28.5%)、带日志 −28.4%(−26.9%)、缓存 −27.3%(−27.1%)、反代 keepalive −41.5%(−42.5%)。这一档从头到尾是同一件事:每请求 CPU。
+- **反代新建连接从 −7.4% 掉到 −36.8%**(15 693 对 24 828):C=50 时两边都被 ~26k 的建连天花板压着看不出差别,并发抬到 200 把天花板抬开之后,`accept→task` 交接的成本才露出来。这就是 `docs/11` 已知取舍里「pingora 的 accept→task 交接比 nginx 的每 worker 独立 epoll 贵」那条在高并发下的数字(那条原先只有 2 worker 与 4 worker 的容器口径)。
+- **h2 里最差的是静态**:119 713 对 201 765(−40.7%)。同一格里 nginx 从自己的 h1 213 215 只掉到 201 765(−5.3%),orbweb 从 154 550 掉到 119 713(**−22.6%**)—— 所以这一格的差距在 h2 那一层,不在静态路径。反代两格的 h2/h1 落差两边接近(nginx −18.8%,orbweb −16.9%),反代 h2 的 −24.1% 基本就是反代本身的比例,不是 h2 额外欠的。
+- h2 的每请求均值也是 orbweb 高(静态 1.590 对 0.760 ms,反代 2.420 对 1.650 ms),min 同样(0.060 / 0.114 对 0.038 / 0.080 ms)。RSS 仍是 orbweb 省:h2 静态 76.1 MiB 对 nginx 158.9 MiB。
+- 并发抬到 200 之后 hey 的 P99 关系没翻面:8 个对照格里 orbweb 低 5 格(新建 6.1~7.0 对 7.6~7.7;keepalive 3.5~3.6 对 3.7~3.9),反代两格 nginx 低。
+- 没验的:h2 的并发流上限差(nginx 128 对 pingora/h2 的 100)没单独量 —— 200 条连接每条只用得到个位数流,撞不到上限;TLS 握手与新建 TLS 连接的成本没测(这一版夹具只测稳态打流);`http2_read_timeout` / `write_timeout` 这些 pingora 默认值在场,但这一轮没造慢客户端。
