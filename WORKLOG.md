@@ -1662,7 +1662,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **耗时可读**:`Server::watch_execution_phase()` 的 `Bootstrap` / `BootstrapComplete` / `Running` 由一个线程原样打点(`watch_handover_phases`,`src/main.rs:844`),`admin_api` 由两个 bind 点自己打(`src/admin.rs:362`、`:909`),`/status` 多一个 `handover`(`src/admin.rs:1636`),冷启动是 `null`。容器实测(`grace_period: 5s`,同机打流):`Bootstrap 0` → `BootstrapComplete 1005`(监听 fd 到手)→ `Running 1071`(开始服务)→ `admin_api 5085`。前三个就是流量真正换完手的时刻;最后那 5s 是 `grace_period` 的下限(旧进程排空完才松手),不是新代码的开销。
 - **新增断言**(`tmp/upgrade_check.sh`,23 → 55 项):①`handover` 报出四个阶段与 `from_pid`;②同时起两个 `--upgrade` —— 恰好一个被拒、被拒的那个立刻退出、打流 0 掉流、pid 文件指向活下来的那个;③`upgrade_sock` 分别指到普通文件 / 不存在的目录 / 130 字节路径,三次非零退出且旧进程毫发无损;④`admin.listen: unix:/path` 的实例做一次交接,50ms 一轮的 `/healthz` 探针与打流并行,交接后新进程仍在回答那个 socket、日志里没有放弃那行。
 - **没验的**:全部在容器里跑,部署机没跑;这一版二进制还没上部署机。名字换手那零点几秒的空窗在 50ms 探针下**一次没测到**,这不等于它是零 —— 要真消掉得把管理口的监听 fd 也交接过去,而 pingora 只搬它自己的监听 socket。6.59 方案里的第 ③ 条(`DRAIN_WINDOW` 15s 对 pingora 每 runtime 的 `graceful_shutdown_timeout_seconds` 默认 5s)这一轮**没做**。
-### 6.57 静态响应的类型改成一张拿在手里能改的表(已实施)
+### 6.61 静态响应的类型改成一张拿在手里能改的表(已实施)
 
 **结论:扩展名 → `Content-Type` 从编译期的 `mime_guess` 换成随配置加载的一张 nginx `mime.types` 文件表(`server.mime_types`,默认 `/etc/orbweb/mime.types`;那个文件不在就用编进二进制的同一份)。它不在结构指纹里,改完 `orbweb reload` 就换表 —— 现网实测:把表里 `text/css css;` 改成 `text/plain css;`,一次 reload 之后同一个已经缓存过响应头的文件立刻发 `text/plain`,不需要 `--upgrade`。**
 
@@ -1673,8 +1673,8 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 「文件不在」分三种口径:默认那个路径不在 → 安静用内置的(容器与开发机天天走这一条,每次启动 warn 一次只会让人把警告关掉);**自己指的路径**不在 → error(`src/config.rs:1509`,写了路径却读了另一张表就是「写了没生效」);读得到但解析不过 → error 带行号。空串 = 明确只用内置。`conf/orbweb.yaml` 里写的就是默认路径,所以开发机上过 `check` 也不会报错。
 - 现网实测(debug 二进制 + `/tmp` 一份表,`check` 报 `mime types /tmp/mimesrv/mime.types (127 extension(s))`):`a.html` → `text/html`,`a.css` → `text/css`,`a.qqq` → `application/octet-stream`,`a.wasm` → `application/wasm`,`a.CSS` 与 `a.css` 同一条(大小写不敏感)。改表 + `reload` → `a.css` 变 `text/plain`;把 `text/html` 那行的分号删掉 → reload 被拒并打 `mime.types:21: missing ';' -- a line is 'type ext1 ext2;'`,进程存活、旧表继续服务;补回分号再 reload 恢复 `text/html`。
 - 顺手补了 nginx 那份文件缺的压缩/归档类型(`gz`/`zst`/`br`/`bz2`/`xz`/`tar` 一个都没有,而预压缩边车除了当替身也会被直接下载,那时类型说的是文件自己),并修好这份文件里 9 行被生成器挤坏的行(长类型与扩展名粘在一起、`octet-stream` 的扩展名被折成没有类型的下一行)—— 现在整份文件过自己的解析器,内置表在 `MimeTable::builtin()` 里解析一次,解析不过直接 panic。
-- 没验的:`/etc/orbweb/mime.types` 在部署机 部署机 上的实际读取(这一轮只在 macOS 上跑过;`ProtectSystem=strict` 下 `/etc` 可读是默认,但没在那台机器上量);Linux 容器里的 `cargo test` 没为这一轮重跑。
-### 6.58 默认类型与 nginx 对齐:未知扩展名发 `text/plain`(已改)
+- 没验的(当时):`/etc/orbweb/mime.types` 在部署机上的实际读取 —— 已在 6.63 的部署里量过(装上去、启动日志读到、改一行 reload 就换类型);Linux 容器里的 `cargo test` 没为这一轮重跑。
+### 6.62 默认类型与 nginx 对齐:未知扩展名发 `text/plain`(已改)
 
 **结论:表里没有的扩展名(以及没有扩展名的文件)从此发 `text/plain`,`src/mime.rs:29` 的 `DEFAULT_TYPE` 就是 nginx `default_type` 的默认值 —— 同一份静态目录在两边发出来的响应头一样,迁过来的人不必再逐条对。原来那个 `application/octet-stream` 是我自己选的口径,按「与 nginx 一致」改掉。**
 
@@ -1683,3 +1683,15 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 跟着改的断言:`src/mime.rs` 的两条(测试改名成 `an_unlisted_extension_gets_the_default_type`)、`src/staticfile.rs:1860` 的 `mystery.qqqzzz` / `noextension` 两格、`src/config.rs:3010` 用常量而非字面量,以后再改口径只有一处。
 - 压缩判定不受影响:`COMPRESSIBLE_MIME`(`src/staticfile.rs:129`)本来就吃 `text/` 与 `application/` 两个前缀,两种默认值都在「可压」那一侧。
 - 实测(debug 二进制 + `/tmp` 一份表):`a.qqq` → `Content-Type: text/plain`,`a.html` 仍是 `text/html`,`check` 与 283 项单测全过。
+### 6.63 带扩展名表的二进制部署上部署机,表在部署机上读到了(已部署,零掉流)
+
+**结论:线上从 `9255a52`(sha `069c3644548d805e`,pid 3269640)换到 `918e543`(sha `ae3c3c1c634051c9`,pid 3278774),`/etc/orbweb/mime.types` 装上去并被读到 —— 启动日志 `mime types /etc/orbweb/mime.types (127 extension(s))`,6.61 挂着的「部署机上没量过」清了。两次交接期间公网探针 0 个 `000`、0 个 5xx。**
+
+- 流程照 `docs/05`:本地 `pnpm build` → rsync 源码到 `/root/orbweb-src`(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机 上 `cargo build --release --locked` 3m58s → **新二进制先对线上配置 `check`**(`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid` + 那一行表)→ 备份 `orbweb.prev-20261228-1725` → `install` + `mv -f` → drop-in 两段交接 → 归位三核对。
+- 交接时刻:`17:27:07` 备份并换二进制 → `17:27:08` drop-in 到位 → `17:27:12` 接棒进程站好、`systemctl kill -s QUIT` → `17:27:21` `ss` 上 80/443/18080 已经在手工接棒进程(3278716)手里 → `17:27:28` `systemctl restart`(unit 当时是 dead,所以这是 start,带着 `--upgrade` 自己发那一枪)→ `17:27:41` 删 drop-in。归位:`MainPID` = pid 文件 = **3278774**,三口同一个 pid,`pgrep` 只剩这一个。
+- 表是 `install -m 0644` 装的(0644 root:root),`runuser -u orbweb -- head` 读得到 —— **hardened unit 下 `/etc` 仍可读**这条在真机上确认了。线上 YAML 一个字没动:`server.mime_types` 的默认值就指那儿,所以这次交接只搬二进制。
+- **表在真机上的三读**(站点 `mj.rust-doc.com`,`root: /home/manju-licensing/dist`,放一个表里没有的 `orb-probe.orbtest`):`text/plain`(默认值)→ 往 `/etc/orbweb/mime.types` 加一行 `text/x-orbtest orbtest;` + `orbweb reload` → `text/x-orbtest` → 删掉那行再 reload → `text/plain`。改表换类型不需要 `--upgrade`,这一条从「容器里推的」变成「部署机上量过的」。
+- 真资源没受影响:`/` 与 `/index.html` → `text/html`,`/assets/index-*.js` → `text/javascript`,都是 200。
+- 探针(`tmp/deploy_probe.sh`,四条并行循环):`17:26:48–17:27:18` 覆盖了第一次交接(QUIT 17:27:12、fd 换手 17:27:21 前后)—— p443 61×200、p18080 62×200、p80host 59×301、p80ip 64×404,**没有一个 `000`**。第二次交接(17:27:28)探针已经停了没覆盖住,事后补跑一轮 25 样本四口 25/25;那一次 `ss` 上换手同样在秒级完成,但**探针没在它上面跑过**,严格说是个空档。
+- 日志口径不变:`Downstream handshake error`(Cloudflare 回源 IP 的 TLS 握手失败)部署后 35 条 / 部署前 80 分钟 34 条。另外三条是交接本身的正常形状:`admin: 0.0.0.0:18080 is still held … waiting up to 20s`(`bind_waiting`)、`No incoming socket transfer, sleep 1s and try again`(接棒端在等 fd)、`no certificate for rust-doc.com`(apex 名没证的旧账)。
+- 可点名而**没点**的(等拍板,要再来一次 `--upgrade`):`web` 口上 `book`/`manju`/`rust-ws` 都是 `redirect_https: true`(只答 301),按 6.53 的用法给它 `threads: 1`、`web-tls` 拿 3 才是标准形状;现在仍是 2+2。
