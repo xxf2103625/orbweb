@@ -68,10 +68,9 @@
 # machine"; the container answers "did this change regress anything". Two things bite there:
 #
 #   - nginx workers run as `www-data`, so the fixture tree has to be traversable. Under `/root`
-#     (mode 700) nginx serves its 162-byte 404 and the byte-count check below aborts the run with
-#     `bench_linux: 127.0.0.1:18380 served 162 bytes and 127.0.0.1:18381 served 4688`. Run it under
-#     `/var/tmp` and `chmod -R a+rX` the tree. (`rsync tmp/` also stops on `tmp/web/unreadable.txt`,
-#     a 000-mode permission fixture: `--exclude` it.)
+#     (mode 700) nginx cannot serve the fixture, and the response check below aborts the run. Run it
+#     under `/var/tmp` and `chmod -R a+rX` the tree. (`rsync tmp/` also stops on
+#     `tmp/web/unreadable.txt`, a 000-mode permission fixture: `--exclude` it.)
 #   - `apache2-utils` and `nginx` are required; `hey` is optional, and without it the percentile
 #     columns say `n/a` (`apt-get install -y apache2-utils hey`).
 #   - Run without root and nginx cannot reach its temp dirs: Debian builds nginx with the absolute
@@ -123,6 +122,7 @@ NGINX_H2_STATIC=127.0.0.1:18392
 ORB_H2_STATIC=127.0.0.1:18393
 NGINX_H2_PROXY=127.0.0.1:18394
 ORB_H2_PROXY=127.0.0.1:18395
+BENCH_PATH=/bench.html
 # What `check_response` and `wait_ready` ask for; the h2 block swaps them to https for its own ports.
 SCHEME=http
 
@@ -147,8 +147,10 @@ mkdir -p "$RUN/www" "$RUN/proxy_temp" "$RUN/client_body_temp"
 # Absolute, because nginx resolves a relative `-c` and a relative `root` against its own prefix,
 # not against our working directory.
 RUN=$(cd "$RUN" && pwd)
-CERT=$(cd "$(dirname "$CERT")" && pwd)/$(basename "$CERT")
-KEY=$(cd "$(dirname "$KEY")" && pwd)/$(basename "$KEY")
+if [ "$RUN_H2" = 1 ]; then
+  CERT=$(cd "$(dirname "$CERT")" && pwd)/$(basename "$CERT")
+  KEY=$(cd "$(dirname "$KEY")" && pwd)/$(basename "$KEY")
+fi
 # A little over 4 KiB of text: one packet's worth of body, so the numbers are about request handling
 # and not about copying a large file.
 python3 -c "open('$RUN/www/bench.html','w').write('orbweb-vs-nginx\n' * 293)"
@@ -196,6 +198,9 @@ http {
     location / {
       proxy_http_version 1.1;
       proxy_set_header Connection "";
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto \$scheme;
+      proxy_set_header X-Forwarded-Host \$http_host;
       proxy_pass http://bench;
     }
   }
@@ -222,11 +227,40 @@ http {
       add_header X-Cache \$upstream_cache_status;
       proxy_http_version 1.1;
       proxy_set_header Connection "";
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto \$scheme;
+      proxy_set_header X-Forwarded-Host \$http_host;
       proxy_pass http://bench;
     }
   }
-}
 CONF
+
+if [ "$RUN_H2" = 1 ]; then
+cat >> "$RUN/nginx.conf" <<CONF
+  # The two h2 ports: one answers the static fixture, the other proxies it. The http2 listen
+  # parameter is the nginx 1.24 spelling (1.25.1 moved it to http2 on), and ALPN then offers
+  # h2 with http/1.1 behind it, which is what the h1-over-TLS reference rows on these same ports use.
+  server {
+    listen $NGINX_H2_STATIC ssl http2;
+    server_name bench-h2-static;
+    ssl_certificate $CERT;
+    ssl_certificate_key $KEY;
+    root $RUN/www;
+  }
+  server {
+    listen $NGINX_H2_PROXY ssl http2;
+    server_name bench-h2-proxy;
+    ssl_certificate $CERT;
+    ssl_certificate_key $KEY;
+    location / {
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_pass http://bench;
+    }
+  }
+CONF
+fi
+printf '}\n' >> "$RUN/nginx.conf"
 
 cat > "$RUN/orbweb.yaml" <<YAML
 server:
@@ -413,37 +447,58 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Every endpoint, including the upstream and caches, must return the actual fixture for the same
+# path the load generators request. Capture the body in a file so cmp checks all bytes, including
+# trailing newlines, and check curl's exit status separately from the HTTP status.
+check_response() {
+  local host=$1 status
+  # `SCHEME` and `TLS` are what the h2 ports need: the same fixture check over TLS, no CA to trust.
+  if ! status=$(curl -sS -m 2 ${TLS:+-k} -o "$RUN/response-body" -w '%{http_code}' "$SCHEME://$host$BENCH_PATH"); then
+    printf 'bench_linux: request to %s%s failed\n' "$host" "$BENCH_PATH" >&2
+    return 1
+  fi
+  if [ "$status" != 200 ]; then
+    printf 'bench_linux: %s%s returned HTTP %s, expected 200\n' "$host" "$BENCH_PATH" "$status" >&2
+    return 1
+  fi
+  if ! cmp -s "$RUN/www/bench.html" "$RUN/response-body"; then
+    printf 'bench_linux: %s%s body differs from the fixture\n' "$host" "$BENCH_PATH" >&2
+    return 1
+  fi
+}
+
+wait_ready() {
+  local host=$1 attempt
+  for attempt in $(seq 40); do
+    check_response "$host" 2>/dev/null && return 0
+    sleep 0.25
+  done
+  check_response "$host" || exit 2
+}
+
 ulimit -n 65536 2>/dev/null || true
 nginx -p "$RUN" -c "$RUN/nginx.conf" & NGX=$!
-for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$UPSTREAM/bench.html" 2>/dev/null && break; sleep 0.25; done
+wait_ready "$UPSTREAM"
 "$BIN" run -c "$RUN/orbweb.yaml" > "$RUN/orbweb.log" 2>&1 & ORB=$!
-for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_STATIC/bench.html" 2>/dev/null && break; sleep 0.25; done
 "$BIN" run -c "$RUN/orbweb-logged.yaml" > "$RUN/orbweb-logged.log" 2>&1 & ORB_LOG=$!
-for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_LOGGED/bench.html" 2>/dev/null && break; sleep 0.25; done
 "$BIN" run -c "$RUN/orbweb-static-fc.yaml" > "$RUN/orbweb-static-fc.log" 2>&1 & ORB_FC=$!
-for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_STATIC_FC/bench.html" 2>/dev/null && break; sleep 0.25; done
 "$BIN" run -c "$RUN/orbweb-cache-disk.yaml" > "$RUN/orbweb-cache-disk.log" 2>&1 & ORB_DISK=$!
-for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_CACHE_DISK/" 2>/dev/null && break; sleep 0.25; done
 if [ "$RUN_H2" = 1 ]; then
   # Its own `if`, because `A && B &` backgrounds a subshell and then `$!` is the subshell, which is
   # not the process `cleanup` has to stop.
   "$BIN" run -c "$RUN/orbweb-h2.yaml" > "$RUN/orbweb-h2.log" 2>&1 & ORB_H2P=$!
 fi
 
-# Both must actually serve the same bytes, or the comparison is between a response and an error.
-want_same() {
-  a=$(curl -sS -m 5 "http://$1/bench.html" | wc -c | tr -d ' ')
-  b=$(curl -sS -m 5 "http://$2/bench.html" | wc -c | tr -d ' ')
-  [ "$a" = "$b" ] || { printf 'bench_linux: %s served %s bytes and %s served %s\n' "$1" "$a" "$2" "$b"; exit 2; }
-}
-want_same "$NGINX_STATIC" "$ORB_STATIC"
-want_same "$NGINX_PROXY" "$ORB_PROXY"
-want_same "$NGINX_LOGGED" "$ORB_LOGGED"
-want_same "$NGINX_CACHE" "$ORB_CACHE"
-want_same "$ORB_STATIC" "$ORB_STATIC_FC"
-# The two cache cells must serve the same bytes too: one of them reading a truncated stored body
-# would look like a throughput win and be a correctness loss.
-want_same "$ORB_CACHE" "$ORB_CACHE_DISK"
+# Validate each comparison endpoint against the fixture, also warming the caches for the measured path.
+for host in "$NGINX_STATIC" "$ORB_STATIC" "$NGINX_PROXY" "$ORB_PROXY" \
+            "$NGINX_LOGGED" "$ORB_LOGGED" "$NGINX_CACHE" "$ORB_CACHE" \
+            "$ORB_STATIC_FC" "$ORB_CACHE_DISK"; do
+  wait_ready "$host"
+done
+# Check the responses again after warming, including the disk-backed cache.
+for host in "$NGINX_CACHE" "$ORB_CACHE" "$ORB_CACHE_DISK"; do
+  check_response "$host" || exit 2
+done
 
 median() { sort -n | awk '{a[NR]=$1} END{if (NR==0) print "n/a"; else print a[int((NR+1)/2)]}'; }
 # `h2load` 1.59 reports throughput on the `finished in …, N req/s, …` line and request time as a
@@ -490,7 +545,7 @@ fi
 run_ab() { # run_ab LABEL EXTRA HOST -> writes $RUN/<LABEL>.ab, prints "<rps> <mean_ms> <p99> <failed>"
   local label=$1 extra=$2 out=$RUN/$1.ab
   # `-r` keeps a socket error from aborting the run; the failure count is reported instead.
-  ab -n "$N" -c "$C" -r -q $extra "http://$3/" > "$out" 2>&1 || true
+  ab -n "$AB_N" -c "$C" -r -q $extra "http://$3$BENCH_PATH" > "$out" 2>&1 || true
   local rps mean p99 failed
   rps=$(sed -n 's/^Requests per second:[[:space:]]*\([0-9.]*\).*/\1/p' "$out")
   mean=$(sed -n 's/^Time per request:[[:space:]]*\([0-9.]*\) \[ms\] (mean)$/\1/p' "$out")
@@ -506,7 +561,7 @@ run_hey() { # run_hey LABEL MODE HOST -> writes $RUN/<LABEL>.hey, prints "<p50> 
   # hey reuses connections unless told not to, which is the opposite way round from ab's `-k`.
   [ "$mode" = fresh ] && extra="-disable-keepalive"
   command -v hey >/dev/null || { printf 'n/a n/a n/a\n'; return; }
-  hey -z "${HEY_SECONDS:-3}s" -c "$C" $extra "http://$3/" > "$RUN/$label.hey" 2>&1 || true
+  hey -z "${HEY_SECONDS:-3}s" -c "$C" $extra "http://$3$BENCH_PATH" > "$RUN/$label.hey" 2>&1 || true
   # hey prints `  50% in 0.0004 secs`; the seconds become milliseconds here. The number is picked by
   # shape rather than by column, because that line's layout is the one thing about hey's output that
   # has moved between versions.

@@ -154,6 +154,8 @@ pub struct HttpSession {
     /// call to [`Self::read_request`]. Set via [`Self::set_pipelined_prefix`] after
     /// the previous session's [`BodyReader::take_body_overread`] yielded bytes.
     pipelined_prefix: Option<BytesMut>,
+    /// Empty request-header storage recovered from the previous session on this connection.
+    recycled_header_buffer: Option<BytesMut>,
     /// Set once the idle-branch of [`Self::read_body_or_idle`] has read the
     /// first bytes of a pipelined next request and pushed them onto the body
     /// reader's overread surface. Further idle polls on the same request
@@ -215,6 +217,7 @@ impl HttpSession {
             proxy_tasks_enabled: false,
             pipelining_enabled: false,
             pipelined_prefix: None,
+            recycled_header_buffer: None,
             pipelined_idle_bytes_stashed: false,
         }
     }
@@ -317,6 +320,7 @@ impl HttpSession {
             .pipelined_prefix
             .take()
             .filter(|prefix| !prefix.is_empty())
+            .or_else(|| self.recycled_header_buffer.take())
             .unwrap_or_else(|| BytesMut::with_capacity(INIT_HEADER_BUF_SIZE));
         let mut already_read = buf.len();
         let mut skip_next_read = already_read != 0;
@@ -1097,6 +1101,11 @@ impl HttpSession {
         self.pipelining_enabled = enabled;
     }
 
+    pub(crate) fn set_recycled_header_buffer(&mut self, buffer: BytesMut) {
+        debug_assert!(buffer.is_empty());
+        self.recycled_header_buffer = Some(buffer);
+    }
+
     /// Set pipelined bytes to be parsed as the start of this session's request.
     ///
     /// Called by the proxy layer when continuing a keep-alive connection whose
@@ -1582,9 +1591,21 @@ impl HttpSession {
                     .then(|| self.take_body_overread())
                     .flatten()
                     .filter(|prefix| !prefix.is_empty());
+                // Header values can outlive the session. Reclaim only uniquely owned storage,
+                // and do not retain an oversized request buffer for the life of the connection.
+                self.request_header = None;
+                let header_buffer = std::mem::take(&mut self.buf)
+                    .try_into_mut()
+                    .ok()
+                    .filter(|buffer| buffer.capacity() <= INIT_HEADER_BUF_SIZE)
+                    .map(|mut buffer| {
+                        buffer.clear();
+                        buffer
+                    });
                 Ok(Some(ReusableHttpStream::new(
                     self.underlying_stream,
                     pipelined_prefix,
+                    header_buffer,
                 )))
             }
         }

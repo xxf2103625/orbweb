@@ -35,13 +35,19 @@ use std::time::Duration;
 pub struct ReusableHttpStream {
     stream: Stream,
     pipelined_prefix: Option<BytesMut>,
+    header_buffer: Option<BytesMut>,
 }
 
 impl ReusableHttpStream {
-    pub(crate) fn new(stream: Stream, pipelined_prefix: Option<BytesMut>) -> Self {
+    pub(crate) fn new(
+        stream: Stream,
+        pipelined_prefix: Option<BytesMut>,
+        header_buffer: Option<BytesMut>,
+    ) -> Self {
         Self {
             stream,
             pipelined_prefix,
+            header_buffer,
         }
     }
 
@@ -49,6 +55,12 @@ impl ReusableHttpStream {
     /// bytes already read for the next pipelined request.
     pub fn into_parts(self) -> (Stream, Option<BytesMut>) {
         (self.stream, self.pipelined_prefix)
+    }
+
+    pub(crate) fn into_parts_with_header_buffer(
+        self,
+    ) -> (Stream, Option<BytesMut>, Option<BytesMut>) {
+        (self.stream, self.pipelined_prefix, self.header_buffer)
     }
 }
 
@@ -940,6 +952,12 @@ impl Session {
     pub fn set_pipelining_enabled(&mut self, enabled: bool) {
         if let Self::H1(s) = self {
             s.set_pipelining_enabled(enabled);
+        }
+    }
+
+    pub(crate) fn set_recycled_header_buffer(&mut self, buffer: BytesMut) {
+        if let Self::H1(s) = self {
+            s.set_recycled_header_buffer(buffer);
         }
     }
 
