@@ -1904,3 +1904,11 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **`rust-doc.com` 不是待办**:它的证书在 Cloudflare,源站不托管。`WARN  orbweb] listen web-tls: no certificate for rust-doc.com` 说的是「直连源站 443 打这个裸域会握手失败」,经 Cloudflare 进来的不受影响,每次启动一条,留着。
 - **没做的**:周期性重发的配置告警仍未收敛(`real_ip_from` 过宽两条 + `audit logging is fail-open`,每次 apply 各一条,48 小时里 86/86/83 条,与 reload 次数成正比)—— 还是等用户定。
 
+### 6.76 日志格式统一:`slow` 的复读行不再用 `[WARN  slow]` 开头(已实现)
+
+**结论:去掉 `logger.rs` 里 `slow` 那个前缀特例,所有 target 都是同一种行首 `[ISO 时间 等级 target]`;「一行只答一次什么时候」改由**复读侧**保证 —— 被复读的访问行自己打头的那个 `[本地时间]` 在复读时去掉(`logging::line_repeat`)。验证:`fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 干净、Rust **346/346**(新增 1 条:复读行必须不带开头时钟、且与整行只差那段时钟)、`tmp/logs_check.sh` **84/84**。**
+
+- **实现方式**:`format_text` 拆成 `text_line(f, clock)` —— 一个 bool 分支,不是把 40 行字段代码抄一遍,热路径也不多一次分配(原来的注释就在强调这点:`DelayedFormat` 直接 `write!` 进 `String`)。`proxy.rs` 的复读从 `line.clone()` 改成 `logging::line_repeat(settings.format, &fields)`,只有慢到值得再看一眼的请求才多格式化一次。JSON 格式没有可剥的开头时钟(`time` 只是众多键里的一个),复读时原样带过去。
+- **影响面查过**:`admin.rs` 的 `line_level` 两种形状都要能排级 —— 新形状是主用例,旧形状(没有 ISO 时钟的那种)还留在盘上的旧文件里,各留一条单测钉住;`tmp/ws_check.sh` 里 `grep 'WARN  slow'` 不受影响(子串还在);`docs/04-features.md` 那段「不带前缀时间戳」重写成新口径;`tmp/logs_check.sh` 里 5 处 `'[WARN  slow]'` 探针改成 `'WARN  slow]'`,并加了两条断言:复读行的载荷从客户端地址开始(`WARN  slow] 127`)、且不再出现第二个 `[20…` 时钟。
+- **为什么不是反过来**(保留 `[WARN  slow]`、去掉访问行自己的时间):那个 `[本地时间]` 是访问日志**文件**的格式,nginx `combined` 的变体,盘上的行、`logrotate` 之后的历史、别人写的解析器都认它;为错误日志的形状去改文件格式是把影响面放大了一倍。
+

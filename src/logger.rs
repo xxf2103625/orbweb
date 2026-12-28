@@ -126,19 +126,14 @@ struct Logger {
     levels: Arc<Levels>,
 }
 /// The `[time LEVEL target]` prefix `env_logger`'s default wrote, so log files and the greps in the
-/// end-to-end scripts keep looking the same -- except for `slow`, which is the access line re-logged.
-/// An access line leads with its own timestamp (and the JSON format's `time` is its first key), so a
-/// prefix clock on that one line answers "when" twice, in two shapes, for the same second: the level
-/// and the target stay, the time comes from the line being repeated.
+/// end-to-end scripts keep looking the same -- and for every target, `slow` included: what the
+/// repeat of an access line drops is the `[clock] ` the access line leads with
+/// (`logging::line_repeat`), not this one, so no line answers "when" twice in two shapes.
 fn prefix(target: &str, level: Level) -> String {
-    if target == "slow" {
-        format!("[{level:5} {target}]")
-    } else {
-        format!(
-            "[{} {level:5} {target}]",
-            Local::now().format("%Y-%m-%dT%H:%M:%S%:z")
-        )
-    }
+    format!(
+        "[{} {level:5} {target}]",
+        Local::now().format("%Y-%m-%dT%H:%M:%S%:z")
+    )
 }
 
 impl log::Log for Logger {
@@ -282,21 +277,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_slow_prefix_leaves_the_time_to_the_line_it_repeats() {
-        let slow = prefix("slow", Level::Warn);
-        assert_eq!(
-            slow, "[WARN  slow]",
-            "no clock: the access line carries its own: {slow}"
-        );
-        // Every other target keeps `env_logger`'s shape -- log files, `journalctl` output and the
-        // greps in `tmp/*.sh` all read that prefix.
-        let access = prefix("access", Level::Info);
-        assert!(access.ends_with("INFO  access]"), "{access}");
-        let stamp = access[1..].split(' ').next().unwrap_or_default();
-        assert!(
-            stamp.contains('T') && (stamp.contains('+') || stamp.ends_with('Z')),
-            "the prefix of an ordinary line has to carry the clock: {access}"
-        );
+    fn every_target_gets_the_one_prefix() {
+        // One shape for every target -- log files, `journalctl` output and the greps in `tmp/*.sh`
+        // all read `[ISO 时间 等级 target]`, and a target that skipped the clock made a second
+        // shape for the same kind of line.
+        for target in ["slow", "access", "orbweb::proxy"] {
+            let p = prefix(target, Level::Warn);
+            assert!(
+                p.ends_with(&format!("{target}]")) && p.contains("WARN  "),
+                "{p}"
+            );
+            let stamp = p[1..].split(' ').next().unwrap_or_default();
+            assert!(
+                stamp.contains('T') && (stamp.contains('+') || stamp.ends_with('Z')),
+                "every prefix has to carry the clock: {p}"
+            );
+        }
     }
 
     #[test]

@@ -3038,10 +3038,18 @@ mod tests {
         // The same request's line, carried by the logger instead, is prefixed with its own level --
         // which is why the threshold is scoped by kind and not read off the text alone.
         assert_eq!(line_level(access_carried), Some(1));
-        // The slow-request copy is re-logged without a timestamp of its own; a parser that reads
-        // the level at a fixed position reads `slow` where the level should be and cannot rank it.
+        // The slow-request copy carries the one standard prefix, so ranking it is ranking any
+        // other line. The shape that made this parser look inside the brackets rather than read a
+        // fixed position is still in the log -- an old file, or a line whose target came after a
+        // level word -- and it still has to rank.
         assert_eq!(
-            line_level("[WARN  slow] [2026-12-29 03:18:11 +0800] GET /slow"),
+            line_level(
+                "[2026-12-29T03:18:11+08:00 WARN  slow] 127.0.0.1:1 - - \"GET /slow HTTP/1.1\" 200 5"
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            line_level("[WARN  slow] 127.0.0.1:1 - - \"GET /slow HTTP/1.1\" 200 5"),
             Some(2)
         );
         assert!(Level::Error.keeps("error", error));

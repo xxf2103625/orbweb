@@ -154,12 +154,20 @@ fn push_kv(dst: &mut String, key: &str, value: &str) {
 /// JSON format's `time` is the first key too, and a log file is read, `tail`ed and `sort`ed by
 /// time — leading with it means `cut -d' ' -f1-2` and a plain `sort` need no field arithmetic.
 pub fn format_text(f: &AccessFields<'_>) -> String {
+    text_line(f, true)
+}
+
+/// The same fields, with the leading `[clock] ` optional. One function because the two shapes
+/// must never drift apart: the repeat is the same request, not a second record of it.
+fn text_line(f: &AccessFields<'_>, clock: bool) -> String {
     let mut line = String::with_capacity(192);
-    line.push('[');
-    // The timestamp goes straight into the line: `DelayedFormat` is `Display`, so building the
-    // stamp as its own `String` was one allocation per logged request for nothing.
-    let _ = write!(&mut line, "{}", Local::now().format(TIME_STAMP));
-    line.push_str("] ");
+    if clock {
+        line.push('[');
+        // The timestamp goes straight into the line: `DelayedFormat` is `Display`, so building
+        // the stamp as its own `String` was one allocation per logged request for nothing.
+        let _ = write!(&mut line, "{}", Local::now().format(TIME_STAMP));
+        line.push_str("] ");
+    }
     line.push_str(f.client);
     line.push_str(" - ");
     push_escaped(&mut line, f.user.unwrap_or("-"));
@@ -276,6 +284,17 @@ pub fn line(format: LogFormat, f: &AccessFields<'_>) -> String {
     match format {
         LogFormat::Text => format_text(f),
         LogFormat::Json => format_json(f),
+    }
+}
+
+/// The access line as the `slow` repeat prints it: every field, minus the leading `[clock] `.
+/// The logger's own prefix carries the clock for every line it writes, so a bracketed stamp at
+/// the head of the payload answered "when" twice, in two shapes, for the same second. JSON has
+/// no such duplicate -- `time` is one key among the rest -- so it comes back as it is.
+pub fn line_repeat(format: LogFormat, f: &AccessFields<'_>) -> String {
+    match format {
+        LogFormat::Json => format_json(f),
+        LogFormat::Text => text_line(f, false),
     }
 }
 
@@ -850,6 +869,23 @@ mod tests {
     // Only the tests build a parsed copy of a line; the request path never touches `Value`.
     use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_repeat_drops_the_clock_the_access_line_leads_with() {
+        let f = fields();
+        let full = line(LogFormat::Text, &f);
+        let repeat = line_repeat(LogFormat::Text, &f);
+        assert!(full.starts_with('['), "{full}");
+        assert!(
+            !repeat.starts_with('['),
+            "the repeat has to leave the clock to the logger's prefix: {repeat}"
+        );
+        // Same fields, same order: the repeat is the same request, not a second record of it.
+        assert!(full.ends_with(&repeat), "{full} vs {repeat}");
+        // JSON has no leading clock to drop -- `time` is one key among the rest.
+        let j = line_repeat(LogFormat::Json, &f);
+        assert!(j.starts_with('{') && j.contains("\"time\""), "{j}");
+    }
 
     /// A fixed request: every formatting test asserts on this exact data.
     fn fields() -> AccessFields<'static> {

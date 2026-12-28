@@ -1360,9 +1360,11 @@ impl ProxyHttp for Orbweb {
         // The slow copy goes out *after* the access line, which is the order the pair has always
         // had in the error log and in `GET /logs/stream` -- `docs/04-features.md` describes it as
         // the same line logged 再打一次, and an operator reading the file top down expects the
-        // request first. The line itself is moved into the writer's queue below, so the copy is
-        // taken here: one clone, paid only by a request slow enough to be worth a second look.
-        let slow_copy = slow.then(|| line.clone());
+        // request first. It is formatted from the fields rather than cloned from `line`: the
+        // repeat drops the `[clock] ` the access line leads with, because the logger stamps every
+        // line it writes with a clock of its own. Re-formatted, not cloned, and paid only by a
+        // request slow enough to be worth a second look.
+        let slow_copy = slow.then(|| logging::line_repeat(settings.format, &fields));
         match &settings.file {
             Some(path) => {
                 // Offered to `GET /logs/stream` at acceptance: an async writer cannot say by
