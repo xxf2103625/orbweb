@@ -43,7 +43,7 @@ pingora 提供 `TlsAccept` trait(`pingora-core/src/listeners/mod.rs`),`certifica
 
 磁盘形态:`dir/certs/<primary>/fullchain.pem` + `privkey.pem`,都是 0600,先写 `<name>.pem.tmp` 再 `rename`,所以任何读者(本进程重启、或拿 `certbot` 习惯路径的外部工具)看到的都是完整文件。`fullchain.pem` 是 CA 给的整条链(leaf + 中间证书),不是 leaf 单独一份 —— 只发 leaf 的 HTTPS 站点在多数客户端眼里等于坏站。
 
-`server.auto_tls` 本身在结构指纹里(单独一项,拒绝时点名 `server.auto_tls`):CA、contact、`dir` 是 `acme` 服务建立时读一次的东西,reload 改不动它们,要 `orbweb run --upgrade`。
+`server.auto_tls` 本身在结构指纹里(单独一项,拒绝时点名 `server.auto_tls`):CA、contact、`dir` 是 `acme` 服务建立时读一次的东西,reload 改不动它们,要 正常重启。
 
 ## 站点自己的证书
 
@@ -65,9 +65,9 @@ sites:
 四件事决定了它的行为:
 
 - **进的是同一个仓库**。握手时 SNI 查的还是那张全进程共用的表(`tls::CertStore`),所以站点自己的证与 ACME 签的证、监听口那份证是同一套优先级:精确名 > 覆盖它的通配符 > 没有就握手失败。
-- **它是热加载的**。表是握手随时读的东西,不是烤进 acceptor 的材料,所以换一张证、撤一张证都跟着 `reload` 走 —— 与 `listen[].tls`(结构指纹里,要 `--upgrade`)正相反。撤走的意思是**收回**:站点删掉 `tls:` 或者把名字从 `server_names` 里去掉,那张证就不再应答那个名字,而不是留在仓库里继续顶着。
+- **它是热加载的**。表是握手随时读的东西,不是烤进 acceptor 的材料,所以换一张证、撤一张证都跟着 `reload` 走 —— 与 `listen[].tls`(结构指纹里,要 正常重启)正相反。撤走的意思是**收回**:站点删掉 `tls:` 或者把名字从 `server_names` 里去掉,那张证就不再应答那个名字,而不是留在仓库里继续顶着。
 - **一个名字只能有一个主人**。`tls` 与 `auto_tls` 互斥,写在同一个站点上是 error;这个名字被另一个 `auto_tls: true` 站点认领也是 error,错误里两个站点都点名。不拦住的后果是仓库里同一个键被两边轮流覆盖,而续期扫描会一直替一个你已经改成手工的域名下单。
-- **续期不归 orbweb**。文件是别人签的、别人续的,orbweb 只在启动与 reload 时读。到期前自己换文件再 `orbweb reload`(或 `orbweb run --upgrade` 之外的任何 reload 通道);想让它自动续,就把 `tls:` 换成 `auto_tls: true`。
+- **续期不归 orbweb**。文件是别人签的、别人续的,orbweb 只在启动与 reload 时读。到期前自己换文件再 `orbweb reload`(或其他 reload 通道);想让它自动续,就把 `tls:` 换成 `auto_tls: true`。
 
 `check` 里能查出来的都在 `check` 里说:文件读不到、key 与证不配对、证已经过期都是 error(与 `listen[].tls` 同一套 `CertPair::from_files`,不会等到启动才炸);站点写了 `server_names` 里某个名字而证上没有,是 warn —— 那个名字会拿到仓库里别的东西,通常是什么都没有。`server.auto_tls` 没配也可以用它,配了也不冲突,只要没有站点同时用两个入口要同一个名字。
 
@@ -83,7 +83,7 @@ sites:
 三条要注意的:
 
 - **拷副本,不要软链接到 certbot 的 `live/<域名>/`**。`live/` 下面本来就是一层指向 `archive/` 的软链接,而 orbweb 续期是「写 `<name>.pem.tmp` 再 `rename`」—— 一次续期就会把那层软链接换成普通文件,LE 的 `live/archive` 结构被改掉,`certbot certificates` 从此看不清这个域名的链。
-- **`restore()` 只在配了 `server.auto_tls` 时运行**(没有 ACME 服务就没有人装仓库)。所以「只想让 orbweb 按名字发我给的证、续期仍归 certbot」也配 `server.auto_tls`,但**不给任何站点** `auto_tls: true`:仓库照样装满,只是没有站点进续期计划,代价是 `check` 一条 `nothing will be issued` 的 warn。这条路要自己保证磁盘上的文件是新的(certbot 续期之后拷过来并 `orbweb run --upgrade` 或重启,`restore()` 只在启动时读)。
+- **`restore()` 只在配了 `server.auto_tls` 时运行**(没有 ACME 服务就没有人装仓库)。所以「只想让 orbweb 按名字发我给的证、续期仍归 certbot」也配 `server.auto_tls`,但**不给任何站点** `auto_tls: true`:仓库照样装满,只是没有站点进续期计划,代价是 `check` 一条 `nothing will be issued` 的 warn。这条路要自己保证磁盘上的文件是新的(certbot 续期之后拷过来并正常重启,`restore()` 只在启动时读)。
 - **目录名只是文件放哪,能服务哪些名字以 SAN 列表为准**;目录名不在 SAN 里会 warn,并且不会替那个名字挡下单。`restore()` 会把恢复回来的名字算作「我们签过的」,所以配了 `auto_tls: true` 的站点从此只续不重签 —— 交接证书等于把续期责任一起接过来,两边都在签就是每周多烧一份 LE 额度。
 
 ## 换 CA 与账户
@@ -112,7 +112,7 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 - **扫描**:`AcmeService` 每 60s 看一遍计划,只处理 `need()` 说是我们的活的站点:窗口内(`seconds_left < renew_before`)→ 续期;证书不再覆盖站点当前的全部 `server_names`(站点加了名字)→ 重签;其余跳过。扫的代价是一次内存查表,所以不需要每站一个定时器。
 - **一站一证**:一个 order 里放该站点全部可签发名,拿到的是带多 SAN 的一张证书;仓库里每个名字都指向同一个 `CertPair`。「覆盖了没有」按 SAN 列表判,不按「主名下面有没有东西」—— 后者会让加了 `server_names` 的站点在旧证的剩余寿命里一直把新名字发成证书不匹配。
 - **一个名字验证不了,整单作废**:order 是原子的,站点 `server_names` 里任何一个可签发名验证失败(最常见的是那个名字根本没有 A 记录,或者还指着旧机器),CA 就把整张 order 判 `Invalid`,回答 `order never became ready (status Invalid)`,同单里本来能签的名字也一起签不下来。所以 `auto_tls: true` 的站点里不要放「以后可能用」的名字:先只放真能公网验证的那个,剩下的等 DNS 切过来再加(加了会自动重签,见上条)。失败的回答会点名:验证结果写在各自的 authorization 上,orbweb 在 order 判负之后逐个再问一次,把 CA 认为验证不了的那个名字连它给的原因一起带出来(`order never became ready (status Invalid): www.example.com: API error: …`),`POST /certs/issue` 的 502 与 `GET /certs` 的 `pending` 都是这句话。问不到就只报状态,不因为点不到名而丢掉原因。
-- **落盘顺序**:先用 PEM 构造 `CertPair`(密钥与链必须成对),再写 `privkey.pem`、后写 `fullchain.pem`。写坏一半或写进去一对不匹配,`restore()` 会拒绝整目录,站点退回 listener 自带证书 —— 所以宁可在落盘前失败。临时名带 pid:`--upgrade` 的新旧进程会重叠几秒,共用临时名可能拼出一对来自不同 order 的文件。
+- **落盘顺序**:先用 PEM 构造 `CertPair`(密钥与链必须成对),再写 `privkey.pem`、后写 `fullchain.pem`。写坏一半或写进去一对不匹配,`restore()` 会拒绝整目录,站点退回 listener 自带证书 —— 所以宁可在落盘前失败。临时名带 pid,避免多个实例共用临时名时拼出不同 order 的文件。
 - **短寿命 CA**:如果 CA 签出的证书寿命本来就短于 `renew_before`(pebble、多数私有 CA),签发成功后不会每分钟重下一单:下一次下单排在 `(剩余寿命 - renew_before)`,已经必然在窗口内时排 `renew_before/4`(最少 60s),并 warn 一次说明这个 CA 满足不了那个窗口。
 - **账户**:`dir/account.json` 在就先 `from_credentials`,不在就注册一次并**立刻**落盘(LE 按 IP 统计注册数,注册成功却没存下密钥比重试一次贵得多)。`ca_root` 用来信任 pebble 或私有 ACME 的根。账户相关的错误都带上文件名与 CA 地址,否则「删掉 account.json 重来」这条出路没人知道。
 - **退避**:按 primary 名 `60s · 2^(n-1)`,封顶 6h;连续第 3 次失败 `log::error!` **一次**,之后同一个原因不再每小时刷屏;成功即清零,但成功也会把该名字排到上面那条时间。`GET /certs` 的 `pending` 给出 `failures` / `error` / `retry_in_secs`(只列真失败的,成功后排定的复查不算)。
@@ -122,7 +122,7 @@ HTTP-01 走明文 listener;CA 从公网回来的是 80 端口,所以 `check` 会
 
 ## 多个实例共用一个状态目录
 
-`dir` 可以放在两个进程看得见同一个目录的地方 —— 同一台机器上的两个实例、共享文件系统上的一对机器、或者 `--upgrade` 那几十秒里新旧两个进程(同一个目录、同一个账户)。这个形状不需要额外配置,但也不能假装看不见它:
+`dir` 可以放在两个进程看得见的同一个目录中,例如同机两个实例或共享文件系统上的一对机器。这个形状不需要额外配置,但也不能假装看不见它:
 
 - **`dir/acme.lock`**:下单之前先 `flock(2)` 它 —— 排他、非阻塞轮询,最多等 15 秒。没有这把锁,两个进程会各自注册账户(LE 按 IP 统计注册数)、各自为同一个名字下单(LE 按注册名每周计数)。进程内的 `in_flight` 只知道自己这个进程,管不到这些。
 - **锁的持有者就是那个 fd**:`flock` 属于打开文件描述,进程崩了锁就没了,没有陈锁要清。命令行 `flock` 用的是同一把锁,所以运维想手动冻住这个目录,`flock -x /var/lib/orbweb/acme/acme.lock -c '...'` 就够了。

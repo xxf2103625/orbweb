@@ -5,7 +5,7 @@
 ## 目标
 
 - 不重启、不 `reload` 就能改站点并生效;存量连接不受影响。
-- 文件仍是唯一真源:API 写的是入口文件,不是「只改内存」。这样 `orbweb check -c` 与进程内状态永远一致,`--upgrade` 之后不会退回旧配置。
+- 文件仍是唯一真源:API 写的是入口文件,不是「只改内存」。这样 `orbweb check -c` 与进程内状态永远一致,正常重启 之后不会退回旧配置。
 - 每次应用留下版本、时间、操作者;入口文件旁边只留**一份**上一次能正常启动的配置,入口文件坏到来不及启动时,进程拿它顶着继续服务,而不是躺着不动。
 - 两个人同时改配置时,后写的人不能静默覆盖先写的人。
 
@@ -13,7 +13,7 @@
 
 Admin API 管理的是当前进程,不是集群控制面:配置版本与会话属于进程,限流器和内存缓存也不在实例间同步。向一个实例写配置或发 purge,不等于其他实例已应用或清理;多副本部署必须由外部配置管理器分发配置、逐实例检查生效状态并协调缓存失效。磁盘缓存的 purge 屏障和发布锁也只在进程内生效,升级重叠或多个进程共用目录时,另一进程可能重新发布已 purge 的条目;需要外部协调,不能当作全局强一致缓存。限流数值是每进程预算,需要全局配额时应在统一前置层实施。进程重启或升级后,进程内会话失效,页面需要重新登录。
 
-同一进程内配置正文与 ETag 从同一快照读取,写入前检测带外修改;不参与进程锁的外部写入者仍可能与最终文件替换竞争,因此多写者应由外部协调。成功 reload 的路由、上游池和证书目前不是单一全局原子代,在途请求和多 listener 可能短暂看到跨代组合;需要严格一致切换时应使用受控进程替换。
+同一进程内配置正文与 ETag 从同一快照读取,写入前检测带外修改;不参与进程锁的外部写入者仍可能与最终文件替换竞争,因此多写者应由外部协调。成功 reload 将所有 listener 的路由、上游池和证书发布为一个运行代,在途请求继续使用原代。TLS 握手独立固定证书快照,已有长连接上的后续请求可以使用新代,不保证握手和请求严格同代。
 
 ## 开关与鉴权
 
@@ -51,7 +51,7 @@ server:
 
 `orbweb check` 不生成密码,也不在盘上留东西。启动行里凭据那半句会说是哪来的:`admin api on http://127.0.0.1:18080 (account orbweb, bearer password required, password from server.admin.password; sources: …; page at /ui/)`,生成的那种是 `password generated for this process, not written down`。
 
-`server.admin` 是结构性键(见 [03-config-reference.md](03-config-reference.md)),所以**换密码与改账号名都是改那两行再重启**(`--upgrade` 交接也算重启)。没有改名的接口:从前那个 `PUT /account` 与它写的 `admin-account.txt` 一起删了 —— 名字与密码同为配置,不留「运行时改了、重启又回去」的第三种状态。
+`server.admin` 是结构性键(见 [03-config-reference.md](03-config-reference.md)),所以**换密码与改账号名都是改那两行再重启**。没有改名的接口:从前那个 `PUT /account` 与它写的 `admin-account.txt` 一起删了 —— 名字与密码同为配置,不留「运行时改了、重启又回去」的第三种状态。
 
 `listen` 与某个 `listen.addr` 撞口、`allow` 里一项不像地址、`account` 不像账号(`server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`,空串同样)、`password` 写成空串(`server.admin: \`password\` is empty; drop the key to have a random one generated at start-up`),都在 `check` 阶段拒绝;`password` 短于 12 字符只警告(`server.admin: \`password\` is only 8 characters; a generated one is 24`)。监听失败只记 `error`,不把代理带下水。
 
@@ -76,7 +76,7 @@ API 操作的审计主体始终是已认证的 `server.admin.account`(默认 `or
 - 带着 cookie 的写请求(`GET`/`HEAD` 之外)必须有 `X-CSRF-Token`,值等于 `orbweb_csrf`;缺了或不对 → `403`,回答点名那个头。带 `Authorization` 的请求不吃这条:头不会被跨站请求自动带上,这道闸本来就不适用。
 - cookie 不认识或已过期 → 与「没带密码」同一个 `401`,页面那一套反应(清掉本地状态、只留登录屏)覆盖两种情况。
 - 会话表上限 1024 条(大约一个开着的标签一条),超了先请最早到期的那条让位,所以一个脚本登录一万次也撑不爆它。
-- 会话只活在这个进程里:重启(包括 `--upgrade` 的 exec)之后所有 cookie 失效,页面会重新要一次密码。这是不做落盘的代价,也是不用回答「那把签名密钥存在哪、谁有权读、怎么轮换」的代价 —— 密码要么就是配置里那一行,要么是本次进程随机生成的,会话两样都不沾。
+- 会话只活在这个进程里:重启之后所有 cookie 失效,页面会重新要一次密码。这是不做落盘的代价,也是不用回答「那把签名密钥存在哪、谁有权读、怎么轮换」的代价 —— 密码要么就是配置里那一行,要么是本次进程随机生成的,会话两样都不沾。
 
 `/login` 自己两件事先于比对:
 
@@ -90,13 +90,13 @@ API 操作的审计主体始终是已认证的 `server.admin.account`(默认 `or
 | 方法 | 路径 | 请求 | 响应 |
 | --- | --- | --- | --- |
 | GET | `/healthz` | — | `200 ok`,不鉴权 |
-| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、`fallback`(正常是 `null`;非 `null` 时是那个缓存目录的路径,意思是**盘上那份入口文件起不来,现在跑的是上一次能正常启动的那份**)、`sites`(**去重后**的站点数)、`listeners`(每个 listener 的 `listen`、`addr`、站点数与 `tls` —— `addr` 是**这个进程正握着的那个 socket**,不是盘上写的那个:监听口是结构性项,改了地址之后文件与 socket 会一段时间不一致,监听口页靠这对差值说「等 `orbweb run --upgrade`」;`tls` 是这个口是不是 TLS 口,页面上的「同时挂 HTTPS」靠它,不靠监听口的名字猜;`h2` 是这个口在 ALPN 里给不给 `h2`(来自 `listen[].tls.h2`),**明文口固定 `false`** —— 明文口没有 ALPN 可谈,h1 与 h2c 两种客户端都收且不可配,页面从 `tls:false` 把它显示成「h1 + h2c」而不是「只有 h1」;`threads` 是这个口的 runtime **实际**有几个 worker 线程(`Config::worker_shares()` 给这一口的答案:写了 `listen[].threads` 就是那个数,否则是从 `server.threads` 摊出来的一份)—— 报的是在跑的那个数而不是文件里写的数,所以改了 `listen[].threads` 还没 `--upgrade` 的那段时间里,页面能拿它与文件对出「写了没生效」,与 `addr` 同一套口径;站点数是一个站点点在两个口上就算两次,别拿来当站点总数)、每个 upstream 的 `tls`/`h2`(与后端讲不讲 TLS、允不允许对后端讲 h2;`tls:false` 时 `h2` 不改行为,后端页据此标黄)与后端列表、`marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`)、`handover`(**只有靠 `--upgrade` 接棒的进程才有**,冷启动是 `null`):`from_pid` 是从哪个 pid 手里接的,`phases` 按顺序排,每项是阶段名与**距「决定接棒」那一刻的毫秒数** —— `Bootstrap`(开始接收 fd)、`BootstrapComplete`(fd 到手)、`admin_api`(管理口绑上,`unix:` 与 TCP 都算)、`Running`(开始服务)。一次部署完 curl 一次就有数,不用去 journald 里抄时间戳 |
+| GET | `/status` | — | `200` 版本、pid、uptime、配置路径、`fallback`(正常是 `null`;非 `null` 时是那个缓存目录的路径,意思是**盘上那份入口文件起不来,现在跑的是上一次能正常启动的那份**)、`sites`(**去重后**的站点数)、`listeners`(每个 listener 的 `listen`、`addr`、站点数与 `tls` —— `addr` 是**这个进程正握着的那个 socket**,不是盘上写的那个:监听口是结构性项,改了地址之后文件与 socket 会一段时间不一致,监听口页靠这对差值说「等 正常重启」;`tls` 是这个口是不是 TLS 口,页面上的「同时挂 HTTPS」靠它,不靠监听口的名字猜;`h2` 是这个口在 ALPN 里给不给 `h2`(来自 `listen[].tls.h2`),**明文口固定 `false`** —— 明文口没有 ALPN 可谈,h1 与 h2c 两种客户端都收且不可配,页面从 `tls:false` 把它显示成「h1 + h2c」而不是「只有 h1」;`threads` 是这个口的 runtime **实际**有几个 worker 线程(`Config::worker_shares()` 给这一口的答案:写了 `listen[].threads` 就是那个数,否则是从 `server.threads` 摊出来的一份)—— 报的是在跑的那个数而不是文件里写的数,所以改了 `listen[].threads` 还没 正常重启 的那段时间里,页面能拿它与文件对出「写了没生效」,与 `addr` 同一套口径;站点数是一个站点点在两个口上就算两次,别拿来当站点总数)、每个 upstream 的 `tls`/`h2`(与后端讲不讲 TLS、允不允许对后端讲 h2;`tls:false` 时 `h2` 不改行为,后端页据此标黄)与后端列表、`marked_down`、`cache`(存储的条目数与字节占用;没开缓存时 `null`)、`handover`(当前交接不可用,为 `null`) |
 | GET | `/config` | — | `200` 入口文件原文,`ETag: "<version>"` |
 | GET | `/sites/{name}` | — | `200` 那一个站点的 YAML(文件里的那几行),`ETag`、`X-Orbweb-File: <文件>` |
 | DELETE | `/sites/{name}` | `If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;把定义它的那个文件里那一个条目的几行剪掉,别的一个字不动。`422` 见下面「删掉一个条目」 |
 | PUT | `/sites/{name}` | 一个站点的 YAML,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"file":…}`;文件本来就是这段文字(不管条目定义在入口文件还是 fragment 里)→ 同一个 `200` 但 `"unchanged":true`、多带 `"note"`,版本不动、不写文件、不重应用 |
 | PUT | `/upstreams/{name}/servers` | `{"servers":["127.0.0.1:9001",{"addr":"…","weight":2}]}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"upstream":…,"servers":[…]}`;列表一个字没改 → 同上,`"unchanged":true` + `"note"`,版本不动,条目定义在入口文件里还是 fragment 里都一样 |
-| GET | `/sites` | — | `200 {"sites":[…同上…],"pending_upstreams":["probe"]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件;`pending_upstreams` 是文件里写了、但还没有池在服务它们的后端(新建的后端在 `--upgrade` 之前一直停在这里) |
+| GET | `/sites` | — | `200 {"sites":[…同上…],"pending_upstreams":["probe"]}` —— 文件里定义的每一行,`live:false` 表示定义它的文件比运行中的配置新(改了没应用),`file` 是写回去时会被改的那个文件;`pending_upstreams` 是文件里写了、但还没有池在服务它们的后端(新建的后端在 正常重启 之前一直停在这里) |
 | PUT | `/sites/{name}/enabled` | `{"enabled":true}`,`If-Match` 必填 | `200 {"ok":true,"version":N,"site":…,"enabled":true,"file":…}`;文件里本来就是这个值 → 同一个 `200` 但 `"unchanged":true`、版本不动 | 只把那一行的 `enabled:` 键指过去,注释与其余字段原样(`edit::set_enabled`);写成单行 flow 的条目(`- {name: …}`)没有那一行可改 → `422` |
 | POST | `/check/site` | `{"name":"…","text":"<一个站点的 YAML>"}` | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` | 把这块拼回**运行中的那份配置**再校验(站点定义在 fragment 里时,候选是在内存里替换那个文件的内容去走整份配置的,**盘上什么都不写**——文件的字节与 mtime 都不动),所以 `upstream:` 指不存在的后端、`listen:` 写了没有的监听口都会被抓住;正文里的 `name` 与路径不一致 → `422`。正文自己解析不了时是 `{"error":"the body is not a YAML document: …"}`,里面的 `at line N` 是**正文的第 N 行**(不是拼回去那份的行),页面靠它做「第 N 行」跳转;语义错误没有行号,只有 `location #K` 这样的序号(`config.rs` 数出来的第几条) |
 | GET | `/whoami` | — | `200 {"name","address","via"}`,`name` 是这一进程的账号名(`server.admin.account`,默认 `orbweb`),`via` 是 `password`/`session` —— 这次是 header 还是 cookie 说服的中间件;`unix:` 监听没有来源地址,`address` 是 `null` | 页面据此决定顶栏挂不挂「退出」,以及整个门:没有效会话时只有登录屏。它答的是鉴权中间件已经做出的判断,不是对密码的猜测 |
@@ -105,7 +105,7 @@ API 操作的审计主体始终是已认证的 `server.admin.account`(默认 `or
 | POST | `/check` | 候选 YAML 全文 | 通过 `200 {"ok":true}`;不通过 `422 {"ok":false,"errors":[…]}` |
 | PUT | `/config` | 候选 YAML 全文,`If-Match` 必填 | `200 {"ok":true,"sites_after":6,"sites_before":6,"version":N}` —— 那两个是站点**条数**,不是名字表;带 `X-Orbweb-Stage: 1` 时结构性改动不再 409,见「写进去但没生效」 |
 | POST | `/reload` | — | 同 `PUT`,但内容取自磁盘上的入口文件 |
-| GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left","source"}]}`(`source` = `acme` / `config` / `listener`:谁供的这张证,也就决定谁会换掉它 —— `acme` 归续期扫描,`config` 归 reload,`listener` 要 `--upgrade`),开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued","awaiting_first_order","renewing"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
+| GET | `/certs` | — | `200 {"sni_unmatched":N,"certificates":[{"name","names","issuer","serial","not_after","seconds_left","source"}]}`(`source` = `acme` / `config` / `listener`:谁供的这张证,也就决定谁会换掉它 —— `acme` 归续期扫描,`config` 归 reload,`listener` 要 正常重启),开了 `server.auto_tls` 再加 `"renew_before_secs":N,"pending":{name:{"failures","error","retry_in_secs"}},"planned":[{"site","names","issued","awaiting_first_order","renewing"}]` | 每个 SNI 名当前用哪张证、还剩多久;签发失败的名字在 `certificates` 里根本不存在,所以 `planned` + `pending` 才是「为什么这个域名还是默认证书」的答案 |
 | POST | `/certs/issue` | `{"site":"site-a"}`,可选 `"force":true` | `200` 那张证书的 names 与倒计时(与 `/certs` 里 `certificates` 的元素同形状);站点不存在 → `404`,没配 `server.auto_tls`(根本没有 CA 可下单)→ `422`,名字没解析到本机 listener → `422`,已经有一张证且没给 `force` → `409`,同一个名字正有一单在跑 → `409`,共用 `server.auto_tls.dir` 的另一个 orbweb 正拿着下单锁(等 15 秒仍未拿到)→ `409`,消息点名 `acme.lock` | **首次签发只能从这里下单**,续期由后台自动做,见 [08-tls-acme.md](08-tls-acme.md) |
 | GET | `/log/level` | — | `200 {"level":"info","targets":{"access":"warn"}}` —— `targets` 是当前生效的按 target 覆盖,来源可能是启动时的 `RUST_LOG`,也可能是之前某次 `PUT` 带过 `target` |
 | PUT | `/log/level` | `{"level":"debug"}`,可选 `"target":"access"` | `200` 与 `GET` 同形状(改完立刻读到的就是这个),不需要 `If-Match`(不改配置),非法级别 `422` |
@@ -159,11 +159,11 @@ API 操作的审计主体始终是已认证的 `server.admin.account`(默认 `or
 - **结构指纹、站点表、后端池都不动**,`<入口文件>.last-good/` 也不刷新 —— 这份配置从没被应用过,不能成为下次启动回退的目标。
 - **watcher 的基准跟着文件挪。**不挪的话这次写入在 `If-Match` 眼里就成了「盘上有一处没应用的改动」,之后每个写请求都吃 `412`,直到有人重启 —— 那比 409 更难解释。
 
-`applied:false` 不是失败,也不该被页面写成失败:后端页据此说「已写进 <文件>,要 `orbweb run --upgrade` 才接流量」,并把 `GET /sites` 的 `pending_upstreams` 那几个名字挂出来。不带这个头的调用方(脚本)看到的还是原来的 409。
+`applied:false` 不是失败,也不该被页面写成失败:后端页据此说「已写进 <文件>,要 正常重启 才接流量」,并把 `GET /sites` 的 `pending_upstreams` 那几个名字挂出来。不带这个头的调用方(脚本)看到的还是原来的 409。
 
-**等待期内其余的写入怎么办。**指纹记的是**已应用**的那份,所以在 `probe` 真的生效之前,任何想「应用」的写入都还是 409(点名 `upstream \`probe\` (added)`),`If-Match` 反倒不会挡 —— 版本跟着文件走了,watcher 的基准也挪了,不会退化成一句「盘上有处没应用的改动」。这不是 bug:热应用不上的东西不该被假装应用。它的实际后果是「建了个等重启的后端之后,页面上别的写也做不了」,所以页面的两个「新建」(站点、后端)都带这个头:文件继续是唯一真源,改动一条条写进去,`--upgrade` 一次全带上。
+**等待期内其余的写入怎么办。**指纹记的是**已应用**的那份,所以在 `probe` 真的生效之前,任何想「应用」的写入都还是 409(点名 `upstream \`probe\` (added)`),`If-Match` 反倒不会挡 —— 版本跟着文件走了,watcher 的基准也挪了,不会退化成一句「盘上有处没应用的改动」。这不是 bug:热应用不上的东西不该被假装应用。它的实际后果是「建了个等重启的后端之后,页面上别的写也做不了」,所以页面的两个「新建」(站点、后端)都带这个头:文件继续是唯一真源,改动一条条写进去,正常重启 一次全带上。
 
-**配置页的保存也带。**它原来不带,为的是「写进去的就已经生效」这句更严格的话;但那一页编辑的是**入口文件的原文**,在 `upstreams:` 里加一个后端是最寻常的编辑之一,而 409 在那里没有出路 —— 页面不能对着用户自己改出来的原文说一句「去编辑文件」。严格性改由响应保住:`applied:false` 时页面把 `structural` 里后端的原话点名出来,并说清要 `orbweb run --upgrade`,绝不含糊成「已生效」。同理,处在等待窗口里(已经有一个没应用的结构改动)时,这一页还能继续写,不会像以前那样条条吃 409。
+**配置页的保存也带。**它原来不带,为的是「写进去的就已经生效」这句更严格的话;但那一页编辑的是**入口文件的原文**,在 `upstreams:` 里加一个后端是最寻常的编辑之一,而 409 在那里没有出路 —— 页面不能对着用户自己改出来的原文说一句「去编辑文件」。严格性改由响应保住:`applied:false` 时页面把 `structural` 里后端的原话点名出来,并说清要 正常重启,绝不含糊成「已生效」。同理,处在等待窗口里(已经有一个没应用的结构改动)时,这一页还能继续写,不会像以前那样条条吃 409。
 
 错误码:
 
@@ -172,7 +172,7 @@ API 操作的审计主体始终是已认证的 `server.admin.account`(默认 `or
 | 400 | JSON 请求体语法错(`/upstreams/{name}/servers` 这类接口收 JSON,要带 `Content-Type: application/json`) |
 | 401 | 没带密码、scheme 不是 `Bearer`、密码不符 |
 | 404 | `/sites/{name}`、`/upstreams/{name}/…` 在运行配置读的那些文件里找不到这个名字(正文把找过的文件列出来) |
-| 409 | 变更是结构性的,需要 `orbweb run --upgrade`;正文点名是哪一项(带 `X-Orbweb-Stage: 1` 的 `PUT /config` 不走这条,见下一节) |
+| 409 | 变更是结构性的,需要 正常重启;正文点名是哪一项(带 `X-Orbweb-Stage: 1` 的 `PUT /config` 不走这条,见下一节) |
 | 412 | `If-Match` 缺失或与当前版本不符;或拿到 apply 锁之后版本已经动了、盘上出现没被应用的改动(见「为什么需要版本号」)。三种都是**一个字没写进去** |
 | 422 | 配置解析或校验有 error,`error` 字段是 `orbweb check` 同源的那几句话 |
 | 500 | 入口文件读不出来;或配置来源文件在 `locate` 期间消失/读不出 |
@@ -250,7 +250,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 - **`seq` 是全局的**,两种日志共用一个计数器。这样一条 `kind=both` 的流才能说清自己跳过了什么;`dropped` 因此是个下界(缓冲知道自己淘汰了几行,不知道你看没看过它们)。
 - **续传靠 `Last-Event-ID`**。带上来就给 `seq` 之后还留着的那些行,并说明有几行已经不在了;不带就按 `tail` 给尾巴。`dropped` 只在真丢的时候发,一条没丢的流不该有条红字。
 
-零停机升级期间,老进程带着它自己的缓冲退出:一条跨了升级的流会看到一段 gap,这是实话而不是故障。两个都是 `GET`,拿到密码的人都能读,所以值班的人可以看着一次发布过去。
+正常重启会中断日志流,重连后只能读取新进程的缓冲。两个都是 `GET`,拿到密码的人都能读。
 
 ## 与热加载的接合点
 
@@ -315,7 +315,7 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 
 | 能力 | 状态 | 缺什么 |
 | --- | --- | --- |
-| 新增 upstream | 未实现 | 改**已有** upstream 的后端集合是 `PUT /upstreams/{name}/servers`,已实现;加一个新 upstream 是结构性变更(`Backends` 池与健康检查服务在建表时创建),`reload` 会 409,要 `orbweb run --upgrade`。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里对应 `LoadBalancer::update()` 回调 |
+| 新增 upstream | 未实现 | 改**已有** upstream 的后端集合是 `PUT /upstreams/{name}/servers`,已实现;加一个新 upstream 是结构性变更(`Backends` 池与健康检查服务在建表时创建),`reload` 会 409,要 正常重启。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里对应 `LoadBalancer::update()` 回调 |
 | 多个账号 | 未实现 | 只有一个管理账号;共用密码时审计不能证明具体个人身份,`X-Orbweb-Actor` 仅是自报备注。 |
 | unix socket 的对端身份 | 未实现 | 现在靠文件权限(`0600`)。要区分「哪个用户」得读 `LOCAL_PEERCRED`(macOS)/ `SO_PEERCRED`(Linux)再决定放行,并回答「同一个 uid 里的哪个进程」这种没人问的问题 |
 | 文件事件驱动的 watcher | Linux 已实现 | `server.watch_config` 还是那套 size+mtime 轮询(见 [05-operations.md](05-operations.md)),Linux 上另外用 `inotify` 盯着配置所在的目录,事件一到立刻去比一次 —— 周期只兜底,所以 `watch_config: 30s` 也是毫秒级生效,行为不变。其它平台仍是纯轮询:那些平台上 tokio 的驱动本身就是 kqueue,把 kqueue 描述符注册进去返回 `EINVAL`(实测),要接得再加一根管道与一个阻塞线程,而省下的只是开发机的延迟 |

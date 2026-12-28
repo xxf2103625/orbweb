@@ -9,9 +9,9 @@
 - `/readyz` 默认只要求存在站点,不再因任一业务上游故障摘掉整实例;需要全局依赖时在 `server.admin.ready_upstreams` 列出关键池。抓取器可使用只读 `metrics_token`。
 - 登录和直接 Bearer 鉴权失败共享每来源 10 次/60 秒预算。代理后应精确设置 `server.admin.real_ip_from`,否则同一代理后的用户共享预算;管理 `allow` 始终检查 socket 对端。
 - 审计未配置时告警;已配置但写入失败时也只告警、不会阻止管理操作。监控该告警并把审计文件送往外部归档。
-- 新增下游 header/body/write/idle 超时,默认分别为 30s、60s、60s、60s,修改后须重启或 `--upgrade`。HTTP/2 活跃多路流的部分头帧和共享 socket 写入仍有覆盖缺口,公网部署应继续依赖不可绕过的可信前置代理及连接限额。
-- Linux fd 交接尚无完整双向对端认证;默认 `/tmp/orbweb.sock` 不适合不受信的多用户主机。把 `server.upgrade_sock` 和锁放在仅服务账号可访问的专用目录中,并限制同账号进程;目录权限不等于对端身份认证。
-- 热 reload 在拒绝新配置时保留旧运行状态;成功时各 listener 路由、上游选择器和证书仍分开发布,并发请求可能短暂跨代。需要严格切换时采用受控进程替换,同时遵守 fd 交接的信任边界。
+- 新增下游 header/body/write/idle 超时,默认分别为 30s、60s、60s、60s,修改后须正常重启。TLS 握手、HTTP/2 头帧及共享 socket 写入也受相应期限限制;公网部署仍应配置不可绕过的可信前置代理和连接限额。
+- fd 交接缺少可信认证,`--upgrade` 不可用;不要使用 SIGQUIT 或旧版交接绕过。首次从旧版迁移也须停机重启。
+- 热 reload 拒绝新配置时保留旧运行状态;成功时各 listener 路由、上游选择器与证书作为一个运行代发布,每个请求固定自己的代。TLS 握手单独固定证书快照,已有 keepalive/HTTP/2 连接上的新请求可以使用较新的运行代,不保证握手与请求严格同代。
 - UI feature 构建前必须生成 `web/dist`;仅 API 可使用 `--no-default-features`。容器默认只开放业务监听,不启用管理 API。
 - last-good 改用私有的代际快照与当前代指针,旧格式不会被当成新快照读取。升级后先用有效配置正常启动并确认新快照写入成功,再依赖回退。
 
@@ -23,7 +23,7 @@
 | 命令 | 开关 | 行为 |
 | --- | --- | --- |
 | `orbweb check -c <file>` | `-c/--config`(默认 `conf/orbweb.yaml`) | 解析配置 + include 合并 + 全部语义校验,再解析每个 listener 的证书,打印 listener/upstream/站点摘要。**不绑端口**(运行中的实例已经占着)。 |
-| `orbweb run -c <file>` | `-c/--config`、`--daemon`、`--upgrade`、`--test` | 起服务。`--daemon` 与配置里的 `server.daemon` 取或。 |
+| `orbweb run -c <file>` | `-c/--config`、`--daemon`、`--upgrade`、`--test` | 起服务。`--daemon` 与配置里的 `server.daemon` 取或;`--upgrade` 暂不可用,即使同时指定 `--test` 也拒绝。 |
 | `orbweb reload -c <file>` | `-c/--config` | 先按该文件校验一遍,再从 `server.pid_file` 读出 pid 发 `SIGHUP`。真正的重载由运行中的进程做。 |
 
 `-h/--help`、`-V/--version` 由 clap 提供。没有 `--workers`、`--reload`、`--stop` 这类参数。
@@ -33,7 +33,7 @@
 - **`check` 一次列出所有错误再退出 1**。错误行统一是 `orbweb: <位置>: <字段> <原因>`;校验是收集式的,不是 fail-fast(见 [06-development.md](06-development.md) 的约定)。
 - `check` 会解析证书但不绑端口;`run --test` 才绑端口。
 - **`--test` 是 orbweb 自己实现的预检**(`main.rs::preflight`):解析每个 listener 的 cert/key,`--test` 时再逐个 `TcpListener::bind` 试一遍,然后退出。原因是 pingora 的 `Opt.test` 在 `bootstrap()` 里建 socket 之前就 `exit(0)`,端口占用与证书解析错误都测不出来,详见 [02-architecture.md](02-architecture.md) 的「已知取舍」。
-- `--test` 与 `--upgrade` 同时给时**跳过绑端口**(接管 fd 的新进程本来就不该自己 bind),只做证书解析。
+- `--upgrade` 不可用,即使同时指定 `--test` 也会拒绝。
 - `reload` 的退出码只表示「信号发出去了」:配置读不出 pid_file、pid 文件缺失/内容不是数字、进程不存在 → 退出 1;信号已送达但运行中的进程**拒绝**应用新配置 → 仍然退出 0,原因写在 error log 里(见「热加载」)。唯一提前拦下的一种:发信号之前 `reload` 会先在入口文件旁边试写一个探针再删掉,写不进去就退 1 并说明原因 —— 那种 reload 是注定被拒的,不该让人去 error log 里找。
 
 上线前的推荐顺序:
@@ -89,7 +89,7 @@ curl -s -X PUT -H "$H" -H 'Content-Type: application/json' \
 - 配了 `file` → 直接追加到该文件,**不经过 `RUST_LOG`**。每个站点可以写自己的文件;站点只写 `file` 时 `format`/`slow` 等字段继承 `server.access_log`。
 - `slow` 阈值命中时,同一行还会以 target `slow` 再记一次 warn,所以慢请求总能从 error log 里看到,即使访问日志写进了文件。
 
-写入是异步的:每行进一条有界队列,由专用写线程落盘;队列瞬时排空就 flush(`tail -f` 空闲时几乎不滞后),持续高压下最多滞留 `server.log_flush`(默认 1 s)。停机与 `--upgrade` 前,`onexit` 注册表会把队列排空、最终 flush 再退出(grace 耗尽为止),所以优雅停机期间的最后几个请求不会掉。写日志失败**不会让请求失败**:该路径在一秒内不再重试并丢弃期间的行,同一文件的告警至少间隔 10 秒,磁盘满不会淹掉 error log;丢弃计数在 `GET /metrics` 的 `orbweb_log_dropped_total` 上。设计见 [12-async-log-writer.md](12-async-log-writer.md)。
+写入是异步的:每行进一条有界队列,由专用写线程落盘;队列瞬时排空就 flush(`tail -f` 空闲时几乎不滞后),持续高压下最多滞留 `server.log_flush`(默认 1 s)。优雅停机前,`onexit` 注册表会把队列排空、最终 flush 再退出(grace 耗尽为止),所以优雅停机期间的最后几个请求不会掉。写日志失败**不会让请求失败**:该路径在一秒内不再重试并丢弃期间的行,同一文件的告警至少间隔 10 秒,磁盘满不会淹掉 error log;丢弃计数在 `GET /metrics` 的 `orbweb_log_dropped_total` 上。设计见 [12-async-log-writer.md](12-async-log-writer.md)。
 
 ### 轮转
 
@@ -129,7 +129,7 @@ install -m 0644 conf/mime.types /etc/orbweb/mime.types
 orbweb check -c /etc/orbweb/orbweb.yaml   # 末尾的 `mime types <路径> (N extension(s))` 就是当前用的那张
 ```
 
-那个文件**不在**也一切正常:二进制里编着同一份,所以容器里什么都不装也不会全站变成下载(只有 `server.mime_types` 自己指了一个不存在的路径才算配置错误 —— 写了路径却读了另一张表)。改完 `orbweb reload` 就换表,它不在结构指纹里,不需要 `--upgrade`;写坏了(少一个分号也算)整次 reload 被拒、报错点名行号,正在用的那张表原样继续服务:
+那个文件**不在**也一切正常:二进制里编着同一份,所以容器里什么都不装也不会全站变成下载(只有 `server.mime_types` 自己指了一个不存在的路径才算配置错误 —— 写了路径却读了另一张表)。改完 `orbweb reload` 就换表,它不在结构指纹里,不需要 正常重启;写坏了(少一个分号也算)整次 reload 被拒、报错点名行号,正在用的那张表原样继续服务:
 
 ```bash
 sed -i 's|^    text/css  .*|    text/plain  css;|' /etc/orbweb/mime.types
@@ -153,11 +153,11 @@ server:
 - 应用失败(文件写坏、结构改动)只报一次 `watched configuration change refused`,同一份文件不会每秒重报;它再变一次就重新判。失败期间旧配置继续服务。
 - 与 Admin API 同时开不冲突:API 写完文件会刷新指纹,watcher 不会紧接着再应用一次。被拒的那笔同理 —— 它把原文写回去并重新对齐指纹,而「写 → 应用 → 被拒就还原 → 对齐」是一个临界区,轮询挤在中间也看不到自相矛盾的中间态;否则 watcher 会把那次还原当成一次新改动应用掉:版本 +1、审计多一行、每个客户端的 `ETag` 白换,而配置一个字没变。
 - 默认关的原因:配置由 Ansible/consul-template 这类工具持有时,两个写入者会互相覆盖。要么用 watcher,要么让工具自己 `orbweb reload`。
-- 生效方式本身是 `--upgrade`(它喂 `ServerConf`,启动读一次)。
+- 生效方式本身是正常重启(它喂 `ServerConf`,启动读一次)。
 
 验证:`tmp/watch_check.sh` 起真进程,改 fragment 断言无信号生效、写坏断言旧配置继续服务且错误不重复刷、修好断言下一次照样应用,**新落一个 fragment** 断言同样无信号生效(而一个 `include:` 不认的文件不算变更);另有五轮「被 API 拒掉的写入」,断言跑完之后应用过的版本数一个没多。
 
-| 能热加载 | 不能热加载(需 `orbweb run --upgrade`) |
+| 能热加载 | 不能热加载(需正常重启) |
 | --- | --- |
 | `sites` 全部内容与增删(站点、location、限速、认证、`allow/deny`、`rewrite`、`return`、静态目录、`cache`、`max_body_size`、响应头改写) | `server.*` 其余字段:喂给 `ServerConf`,pingora 只在启动读一次;`server.cache` 的预算随服务一次性分配 |
 | `server.access_log`(含 `file`/`format`/`slow`):被 `SiteTable::build` 合并进每个站点,所以刻意**不在**结构指纹里 | `listen` 的增删、`addr`、`tls` 的 cert/key/h2 |
@@ -178,7 +178,7 @@ server:
 ```text
 [ERROR orbweb::reload] reload failed, keeping the running configuration:
   upstream `app` changed, listen `web-tls` (added) changed;
-  apply with `orbweb run --upgrade` (a reload applies sites, backend membership and per-upstream options)
+  restart orbweb normally to apply structural changes
 ```
 
 旧配置原样继续服务,进程不受影响。改完站点想确认换没换成功,看这条 info:
@@ -243,82 +243,19 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 两个都只写在配置里,盘上没有第二份凭据文件:
 
 - `server.admin.password` 写了就以它为准;没写,进程启动时生成一个 24 位密码,打到 console(`journalctl -u orbweb -b | grep 管理员` 找得到),**只活到这个进程** —— 不写文件,下次重启就是另一个。启动行里也写了它是哪来的:`admin api on http://127.0.0.1:18080 (account orbweb, bearer password required, password from server.admin.password; …)`,没写时那半句是 `password generated for this process, not written down`。
-- **换密码 = 改那一行再重启**(或 `--upgrade`)。它不影响已经登录的浏览器:会话是进程内的,新进程一启就全部作废,所有人重新输一次。
+- **换密码 = 改那一行再重启**。它不影响已经登录的浏览器:会话是进程内的,新进程一启就全部作废,所有人重新输一次。
 - **改账号名 = 改 `server.admin.account` 再重启**(不写就是 `orbweb`)。名字要 1-64 个 `A-Za-z0-9._+-@`(`deploy-bot`、`ops.admin`、`bot@example.com` 都行),不像 `check` 直接拒(`server.admin: \`account\` \`two words\` is not an account name; …`)。改对之后启动行、`/whoami`、`POST /login` 的 `name`、登录日志与审计都叫那个名;登录本身只输密码,页面上没有账号框。没有改名的接口:从前那个 `PUT /account` 与它写的 `admin-account.txt` 一起删了,不留「运行时改了、重启又回去」的第三种状态。
 - `orbweb check` 不生成密码也不留文件,所以 unit 里的 `ExecStartPre=… check` 不会在配置目录写东西。
 
 - 共用密码的脚本不能在审计中证明各自身份;`X-Orbweb-Actor` 只是未经验证的自报备注,认证主体始终是管理账号。
 
-## 零停机升级
+## 升级与重启
 
-`orbweb run --upgrade` 起新进程:新进程先绑住 `server.upgrade_sock`,再给旧进程发 `SIGQUIT`;旧进程停止接受新连接、把监听 fd 顺着那个 socket 交过来、排空存量请求后退出。排空窗口是 `server.grace_period`,**它是下限不是上限** —— 到点之前一路睡满,哪怕早就没东西在排了,见下面「交接为什么要等这么久」。
+由于 fd 交接缺少可信的双向对端认证,`orbweb run --upgrade` 在发出任何信号前拒绝执行,包括 Linux、冷启动和同时指定 `--test`。`SIGQUIT` 不再触发交接;不要手工发送它或使用旧版交接绕过限制。旧版交接同样不可信,首次迁移也必须先停旧进程,再正常启动新版,并预留停机窗口。
 
-```sh
-orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
-```
+结构性配置变更须正常重启。先用 `orbweb check -c /etc/orbweb/orbweb.yaml` 校验,再由服务管理器停止旧进程并启动新版(例如 `systemctl restart orbweb`);这不是零停机操作。没有可信认证协议之前,安全的零停机升级尚未实现。
 
-- **交接是旧进程「推」过来的**:pingora 只在收到 `SIGQUIT` 时才发送 fd —— `SIGTERM` 是普通优雅停机,不发 fd。这一枪由新进程自己开:它在 `server.pid_file` 里找到旧进程,等**自己的接收端真的绑上了 `upgrade_sock`** 再打这一枪(判据是那个名字换成了新的 inode —— pingora 在 `bootstrap()` 里先 `unlink` 再 `bind`;不能用 `connect()` 去探,接收端只 accept 一次,探一下就把交接要用的那条连接吃掉)。晚一点没关系(旧进程 `connect` 失败会重试 5 次 × 1s),但**接收端根本起不来**时不能开枪:那一枪之后旧进程就开始排空,新进程却还没拿到端口。少了这一枪,新进程等几秒拿不到 fd 就退出 1,旧进程完全不知道有人在等 —— 配置改了、新二进制也起了,流量一步没挪。
-- **`pid_file` 里那个 pid 必须还活着,而且还得是个 orbweb**:`/proc/<pid>/exe` 的名字对不上就当没有旧进程。pid 会被回收,对着一个复用了同一个数字的数据库发 `SIGQUIT`,是拿别人的服务换自己一次重启。
-- 没有旧进程时 `--upgrade` 退化成普通启动(warn 一句 `holds no running orbweb`,然后自己 bind),不再卡在等 fd 上。`--test --upgrade` 只校验配置、不发信号,否则一次语法检查就把在跑的代理停了。
-- **fd 继承只在 Linux**(pingora 的实现限制)。非 Linux 上 orbweb 在启动前就退出 1 并说明原因,而不是等 `bootstrap()` 里冒出一个没有上下文的 `ECONNREFUSED`:
-
-  ```text
-  orbweb: --upgrade hands listening sockets to the new process, which pingora supports on Linux only
-  ```
-
-- 两个进程可以短暂同时持有监听口;`server.upgrade_sock`(默认 `/tmp/orbweb.sock`)必须对两者可见。
-- **`server.upgrade_sock` 的三条硬约束现在由 orbweb 在发信号之前预检**(pingora 自己一条都不查):父目录要存在且可写、路径 ≤107 字节(`sockaddr_un` 装不下就是 `UnixAddr::new().unwrap()` 的 panic)、那个名字上不能是普通文件(交接会**无条件 `unlink`** 它)。任何一条不满足 → 直接退出并点名是哪一条:旧进程原样继续服务,pid 文件不动,那个文件也没被删。建出来的 socket 仍是 pingora 给的 `0666`(本机任何用户都能连上去收走监听 fd),所以路径还是要放在服务用户自己的目录下、别指到任何有意义的文件上。
-- **同一时刻只跑一次交接**,现在有锁兜着:接棒期间独占 `<upgrade_sock>.lock`(0600、内容为空、只用来 `flock`,交接窗口一关就放),第二个 `--upgrade` 在发信号之前就退出并说 `... is held by another --upgrade: only one handover can run at a time`。以前是两个进程抢那个被 `unlink` 再 `bind` 的名字:拿到 fd 的是后起来的那个,而先起来的那个可能已经开过枪 —— 旧进程正在排空,fd 却发给了别人。`tmp/deploy_probe.sh` 在这种竞争里会红,别把它当探针误报。
-- **管理口是 `unix:/path` 也会等名字空出来**,与 TCP 同一套逻辑(`admin::bind_waiting_unix`,100ms 一轮,上限 `server.grace_period` + 5s):旧进程排空期间一直握着那个名字,而且它退出时不 `unlink`,所以新进程要等它松手、再把留下的空文件删掉重新 bind。以前是探一次「有人在听」就让开(那条规则是为冷启动写的),于是 `unix:` 管理口的实例在交接之后**整个进程寿命没有 API**,只有一行 error,现网因此只能用 TCP。名字从旧进程换手到新进程之间理论上会有零点几秒 `ECONNREFUSED`(旧进程退出到下一轮 bind 之间),50ms 一轮的探针实测一次没落空;要判断「是不是永远没了」,看新进程日志里有没有 `something is still listening`。
-- **`server.admin` 的端口不在交接名单里**:fd 交接搬的是 pingora 自己的监听 socket,管理口是 axum 绑的,新进程只能重新 bind —— 而旧进程要到排空结束才松手。所以新进程等这个口(`admin::bind_waiting`,等 `server.grace_period` + 5s,先打一行 warn 说明在等谁),等到就用,等不到才记 error 放弃:一个代理了几周、直到有人去点 `/ui/` 才发现没有 API 的进程,不如多等十秒。两个 `bind_waiting*` 都是 100ms 一轮 —— 端口与 socket 名在旧进程退出的那一刻就空出来,每慢一毫秒就是探针上多一次 `000`。
-- 交接要发 fd,所以手工停旧进程时发 `SIGQUIT`。排空本身两个信号都做 —— pingora 0.9.1 的语义是 `SIGQUIT` = graceful **upgrade**(停接受 → 发 fd → 排空),`SIGTERM` = graceful **terminate**(停接受 → 排空,不发 fd),见 `pingora-core/src/server/mod.rs` 的 `init_signals` 注释。
-- 验证:`tmp/upgrade_check.sh`(**55 项**)只能在 Linux 跑,容器口径见 [06-development.md](06-development.md)。原来那批断言的是升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应,期间每几毫秒一次的短请求全部 200,旧进程退出,`listen:` 里 reload 拒掉的那一项在新进程上开始监听,管理口在交接之后仍然应答,冷启动的 `--upgrade` 会 warn 并自己 bind。这一轮加上四组:①`/status` 的 `handover` 报出各阶段耗时与「从哪个 pid 接的」;②同时起两个 `--upgrade` —— 后到的那个在发信号之前就被拒、立刻退出,打流期间 0 掉流,pid 文件指向活下来的那个;③把 `upgrade_sock` 分别指到普通文件、不存在的目录、130 字节长的路径,三次 `--upgrade` 全部非零退出,旧进程毫发无损(还在服务、pid 文件不动、那个普通文件还在原地);④`admin.listen: unix:/path` 的实例做一次交接,50ms 一轮的 `/healthz` 探针与打流同时跑,交接之后新进程仍在回答那个 socket,日志里没有放弃那行。
-- **交接花了多久,一条 curl 就能读回来**:`GET /status` 的 `handover` 是 `{from_pid, phases:[{phase, ms}]}`,毫秒数从「这个进程决定接棒」那一刻起算。容器实测(`grace_period: 5s`,同机打流):`Bootstrap 0` → `BootstrapComplete 1005`(监听 fd 到手)→ `Running 1071`(开始服务)→ `admin_api 5085`。前三个就是流量真正换完手的时刻;最后一个要等旧进程排空完才拿得到管理口(`grace_period` 是下限),不是失联,见上面两条。冷启动的进程 `handover` 是 `null`,字段口径见 [07-admin-api.md](07-admin-api.md)。
-
-### 换二进制的同时不丢 systemd 监管
-
-`orbweb run --upgrade` 自己会发那一枪 `SIGQUIT`,所以它不需要 unit 配合 —— 但手工起来的进程不归 unit 管。反过来,`systemctl restart` 是先 stop 再 start,新进程起来时旧进程早走了,只能冷 bind(实测 16 秒空档,那 15 秒是 `grace_period` 排空上限)。两者拼起来才是零停机且最后仍归 systemd 的顺序:
-
-```bash
-install -m 0755 target/release/orbweb /usr/local/bin/orbweb.new && mv -f /usr/local/bin/orbweb.new /usr/local/bin/orbweb
-mkdir -p /etc/systemd/system/orbweb.service.d
-printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml --upgrade\n' \
-  > /etc/systemd/system/orbweb.service.d/upgrade.conf
-systemctl daemon-reload
-runuser -u orbweb -- setsid /usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml --upgrade &   # 先让接棒的人站好
-sleep 3
-systemctl kill -s QUIT orbweb                                                                  # 在跑的把 fd 推给他
-# 现在服务由那个手工进程顶着,unit 是 dead。再交一次,这次接棒的人是 systemd 起的:
-systemctl restart orbweb   # unit 是 dead,所以这是 start;它带着 --upgrade,自己会给手工进程发那一枪
-sleep 6                    # 手工进程交完棒自己排空退出,不用再动它
-rm -f /etc/systemd/system/orbweb.service.d/upgrade.conf && systemctl daemon-reload
-```
-
-五个坑,每一个都踩过:
-
-- **`systemctl kill -s QUIT orbweb` 不能单独用**。QUIT 之前必须已经有人在等 fd,否则旧进程重试五次(`Max retry: 5 reached … ENOENT`)就当下班处理,继续排空到退出;而它是**干净退出**,`Restart=on-failure` 不管,服务就这么躺平(部署机上实测:80/443 空了 40 秒)。
-- **接棒的手工进程要用服务账号起**(`runuser -u orbweb`)。用 root 起,它期间签出的证与写的状态文件会落在 root 手里,归位之后 unit 里的 `User=orbweb` 反而写不动。
-- **`--upgrade` 的 ExecStart 要留到最后一次交接之后再删**。删早了,systemd 那次 start 会当冷启动去 bind,撞上还没排空的旧进程,管理口只能靠 `bind_waiting` 等。
-- **最后一次交接之后别再照 pid 文件补一枪 QUIT**。带 `--upgrade` 起来的进程自己会读 pid 文件发 QUIT(日志里那句 `SIGQUIT sent to pid …`),而它一启动就把 pid 文件写成了自己的 pid —— 这时 `kill -QUIT "$(cat /run/orbweb/orbweb.pid)"` 打中的是**刚接棒的新进程**:它发完 fd 就干净退出,`Restart=on-failure` 不管,80/443 从此没人听,直到有人手工 restart。2026-12-25 04:13 在部署机上实测:交接本身是成功的(`upgrading from pid 3030913`、同一个 pid 同时持有 80/443),补的这一枪之后 `SIGQUIT received, sending socks` → `All runtimes exited`,端口空了 40 秒。
-- **交接期间从公网打着那几个口**,别只在本机 `curl`:交接动的就是公网那几个监听口,而管理口不在 fd 交接名单里(它要等新进程重新 bind)。`tmp/deploy_probe.sh` 干这个 —— 四条并行循环(80 带 `Host` 头期望 301、80 裸 IP 期望 404、443 期望 200、管理口 `/healthz` 期望 200),结束按「期望 vs 实到」各打一行。要盯的是 `000`(端口空了)与 5xx。裸 IP 那条只能证明「有人回答」:Host 是裸 IP 时对不上任何 `server_names`,落默认站点就是 404,想验 `redirect_https` 得带上 `Host`。
-- **接棒的老进程松手之后还要几十秒才退出**,这不是没交接干净,判断标准是 `ss -tlnp`:监听口已经在新 pid 手里,老进程就再也接不到新连接了,别去 `kill` 它。为什么这么久见下面一节。
-- 交接之后核对三件事:`systemctl show -p MainPID --value orbweb` 等于 `cat /run/orbweb/orbweb.pid`、`ss -tlnp` 上 80/443/管理口是同一个 pid、`pgrep -a orbweb` 只剩这一个。
-
-### 交接为什么要等这么久
-
-2026-12-28 14:41 在部署机上把旧进程(3245947)的日志逐行对过,从收到 `SIGQUIT` 到进程消失是 **40 秒**,其中 **20 秒是两次无条件睡眠**,与有没有存量请求无关:
-
-| 段 | 用时 | 出处 |
-| --- | --- | --- |
-| 收到 `SIGQUIT` → `listener sockets sent`(fd 交出去) | 同一秒 | 日志三连,交接本身不花时间 |
-| fd 交完 → `Broadcasting graceful shutdown` | **+5s** | pingora 常量 `CLOSE_TIMEOUT = 5`,`server/mod.rs:66,307`,`sleep` 无条件 |
-| 广播 shutdown → `grace period ends` | **+15s** | `server.grace_period` 传成的 `grace_period_seconds`,`server/mod.rs:806-811` 是 `thread::sleep`,**睡满为止** |
-| 逐个 runtime `shutdown_timeout(graceful_shutdown_timeout_seconds)` | 实测每个 0.25–2.5 ms | 默认 5s 上限;orbweb 没暴露这个键 |
-| `All runtimes exited, exiting now` → `process::exit(0)` | — | `server/mod.rs:626-629` |
-
-- 那 15 秒里**没有任何东西在排空**:14:41:27 广播 shutdown 的那一刻,9 个 service 全立刻报 `exited`(`Shutting down 0.0.0.0:80` / `:443` 也在同一秒),后面的 runtime 收尾是 µs–ms 级。
-- 所以 `server.grace_period` 的语义是「**至少**等这么久」:它给存量请求让路,但不会因为有请求在跑而延长,也不会因为没请求而缩短。长连接真正能活多久是 `grace_period + graceful_shutdown_timeout_seconds`(默认 5s,未暴露),超过就被 `shutdown_timeout` **abort**,不是优雅关闭。
-- 想让交接的尾巴短,就降 `server.grace_period`(静态与 API 请求都在毫秒级,5s 足够);反过来,WebSocket 多的场景放大它才有意义 —— 反正那 15 秒救不了一条比它更长的隧道。`TimeoutStopSec` 要大于 `grace_period + 5s`(unit 里是 `45s`,`grace_period` 若放大到 40s 以上要一起动)。
+历史 Linux 交接性能数据仅供参考,不代表当前能力:曾在 `grace_period: 5s` 的容器测试中记录 Bootstrap 0ms、BootstrapComplete 1005ms、Running 1071ms、admin_api 5085ms;另一次部署机测量从 SIGQUIT 到旧进程退出约 40 秒。那些测试使用已禁用的不可信交接路径。
 
 ## systemd
 
@@ -340,24 +277,13 @@ TimeoutStopSec=45s
 - `Type=simple` + 配置里 `daemon: false`:systemd 保持 supervisor 身份。
 - `ExecReload=/bin/kill -HUP $MAINPID`:`systemctl reload orbweb` 直接给主进程发 `SIGHUP`,**不读 pid 文件**,因此不受 pid 文件路径影响。unit 的注释也说明:等价的 `orbweb reload -c ...` 会先校验文件再发信号,所以 `ExecStartPre` 不需要为 reload 兜底。
 - `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
-- `KillSignal=SIGTERM` 是优雅停机:pingora 收到 SIGTERM 就停止接受新连接、排空存量请求(等 `server.grace_period`,那是**下限**:固定睡满,见「交接为什么要等这么久」)再退出,只是**不发监听 fd** —— 发 fd 是 SIGQUIT 独有的 graceful upgrade。要让 unit 完成交接就显式发一枪 `systemctl kill -s QUIT orbweb`。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
+- `KillSignal=SIGTERM` 是优雅停机:停止接受新连接并等待存量请求排空。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
 - `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
 - **`ProtectSystem=strict` 与配置目录**:热加载要往入口文件旁边写 probe(见热加载一节),所以 `ReadWritePaths` 必须包含 `/etc/orbweb`,漏了就是每一次 reload 都被拒。入口配置里通常有 admin 密码,建议目录 `0775 root:orbweb`、入口文件 `0640 root:orbweb` —— 组要写成服务账号,否则 `PUT /config` 与 probe 都写不进去。没写 `password` 时每次重启都换一个密码,那是缺省行为(见上面「密码与账号名从哪来,怎么换」),不是权限问题 —— orbweb 不在配置目录写凭据文件,`ReadWritePaths` 少给一格也改变不了它。`daemon: true` + `server.user` 那条路另有一坑:换账号发生在 pingora 的 `daemonize()` 里,发生在建服务之前,于是它建出来的东西(证书目录、日志、pid 文件)属主是 root、服务账号读不动 —— systemd 下保持 `daemon: false`,降权交给 unit 的 `User=`(见「前台与 daemon」)。
 - **`ProtectHome=true` 会吃掉 `/home` 下的静态根**:静态 `root`/`alias` 指到 `/home/...` 时(把站点放在用户家目录是很常见的临时做法),`ProtectHome=true` 给服务看到的是空的 `/home`,那些站点**全部 404**。`check` 与启动现在会 warn `site … location #N: /home/… cannot be read (No such file or directory), every request here will 404; under systemd, ProtectHome=true shows the service an empty /home`(根是一个文件时换成 `is not a directory`),但仍然是 warn 不是 error —— 部署还没落文件是合法状态。用 `ProtectHome=read-only`(仓库 unit 已改)。
-- **`KillSignal=SIGQUIT` 时普通停机会留下两行 ERROR**(仓库 unit 默认 `SIGTERM`,不会有;显式 `systemctl kill -s QUIT` 才会有):SIGQUIT 同时也是 fd 交接信号,于是停机时进程会试着把监听 fd 发给「等它的新进程」,没人等就重试到上限:
-
-  ```text
-  ERROR pingora_core::server::transfer_fd] Max retry: 5 reached. Giving up sending socket to: /run/orbweb/orbweb.sock, error: ENOENT
-  ERROR pingora_core::server] Unable to send listener sockets to new process: ENOENT: No such file or directory
-  ```
-
-  无害 —— 只有 `orbweb run --upgrade` 才需要这批 fd。这就是 unit 默认 `KillSignal=SIGTERM` 的理由:排空语义一模一样,而停机不会平白多出五秒重试和两行没人认领的 ERROR。
-- 部署机上的对照(`grace_period: 15s`,前面是 Cloudflare 这种会长期挂着空闲 keepalive 连接的代理):`KillSignal=SIGQUIT` 的停机先打 `SIGQUIT received, sending socks and gracefully exiting`,五秒之后交不出去,留下上面那两行;换成 SIGTERM 只有 `SIGTERM received, gracefully exiting`,一行 ERROR 都没有。两种信号都要等存量连接排空,所以 `systemctl restart` 实测 16 秒 —— 那 15 秒是排空上限而不是卡住:前置代理的空闲长连接不会自己先走,要快就调小 `server.grace_period`。
-- 二进制升级(unit 注释里的两种做法):手工 `orbweb run ... --upgrade` 一条命令就够(新进程自己 `SIGQUIT` 旧进程);交给 unit 管时顺序反过来 —— 先用新二进制带 `--upgrade` 起(它在等 fd),再 `systemctl kill -s QUIT orbweb` 把 fd 发出去。这一步别用 `systemctl stop`:默认信号是 SIGTERM,fd 不发,交接退化成「旧的走了、新的重新 bind」,那一瞬间会掉连接。
-- **别给这个 unit 加 `RuntimeDirectory=orbweb`**:systemd 在 stop 时删掉整个 `/run/orbweb`,而 `server.pid_file` 与 `server.upgrade_sock` 就住在那儿(`write_pid_file` 自己会建目录,不必让 unit 代劳)。删掉的后果是下一次 `--upgrade` 在 pid 文件里找不到人,于是「热升级」退化成冷 bind:新进程 warn 一句 `holds no running orbweb`、自己去 bind 80/443、撞上还没排空的旧进程、重试到上限之后 proxy 线程 panic,留下一个只有管理口的半死进程 —— 而它已经把 pid 文件写成了自己的 pid,下一个接手的人更找不着。这条是部署机上连踩两次换来的。
-- 手工起的那个进程不归 unit 管:unit 的主进程交接完就干净退出,`Restart=on-failure` 不会补,于是流量在一个 systemd 看不见的进程上。要把它收回 unit 名下,再走一次同样的交接 —— 给 unit 挂一个临时 drop-in 把 `ExecStart` 换成同一行加 `--upgrade`,然后 `systemctl start orbweb`:第三个进程从第二个手里接走 fd,主进程重新是 unit 的,drop-in 删掉就行(放 `/run/systemd/system/` 下的话重启自动消失)。别指望 `systemctl restart` 收尾:那时端口已被手工进程占着,新进程 bind 不上,proxy 线程 panic 之后它只剩一个管理口。
+- 使用默认 `SIGTERM` 正常停机和重启。不要改成 `SIGQUIT` 或尝试旧版 fd 交接;首次从旧版迁移也须先停旧进程。
 
 ## Docker
 
@@ -370,7 +296,7 @@ docker run --rm -p 8080:8080 orbweb
 
 镜像健康检查请求业务 `/healthz`,同时检查 HTTP 状态与响应体;它只证明该业务路由存活,不代表后端 readiness。挂载自定义配置时,将 `ORBWEB_HEALTH_URL` 与 `ORBWEB_HEALTH_BODY` 设成实际的专用存活响应,或覆盖容器健康检查。生产配置及持久状态应分别挂载,不要直接暴露明文管理口。
 
-UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责生成它们,缺少资源时编译失败,API-only 构建则用 `--no-default-features`。容器部署通常以新容器替换旧容器;Linux fd 交接有额外信任边界,不应将交接 socket 放在不受信用户可写的目录。
+UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责生成它们,缺少资源时编译失败,API-only 构建则用 `--no-default-features`。容器部署通常以新容器替换旧容器;不得使用不可信的 fd 交接。
 
 ## pid 文件与 `orbweb reload` 怎么找进程
 
@@ -378,7 +304,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 - **daemon 模式由 pingora 在 daemonize 时写;前景模式由 orbweb 自己写**(`main.rs::write_pid_file`,会顺手建父目录)。原因:`orbweb reload` 两种模式都得找到进程,而 systemd 下进程一直在前景。写不进去只 `warn`(`cannot write …: …; \`orbweb reload\` will not find this process`),不影响启动。
 - `orbweb reload` 的动作:读该文件 → `parse::<i32>()` → `kill(pid, SIGHUP)`。失败报文分别是 `<path>: <io 错误>`、`<path> does not hold a pid`、`cannot signal pid <n>: <io 错误>`。
 - 它**不检查**这个 pid 是不是 orbweb;pid 被复用时会把 `SIGHUP` 发给别人。前景 + systemd 的环境用 `systemctl reload` 更稳。
-- `server.upgrade_sock` 默认 `/tmp/orbweb.sock`,只被 `--upgrade` 用到。
+- `server.upgrade_sock` 是保留的兼容配置;当前不进行 fd 交接。
 
 ## 排障
 
@@ -398,7 +324,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | 进程起来了,但跑的不是我刚改的那份配置(页面顶部有黄条,启动 console 里有「改用上一次能正常启动的配置」) | 入口文件坏到来不及启动(读不出、解析错、或校验不过),进程改用 `<入口文件>.last-good/` 里那一份顶着 | 站点没停机,但**盘上那份才是该修的**:照 console / error log 点名的错误修 `<入口文件>`,再 `orbweb reload`(或页面上的「应用磁盘上的改动」);`GET /status` 的 `fallback` 回到 `null` 就回到正常。没有这份缓存(从没成功启动过,或目录被删了)就没有这个现象 —— 那时是直接启动失败,原因里会写「没有可用的上一次配置」。见 [07-admin-api.md](07-admin-api.md) 的「上一次能用的配置」 |
 | `X-Cache: MISS` 一直不 HIT | 上游说了不可缓存(`no-store`/`private`/`max-age=0`,或带了 location 没用 `cache.vary` 声明过的 `Vary`),或 `Expires` 已过期/无法解析(RFC 9111 要求按「已过期」处理),或响应超过 `server.cache.max_object_size`,或预算 `server.cache.max_bytes` 已被 LRU 挤满 | 按 [TODO.md](../TODO.md) 的缓存断言逐项排:先看上游 `Cache-Control`/`Expires`,再看大小,再看 reload 日志里 `cache: N of M bytes held`。 |
 | `X-Cache: STALE` | 条目已过期但还在窗口里,于是直接回旧 body:上游慢(`stale-while-revalidate`,同时有一个请求在后台重新拉),或上游报错(`stale-if-error`,这一次没有后台刷新,客户端拿到的就是旧的) | 不是错误,是故意的降级。两个窗口的数值都是上游的 `Cache-Control` 优先、location 的 `stale_while_revalidate`/`stale_if_error` 兜底;`must-revalidate`/`proxy-revalidate`/`s-maxage` 会把它们关掉。上游挂了却拿到 502,就是这条 URL 不在 `stale-if-error` 窗口里(或进程刚重启过,而 `server.cache.dir` 没配 —— 纯内存的存储重启即空)。要立刻见到新内容就 `POST /cache/purge`(见上面 [Admin API](#admin-api))。 |
-| reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项走 `orbweb run --upgrade`。 |
+| reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项正常重启。 |
 | 证书快到期了却没续上,`GET /certs` 的 `pending.error` 是 `… the CA did not answer within 1m` | CA 连上了却不回话:DNS 切过去被黑洞的地址、吞掉 socket 的出口代理、被压垮的私有 CA。每一次 CA 请求都有期限(单发 60s,两个轮询调用 240s) | 超时算一次失败,进退避(60s 起、封顶 6h),旧证继续服务,`pending.retry_in_secs` 说下一轮什么时候试。要查的是出口网络与 `ca` / `ca_root`,不是配置写法,见 [08-tls-acme.md](08-tls-acme.md) |
 | 启动卡约 30 秒后 panic | 端口被别的进程占着:pingora 的 `bind_tcp` 对 `EADDRINUSE` 重试 30×1s,然后在服务里 panic,此时别的 listener 已经在收流量 | 先 `orbweb run -c ... --test`,它自己会逐个试绑并报 `listen <id>: bind <addr>: Address already in use`。`check` 不绑端口,查不出这个。 |
 | `check` 通过但起不来 | 端口占用、证书文件权限、`pid_file` 目录不可写 | 用 `--test`;`ProtectSystem=strict` 下确认路径在 `ReadWritePaths` 里。 |
@@ -419,13 +345,13 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 
 | 字段 | 默认 | 影响什么 | 生效方式 |
 | --- | --- | --- | --- |
-| `server.threads` | `4`(`DEFAULT_THREADS`) | **所有 listener 加起来**的工作线程数:写了 `listen[].threads` 的口先扣掉自己的份额,剩下的按口数摊(`Config::worker_shares`,余数给前几个,每人最少 1),后台服务另各占 1 个。各口的活不一样时在这儿点名 —— `:80` 只做 `redirect_https` 给 1,`:443` 拿剩下全部,比让两个口平分预算多出一倍的忙时。写 `0` 不报错,运行期按 `max(1)` 当 1 用。要按**这个进程能跑到的 CPU 数**给:容器里那是 CPU 配额,不是宿主机核数 —— 超配额不会更快,只会让 worker 在调度周期内把配额烧光然后干等(CFS 限流),等的那段落在延迟尾巴上。这一形状在**自己的**容器里量过(`--cpus 2`、同一二进制、只改 `threads`:静态带日志 keepalive 2 线程 68 124 RPS / P99 58.7ms,8 线程 53 306(−21.8%)/ P99 76.9ms,新建连接 −32%,容器 `nr_throttled` 由 0 涨到 +164 次;同轮 nginx 2 worker 两遍都是 18 万上下,所以掉的那 22% 是自己的线程数不是机器在漂,见 [WORKLOG.md](../WORKLOG.md) 6.56),`check` 会 warn。反代新建连接的量也按它加:2 线程 40.9k RPS、4 线程 46.0k、8 线程 42.0k(同机 nginx 2 worker 48.5k,但加到 4 worker 反而掉到 37.6k),所以别照抄 nginx 的 `worker_processes`;每个线程约 1–2 MiB 常驻,见 [11-roadmap.md](11-roadmap.md) 的基准 | `--upgrade` |
-| `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。pingora 0.9 起是**所有线程共用的一个全局 LRU**,容量按 `这个值 × server.threads` 算,所以它和线程数是一根绳上的两个刻度。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | `--upgrade` |
-| `server.max_retries` | `3` | **总尝试次数(含第一次)**,pingora 的循环是 `while retries < max_retries`;`0` 被 `check` 拒(会导致空回复)。upstream 的 `retries` 超过它时会被全局上限压住并告警。 | `--upgrade` |
-| `server.watch_config` | 未设 = 关 | 配置文件轮询周期。开了就不用记得发 `SIGHUP`,代价是每秒/每几秒 `stat` 一遍配置文件、外加每个 `include:` 目录一次 `read_dir` 的开销(可忽略)与「两个写入者」的风险。Linux 上目录事件会提前触发同一次检查,周期只兜底;其它平台的延迟等于周期本身。 | `--upgrade` |
-| `server.grace_period` | `15s` | 优雅停机留给存量请求的窗口,**但它是下限不是上限**:pingora 到点之前一路睡满,所以它同时是「交接/停机至少要这么久」的时长。超过它之后再给每个 runtime 5s(`graceful_shutdown_timeout_seconds`,pingora 常量,未暴露),还没跑完的请求与隧道就被 abort。`TimeoutStopSec` 要大于 `grace_period + 5s`。WebSocket 等长连接多的场景要放大,同时放大 `TimeoutStopSec`。 | `--upgrade` |
-| `server.cache.max_bytes` | `256m` | 响应缓存的总字节预算,满了按 LRU 淘汰。`0` 全局关掉响应缓存。条目数 ≈ 预算 / 平均对象大小,预算打满时淘汰扫描才成为热点。 | `--upgrade` |
-| `server.cache.max_object_size` | `4m` | 超过它的响应照常流式转发,只是不存储。调大它前先确认对象分布,否则只是把预算喂给少数大对象。 | `--upgrade` |
+| `server.threads` | `4`(`DEFAULT_THREADS`) | **所有 listener 加起来**的工作线程数:写了 `listen[].threads` 的口先扣掉自己的份额,剩下的按口数摊(`Config::worker_shares`,余数给前几个,每人最少 1),后台服务另各占 1 个。各口的活不一样时在这儿点名 —— `:80` 只做 `redirect_https` 给 1,`:443` 拿剩下全部,比让两个口平分预算多出一倍的忙时。写 `0` 不报错,运行期按 `max(1)` 当 1 用。要按**这个进程能跑到的 CPU 数**给:容器里那是 CPU 配额,不是宿主机核数 —— 超配额不会更快,只会让 worker 在调度周期内把配额烧光然后干等(CFS 限流),等的那段落在延迟尾巴上。这一形状在**自己的**容器里量过(`--cpus 2`、同一二进制、只改 `threads`:静态带日志 keepalive 2 线程 68 124 RPS / P99 58.7ms,8 线程 53 306(−21.8%)/ P99 76.9ms,新建连接 −32%,容器 `nr_throttled` 由 0 涨到 +164 次;同轮 nginx 2 worker 两遍都是 18 万上下,所以掉的那 22% 是自己的线程数不是机器在漂,见 [WORKLOG.md](../WORKLOG.md) 6.56),`check` 会 warn。反代新建连接的量也按它加:2 线程 40.9k RPS、4 线程 46.0k、8 线程 42.0k(同机 nginx 2 worker 48.5k,但加到 4 worker 反而掉到 37.6k),所以别照抄 nginx 的 `worker_processes`;每个线程约 1–2 MiB 常驻,见 [11-roadmap.md](11-roadmap.md) 的基准 | 正常重启 |
+| `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。pingora 0.9 起是**所有线程共用的一个全局 LRU**,容量按 `这个值 × server.threads` 算,所以它和线程数是一根绳上的两个刻度。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | 正常重启 |
+| `server.max_retries` | `3` | **总尝试次数(含第一次)**,pingora 的循环是 `while retries < max_retries`;`0` 被 `check` 拒(会导致空回复)。upstream 的 `retries` 超过它时会被全局上限压住并告警。 | 正常重启 |
+| `server.watch_config` | 未设 = 关 | 配置文件轮询周期。开了就不用记得发 `SIGHUP`,代价是每秒/每几秒 `stat` 一遍配置文件、外加每个 `include:` 目录一次 `read_dir` 的开销(可忽略)与「两个写入者」的风险。Linux 上目录事件会提前触发同一次检查,周期只兜底;其它平台的延迟等于周期本身。 | 正常重启 |
+| `server.grace_period` | `15s` | 优雅停机留给存量请求的窗口,**但它是下限不是上限**:pingora 到点之前一路睡满,所以它同时是「停机至少要这么久」的时长。超过它之后再给每个 runtime 5s(`graceful_shutdown_timeout_seconds`,pingora 常量,未暴露),还没跑完的请求与隧道就被 abort。`TimeoutStopSec` 要大于 `grace_period + 5s`。WebSocket 等长连接多的场景要放大,同时放大 `TimeoutStopSec`。 | 正常重启 |
+| `server.cache.max_bytes` | `256m` | 响应缓存的总字节预算,满了按 LRU 淘汰。`0` 全局关掉响应缓存。条目数 ≈ 预算 / 平均对象大小,预算打满时淘汰扫描才成为热点。 | 正常重启 |
+| `server.cache.max_object_size` | `4m` | 超过它的响应照常流式转发,只是不存储。调大它前先确认对象分布,否则只是把预算喂给少数大对象。 | 正常重启 |
 | `limits.rate` / `limits.burst` | `rate` 无(不限);`burst` 默认取 `rate` | 每 key 的令牌桶。`burst` 决定能容忍多大的突发,`rate` 是稳态上限。 | 热加载 |
 | `limits.concurrent` | 无(不限) | 每 key 同时在途的请求数,槽位随请求 drop 归还(客户端提前断开也归还)。 | 热加载 |
 | `limits.status` / `limits.retry_after` | `429` / 未设时按 refill 估计,最小 1s | 超限的状态码与 `Retry-After`。并发超限用配置值。 | 热加载 |

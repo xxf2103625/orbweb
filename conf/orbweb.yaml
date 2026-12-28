@@ -12,11 +12,12 @@ server:
   threads: 4
   daemon: false
   pid_file: /tmp/orbweb.pid
+  # Reserved for compatibility. --upgrade is disabled; restart normally instead.
   upgrade_sock: /tmp/orbweb.sock
   # Extension -> Content-Type table for static files, in nginx's `mime.types` format. When that
   # file is not there the binary's own copy (compiled in from conf/mime.types) answers, so nothing
   # has to be installed for a container to work. Edit the file, then `orbweb reload` -- no
-  # `--upgrade`. An extension the table does not list gets `text/plain`, the same default nginx
+  # restart is needed. An extension the table does not list gets `text/plain`, the same default nginx
   # uses; write `application/octet-stream xxx;` in the table to make one download instead.
   # `orbweb check` prints which table is in use.
   mime_types: /etc/orbweb/mime.types
@@ -69,7 +70,7 @@ server:
   # responses may take in total. When the budget is full the least recently used responses are
   # dropped, so the process does not grow with the traffic it has ever served.
   # `max_bytes: 0` turns response caching off everywhere. Both are read at start-up: changing
-  # either one needs `orbweb run --upgrade`, not a reload.
+  # either one needs a normal restart, not a reload.
   cache:
     max_bytes: 256m
     # A response bigger than this is streamed to the client and not stored.
@@ -96,7 +97,7 @@ server:
   #
   # `dir` holds the ACME account key and everything issued: `account.json`,
   # `certs/<domain>/{fullchain,privkey}.pem` (0600). Read at start-up: moving the CA or the
-  # directory needs `orbweb run --upgrade`, not a reload. See docs/08-tls-acme.md.
+  # directory needs a normal restart, not a reload. See docs/08-tls-acme.md.
   # auto_tls:
   #   ca: letsencrypt            # or letsencrypt-staging, or an https:// ACME directory URL
   #   contact: ["ops@example.com"]   # `mailto:` is added for you
@@ -152,7 +153,7 @@ listen:
 
 # A site can carry its own certificate -- a purchased one, an internal CA's, one certbot renews:
 # two files, filed in the SNI store under this site's `server_names`. Reloadable (unlike
-# `listen[].tls`, which is one pair per address and needs `--upgrade`), and orbweb never renews it.
+# `listen[].tls`, which is one pair per address and needs a normal restart), and orbweb never renews it.
 # Mutually exclusive with `auto_tls: true`, and with any other `auto_tls` site naming the same
 # name: one name, one owner. See docs/08-tls-acme.md.
 #   tls:

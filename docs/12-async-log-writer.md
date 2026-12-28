@@ -53,7 +53,7 @@
 6. **失败处理随迁**:`RETRY_GAP`(1 s 冷却)与 `WARN_GAP`(10 s 限频)原样保留,变成写线程
    的线程本地状态,无锁。写线程的告警**直写 fd 2 并进 live ring,不走 `log::warn!`**——
    error_log 同盘满时回灌队列会自放大。
-7. **退出**:pingora 的 SIGTERM(优雅)、SIGINT(快速)、`--upgrade` 旧进程三条路径都经过
+7. **退出**:pingora 的 SIGTERM(优雅)、SIGINT(快速)两条路径都经过
    同一个 `shutdown_watch` 广播,一个挂点全覆盖。`src/onexit.rs` 提供 `DrainTask` 注册表:
    `drain()` 轮询到全部完成或 grace 耗尽,再按注册序 `finish()`。日志任务 = 等通道排空
    (宽限期内 proxy 还在答请求,迟到行照收)→ 发 `Bye` → join(3 s 超时,绝不挂死退出)。
@@ -70,7 +70,7 @@
 | 慢盘/hang | 队列以请求速率积压,32 K 行封顶;溢出丢新行不阻塞请求;恢复后排空 |
 | 写线程 panic | rx 被 drop → 生产者 `Disconnected` → 退化为同步直写(= 改造前行为),日志不静默停摆 |
 | `kill -9` | 丢 ≤队列积压 + ≤64 KiB/文件 + ≤N 秒——字节阈值因此保留 |
-| 正常退出/升级 | `Bye` → 排空 → 最终 flush → join;`process::exit` 跳过析构,`Drop` 只对测试与早退路径有意义 |
+| 正常退出 | `Bye` → 排空 → 最终 flush → join;`process::exit` 跳过析构,`Drop` 只对测试与早退路径有意义 |
 
 `LogFiles::write` 的语义从"已写入"变为"**已受理**":请求不再因磁盘故障拿到 Err,
 `src/proxy.rs` 的失败分支随之删除。live ring 的访问行在**受理时**发布,盘故障丢弃的行仍会
@@ -90,10 +90,10 @@
 ## 配置
 
 `server.log_flush`(时长,默认 `1s`):批量落盘的最大滞留时间,nginx 的 `flush=…`。
-写线程随服务构建启动,属结构性设置(在结构指纹里,改动需 `--upgrade`)。
+写线程随服务构建启动,属结构性设置(在结构指纹里,改动需 正常重启)。
 
 ## 验证
 
 单测(`cargo test logging`):追加与建父目录、flush ack 确定性、rotate 保序、超大行、
 坏路径丢行计数、`Bye` 后排空。端到端 `./tmp/m2_check.sh` 覆盖真实退出路径:SIGTERM、
-SIGINT、`--upgrade` 前最后一批请求的访问行必须出现在文件里。
+SIGINT 前最后一批请求的访问行必须出现在文件里。

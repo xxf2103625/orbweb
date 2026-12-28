@@ -9,7 +9,7 @@
 | 标记 | 含义 |
 | --- | --- |
 | 热加载 | `SIGHUP` / `orbweb reload` / Admin API 换表即生效,存量连接下一个请求就看到新值 |
-| `--upgrade` | 在结构指纹里,reload 会拒绝并点名是哪几项;必须 `orbweb run --upgrade`(见 [05-operations.md](05-operations.md) 的热加载一节) |
+| 正常重启 | 在结构指纹里,reload 会拒绝并点名是哪几项;必须正常重启(见 [05-operations.md](05-operations.md))。`--upgrade` 因缺少可信认证不可用 |
 | 启动 | **不在**结构指纹里,但承载它的服务对象只在启动时建立 —— reload 既不拒绝也不生效,只有新进程会读到它 |
 
 ## 文件与 include
@@ -20,7 +20,7 @@
 | --- | --- | --- | --- | --- |
 | `server` | 映射 | `{}`(= 各项默认值) | 只有**入口文件**里的 `server:` 生效;fragment 里写了会 warn `…: \`server\` is only honoured in the entry file, ignored here` 并整块丢弃 | 见 `server:` |
 | `include` | 路径列表 | `[]` | 每项必须存在(文件或目录);见下 | 热加载 |
-| `listen` | 列表 | `[]` | 全空 → error `no \`listen\` endpoint defined` | `--upgrade` |
+| `listen` | 列表 | `[]` | 全空 → error `no \`listen\` endpoint defined` | 正常重启 |
 | `upstreams` | 映射(名字 → 配置) | `{}` | 名字被 `locations[].upstream` 引用 | 见 `upstreams:` |
 | `sites` | 列表 | `[]` | 全空 → error `no \`sites\` defined` | 热加载 |
 
@@ -64,30 +64,30 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
-| `threads` | 整数 | `4`(`DEFAULT_THREADS`) | 无上下限校验;超过**这个进程能用到的 CPU 数**会 warn(`available_parallelism` 取亲和性掩码与 cgroup 配额里较小的那个,不是宿主机核数)。含义是**所有 listener 加起来**的预算:写了 `listen[].threads` 的口先从这里扣掉自己的份额,剩下的才按口数摊(`Config::worker_shares`,余数从前几个起每人 +1,每人最少 1),后台服务另各占 1 个。`0` 不报错,运行期按 1 用。为什么别超配额见 [05-operations.md](05-operations.md) 的默认值表 | `--upgrade` |
-| `daemon` | bool | `false` | 无 | `--upgrade` |
-| `pid_file` | 路径 | 未配 = `/tmp/orbweb.pid`(`DEFAULT_PID_FILE`) | 无校验;`orbweb reload` 靠它找进程 | `--upgrade` |
-| `upgrade_sock` | 路径 | 未配 = `/tmp/orbweb.sock`(`DEFAULT_UPGRADE_SOCK`) | orbweb 在**给旧进程发信号之前**预检 pingora 接收端的三条硬约束:父目录要存在且可写、路径 ≤107 字节、那个名字上不能是普通文件(pingora 会**无条件 `unlink`** 它)—— 不满足就退出并说明是哪一条,旧进程原样继续服务,而不是 panic 在它排空的路上。旁边另建一个 `<path>.lock`(0600,内容为空)把两次交接隔开,同一时刻只有一个 `--upgrade` 在交接。建出来的 socket 本身是 pingora 给的 `0666`(本机任何用户都能连上去收走监听 fd),所以路径要放在服务用户自己的目录下。只被 `--upgrade` 用 | `--upgrade` |
+| `threads` | 整数 | `4`(`DEFAULT_THREADS`) | 无上下限校验;超过**这个进程能用到的 CPU 数**会 warn(`available_parallelism` 取亲和性掩码与 cgroup 配额里较小的那个,不是宿主机核数)。含义是**所有 listener 加起来**的预算:写了 `listen[].threads` 的口先从这里扣掉自己的份额,剩下的才按口数摊(`Config::worker_shares`,余数从前几个起每人 +1,每人最少 1),后台服务另各占 1 个。`0` 不报错,运行期按 1 用。为什么别超配额见 [05-operations.md](05-operations.md) 的默认值表 | 正常重启 |
+| `daemon` | bool | `false` | 无 | 正常重启 |
+| `pid_file` | 路径 | 未配 = `/tmp/orbweb.pid`(`DEFAULT_PID_FILE`) | 无校验;`orbweb reload` 靠它找进程 | 正常重启 |
+| `upgrade_sock` | 路径 | 未配 = `/tmp/orbweb.sock`(`DEFAULT_UPGRADE_SOCK`) | 兼容保留;由于交接缺少可信认证,当前不使用此路径进行交接 | 正常重启 |
 | `mime_types` | 路径 | 未配 = `/etc/orbweb/mime.types`(`DEFAULT_MIME_TYPES`) | 那个文件**不存在**时安静地用编进二进制的同一份(`conf/mime.types`,127 个扩展名),所以容器与开发机上什么都不用配;**自己指的路径**不存在 → error(写了路径却读了另一张表,就是「写了没生效」);读得到但解析不过 → error 并点名行号;空串 = 只用编进来的那份。相对路径按入口文件的目录算。格式与三条口径见下面「扩展名 → `Content-Type`」 | 热加载 |
-| `error_log` | 路径 | 未配 = stderr | 无校验;只在 `daemon: true` 时被 pingora 读,前景模式会 warn | `--upgrade` |
-| `user` | 字符串 | 未配 = 不换账号 | 无校验;只在 `daemon: true` 时生效 | `--upgrade` |
-| `group` | 字符串 | 未配 = 不换组 | 同上 | `--upgrade` |
-| `grace_period` | 时长 | `15s` | 无上下限校验;systemd 的 `TimeoutStopSec` 必须明显大于它 | `--upgrade` |
-| `max_retries` | 整数 | `3` | **含第一次尝试**,`>= 1`;`0` → error。upstream 的 `retries + 1` 超过它会 warn | `--upgrade` |
-| `upstream_keepalive_pool_size` | 整数 | `128` | 无校验。pingora 0.9 起所有线程共用**一个全局 LRU**,容量是 `这个值 × server.threads`(`pingora-core/src/connectors/mod.rs` 里 `saturating_mul(threads)`),所以 128 配 4 线程是**总共 512 条**,不是每线程 512 条 | `--upgrade` |
-| `upstream_connect_offload` | 映射 `{pools, threads}` | 未配 = 关 | 两个都得 `>= 1`,否则 error —— pingora 任一半为 0 就整段不启用。把**回源建连**(TCP,以及 `upstreams.*.tls` 那半的 TLS 握手)从 worker 线程摘到专用线程池,总线程数 `pools × threads` | `--upgrade` |
-| `downstream_tls_offload` | 映射 `{pools, threads}` | 未配 = 关 | 同上。摘的是**下行 TLS 握手**:pingora 只在调用 `set_offload_threadpool_from_server_conf` 时才认这对值,orbweb 建 TLS listener 时逐口调用它 | `--upgrade` |
-| `downstream_header_timeout` | 时长 | `30s` | 非零;HTTP/1 请求头的绝对期限,也用于 HTTP/2 连接前言。HTTP/2 活跃兄弟流期间未完成的 HEADERS/CONTINUATION 暂不受逐流期限保护 | `--upgrade` |
-| `downstream_body_timeout` | 时长 | `60s` | 非零;请求体读取无进展期限,应用背压暂停读取期间不计时 | `--upgrade` |
-| `downstream_write_timeout` | 时长 | `60s` | 非零;下游写无进展期限。HTTP/2 共享连接的底层 socket 写入尚不受独立期限保证 | `--upgrade` |
-| `downstream_idle_timeout` | 时长 | `60s` | 非零;下游空闲连接期限,与请求头期限分开 | `--upgrade` |
-| `keepalive_requests` | 整数 | `1000` | 无校验;`0` = 不限(pingora 自己的默认)。数的是**下游**一条连接总共服务多少个请求,与 nginx 的 `keepalive_requests` 同义:第 N 个响应带 `Connection: close`。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
-| `keepalive_time` | 时长 | `1h` | 无校验;`0` = 不限。一条**下游**连接的总寿命,从 `accept()` 算起:跨过这条线的请求正常答完,响应带 `Connection: close`,连接随后收尾 —— 与 nginx 的 `keepalive_time` 同义,也是它的默认值。判的是年龄而不是空闲:一条连接安静坐了一小时再来一个请求,那个请求就是最后一个。只有 HTTP/1 生效(HTTP/2 那边 pingora 没有 GOAWAY 的入口,`set_keepalive` 是空操作)。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
-| `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | `--upgrade` |
-| `log_flush` | 时长 | 未配 = `1s` | 无上下限校验。高压下队列不排空时,缓冲日志行的最大滞留时间(nginx 的 `flush=…`);空闲时队列排空即落盘,`tail -f` 不等它。写线程随服务构建启动,改动要 `--upgrade` | `--upgrade` |
+| `error_log` | 路径 | 未配 = stderr | 无校验;只在 `daemon: true` 时被 pingora 读,前景模式会 warn | 正常重启 |
+| `user` | 字符串 | 未配 = 不换账号 | 无校验;只在 `daemon: true` 时生效 | 正常重启 |
+| `group` | 字符串 | 未配 = 不换组 | 同上 | 正常重启 |
+| `grace_period` | 时长 | `15s` | 无上下限校验;systemd 的 `TimeoutStopSec` 必须明显大于它 | 正常重启 |
+| `max_retries` | 整数 | `3` | **含第一次尝试**,`>= 1`;`0` → error。upstream 的 `retries + 1` 超过它会 warn | 正常重启 |
+| `upstream_keepalive_pool_size` | 整数 | `128` | 无校验。pingora 0.9 起所有线程共用**一个全局 LRU**,容量是 `这个值 × server.threads`(`pingora-core/src/connectors/mod.rs` 里 `saturating_mul(threads)`),所以 128 配 4 线程是**总共 512 条**,不是每线程 512 条 | 正常重启 |
+| `upstream_connect_offload` | 映射 `{pools, threads}` | 未配 = 关 | 两个都得 `>= 1`,否则 error —— pingora 任一半为 0 就整段不启用。把**回源建连**(TCP,以及 `upstreams.*.tls` 那半的 TLS 握手)从 worker 线程摘到专用线程池,总线程数 `pools × threads` | 正常重启 |
+| `downstream_tls_offload` | 映射 `{pools, threads}` | 未配 = 关 | 同上。摘的是**下行 TLS 握手**:pingora 只在调用 `set_offload_threadpool_from_server_conf` 时才认这对值,orbweb 建 TLS listener 时逐口调用它 | 正常重启 |
+| `downstream_header_timeout` | 时长 | `30s` | 非零;下游 TLS 握手、HTTP/1 请求头、HTTP/2 连接前言及 HEADERS/CONTINUATION 的绝对期限 | 正常重启 |
+| `downstream_body_timeout` | 时长 | `60s` | 非零;请求体读取无进展期限,应用背压暂停读取期间不计时 | 正常重启 |
+| `downstream_write_timeout` | 时长 | `60s` | 非零;下游写无进展期限,包括 HTTP/2 共享连接的 socket 写入 | 正常重启 |
+| `downstream_idle_timeout` | 时长 | `60s` | 非零;下游空闲连接期限,与请求头期限分开 | 正常重启 |
+| `keepalive_requests` | 整数 | `1000` | 无校验;`0` = 不限(pingora 自己的默认)。数的是**下游**一条连接总共服务多少个请求,与 nginx 的 `keepalive_requests` 同义:第 N 个响应带 `Connection: close`。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | 正常重启 |
+| `keepalive_time` | 时长 | `1h` | 无校验;`0` = 不限。一条**下游**连接的总寿命,从 `accept()` 算起:跨过这条线的请求正常答完,响应带 `Connection: close`,连接随后收尾 —— 与 nginx 的 `keepalive_time` 同义,也是它的默认值。判的是年龄而不是空闲:一条连接安静坐了一小时再来一个请求,那个请求就是最后一个。只有 HTTP/1 生效(HTTP/2 那边 pingora 没有 GOAWAY 的入口,`set_keepalive` 是空操作)。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | 正常重启 |
+| `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | 正常重启 |
+| `log_flush` | 时长 | 未配 = `1s` | 无上下限校验。高压下队列不排空时,缓冲日志行的最大滞留时间(nginx 的 `flush=…`);空闲时队列排空即落盘,`tail -f` 不等它。写线程随服务构建启动,改动要 正常重启 | 正常重启 |
 | `access_log` | 映射 | 见下 | 见下 | **热加载** |
-| `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` / `dir: ""` | 见 `server.cache` | `--upgrade` |
-| `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [WORKLOG.md](../WORKLOG.md) 的 6.18) | `--upgrade` |
+| `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` / `dir: ""` | 见 `server.cache` | 正常重启 |
+| `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [WORKLOG.md](../WORKLOG.md) 的 6.18) | 正常重启 |
 | `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 启动 |
 | `auto_tls` | 映射 | 未配 = 不自动签发 | 见 `server.auto_tls` | 启动 |
 
@@ -114,7 +114,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 ### `server.auto_tls`
 
-配了它才有 ACME:站点再用自己的 `auto_tls: true` 领证。CA、账户、状态目录都在 `acme` 服务建立时读一次,改它们要 `orbweb run --upgrade`(指纹项 `server.auto_tls` 会点名拒绝 reload)。字段与语义见 [08-tls-acme.md](08-tls-acme.md)。
+配了它才有 ACME:站点再用自己的 `auto_tls: true` 领证。CA、账户、状态目录都在 `acme` 服务建立时读一次,改它们要 正常重启(指纹项 `server.auto_tls` 会点名拒绝 reload)。字段与语义见 [08-tls-acme.md](08-tls-acme.md)。
 
 | 字段 | 类型 | 默认 | 校验 | 生效 |
 | --- | --- | --- | --- | --- |
@@ -150,19 +150,19 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 ## `listen:`
 
-一个监听端点;站点用 `listen: [<id>]` 挂上去。结构指纹只含 `(addr, tls, connection_read_buffer, threads)` 加上条目本身的增删 —— 换地址、换证书、换每连接读缓冲、改线程数、增删 listener 要 `--upgrade`,其余字段(如 `real_ip_from`)热加载就生效。
+一个监听端点;站点用 `listen: [<id>]` 挂上去。结构指纹只含 `(addr, tls, connection_read_buffer, threads)` 加上条目本身的增删 —— 换地址、换证书、换每连接读缓冲、改线程数、增删 listener 要 正常重启,其余字段(如 `real_ip_from`)热加载就生效。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
-| `id` | 字符串 | 必填(缺省空串 → error) | 非空;全局唯一;改 id = 删一个再加一个 | `--upgrade` |
-| `addr` | `IP:port` | 必填 | 必须能解析成 `SocketAddr`:**数字 IP + 端口**,不接受域名、不接受省略端口、不接受 `unix:`;同一 `addr` 只能有一个 listener | `--upgrade` |
-| `tls` | 映射 | 未配 = 明文 | 见下 | `--upgrade` |
-| `tls.cert` | 路径 | 未配 = error | 相对所在文件解析;必须存在;`check` 还会用 `TlsSettings::intermediate` 真解析一次。它只回答**不带 SNI** 的连接和它自己 SAN 里的名字,不再替这个 listener 上任何「名字没有证书」的连接兜底 | `--upgrade` |
-| `tls.key` | 路径 | 未配 = error | 同上 | `--upgrade` |
-| `tls.h2` | bool | `true` | 这个 TLS 口在 ALPN 里给不给 `h2`。给了而客户端不接,自己退回 `http/1.1`;关掉就是只报 `http/1.1`。ALPN 在 ClientHello 里就定了,早于按 SNI 找站点,所以它只能是口上的属性:同一个口上所有站点共用一次协商结果,想让某个站点只走 h1 就给它一个自己的 `tls.h2: false` 的口。明文口没有这个键(没有 ALPN 可谈,h1 与 h2c 都收)。监听口页的「协议」列与「改协议」按钮写的就是它 | `--upgrade` |
-| `threads` | 整数 | 未配 = 摊 `server.threads` | `>= 1`,`0` → error。这个口自己的 worker 线程数:显式值**先从 `server.threads` 的预算里扣掉**,剩下的才摊给没写这个键的口(每人最少 1,所以显式值能把总数顶到预算之上,`check` 会按真实总数比 CPU 配额)。每个口的线程只服务自己那个口的 accept、握手与请求处理,不跨口漂移,所以按活分就对了:`:80` 只做 `redirect_https` 给 1,`:443` 拿剩下全部。监听口页的「线程」列显示的就是它(取 `GET /status`,报在跑的数),「改线程」按钮写的也是它,见 [09-web-ui.md](09-web-ui.md) | `--upgrade` |
+| `id` | 字符串 | 必填(缺省空串 → error) | 非空;全局唯一;改 id = 删一个再加一个 | 正常重启 |
+| `addr` | `IP:port` | 必填 | 必须能解析成 `SocketAddr`:**数字 IP + 端口**,不接受域名、不接受省略端口、不接受 `unix:`;同一 `addr` 只能有一个 listener | 正常重启 |
+| `tls` | 映射 | 未配 = 明文 | 见下 | 正常重启 |
+| `tls.cert` | 路径 | 未配 = error | 相对所在文件解析;必须存在;`check` 还会用 `TlsSettings::intermediate` 真解析一次。它只回答**不带 SNI** 的连接和它自己 SAN 里的名字,不再替这个 listener 上任何「名字没有证书」的连接兜底 | 正常重启 |
+| `tls.key` | 路径 | 未配 = error | 同上 | 正常重启 |
+| `tls.h2` | bool | `true` | 这个 TLS 口在 ALPN 里给不给 `h2`。给了而客户端不接,自己退回 `http/1.1`;关掉就是只报 `http/1.1`。ALPN 在 ClientHello 里就定了,早于按 SNI 找站点,所以它只能是口上的属性:同一个口上所有站点共用一次协商结果,想让某个站点只走 h1 就给它一个自己的 `tls.h2: false` 的口。明文口没有这个键(没有 ALPN 可谈,h1 与 h2c 都收)。监听口页的「协议」列与「改协议」按钮写的就是它 | 正常重启 |
+| `threads` | 整数 | 未配 = 摊 `server.threads` | `>= 1`,`0` → error。这个口自己的 worker 线程数:显式值**先从 `server.threads` 的预算里扣掉**,剩下的才摊给没写这个键的口(每人最少 1,所以显式值能把总数顶到预算之上,`check` 会按真实总数比 CPU 配额)。每个口的线程只服务自己那个口的 accept、握手与请求处理,不跨口漂移,所以按活分就对了:`:80` 只做 `redirect_https` 给 1,`:443` 拿剩下全部。监听口页的「线程」列显示的就是它(取 `GET /status`,报在跑的数),「改线程」按钮写的也是它,见 [09-web-ui.md](09-web-ui.md) | 正常重启 |
 | `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | IP、CIDR 或 `all`;无效 → error。列出的对端可以提供 `X-Forwarded-For`;IPv4 前缀小于 /24、IPv6 小于 /64(含 `all`)→ warn。仅信任实际的代理地址,见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
-| `connection_read_buffer` | 字节数 | `16k` | 写法同 `parse_byte_size`(`16k`/`64k`/`1m`);`< 1024` 字节 → error;TLS 口上 `< 16k` → warn(一个 TLS 记录就是 16 KiB,比它小就把每条记录拆成几次读)。这是**每条连接**的读缓冲,连接一被 accept 就分配、空闲也占着:pingora 自己的默认 64 KiB 在这里量出来是每条空闲连接 91.3 KiB,16 KiB 是 43.2 KiB,而静态 keepalive 的吞吐在噪声里没动(见 [WORKLOG.md](../WORKLOG.md) 的 6.17)。请求头特别大(几 KiB 的 cookie)或者嫌大缓冲碍事的,都可以在这儿改 | `--upgrade` |
+| `connection_read_buffer` | 字节数 | `16k` | 写法同 `parse_byte_size`(`16k`/`64k`/`1m`);`< 1024` 字节 → error;TLS 口上 `< 16k` → warn(一个 TLS 记录就是 16 KiB,比它小就把每条记录拆成几次读)。这是**每条连接**的读缓冲,连接一被 accept 就分配、空闲也占着:pingora 自己的默认 64 KiB 在这里量出来是每条空闲连接 91.3 KiB,16 KiB 是 43.2 KiB,而静态 keepalive 的吞吐在噪声里没动(见 [WORKLOG.md](../WORKLOG.md) 的 6.17)。请求头特别大(几 KiB 的 cookie)或者嫌大缓冲碍事的,都可以在这儿改 | 正常重启 |
 
 `tls.cert/key` 用于不带 SNI 的连接和证书 SAN 覆盖的名称;未被证书仓库覆盖的名称不会用无关证书冒充。站点可通过 `sites[].tls` 配置证书,也可使用 `sites[].auto_tls` 自动签发;同端口按 SNI 选择证书,机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
 
@@ -173,7 +173,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
 | `servers` | 条目列表 | `[]` | 空 → error `no servers`;见下 | **热加载** |
-| `algorithm` | `round_robin` \| `random` \| `ip_hash` \| `least_conn` | `round_robin` | 只有这四个值,没有 `weighted`;单后端配 `ip_hash` 只 warn | `--upgrade` |
+| `algorithm` | `round_robin` \| `random` \| `ip_hash` \| `least_conn` | `round_robin` | 只有这四个值,没有 `weighted`;单后端配 `ip_hash` 只 warn | 正常重启 |
 | `tls` | bool | `false` | 与后端讲 TLS | 热加载 |
 | `sni` | 字符串 | 未配 | TLS 校验启用时须显式配置有效 DNS 名称;明文连接配置它会告警 | 热加载 |
 | `verify_cert` | bool | `true` | TLS 默认验证证书链与名称;校验启用时须显式配置 `sni`。显式关闭校验不安全,会产生警告 | 热加载 |
@@ -183,11 +183,11 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `read_timeout` | 时长 | `30s` | `0s` → error;`Upgrade` 隧道也受它管(空闲超过就断),WebSocket 站点必须设得大于客户端 ping 间隔,见 [04-features.md](04-features.md) 的隧道一节 | 热加载 |
 | `write_timeout` | 时长 | `30s` | `0s` → error | 热加载 |
 | `retries` | 整数 | `2` | `0..=10`,超出 error;`retries + 1 > server.max_retries` → warn(全局上限赢);配了 `next_upstream.statuses` 而 `retries: 0` → warn「has no effect」 | 热加载 |
-| `health_check` | 映射 | 未配 = **没有主动检查**(warn) | 见下 | `--upgrade` |
+| `health_check` | 映射 | 未配 = **没有主动检查**(warn) | 见下 | 正常重启 |
 | `passive` | 映射 | 未配 = `{enabled: true, fall: 3, fail_timeout: 10s}` | 见下 | 热加载 |
 | `next_upstream` | 映射 | 未配 = 不因状态换后端 | 见下 | 热加载 |
 
-upstream 名本身(增、删)是 `--upgrade`:池是一个服务对象,`Pools::apply` 遇到新名字直接回 `upstream \`app\` is new; apply with \`orbweb run --upgrade\``,遇到消失的名字回 `upstream \`app\` was removed; apply with \`orbweb run --upgrade\``。
+upstream 名本身的增删是结构性变更,池是启动时创建的服务对象;reload 会拒绝并点名,需正常重启。
 
 ### `servers` 的两种写法
 
@@ -212,16 +212,16 @@ servers:
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
-| `enabled` | bool | `true` | `false` 时其余字段一概不校验,也不发探针 | `--upgrade` |
-| `type` | `tcp` \| `http` | `tcp` | 配置键是 `type`(对应 `HealthCheckConfig.kind`) | `--upgrade` |
-| `path` | 字符串 | `/` | `type: http` 时必须 `/` 开头,且能作为请求目标解析(含空格或 `#` 的会在这里被拦下,而不是等 `run` 建池时挂) | `--upgrade` |
-| `host` | 字符串 | 未配 = `sni`,再退到第一个后端的主机名 | 无 | `--upgrade` |
-| `interval` | 时长 | `10s` | `>= 100ms` | `--upgrade` |
-| `fall` | 整数 | `2` | `>= 1` | `--upgrade` |
-| `rise` | 整数 | `1` | `>= 1` | `--upgrade` |
-| `tls` | bool | `false` | `type: tcp` 且 `tls: true` 而无 `sni` → warn | `--upgrade` |
-| `sni` | 字符串 | 未配 | 无 | `--upgrade` |
-| `port` | 整数 | 未配 = 用后端自身端口 | `1..=65535`(`0` → error) | `--upgrade` |
+| `enabled` | bool | `true` | `false` 时其余字段一概不校验,也不发探针 | 正常重启 |
+| `type` | `tcp` \| `http` | `tcp` | 配置键是 `type`(对应 `HealthCheckConfig.kind`) | 正常重启 |
+| `path` | 字符串 | `/` | `type: http` 时必须 `/` 开头,且能作为请求目标解析(含空格或 `#` 的会在这里被拦下,而不是等 `run` 建池时挂) | 正常重启 |
+| `host` | 字符串 | 未配 = `sni`,再退到第一个后端的主机名 | 无 | 正常重启 |
+| `interval` | 时长 | `10s` | `>= 100ms` | 正常重启 |
+| `fall` | 整数 | `2` | `>= 1` | 正常重启 |
+| `rise` | 整数 | `1` | `>= 1` | 正常重启 |
+| `tls` | bool | `false` | `type: tcp` 且 `tls: true` 而无 `sni` → warn | 正常重启 |
+| `sni` | 字符串 | 未配 | 无 | 正常重启 |
+| `port` | 整数 | 未配 = 用后端自身端口 | `1..=65535`(`0` → error) | 正常重启 |
 
 探测语义、与 `verify_cert` 的关系、摘除/恢复计数见 [04-features.md](04-features.md) 的主动健康检查。
 
@@ -260,7 +260,7 @@ servers:
 | `redirect_https` | bool | `false` | 明文连接进来先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`;跳转跑在 `basic_auth`/`access`/location 匹配之前,方法不挑。`listen` 里一个明文 listener 都没有 → warn。TLS 不在 443 时 `$host` 去端口会跳错目标,那种部署用带 `status` 的 `rewrite` 自己写 | 热加载 |
 | `redirect_https` | bool | `false` | 站点表里这一格是整站;location 上同名的一格只管**落进这条 location** 的请求:明文请求在网关(`basic_auth`/`access`)之前先答 `301 https://$host$request_uri`,TLS 请求照常服务。同一条 location 上写了带 `status` 的 `rewrite` 时以那条为准(它更具体)。站点级的那格先跑,两边都写就是站点说了算。`listen` 里一个明文 listener 都没有 → warn | 热加载 |
 | `auto_tls` | bool | `false` | 需要 `server.auto_tls`;`server_names` 里至少一个可签发名(`*.` 要 DNS-01、`~` 是集合不是名字,都不行),否则 error;`listen` 里至少一个明文 listener 供 CA 回访,全是 TLS listener → error;那个 listener 端口不是 80 → warn | 热加载(改完下一次扫描就进签发队列,不用重启) |
-| `tls` | `{cert, key}` | 未写 = 没有 | 别人签的证,按这个站点的 `server_names` 进 SNI 仓库(见 [08-tls-acme.md](08-tls-acme.md) 的「站点自己的证书」)。与 `auto_tls` 互斥;这个名字又被另一个 `auto_tls: true` 站点认领 → error;`server_names` 为空或含 regex 名 `~` → error(`*` 只 warn);文件读不到、key 与证不配对、证已过期 → error(`check` 就报,不等启动);站点写的名字不在 SAN 上 → warn | 热加载(换证与撤证都跟着 reload 走;要换的是 `listen[].tls` 才需要 `--upgrade`) |
+| `tls` | `{cert, key}` | 未写 = 没有 | 别人签的证,按这个站点的 `server_names` 进 SNI 仓库(见 [08-tls-acme.md](08-tls-acme.md) 的「站点自己的证书」)。与 `auto_tls` 互斥;这个名字又被另一个 `auto_tls: true` 站点认领 → error;`server_names` 为空或含 regex 名 `~` → error(`*` 只 warn);文件读不到、key 与证不配对、证已过期 → error(`check` 就报,不等启动);站点写的名字不在 SAN 上 → warn | 热加载(换证与撤证都跟着 reload 走;要换的是 `listen[].tls` 才需要 正常重启) |
 
 站点级只有一个 TLS 字段:`tls`(一张只属于这些名字的证)。握手用哪张证仍然与 listener 无关 —— SNI 查的是全进程共用的仓库,`listen[].tls` 只是那份仓库里唯一按 listener 写的条目。站点也**没有** location 级的 `limits`/`basic_auth`/`access`(未实现,见 [04-features.md](04-features.md) 的未实现表)。
 
@@ -377,23 +377,23 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 ## `server.cache`
 
-响应缓存的预算与存放处。整块在结构指纹里:存储随服务一次性打开,热加载不会重建缓存(所以 reload 日志里会打一条 `cache: N of M bytes held` 告诉你现在占了多少),换 `dir` 也一样要 `--upgrade`。
+响应缓存的预算与存放处。整块在结构指纹里:存储随服务一次性打开,热加载不会重建缓存(所以 reload 日志里会打一条 `cache: N of M bytes held` 告诉你现在占了多少),换 `dir` 也一样要 正常重启。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
-| `max_bytes` | 字节大小 | `256m` | `parse_byte_size`;`0` = 全局关掉响应缓存;满了按 LRU 淘汰。配了 `dir` 时这是**磁盘**预算(算的是文件大小),内存里那份索引(键、meta、URL 文本,每条几 KB)另计 | `--upgrade` |
-| `max_object_size` | 字节大小 | `4m` | `parse_byte_size`;**必须 <= `max_bytes`**,否则 error;超过它的响应照常流式转发、只是不存 | `--upgrade` |
-| `dir` | 路径 | `""` | 空 = body 放内存(本键存在之前的行为);非空 = body 落成该目录下的文件,启动时不存在就创建(`create_dir_all`),存在但不是目录 → error。文件按 `{dir}/{键前两字节}/{键}-{标签哈希}` 分 256 片存放,重启后读回:解析不了的、以及 `Content-Length` 与文件里 body 长度不符的,当场删掉并计入启动日志的 `N unreadable files dropped`。**不做 fsync**:掉电可能丢最后写入的几条,不会发出半个 body | `--upgrade` |
+| `max_bytes` | 字节大小 | `256m` | `parse_byte_size`;`0` = 全局关掉响应缓存;满了按 LRU 淘汰。配了 `dir` 时这是**磁盘**预算(算的是文件大小),内存里那份索引(键、meta、URL 文本,每条几 KB)另计 | 正常重启 |
+| `max_object_size` | 字节大小 | `4m` | `parse_byte_size`;**必须 <= `max_bytes`**,否则 error;超过它的响应照常流式转发、只是不存 | 正常重启 |
+| `dir` | 路径 | `""` | 空 = body 放内存(本键存在之前的行为);非空 = body 落成该目录下的文件,启动时不存在就创建(`create_dir_all`),存在但不是目录 → error。文件按 `{dir}/{键前两字节}/{键}-{标签哈希}` 分 256 片存放,重启后读回:解析不了的、以及 `Content-Length` 与文件里 body 长度不符的,当场删掉并计入启动日志的 `N unreadable files dropped`。**不做 fsync**:掉电可能丢最后写入的几条,不会发出半个 body | 正常重启 |
 
 ## `server.admin`
 
-控制 API。整块不写 = 一个监听口都不开。`listen`/`password`/`allow`/`real_ip_from`/`audit_log`/`ui` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),所以 `server.admin` 在结构指纹里:改它 reload 会 `409` 并点名 `server.admin`,而不是回一个 `200` 却继续用旧密码 —— 要换得 `orbweb run --upgrade` 或重启。只有一个账号 `orbweb`,鉴权顺序是**来源地址 → 密码**,语义与端点见 [07-admin-api.md](07-admin-api.md)。
+控制 API。整块不写 = 一个监听口都不开。`listen`/`password`/`allow`/`real_ip_from`/`audit_log`/`ui` 都是启动时读一次(`AdminService` 与 `Applier` 在服务构造时拿走它们),所以 `server.admin` 在结构指纹里:改它 reload 会 `409` 并点名 `server.admin`,而不是回一个 `200` 却继续用旧密码 —— 要换得 正常重启 或重启。只有一个账号 `orbweb`,鉴权顺序是**来源地址 → 密码**,语义与端点见 [07-admin-api.md](07-admin-api.md)。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
 | `listen` | `IP:port` 或 `unix:/path` | `127.0.0.1:18080` | TCP 必须为数字 `IP:port`,且不能与业务 listener 冲突;Unix socket 建为 `0600`。非回环 HTTP 监听产生安全警告,须配置明确密码并由可信 TLS 前置保护 | 启动 |
 | `account` | 字符串 | `orbweb` | 那个唯一账号的名字。`check` 查形状:1-64 个 `A-Za-z0-9._+-@`、不能有空格,不对 → error(`server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`),空串也一样(否则登录屏就在对一个空名字要密码)。它是**标签不是凭据**:登录只输密码,这个名字进启动行、`/whoami` 的 `name`、`POST /login` 的 `name`、审计行与页面顶栏。改名 = 改这一行再重启(结构性键),没有改名的接口 | 启动 |
-| `password` | 字符串 | 未配 = 启动时随机生成 24 位 | **`listen` 不是回环地址而这一项没写 → error**(`allow` 收窄了也一样要写:它只管谁拿得到答话,不管密码是谁定的):`server.admin: \`listen\` 0.0.0.0:18080 is not a loopback address and no \`password\` is written here, so this process would generate one; write \`password\`, or bind \`127.0.0.1:18080\` or a \`unix:\` socket` —— 公网口 + 没人写过的密码 + 谁都能试的 `allow`,三样凑齐就是拿生成的密码去赌;回环口与 unix socket 不受这条限制,照旧自动生成。空串(`""`)→ error(`drop the key to have a random one generated at start-up`);短于 12 字符 → warn(生成的那个是 24)。**生成的那一个只活到这个进程重启**:打到 console 就结束了,orbweb 不写任何凭据文件(`check` 也不生成),下次启动是另一个密码,所以 `--upgrade` 之前要么把它写在这一行,要么接受浏览器重新登录一次。换密码 = 改这一行再重启 | 启动 |
+| `password` | 字符串 | 未配 = 启动时随机生成 24 位 | **`listen` 不是回环地址而这一项没写 → error**(`allow` 收窄了也一样要写:它只管谁拿得到答话,不管密码是谁定的):`server.admin: \`listen\` 0.0.0.0:18080 is not a loopback address and no \`password\` is written here, so this process would generate one; write \`password\`, or bind \`127.0.0.1:18080\` or a \`unix:\` socket` —— 公网口 + 没人写过的密码 + 谁都能试的 `allow`,三样凑齐就是拿生成的密码去赌;回环口与 unix socket 不受这条限制,照旧自动生成。空串(`""`)→ error(`drop the key to have a random one generated at start-up`);短于 12 字符 → warn(生成的那个是 24)。**生成的那一个只活到这个进程重启**:打到 console 就结束了,orbweb 不写任何凭据文件(`check` 也不生成),下次启动是另一个密码,所以 正常重启 之前要么把它写在这一行,要么接受浏览器重新登录一次。换密码 = 改这一行再重启 | 启动 |
 | `allow` | 字符串列表 | 未配 = 任何来源,默认监听仍仅限本机 | 按 socket 对端检查 IP、CIDR 或 `all`,无效 → error。空列表拒绝受保护接口;Unix socket 依靠文件权限 | 启动 |
 | `metrics_token` | 字符串 | 未配 | 可选的指标只读 Bearer 凭据,仅 GET/HEAD `/metrics`;不能为空或等于显式管理密码,少于 12 字符告警 | 启动 |
 | `ready_upstreams` | 字符串列表 | `[]` | 整实例关键上游,名称不存在 → error;列表中任一池无可用后端时 `/readyz` 为 503 | 启动 |

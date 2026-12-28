@@ -9,7 +9,7 @@
 | `http_proxy_service` | 每个 `listen` 一个 | `main.rs` 按 `cfg.listen` 循环建 | 持有该 listener 的路由表,处理请求 |
 | 后端池后台服务 | 每个 `upstream` 至少一个 | `pool.rs::build_pools` | pingora `LoadBalancer` 的后端集合首次 `update()`、之后按 `update_frequency` 重跑 discovery(热加载换后端就是靠它)+ 主动健康检查循环 |
 | `Maintenance` | 一个 | `main.rs` | 每分钟回收十分钟没动过的限速桶(访问日志落盘归写线程自己的定时器,退出排空归 `ExitService`) |
-| `ExitService` | 一个 | `onexit.rs` | 等 shutdown 广播(SIGTERM/SIGINT/`--upgrade` 旧进程同一条),轮询退出任务注册表到全部完成或 grace 耗尽,再按注册序 `finish`;第一个任务是日志写线程的收尾 |
+| `ExitService` | 一个 | `onexit.rs` | 等 shutdown 广播(SIGTERM/SIGINT),轮询退出任务注册表到全部完成或 grace 耗尽,再按注册序 `finish`;第一个任务是日志写线程的收尾 |
 | 日志写线程 | 一个(非 pingora 服务) | `logging.rs::spawn` | 访问/错误日志落盘的唯一接触者:有界队列 + 每文件 64 KiB 缓冲 + `server.log_flush` 兜底,设计见 [12-async-log-writer.md](12-async-log-writer.md) |
 | `ReloadService` | 一个 | `reload.rs` | 等 `SIGHUP`,把入口文件交给 `Applier`:换路由表 + 原地更新后端池 |
 | `ConfigWatcher` | 零或一个 | `reload.rs` | 配了 `server.watch_config` 才有:按周期比对该配置来源文件的 size+mtime,变了交给同一个 `Applier`;Linux 上目录的 `inotify` 事件(`fswatch.rs`)会提前触发同一次比对 |
@@ -95,7 +95,7 @@ flowchart LR
 2. 与当前配置比 `structural_parts()`:线程数、listener 列表、TLS 材料、upstream 拓扑。有差异就**整次拒绝**,并在日志里点名是哪几项(逐项指纹,不是整体哈希),旧配置继续服务。
 3. 无结构差异 → 为每个 listener 建新 `SiteTable` → `ArcSwap::store`。
 
-`server.access_log` 不在结构指纹里:它被 `SiteTable::build` 合并进每个站点,所以热加载就能生效。`server.*` 其余字段喂给 `ServerConf`,pingora 只在启动读一次,改了必须 `--upgrade`。
+`server.access_log` 不在结构指纹里:它被 `SiteTable::build` 合并进每个站点,所以热加载就能生效。`server.*` 其余字段喂给 `ServerConf`,pingora 只在启动读一次,改了必须 正常重启。
 
 带外的文件编辑不必记得发信号:`server.watch_config: 5s` 多起一个 `ConfigWatcher`,对「当前配置来自哪些文件」取 size+mtime 指纹(入口文件 + 它 include 到的每个 fragment,列表在每次成功应用后按新配置重建),变了就走同一条 `apply(Source::File)`。比内容哈希便宜,而 reload 本来就要重读这些文件。默认关:Ansible 这类配置管理器持有文件时,不该有第二个写入者来抢。
 
@@ -103,9 +103,9 @@ flowchart LR
 
 两个刷新点决定了它不会自己咬自己:成功应用后立刻按新配置重取指纹,所以 Admin API 写文件那一下不算带外编辑;被拒绝的改动(文件写坏、结构改动)也记一次「已见」,同一份坏文件不会每秒报一次错,直到它再变。
 
-## 零停机升级
+## 升级与重启
 
-`orbweb run --upgrade` 的新进程先绑住 `server.upgrade_sock`,再对 `pid_file` 里那个还活着的 orbweb 发 `SIGQUIT`;旧进程停止接受新连接、顺着那个 socket 把监听 fd 推过来、排空存量请求后退出。发信号这一下必须来自别处:新进程的 `bootstrap()` 会一直阻塞到 fd 到达,所以它自己发不出去,orbweb 在 `Server::new` 之后、`bootstrap()` 之前用一个线程补上。fd 继承在 pingora 里只在 Linux 实现,所以非 Linux 上 orbweb 在启动前就报错退出,而不是等 bootstrap 里冒出一个 `ECONNREFUSED`。
+`orbweb run --upgrade` 因缺少可信的双向对端认证而在发信号前拒绝;`SIGQUIT` 不再触发交接。旧版交接也不可信,首次迁移须先停旧进程再正常启动新版。结构性配置变更同样需要正常重启,安全零停机升级尚未实现。
 
 ## 模块划分
 

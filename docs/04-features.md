@@ -248,7 +248,7 @@ sites:
 
 ### 扩展名 → `Content-Type`
 
-类型不看文件内容,只看**扩展名**,而那张表是一个可以拿在手里改的文件:默认 `/etc/orbweb/mime.types`,格式与 nginx 的 `/etc/nginx/mime.types` 一致(一行一个类型,后面跟它的所有扩展名,分号结束;`types { }` 外壳、`#` 注释、`.css` 与 `css` 等价、大小写不敏感都认)。仓库里 `conf/mime.types` 就是编进二进制的那一份,部署时抄到默认路径;改完 `orbweb reload` 就换表,不必 `--upgrade`。三条口径都是刻意的(第一条与 nginx 相同,后两条这里独有):
+类型不看文件内容,只看**扩展名**,而那张表是一个可以拿在手里改的文件:默认 `/etc/orbweb/mime.types`,格式与 nginx 的 `/etc/nginx/mime.types` 一致(一行一个类型,后面跟它的所有扩展名,分号结束;`types { }` 外壳、`#` 注释、`.css` 与 `css` 等价、大小写不敏感都认)。仓库里 `conf/mime.types` 就是编进二进制的那一份,部署时抄到默认路径;改完 `orbweb reload` 就换表,不必 正常重启。三条口径都是刻意的(第一条与 nginx 相同,后两条这里独有):
 
 - 表里没有的扩展名(以及没有扩展名的文件)发 `text/plain`,与 nginx `default_type` 的默认值一致:同一份静态目录在两边发出来的头一样,迁过来不必再对一遍。代价也一样 —— 浏览器会把不认识的字节**当纯文本显示**而不是下载,要那个 location 老实点就加一条 `response_headers: {X-Content-Type-Options: nosniff}`,要某类文件直接下载就在表里写 `application/octet-stream xxx;`。
 - 类型串原样进响应头,所以 `text/plain; charset=utf-8 txt;` 直接可用;nginx 要靠另一个指令 `charset` 加 `charset_types` 才做到同一件事,这里没有那两个指令。
@@ -323,7 +323,7 @@ locations:
 
 即:过期的 `ETag` 不会被一个新鲜的 `If-Modified-Since` 说成 304。304 响应只带 `ETag` 与 `Last-Modified`(加该 location 的 `response_headers`),无 body。
 
-校验码:`ETag` 是弱标签 `W/"<大小>-<mtime 秒数>"`;`Last-Modified` 是 IMF-fixdate(秒级),同一秒内改动文件可能不会产生新校验码,不能拿此标签做强比较。`Content-Type` 按配置的 MIME 表映射扩展名,猜不出用 `application/octet-stream`。200 响应带 `Accept-Ranges: bytes`。**静态响应不带 `Cache-Control`**,要加就用 `response_headers`。
+校验码:`ETag` 是弱标签 `W/"<大小>-<mtime 秒数>"`;`Last-Modified` 是 IMF-fixdate(秒级),同一秒内改动文件可能不会产生新校验码,不能拿此标签做强比较。只发送 `If-Modified-Since` 的客户端在同秒修改后仍可能错误收到 304;具体 `If-None-Match` 暂不按弱比较复用 304。`Content-Type` 按配置的 MIME 表映射扩展名,猜不出用 `application/octet-stream`。200 响应带 `Accept-Ranges: bytes`。**静态响应不带 `Cache-Control`**,要加就用 `response_headers`。
 
 `Range`:
 
@@ -478,7 +478,7 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 | 后端 `connect/read/write_timeout` | 3s / 30s / 30s | 是 | `proxy_*_timeout` |
 | 主动健康检查 | 未配 = 没有(warn) | 是 | `health_check` |
 
-下游 header/body/write/idle 期限分别默认 30s、60s、60s、60s,是启动期配置。HTTP/1 支持空闲连接与持续进展式体读写期限;HTTP/2 活跃兄弟流期间不完整头帧及共享 socket 写入仍有缺口,应保留可信前置代理的超时与连接限额。
+下游 header/body/write/idle 期限分别默认 30s、60s、60s、60s,是启动期配置。TLS 握手、HTTP/1 请求头和 HTTP/2 不完整头帧受绝对期限约束;请求体与下游写入按无进展计时,HTTP/2 共享 socket 写入也受限。公网部署仍应配置可信前置代理与连接限额。
 
 **已定:默认不限速。** `limits` 未配就是没有 per-IP 速率与并发限制,不给它塞一个默认值。三条理由:①它是行为变化而不是补漏 —— 默认值会误伤合法的重客户端(打包机、健康检查打点、爬虫白名单),而误伤的表现是 503,比被攻击更难查;②nginx 的 `limit_req`/`limit_conn` 默认也是关,写配置的人预期如此;③实现早就在(`src/limits.rs`,64 分片、一次短锁),要限按站点或 location 显式配一句就够,不需要一个全局默认。所以「默认配置下没有任何 per-IP 防御」是**选择**,不是漏 —— 上线对外站点时按站点配。
 
@@ -547,7 +547,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 - **日志与指标**:隧道没有响应体,`101` 就是这次会话的全部 HTTP,所以访问日志的 `status` 是 101,指标落在 `status_class="upgrade"` 而不是 `err`(见 [10-metrics.md](10-metrics.md))。`sent`/`recv` 是隧道字节数,`total_ms` 是整条隧道的长度 —— 这一行在隧道结束时才写,不是握手时。
 - **空闲会被 `read_timeout` 掐断**:后端方向的空闲就是一次不来的读,所以 `upstreams.*.read_timeout`(默认 30s)对隧道生效。WebSocket 站点的这个值必须大于客户端的 ping 间隔,否则一条安静的连接会在 30 秒被拆掉。同一批后端上隧道与 API 想要两个值时,给隧道那条 location 写 `read_timeout` 就行(它盖过 upstream 的那一份),不必再挂一个指向同一批后端的 upstream 名字。
-- **热加载不断已有隧道**:站点改动 reload 之后,旧隧道继续搬字节,新请求用新表(实测,`tmp/ws_check.sh`)。零停机升级时隧道跟着旧进程走:它能活到 `grace_period` 再加每个 runtime 的 5s 收尾(`graceful_shutdown_timeout_seconds`,未暴露),超过就被 abort 而不是优雅关闭(时长的逐段拆解见 [05-operations.md](05-operations.md) 的「交接为什么要等这么久」)。
+- **热加载不断已有隧道**:站点改动 reload 之后,旧隧道继续搬字节,新请求用新表。正常重启会中断长连接;超过停机等待时间的隧道会被 abort。
 - `cache:` 的位置照常隧道:1xx 不可缓存,握手不会被当成一个可以复用的响应。
 
 **HTTP/2 上没有这件事**:`Connection` 与 `Upgrade` 是连接专用头,h2 里不允许出现,所以 h2 连接上一个写着 `Upgrade: websocket` 的请求就是普通 GET(后端看到什么就回什么,orbweb 不报错也不隧道)。浏览器为 `wss://` 在 ALPN 里给的是 `http/1.1`,orbweb 的 ALPN 是 `h2, http/1.1`,所以 wss 落在 HTTP/1.1 上正常工作;在 h2 上跑 WebSocket 的 RFC 8441(extended CONNECT)未实现,列在 [11-roadmap.md](11-roadmap.md)。

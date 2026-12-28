@@ -25,19 +25,17 @@ cd web && pnpm lint              # oxlint
 ./tmp/acme_check.sh              # ACME 首次签发、续期与两个实例共用状态目录,要 pebble + challtestsrv:66 项断言,约 130 秒
 ./tmp/dns01_check.sh             # ACME DNS-01 与通配符(hook 写 TXT),要 pebble + challtestsrv:32 项断言,约 30 秒
 
-# 只能在 Linux 跑的两条(fd 继承是 Linux 独有的;基准要 nginx + ab)。容器口径:
+# Linux 基准需要 nginx + ab。容器口径:
 #   docker run -d --name orbweb-linux --platform linux/arm64 -v "$PWD":/src:ro \
 #     -e CARGO_TARGET_DIR=/target-linux rust:1-bookworm sleep infinity
 #   docker exec orbweb-linux bash -c 'apt-get update -qq && apt-get install -y -qq \
 #     libssl-dev pkg-config cmake clang nginx apache2-utils wrk strace python3'
 #   docker exec orbweb-linux bash -c 'cd /src && cargo build --locked'          # 基准用 --release
-#   docker exec orbweb-linux bash -c 'mkdir -p /work/tmp && cp /src/tmp/*.sh /src/tmp/echo.py /work/tmp/ && \
-#     cd /work && BIN=/target-linux/debug/orbweb RUN=/work/upgrade ./tmp/upgrade_check.sh'
 #   每个 tmp/*_check.sh 都认 BIN=(默认 target/debug/orbweb),所以整套端到端都能在容器里对着
 #   Linux 的二进制跑(容器的端口与宿主隔离,可以和宿主上的回归同时跑):
 #   docker exec orbweb-linux bash -c 'tar -C /src -cf - tmp | tar -C /work -xf - ; cd /work && \
 #     BIN=/target-linux/release/orbweb bash tmp/cache_check.sh'
-./tmp/upgrade_check.sh           # 零停机升级:55 项断言,约 70 秒(要 Linux)
+# 旧版 upgrade_check.sh 的交接断言不适用于当前版本;不要以旧版交接绕过限制。
 ./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存:静态、开着 `file_cache` 的静态、开着 `cache.dir` 的缓存命中、开着访问日志的静态、命中缓存的反代、反代,六格 × 两种连接方式,约 3 分钟;`JOBS="cache cachedisk"` 只跑其中几格(要 Linux + nginx + ab)
 ./tmp/x_alloc.sh                 # 分配计数(要先给 mimalloc 开 debug feature,见下表)
 ./tmp/x_cost.sh                  # 每请求成本:CPU 与上下文切换(STRACE=1 再加系统调用表),CASE=orbweb2|orbweb4|nginx2|ret|tiny(要 Linux + nginx + ab)
@@ -68,7 +66,7 @@ CI 在 `.github/workflows/ci.yml`,`push` 到 `main` 与每个 PR 都跑两格。
 | 端到端 | `tmp/ws_check.sh` | 起真进程 + 一个自己写的 RFC 6455 echo 后端(`tmp/ws_echo.py`)与裸 socket 客户端(`tmp/ws_client.py`),断言 101 握手与它转发的头、切换之后双向字节(小帧、66000 字节这种一帧装不下的、分片的、ping/pong、close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 的位置不缓存 101、热加载不断已有隧道、`read_timeout` 会掐掉空闲隧道、TLS 上 h1 隧道而 h2 不隧道。帧的编解码自己写,所以「过了代理」是真的过了代理 |
 | 端到端 | `tmp/h2_check.sh` | 起真进程,一个站点当前端、另一个站点当前端用 TLS 回源到自己:前端只听明文,所以后端日志里的 `HTTP/2.0` 只可能来自回源那一跳。断言 `upstreams.*.h2` 真的换了 ALPN(`h2: true` 后端记 `HTTP/2.0`,`h2: false` 记 `HTTP/1.1`)、监听口对要求 h2 的客户端给出 h2、头与 `Host` 与 80 KB 请求体(五个 h2 帧)原样到达、后端的 500 原样回来、以及 `h2: true` 配明文后端不会把能用的后端弄坏(ALPN 只在 TLS 上存在) |
 | 端到端 | `tmp/metrics_check.sh` | 起真进程 + 可计数后端,断言一次抓取与真实流量自洽(请求计数 = 发出的请求数、直方图 `_count` 同数、缓存命中记成 HIT、限速拒绝记成拒绝、后端全挂时 `/readyz` 下去而 `/healthz` 不动)、`cert_expiry_days`、`PUT /log/level` 之后 debug 行真的出现 |
-| 端到端 | `tmp/upgrade_check.sh`(Linux) | 起真进程 + 打流,断言升级期间一条请求都不掉:在途那条(2.5s 的后端)拿到完整响应、期间短请求全 200、旧进程退出、`listen:` 里 reload 拒掉的那一项在新进程上起来、旧进程日志里是 `SIGQUIT received` 而不是 terminate、管理口在交接之后仍应答(它不在 fd 交接名单里,新进程必须等旧进程松手)、冷启动的 `--upgrade` warn 之后自己 bind |
+| 历史端到端 | `tmp/upgrade_check.sh`(Linux) | 旧版曾以 55 项断言验证 fd 交接期间打流;该路径缺少可信认证,当前已禁用,历史结果不代表现状 |
 | 基准 | `tmp/bench_linux.sh`(Linux) | 同一容器比较静态文件、文件缓存、磁盘响应缓存命中、访问日志、内存响应缓存命中和反代六格,分别测新建连接与 keepalive;打流前验证 `/bench.html` 的状态和内容,反代两侧均复用上游连接。报告 RPS、延迟、RSS 与线程数;历史不同路径或复用配置的结果不可直接比较 |
 | 分配计数 | `tmp/x_alloc.sh`(Linux) | 把 `Cargo.toml` 里 `mimalloc` 那行临时加上 `features = ["debug"]` 重编,压完基准的静态 keepalive 那一格(200 000 请求,日志关),退出时 `MIMALLOC_SHOW_STATS=1` 打逐 size-class 的分配次数与字节 —— 用来把「少一次分配」这类说法变成两个可比的数,而不是推断。feature 要手动开、量完手动关,常态构建不带它 |
 | 每请求成本 | `tmp/x_cost.sh`(Linux) | 基准里静态 keepalive 那一格按**整次请求数**取数(4 × 50 000,`ab -c 50`),报每请求 CPU(进程树里所有线程的 utime+stime 差 ÷ 请求数)、占用核数、上下文切换次数;`STRACE=1` 再附每请求的系统调用表(要挂到每个**已存在**的线程,ptrace 期间的吞吐不算数;seize 需要 `CAP_SYS_PTRACE`,`docker run` 默认不给,挂不上时脚本明说)。`CASE=ret`/`tiny` 用 `return:` 站点(4688 / 3 字节)把固定成本与响应体、文件分开量,`XAA` 塞 20 个请求头就量出每个请求头的价钱。数字进 TODO 6.15;这是持续压的口径,比 `bench_linux.sh` 一段一段压低约 15%,两种口径别对撞 |

@@ -22,7 +22,7 @@
 | 请求体上限 | 已实现 | `max_body_size`,站点级 + location 级,`0` 解除 |
 | 响应缓存 | 已实现 | location 级 `cache`,`pingora-cache` + 自带内存存储(字节预算 + LRU);遵循上游 `Cache-Control`/`Expires` 与请求侧 `no-cache`,支持 `stale-while-revalidate`,`X-Cache` 头;`POST /cache/purge` 按 URL、前缀、站点或整个缓存清理 |
 | 配置热加载 | 已实现 | `SIGHUP` / `orbweb reload`,校验后原子换路由表;后端池原地更新(换后端、改权重/超时/重试不重启);可选 `server.watch_config` 轮询文件变更,带外编辑不用发信号 |
-| 零停机二进制升级 | 已实现(仅 Linux) | pingora 的 fd 继承,非 Linux 启动即说明原因 |
+| 零停机二进制升级 | 暂不可用 | fd 交接缺少可信认证;结构性变更与首次从旧版迁移均须停机重启 |
 | Admin API | 已实现 | 本机 HTTP 改配置:乐观锁 `ETag`/`If-Match`、`check`/`reload`/`status`、审计、坏配置回退,见 [07-admin-api.md](07-admin-api.md) |
 | ACME 自动签发与续期 | 已实现 | HTTP-01、TLS-ALPN-01 与 DNS-01(支持通配符);首次签发要人点一下(`POST /certs/issue`),续期自动。实际验证范围见 [08-tls-acme.md](08-tls-acme.md) |
 | Web 配置页面 | 已实现 | 内嵌单页挂在 admin 口的 `/ui/`:账号 `orbweb` 的密码登录换会话 cookie(带 CSRF 与登录限速)、站点列表与编辑器、后端实时、证书、配置全文、日志实时流(SSE)、指标图(QPS/延迟分位/错误率/命中率),见 [09-web-ui.md](09-web-ui.md) |

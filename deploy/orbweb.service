@@ -8,22 +8,9 @@
 # `orbweb reload -c ...` is the equivalent of the kill below and additionally validates the
 # file before signalling, so `ExecStartPre` does not have to guard against a bad reload.
 #
-# Binary upgrade without dropping connections: the old process has to be *alive* when the new
-# one asks, because the handover is the old process pushing its listening sockets into
-# `server.upgrade_sock`, and it does that when it is quit with SIGQUIT (see `KillSignal`
-# below). Two orders work:
-#
-#   orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
-#     # one command: the new process SIGQUITs the pid in server.pid_file once it is
-#     # listening there itself, takes the sockets, and the old one drains and exits
-#
-#   orbweb run -c /etc/orbweb/orbweb.yaml --upgrade &   # waits for the sockets
-#   systemctl kill -s QUIT orbweb                       # SIGQUIT is what sends them
-#
-# `systemctl stop` *first* is not an upgrade: the old process is gone, so the new one binds
-# fresh and whatever was connecting in between is refused. And `systemctl stop` *second* is
-# not a handover either -- the default signal below is SIGTERM, which drains but does not
-# send the sockets; use `systemctl kill -s QUIT` when the unit is meant to hand over.
+# The legacy fd handover is unauthenticated and `--upgrade` is disabled. To change the binary or
+# structural configuration, use `systemctl restart orbweb`; this has a short service interruption.
+# Do not use SIGQUIT or an older binary to bypass the restriction.
 
 [Unit]
 Description=orbweb reverse proxy
@@ -40,11 +27,7 @@ ExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
-# pingora drains on both signals: SIGQUIT is a graceful *upgrade* (stop accepting, hand the
-# listening sockets to the process waiting on server.upgrade_sock, drain), SIGTERM is a
-# graceful *terminate* (stop accepting, drain, no sockets sent). Terminate is what an
-# ordinary `systemctl stop` wants: quitting here would spend five retries trying to hand the
-# sockets to an upgrade that is not coming, and log two ERROR lines about it.
+# SIGTERM stops accepting and drains existing requests; SIGQUIT no longer hands off sockets.
 KillSignal=SIGTERM
 TimeoutStopSec=45s
 # Must be longer than `server.grace_period` + 5s (pingora's per-runtime shutdown budget), or systemd
@@ -64,10 +47,7 @@ RestrictSUIDSGID=true
 # `orbweb reload` still exiting 0, because that exit code only means the signal landed.
 # The Admin API needs the same write to store a pushed configuration.
 ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run
-# No `RuntimeDirectory=orbweb`: systemd removes that directory on stop, and `server.pid_file`
-# and `server.upgrade_sock` live in it -- without them the next `orbweb run --upgrade` cannot
-# find the process to take listeners from, binds fresh, collides with the one still draining,
-# and dies in the proxy threads. `write_pid_file` creates the directory itself.
+# `write_pid_file` creates the configured PID file's parent directory when needed.
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 
