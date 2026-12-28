@@ -1912,3 +1912,23 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **影响面查过**:`admin.rs` 的 `line_level` 两种形状都要能排级 —— 新形状是主用例,旧形状(没有 ISO 时钟的那种)还留在盘上的旧文件里,各留一条单测钉住;`tmp/ws_check.sh` 里 `grep 'WARN  slow'` 不受影响(子串还在);`docs/04-features.md` 那段「不带前缀时间戳」重写成新口径;`tmp/logs_check.sh` 里 5 处 `'[WARN  slow]'` 探针改成 `'WARN  slow]'`,并加了两条断言:复读行的载荷从客户端地址开始(`WARN  slow] 127`)、且不再出现第二个 `[20…` 时钟。
 - **为什么不是反过来**(保留 `[WARN  slow]`、去掉访问行自己的时间):那个 `[本地时间]` 是访问日志**文件**的格式,nginx `combined` 的变体,盘上的行、`logrotate` 之后的历史、别人写的解析器都认它;为错误日志的形状去改文件格式是把影响面放大了一倍。
 
+### 6.77 6.75 与 6.76 一起上线:两处改动都在真流量上取到证据(已部署)
+
+**结论:一轮 drop-in、两轮交接(`3330027` → 手工 `3336104` → systemd `3336292`),探针 5 路各 100 次采样**全中**(连管理页那一路这次也没掉),新镜像 `20f53d9f86f8443d` 跑在 `MainPID` = pid 文件 = 3336292 上,80/443/18080 同一个 pid。**
+
+- **换法照 6.74**:`check` 先过(9 站点 / 4 上游 / 2 监听口 valid)→ 旧镜像备份成 `orbweb.prev-20261229-0520`(旧的是 `33472e1018bc431a`)→ `install` 成 `.new` 再 `mv -f` → drop-in 加 `--upgrade` + `daemon-reload` → 手工接棒(旧 unit 40 个 0.5s 内转 inactive)→ `systemctl start` 二次接管(手工进程 41 个 0.5s 后排空)→ 删 drop-in + `daemon-reload`。
+- **踩了一下 drop-in 的坑**:`systemctl show -p ExecStart --value` 回的是**属性串**(`/usr/local/bin/orbweb run -c … ; ignore_errors=no ; start_time=[n/a] ; …`),拿它 sed 出「命令行」再拼 `--upgrade`,会把 systemd 自己的元数据当参数写进单元。正确来源是 `systemctl cat` 里那行 `ExecStart=`;写完必须 `systemctl cat` 回读一遍。
+- **降级的线上证据**:`WARN  pingora_core::services::listening] Downstream handshake error from 104.234.86.12:43938`(还有 `:43950`、真实扫描器 `146.70.134.140:31378`)—— 同一时间窗里 `ERROR … handshake` **0 条**;手工接棒那 20 多秒里打出的也已经是 WARN(它跑的就是新镜像)。ALPN 选好 h2 又不写 preface 那两发探针在这台机器上没留行(pingora 那条路径先走 `try_peek`,读不到就当连接没了),这一类由 `tmp/logs_check.sh` 的确定性探针钉住。
+- **行首统一的线上证据**:新 `[2026-12-29T05:18:50+08:00 WARN  slow] 171.40.212.14:16850 - - "GET /logs/stream?kind=access&tail=1 HTTP/2.0" 200 1250 …` —— 前缀带 ISO 时钟、载荷从客户端地址开始、一行只剩一个时钟;对照它前面那条旧形状 `[WARN  slow] [2026-12-29 05:17:21 +0800] 171.40.212.14:16649 …`(旧进程临退出前打的)。
+- **顺带查清两件事**:① `book.rust-doc.com` 一直没问题 —— CF 侧 `cf-cache-status: DYNAMIC` 的 200(不是边缘缓存)、五个路径全 200、证书到 2027-03-28,用户 05:14:37 的强制申请成功(`auto_tls: ordering book.rust-doc.com for site \`book\` (forced)` → `issued … stored in /var/lib/orbweb/acme/certs/…`);② `doc.rust-doc.com` 这台机器上**不存在**(certbot 与 orbweb 两个证书仓库、配置、含轮转的日志里都没有这个名),CF 有记录并回源,未知 SNI 被拒握手 → CF 报 525,不需要就删记录或改成跳转。
+- **没做的**:周期性重发的配置告警仍未收敛(每次启动/reload 还会各打一条 `no certificate for rust-doc.com` 与两条 `real_ip_from`、一条 `audit fail-open`)。
+
+### 6.78 流式 200 与 101 一样,不进 `access_log.slow` 的再打一份(已实现)
+
+**结论:`text/event-stream` 从慢请求的 WARN 复读里除外 —— 它的 `rt` 是这条流的寿命,不是哪一步慢,与 `101` 是同一个失真。数字:部署机 48 小时里 50 条 `slow` 有 **44 条是管理页自己的日志流**,剩下 6 条才是真慢的传输。验证:`fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 干净、Rust **347/347**(新增 1 条 content-type 判定)、`tmp/logs_check.sh` **87/87**(新增 3 条)。**
+
+- **判定与来源**:`proxy.rs::is_event_stream` 取媒体类型 `;` 之前那段、大小写不敏感地比 `text/event-stream`。信号取的是**已经写给客户端的那个响应头** —— `session.as_downstream().response_written()`,与同一函数里 `status` 同一个来源;第一版写的 `session.response_header()` 在 pingora 0.9 上不存在,编译直接挡下(`as_downstream()` 才是这里的入口)。
+- **除外的标准是「这个 content type 自己声明了说不完」**,所以只有 SSE:没有 `Content-Length` 的 chunked 响应**不除外**,一个 20 MB 的 chunked 下载花 25 秒就是慢请求,那里的 `rt` 说的是真话。gRPC 双向流将来真要接再议。
+- **端到端怎么钉住的**:夹具里那个慢上游(先睡 0.2 s 再答)多挂一条 `/sse` 路由,返回 `text/event-stream; charset=utf-8`;断言三件事 —— 这笔请求**在访问日志文件里**(说明它真的发生过、也真的慢)、**不在 WARN 复读里**、而同样慢的 `/slow`(普通 content type)**照旧在**。少了第一条,后两条会因为请求根本没跑而成真。
+- **文档**:`docs/04-features.md` 的 `access_log.slow` 行与「`101` 为什么除外」那段改成新口径(原文写的是「还漏流式 200,要先有『这次是流式』的信号」—— 现在有了)。
+

@@ -778,9 +778,9 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | --- | --- |
 | `access_log.file` 未配 | 每行以 `log::info!(target: "access")` 进错误日志 |
 | `access_log.file` 配了 | 专用写线程代劳:每路径缓冲 64 KiB 后交给 OS,队列瞬时排空即 flush,`server.log_flush`(默认 1 s)只在持续高压下兜底;停机/升级前由 `onexit` 排空队列再退出(见 [12-async-log-writer.md](12-async-log-writer.md)) |
-| `access_log.slow` | 某请求 `total_ms >= slow` 时,**同一行**额外用 `log::warn!(target: "slow")` 再打一次到错误日志;`101` 除外 —— 升级之后 `total_ms` 是连接的寿命,不是延迟 |
+| `access_log.slow` | 某请求 `total_ms >= slow` 时,**同一行**额外用 `log::warn!(target: "slow")` 再打一次到错误日志;`101` 与 `text/event-stream` 除外 —— 这两种情况下 `total_ms` 是连接/流的寿命,不是延迟 |
 
-`101` 为什么除外:WebSocket 握手成功就是 101,`rt` 量的是这条连接活了多久,不是这一笔请求有多慢(`ut=0.000`、`attempts=1` 的后端瞬间应答,配上 `rt=1.025` 是「客户端 1 秒后断了」)。阈值抓的是慢请求,不除外就成了「每个开得比阈值久的房间都告警一次」—— 一台真跑 WebSocket 的机器上实测 3 条 `slow` 全是 101、0 条是真慢请求,信噪比为零。指标那边早就把它单独归类了(`status_class="upgrade"`),这里跟上。同一把尺子还漏流式 200(`text/event-stream` 的 `rt` 也是寿命),但那个要先有「这次是流式」的信号,不像 101 一眼可判。
+`101` 为什么除外:WebSocket 握手成功就是 101,`rt` 量的是这条连接活了多久,不是这一笔请求有多慢(`ut=0.000`、`attempts=1` 的后端瞬间应答,配上 `rt=1.025` 是「客户端 1 秒后断了」)。阈值抓的是慢请求,不除外就成了「每个开得比阈值久的房间都告警一次」—— 一台真跑 WebSocket 的机器上实测 3 条 `slow` 全是 101、0 条是真慢请求,信噪比为零。指标那边早就把它单独归类了(`status_class="upgrade"`),这里跟上。`text/event-stream` 现在也除外,理由与 `101` 同一个:它的 `rt` 是这条流活了多久,不是哪一步慢。信号就是响应头里的这个 content type(`proxy.rs::is_event_stream`,带 `; charset=` 参数与大小写都认),代价是一行 header 读取。为什么值得做:同一台机器 48 小时里 50 条 `slow` 有 **44 条是管理页自己的日志流**,剩下 6 条才是真慢的传输 —— 阈值的全部价值在少数那边。**没有长度(`Transfer-Encoding: chunked`)的普通响应不除外**:一个 20 MB 的 chunked 下载花 25 秒就是慢请求,`rt` 在那儿说的是真话;除外的标准是「这个 content type 自己声明了说不完」,目前只有这一个。
 
 `slow` 那一行的前缀与别的行**一模一样**,都是 `[ISO 时间 等级 target]` —— 被复读的那一行自己打头的 `[本地时间]` 在复读时去掉(`logging::line_repeat`),因为 logger 给每一行都盖了自己的时钟,同一秒用两种形状写两遍只是让读的人多剥一层。JSON 格式没有这个重复(`time` 只是众多键里的一个),复读时原样带过去。
 

@@ -1353,10 +1353,23 @@ impl ProxyHttp for Orbweb {
         // warns once per WebSocket that outlived it -- measured on a production box, 3 of 3 `slow`
         // lines were 101s and 0 were slow requests, the signal was entirely gone. `metrics` already
         // treats this status as its own class (`StatusClass::Upgrade`); the slow copy follows.
+        //
+        // `text/event-stream` is the same distortion wearing a 200: `total_ms` is how long the
+        // stream stayed open, not how long anything took. Measured on the same production box over
+        // 48 hours, 44 of its 50 `slow` lines were the log page's own stream and the 6 left over
+        // were real slow transfers -- the threshold's whole value was in the minority. A body with
+        // no length stays in: a chunked download that takes 25 s *is* a slow request, and no other
+        // content type declares endlessness the way this one does.
+        let streaming = is_event_stream(
+            written
+                .filter(|h| !h.status.is_informational())
+                .and_then(|h| h.headers.get(http::header::CONTENT_TYPE)),
+        );
         let slow = settings
             .slow
             .is_some_and(|slow| Duration::from_millis(total_ms as u64) >= slow)
-            && status != 101;
+            && status != 101
+            && !streaming;
         // The slow copy goes out *after* the access line, which is the order the pair has always
         // had in the error log and in `GET /logs/stream` -- `docs/04-features.md` describes it as
         // the same line logged 再打一次, and an operator reading the file top down expects the
@@ -1383,6 +1396,20 @@ impl ProxyHttp for Orbweb {
             log::warn!(target: "slow", "{copy}");
         }
     }
+}
+
+/// Whether a response `Content-Type` is `text/event-stream`: the one content type whose request
+/// length is the stream's lifetime rather than a latency. Parameters (`; charset=utf-8`) and case
+/// are what the header allows, so both are tolerated; everything else -- a chunked body with no
+/// length included -- is an ordinary response whose `rt` means what the threshold thinks it means.
+fn is_event_stream(value: Option<&http::HeaderValue>) -> bool {
+    value.and_then(|v| v.to_str().ok()).is_some_and(|v| {
+        v.split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .eq_ignore_ascii_case("text/event-stream")
+    })
 }
 
 /// `Some` when the header is present and non-empty, so the log does not carry empty fields.
@@ -2612,6 +2639,21 @@ async fn serve_file(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_an_event_stream_is_a_lifetime_rather_than_a_latency() {
+        let ct = |v: &str| http::HeaderValue::from_str(v).ok();
+        assert!(is_event_stream(ct("text/event-stream").as_ref()));
+        assert!(is_event_stream(
+            ct("Text/Event-Stream; charset=utf-8").as_ref()
+        ));
+        assert!(is_event_stream(ct("  text/event-stream ").as_ref()));
+        // 一个没有 Content-Length 的普通响应不是流:它的 rt 就是传输时间,阈值要看得见。
+        assert!(!is_event_stream(ct("application/json").as_ref()));
+        assert!(!is_event_stream(ct("text/plain").as_ref()));
+        assert!(!is_event_stream(ct("text/event-streaming").as_ref()));
+        assert!(!is_event_stream(None));
+    }
+
     #[test]
     fn a_client_hanging_up_is_not_reported_as_our_failure() {
         use pingora::prelude::{H2Error, InternalError};
