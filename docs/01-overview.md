@@ -30,6 +30,7 @@
 | 响应压缩 | 已实现 | location 级 `gzip` / `brotli` / `zstd` 流式压缩;按客户端 `Accept-Encoding` 协商,静态文件支持 `.gz`、`.br`、`.zst` 预压缩替身。缓存按实际编码隔离,见 [04-features.md](04-features.md) 的响应压缩 |
 | HTTP/3 (QUIC) | 预留 | 首版 HTTP/1.1 + H2 + WebSocket |
 | gRPC(h2 上游) | h2 已验证,gRPC 未验证 | `tmp/h2_check.sh` 覆盖回源 h2,不等于验证了真实 gRPC 的 streaming、取消、deadline 和 trailers;在真实 gRPC 端到端验收之前不作兼容性承诺 |
+| OpenAI 兼容 AI API 代理 | 规划,未实现 | 简洁配置 Base URL、凭据和流式转发;配置草案与兼容范围见 [14-ai-api-proxy.md](14-ai-api-proxy.md) |
 
 ## 明确不做的
 

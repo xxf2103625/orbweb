@@ -17,6 +17,8 @@
 | [11-roadmap.md](11-roadmap.md) | 里程碑状态与未完成项 |
 | [12-async-log-writer.md](12-async-log-writer.md) | 异步日志写线程(设计):队列 + 专用线程、`log_flush` 落盘间隔、退出排空、故障语义 |
 | [13-architecture-remediation.md](13-architecture-remediation.md) | 架构评审问题、整改方案、兼容性与验收标准 |
+| [14-ai-api-proxy.md](14-ai-api-proxy.md) | OpenAI 兼容 AI API 代理的配置草案、边界和验收标准(规划中) |
+| [15-http-gateway-roadmap.md](15-http-gateway-roadmap.md) | HTTP 网关定位、差异化功能建议和优先级(规划中) |
 
 进度与待决策在仓库根的 [TODO.md](../TODO.md),逐轮验证记录在 [WORKLOG.md](../WORKLOG.md);这里是「怎么用与为什么这样设计」,那两个文件是「做到哪一步、验过什么」与「当时是怎么验的」。
 
