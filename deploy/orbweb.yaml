@@ -1,0 +1,28 @@
+# Container-only defaults. The business listener is reachable through a published port;
+# the management API is disabled. Mount your own configuration for production.
+server:
+  threads: 2
+  daemon: false
+  pid_file: /tmp/orbweb.pid
+  upgrade_sock: /tmp/orbweb.sock
+  grace_period: 2s
+
+listen:
+  - id: web
+    addr: "0.0.0.0:8080"
+
+sites:
+  - name: container
+    server_names: []
+    default_site: true
+    listen: [web]
+    locations:
+      - match: exact
+        path: /healthz
+        return:
+          status: 200
+          body: "orbweb ok\n"
+      - path: /
+        return:
+          status: 200
+          body: "orbweb container\n"

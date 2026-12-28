@@ -1,14 +1,13 @@
 # orbweb image.
 #
 #   docker build -f deploy/Dockerfile -t orbweb .
-#   docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
+#   docker run --rm -p 8080:8080 orbweb
 #
-# The build context is the crate root. `conf/` is copied in only as a default; mount your
-# real configuration over /etc/orbweb and your state over /var/lib/orbweb.
+# The default configuration exposes only a business listener. Mount a replacement config
+# over /etc/orbweb/orbweb.yaml and set ORBWEB_HEALTH_URL/ORBWEB_HEALTH_BODY to its
+# dedicated liveness endpoint when changing the listener or health response.
 
-# The admin page is compiled *into* the binary (`src/ui.rs` does `include_dir!` over `web/dist`),
-# and a checkout has no `web/dist` -- `build.rs` only makes an empty directory, so an image built
-# without this stage answers `/ui/` with "no admin page in this build" and nothing else complains.
+# The admin page is compiled into the binary, so build it before compiling the real crate.
 FROM node:24-alpine AS web
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable
@@ -30,10 +29,13 @@ RUN apt-get update \
 WORKDIR /src
 # Dependencies first: this layer is reused as long as Cargo.toml/Cargo.lock do not change.
 COPY Cargo.toml Cargo.lock build.rs ./
-RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked \
+COPY vendor/pingora-core vendor/pingora-core
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked --no-default-features \
     && rm -rf src target/release/orbweb target/release/deps/orbweb-* \
        target/release/.fingerprint/orbweb-*
 COPY src src
+# mime.rs and edit.rs embed files from conf at compile time.
+COPY conf conf
 # Before the crate compiles: `include_dir!` reads the directory while it expands.
 COPY --from=web /web/dist web/dist
 # `COPY` keeps each file's own mtime, and a checkout's files are older than the stub that was just
@@ -44,18 +46,20 @@ RUN find src build.rs web/dist -exec touch {} + && cargo build --release --locke
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 65500 --home-dir /var/lib/orbweb --shell /usr/sbin/nologin orbweb
 COPY --from=build /src/target/release/orbweb /usr/local/bin/orbweb
 COPY conf /etc/orbweb
+COPY deploy/orbweb.yaml /etc/orbweb/orbweb.yaml
+COPY --chmod=755 deploy/healthcheck.sh /usr/local/bin/orbweb-healthcheck
 RUN mkdir -p /var/lib/orbweb/certs /var/log/orbweb \
     && chown -R orbweb:orbweb /etc/orbweb /var/lib/orbweb /var/log/orbweb
 USER orbweb
 WORKDIR /var/lib/orbweb
-EXPOSE 8080 8443
-# A listener that accepts connections is alive; the config is validated by `check` on start.
+EXPOSE 8080
+# Liveness of the configured HTTP route, not readiness of optional upstreams.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
-    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080' || exit 1
+    CMD ["/usr/local/bin/orbweb-healthcheck"]
 ENTRYPOINT ["orbweb"]
 CMD ["run", "-c", "/etc/orbweb/orbweb.yaml"]

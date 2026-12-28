@@ -1,6 +1,3 @@
-# 跑的是「在任何一台干净机器上都跑得起来」的那几条:fmt、clippy、cargo test,以及前端的
-# test / lint / build。`tmp/` 下那十几套端到端脚本不在这里 —— 它们的配置写着绝对路径
-# (`tmp/m2.yaml` 里 19 处 `root:`),断言也按本机行为写,口径见 docs/06-development.md。
 name: CI
 
 on:
@@ -31,6 +28,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - run: python3 ../deploy/check_admin_routes.py
+      - run: node ../deploy/check_vite_proxy.mjs
       - run: pnpm test
       - run: pnpm lint
       - run: pnpm build
@@ -45,20 +44,51 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 取回前端产物
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       # pingora 走 openssl 后端;系统库装上,不去编 vendored 那份。
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev pkg-config
+      - name: Reject UI builds without frontend assets
+        shell: bash
+        run: |
+          set +e
+          cargo check --features ui > /tmp/orbweb-missing-ui.log 2>&1
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ] || ! grep -q 'UI feature requires a nonempty' /tmp/orbweb-missing-ui.log; then
+            cat /tmp/orbweb-missing-ui.log
+            exit 1
+          fi
+      - name: 取回前端产物
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
       # 两条构建路径都过一遍:带页面的与只有 API 的。
       - run: cargo build --all-features
+      - name: Process, configuration, cache and upgrade integration
+        run: python3 deploy/ci_e2e.py
+      - name: Parallel live log integration
+        shell: bash
+        run: |
+          bash tmp/logs_check.sh & first=$!
+          bash tmp/logs_check.sh & second=$!
+          status=0
+          wait "$first" || status=1
+          wait "$second" || status=1
+          exit "$status"
       - run: cargo build --no-default-features
+      - name: API-only integration
+        run: python3 deploy/ci_e2e.py --no-ui
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f deploy/Dockerfile -t orbweb:ci .
+      - run: python3 deploy/container_check.py

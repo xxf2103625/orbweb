@@ -1,13 +1,24 @@
-//! 只干一件事:没有 `web/dist` 时先把它建出来。
-//!
-//! `src/ui.rs` 里的 `include_dir!` 在展开时就要看到那个目录,而一个没跑过 `pnpm build` 的检出 ——
-//! 以及只编后端的 CI —— 本来就没有它。这时候内嵌进去的是个空目录,`/ui/` 于是回答「这个二进制
-//! 里没有管理页面」,而不是编译失败。前端产物变了要重编二进制,所以目录本身也报成输入。
+//! The UI feature embeds a built frontend. API-only builds use --no-default-features.
+
+use std::path::Path;
 
 fn main() {
     println!("cargo::rerun-if-changed=web/dist");
-    if let Err(error) = std::fs::create_dir_all("web/dist") {
-        // 建不出来(只读检出之类)也不拦:那时候目录本来就在,或者构建者另有安排。
-        eprintln!("cargo:warning=web/dist 建不出来: {error}");
+    if std::env::var_os("CARGO_FEATURE_UI").is_none() {
+        return;
     }
+
+    let index = Path::new("web/dist/index.html");
+    let assets = Path::new("web/dist/assets");
+    let nonempty = |path: &Path| path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    let has_script = std::fs::read_dir(assets).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let path = entry.path();
+            path.extension().is_some_and(|ext| ext == "js") && nonempty(&path)
+        })
+    });
+    assert!(
+        nonempty(index) && has_script,
+        "UI feature requires a nonempty web/dist/index.html and JavaScript asset; run `cd web && pnpm install --frozen-lockfile && pnpm build`, or build the API only with `cargo build --no-default-features`"
+    );
 }

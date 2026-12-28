@@ -35,12 +35,12 @@ export default defineConfig(({ mode }) => ({
   base: "/ui/",
   server: {
     proxy: {
-      // orbweb 不发 CORS 头,所以开发期必须同源代理;默认端口是 server.admin.listen 的 8088,
+      // orbweb 不发 CORS 头,所以开发期必须同源代理;默认端口是 server.admin.listen 的 18080,
       // 换端口写进 web/.env 的 ORBWEB_ADMIN。那个 `/` 必须在括号**外面**:写成
       // `/(?:a|b|c)` 才对,写成 `/(?:a|b)|c` 只有第一项带斜杠,而 vite 拿它去比的是以 `/`
       // 开头的路径 —— 除第一项外整份名单静默不匹配,页面表现为一片 404。
       [`^(?:/(?:${API_PATHS.join("|")}))(?:/|\\?|$)`]: {
-        target: loadEnv(mode, ".").ORBWEB_ADMIN ?? "http://127.0.0.1:8088",
+        target: loadEnv(mode, ".", "ORBWEB_").ORBWEB_ADMIN ?? "http://127.0.0.1:18080",
         changeOrigin: true,
       },
     },
