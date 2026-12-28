@@ -506,7 +506,7 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 | 在,且整条链都在名单里 | 最左那个(整条链都是自己人写的,最左就是真客户端) |
 | 在,但没有这个头(或整行都不是地址) | 套接字对端 |
 
-从右往左而不是从左往右:最左那一格是客户端自己写的,谁都能往上填一个白名单里的地址来冒充。名单里写 `all` = 任何对端都能报名(合法配置,`check` 会 warn)。
+从右往左而不是从左往右:最左那一格是客户端自己写的,谁都能往上填一个白名单里的地址来冒充。名单里写 `all` = 任何对端都能报名(合法配置,`check` 不为此提醒:谁算代理、信任面铺到多大是运维的决定,上面那张表就是后果所在)。
 
 一次判定,六处共用同一个地址:`sites[].access` 的 `allow`/`deny`、`limits` 的 `key: client_ip` 桶、`ip_hash` 的一致性哈希键、追加给后端的 `X-Forwarded-For`(原链保留,末尾追加这个地址)、访问日志的 `client` 字段、控制口的 `POST /login` 失败计数与登录日志(还有会话 cookie 的 `Secure`,它看的是同一个对端在 `X-Forwarded-Proto` 最后一位写的话)。后两处用的是 `server.admin.real_ip_from` —— 那是**连到控制口**的代理名单,与 `listen[].real_ip_from` 是两份名单、同一份实现(同一个编译器、同一套取值口径,包括上面那张表的整条链都在名单里时取最左那个)。`server.admin.allow` 不看它 —— 控制口的来源白名单管的是连上控制口的那个进程。
 

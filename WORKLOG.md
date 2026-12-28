@@ -1932,3 +1932,12 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **端到端怎么钉住的**:夹具里那个慢上游(先睡 0.2 s 再答)多挂一条 `/sse` 路由,返回 `text/event-stream; charset=utf-8`;断言三件事 —— 这笔请求**在访问日志文件里**(说明它真的发生过、也真的慢)、**不在 WARN 复读里**、而同样慢的 `/slow`(普通 content type)**照旧在**。少了第一条,后两条会因为请求根本没跑而成真。
 - **文档**:`docs/04-features.md` 的 `access_log.slow` 行与「`101` 为什么除外」那段改成新口径(原文写的是「还漏流式 200,要先有『这次是流式』的信号」—— 现在有了)。
 
+### 6.79 `real_ip_from` 不再写任何提醒:信任面是运维的决定(已实现)
+
+**结论:`real_ip_from` 的两条警告(「broad network」与「trusts `all`」)一起删掉 —— `check` 只判能不能解析,不判谁值得信。运维的要求原话:「加了白名单后不要再写日志,允许任何代理 ip 也不要提醒,都是用户自己设置的由运维自己决定」。验证:`fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 干净、Rust **347/347**、`tmp/logs_check.sh` **87/87**、`tmp/m2_check.sh` **327/327**(其中两条断言从「期望出现这句警告」翻成「期望对 `real_ip_from` 一字不提」)。**
+
+- **删的是判据,不是消音**:原先 IPv4 前缀小于 /24、IPv6 小于 /64 就算「宽」,而部署机上这张表是 Cloudflare 公布的 15 张 v4 + 7 张 v6(/13、/20 是它的常态),每次 apply/reload 各报两条 —— 48 小时 86 条。宽窄本来就不是机器能判的:服务商的 /13 和随手写的 /8 是同一个数字,差别只在谁拥有那段。`all` 同理,它是「我选择信这个头」的另一种写法。
+- **后果没丢,只是不再复述**:按 IP 的 `access:` 与 `key: client_ip` 限速「只和这个头一样诚实」写在 `docs/03-config-reference.md` 的字段行与 `docs/04-features.md` 的「客户端地址」里,那里是配置时读的地方;`docs/03` 的警告对照表里两行已删。
+- **代码面**:`config.rs::trusts_all_warning` 整个函数删掉(它是唯一用 `ipnet::` 的地方,但 `ipnet` 依赖被 `access.rs` 用着,不动),两个调用点(监听口、`server.admin`)换成一段说明为什么这里不评判的注释;`or_unknown` 还有别的调用点,留着。
+- **`tmp/m3_check.sh` 的既有失败(与本次无关)**:`deleting a site applies` 拿到 429 `too many credential attempts`(`retry_after: 55`)—— 管理口的凭据预算(`src/session.rs::attempt`,只对 Bearer 计数、成功会归还、失败累计到窗口翻)被前面几节故意的 401 打满,而 972 行那节没等窗口翻就继续发认证请求。这是脚本自己的节奏问题,与日志/警告无关,单独记在这儿,没顺手改。
+

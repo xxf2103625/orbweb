@@ -161,7 +161,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls.key` | 路径 | 未配 = error | 同上 | 正常重启 |
 | `tls.h2` | bool | `true` | 这个 TLS 口在 ALPN 里给不给 `h2`。给了而客户端不接,自己退回 `http/1.1`;关掉就是只报 `http/1.1`。ALPN 在 ClientHello 里就定了,早于按 SNI 找站点,所以它只能是口上的属性:同一个口上所有站点共用一次协商结果,想让某个站点只走 h1 就给它一个自己的 `tls.h2: false` 的口。明文口没有这个键(没有 ALPN 可谈,h1 与 h2c 都收)。监听口页的「协议」列与「改协议」按钮写的就是它 | 正常重启 |
 | `threads` | 整数 | 未配 = 摊 `server.threads` | `>= 1`,`0` → error。这个口自己的 worker 线程数:显式值**先从 `server.threads` 的预算里扣掉**,剩下的才摊给没写这个键的口(每人最少 1,所以显式值能把总数顶到预算之上,`check` 会按真实总数比 CPU 配额)。每个口的线程只服务自己那个口的 accept、握手与请求处理,不跨口漂移,所以按活分就对了:`:80` 只做 `redirect_https` 给 1,`:443` 拿剩下全部。监听口页的「线程」列显示的就是它(取 `GET /status`,报在跑的数),「改线程」按钮写的也是它,见 [09-web-ui.md](09-web-ui.md) | 正常重启 |
-| `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | IP、CIDR 或 `all`;无效 → error。列出的对端可以提供 `X-Forwarded-For`;IPv4 前缀小于 /24、IPv6 小于 /64(含 `all`)→ warn。仅信任实际的代理地址,见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
+| `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | IP、CIDR 或 `all`;无效 → error。列出的对端可以提供 `X-Forwarded-For`。**宽窄不评判,`all` 也不提醒**:谁算代理、信任面铺到多大是运维的决定,`check` 只管能不能解析。后果(按 IP 的 `access:` 与 `key: client_ip` 限速只和这个头一样诚实)写在下面,不每次 reload 复述。见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
 | `connection_read_buffer` | 字节数 | `16k` | 写法同 `parse_byte_size`(`16k`/`64k`/`1m`);`< 1024` 字节 → error;TLS 口上 `< 16k` → warn(一个 TLS 记录就是 16 KiB,比它小就把每条记录拆成几次读)。这是**每条连接**的读缓冲,连接一被 accept 就分配、空闲也占着:pingora 自己的默认 64 KiB 在这里量出来是每条空闲连接 91.3 KiB,16 KiB 是 43.2 KiB,而静态 keepalive 的吞吐在噪声里没动(见 [WORKLOG.md](../WORKLOG.md) 的 6.17)。请求头特别大(几 KiB 的 cookie)或者嫌大缓冲碍事的,都可以在这儿改 | 正常重启 |
 
 `tls.cert/key` 用于不带 SNI 的连接和证书 SAN 覆盖的名称;未被证书仓库覆盖的名称不会用无关证书冒充。站点可通过 `sites[].tls` 配置证书,也可使用 `sites[].auto_tls` 自动签发;同端口按 SNI 选择证书,机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
@@ -397,7 +397,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `allow` | 字符串列表 | 未配 = 任何来源,默认监听仍仅限本机 | 按 socket 对端检查 IP、CIDR 或 `all`,无效 → error。空列表拒绝受保护接口;Unix socket 依靠文件权限 | 启动 |
 | `metrics_token` | 字符串 | 未配 | 可选的指标只读 Bearer 凭据,仅 GET/HEAD `/metrics`;不能为空或等于显式管理密码,少于 12 字符告警 | 启动 |
 | `ready_upstreams` | 字符串列表 | `[]` | 整实例关键上游,名称不存在 → error;列表中任一池无可用后端时 `/readyz` 为 503 | 启动 |
-| `real_ip_from` | 字符串列表 | 空 = 使用对端地址 | 只信任列出的 TCP 代理提供的 `X-Forwarded-For` 和 `X-Forwarded-Proto`;影响登录及 Bearer 失败预算、日志与 Secure cookie。过宽 CIDR 告警;`allow` 始终检查 socket 对端。Unix socket 不采信代理头,共享 Unix 来源预算 | 启动 |
+| `real_ip_from` | 字符串列表 | 空 = 使用对端地址 | 只信任列出的 TCP 代理提供的 `X-Forwarded-For` 和 `X-Forwarded-Proto`;影响登录及 Bearer 失败预算、日志与 Secure cookie。宽窄不评判(`all` 也不提醒);`allow` 始终检查 socket 对端。Unix socket 不采信代理头,共享 Unix 来源预算 | 启动 |
 | `audit_log` | 路径 | 未配 = 不记并告警 | 追加写;写失败时记录警告但不阻止变更(fail-open)。监控写入错误并归档审计 | 启动 |
 | `ui` | bool | `true` | 在同一个监听口的 `/ui/` 挂内嵌管理页面,见 [09-web-ui.md](09-web-ui.md)。`false` 时那几条路由根本不注册(`/ui/` 与 `/ui/` 下任何路径都是 404),这台机器只有 API。它不是访问控制:页面本身不含配置,摸得到这个端口的人都能读它,拦事的是每个 API 调用都要密码 —— 没有效会话时页面只有登录屏。`ui: true` 而这个二进制是 `cargo build --no-default-features` 编的(没把资源编进去)→ warn | 启动 |
 
@@ -613,7 +613,6 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `next_upstream.statuses` 配了但 `retries: 0` | ``upstream `app`: `next_upstream.statuses` has no effect with `retries: 0` `` |
 | `admin.password` 短于 12 字符 | ``server.admin: `password` is only 8 characters; a generated one is 24`` |
 | `admin.allow` 写成空列表 | ``server.admin: `allow` is empty, so every request but `/healthz` is refused`` |
-| `admin.real_ip_from` 写了 `all` | ``server.admin: `real_ip_from` trusts `all`, so any client can name itself in `X-Forwarded-For`; the login throttle and the log line are then only as honest as that header (`allow` still reads the peer address)`` |
 | `admin.allow` 配在 unix socket 上 | ``server.admin: `allow` checks source addresses and a unix socket has none; the socket's own permissions are the access control`` |
 | 某个 listener 的兜底站点被 `enabled: false` 关掉,且它没有别的兜底 | ``listener `web`: its default site(s) app are `enabled: false`, so hosts that match no name get orbweb's own 404`` |
 | `ui: true` 而这个二进制没有页面(只在 `--no-default-features` 的构建里出现) | ``server.admin: `ui` is on, but this binary was built without the embedded page (cargo build --no-default-features); /ui/ will answer 404`` |
@@ -624,7 +623,6 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `fallback` 一条链一个都不在(根在) | ``site `app` location #1: no `fallback` file exists, every miss here will still 404: /var/www/dist/de/index.html, /var/www/dist/index.html``(链里缺几环是常态,只有全缺才说) |
 | `redirect_https` 的站点没挂明文 listener | ``site `app`: `redirect_https` has nothing to redirect: every listener it names terminates TLS, so no plaintext request ever reaches this site`` |
 | `redirect_https` 的 location 所在站点没挂明文 listener | ``site `app` location #0: `redirect_https` has nothing to redirect: every listener the site names terminates TLS, so no plaintext request ever reaches this location`` |
-| `real_ip_from` 里有 `all` | ``listen `web`: `real_ip_from` trusts `all`, so any peer can name the client in `X-Forwarded-For`; an `access:` rule and a `client_ip` limit are then only as honest as that header`` |
 
 另外两条与配置有关但只在**运行时**出现(`server.error_log`、`server.user`/`group` 在前景模式下不生效),原文与原因见 [05-operations.md](05-operations.md) 的前台与 daemon。
 

@@ -1789,14 +1789,11 @@ impl Config {
                     Err(e) => err(e),
                 }
             }
-            if let Some(w) = trusts_all_warning(
-                &format!("listen `{}`", or_unknown(&l.id)),
-                &l.real_ip_from,
-                "any peer can name the client in `X-Forwarded-For`; an `access:` rule and a \
-                 `client_ip` limit are then only as honest as that header",
-            ) {
-                warnings.push(w);
-            }
+            // `real_ip_from` is not judged at all -- neither a hand-written list nor `all`. Who the
+            // proxy is, and how far that list reaches, is the operator's decision, and both spellings
+            // are deliberate acts: a pasted provider range and `all` say "trust this header", and the
+            // consequence (an `access:` rule or a `client_ip` limit is only as honest as the header)
+            // is stated where the setting is documented, not repeated on every reload.
         }
 
         let mut hc_backends: usize = 0;
@@ -2890,14 +2887,8 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 ));
             }
         }
-        if let Some(w) = trusts_all_warning(
-            "server.admin",
-            &admin.real_ip_from,
-            "any client can name itself in `X-Forwarded-For`; the login throttle and the log \
-             line are then only as honest as that header (`allow` still reads the peer address)",
-        ) {
-            warnings.push(w);
-        }
+        // Same as the listener's: not judged. `allow` reads the socket peer either way, so the only
+        // thing a wide list can loosen here is the login throttle and the address in the log line.
     }
     for (name, u) in &cfg.upstreams {
         let Some(nu) = &u.next_upstream else { continue };
@@ -2994,40 +2985,6 @@ fn validate_limits(limits: &LimitsConfig, at: &str, errors: &mut Vec<String>) {
             "{at}: `limits` needs at least one of `rate` or `concurrent`"
         ));
     }
-}
-
-/// The warning both `real_ip_from` lists owe an `all` entry: a listener's and the admin port's
-/// share their first clause -- trusting `all` means the client names itself -- and differ only in
-/// what that header then decides, so the shared half lives here. Not an error: a listener behind a
-/// mesh that rewrites the header on every hop can legitimately trust anyone. But it is the one
-/// setting that turns a header a client controls into an input.
-///
-/// `None` when no entry is `all`/`any`. The spellings are the ones `parse_networks` accepts, but
-/// matched leniently: a stray space here is a warning plus the error the parser already raises,
-/// not a silently dropped warning.
-fn trusts_all_warning(at: &str, entries: &[String], consequence: &str) -> Option<String> {
-    if entries
-        .iter()
-        .any(|entry| matches!(entry.trim().to_ascii_lowercase().as_str(), "all" | "any"))
-    {
-        return Some(format!(
-            "{at}: `real_ip_from` trusts `all`, so {consequence}"
-        ));
-    }
-    let broad = entries.iter().any(|entry| {
-        crate::access::parse_networks(entry).is_some_and(|nets| {
-            nets.iter().any(|net| match net {
-                ipnet::IpNet::V4(net) => net.prefix_len() < 24,
-                ipnet::IpNet::V6(net) => net.prefix_len() < 64,
-            })
-        })
-    });
-    broad.then(|| {
-        format!(
-            "{at}: `real_ip_from` trusts a broad network; \
-        use only actual proxy addresses, because {consequence}"
-        )
-    })
 }
 
 fn or_unknown(s: &str) -> &str {
@@ -3263,9 +3220,6 @@ sites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n   
         assert_eq!(admin.listen, "127.0.0.1:18080");
         assert!(admin.real_ip_from.is_empty());
         assert!(UpstreamConfig::default().verify_cert);
-        assert!(trusts_all_warning("admin", &["0.0.0.0/0".into()], "spoofing").is_some());
-        assert!(trusts_all_warning("admin", &["10.0.0.0/8".into()], "spoofing").is_some());
-        assert!(trusts_all_warning("admin", &["192.0.2.4/32".into()], "spoofing").is_none());
         assert!(valid_tls_name("upstream.example.test"));
         for invalid in [
             "",
