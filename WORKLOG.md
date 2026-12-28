@@ -1695,3 +1695,12 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 探针(`tmp/deploy_probe.sh`,四条并行循环):`17:26:48–17:27:18` 覆盖了第一次交接(QUIT 17:27:12、fd 换手 17:27:21 前后)—— p443 61×200、p18080 62×200、p80host 59×301、p80ip 64×404,**没有一个 `000`**。第二次交接(17:27:28)探针已经停了没覆盖住,事后补跑一轮 25 样本四口 25/25;那一次 `ss` 上换手同样在秒级完成,但**探针没在它上面跑过**,严格说是个空档。
 - 日志口径不变:`Downstream handshake error`(Cloudflare 回源 IP 的 TLS 握手失败)部署后 35 条 / 部署前 80 分钟 34 条。另外三条是交接本身的正常形状:`admin: 0.0.0.0:18080 is still held … waiting up to 20s`(`bind_waiting`)、`No incoming socket transfer, sleep 1s and try again`(接棒端在等 fd)、`no certificate for rust-doc.com`(apex 名没证的旧账)。
 - 可点名而**没点**的(等拍板,要再来一次 `--upgrade`):`web` 口上 `book`/`manju`/`rust-ws` 都是 `redirect_https: true`(只答 301),按 6.53 的用法给它 `threads: 1`、`web-tls` 拿 3 才是标准形状;现在仍是 2+2。
+### 6.64 线上按口分线程:`web` 1 个、`web-tls` 3 个(已部署,零掉流)
+
+**结论:6.57 起就点名而没点的那条终于做了 —— `/etc/orbweb/orbweb.yaml` 里给 `web`(80,只答 301 与 ACME challenge)写 `threads: 1`、给 `web-tls`(443,真正干业务的口)写 `threads: 3`,`server.threads: 4` 不动。`--upgrade` 之后 `/status.listeners` 报的是 `web 1` / `web-tls 3`,启动日志同一句 `listen web: … 1 worker thread(s)` / `listen web-tls: … 3 worker thread(s)`。线上 pid 3278774 → 3280919,二进制没换(还是 `ae3c3c1c634051c9`)。**
+
+- 结构性键,所以先演示了一次普通 `reload` 会被点名拒:进程日志 `reload failed, keeping the running configuration: listen \`web\`, listen \`web-tls\` changed; apply with \`orbweb run --upgrade\`` —— 改了文件而运行时不动,是这套语义要能被看见的样子。
+- 改法就是插两行(各在它那口的 `addr:` 之后,带一句为什么),原文件备份 `orbweb.yaml.prev-20261228-1740`;`check` 过(`8 site(s), 3 upstream(s), 2 listener(s)`,表仍是 `/etc/orbweb/mime.types (127 extension(s))`)。
+- 交接(`17:54:28` drop-in → `17:54:32` 接棒进程站好 + QUIT → `17:54:41` 三口已在手工接棒进程 3280827 → `17:54:48` systemd 接手 → `17:55:01` 删 drop-in):`MainPID` = pid 文件 = **3280919**,80/443/18080 同一个 pid。`/status` 的 `handover` 自己把耗时讲完:`Bootstrap 6ms` → `BootstrapComplete 1010ms`(监听 fd 到手)→ `Running 1423ms` → `admin_api 5056ms`(等旧进程排空才拿到管理口,`grace_period` 是下限)。
+- **这一轮探针把两次交接都盖住了**:`SAMPLES=240`(约 120 秒)的四条并行循环 `p80host 240/240`、`p80ip 240/240`、`p443 240/240`、`p18080 240/240`,0 个 `000`、0 个 5xx —— 6.63 那个「第二次交接没读数」的空档补上了。
+- 443 从 2 个 worker 变 3 个,部署机 是 4 核:80 口那一份算力几乎全给了 443,而 80 上六个站点里三个是 `redirect_https: true`,一条 301 用不满一个线程。要再核一次口径的话:`/status.listeners[].threads` 是在听的数,`orbweb check` 不打这个数。
