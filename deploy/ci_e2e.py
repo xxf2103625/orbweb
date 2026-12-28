@@ -4,7 +4,6 @@ import http.client
 import json
 import os
 import re
-import signal
 import socket
 import subprocess
 import sys
@@ -30,8 +29,8 @@ def ports(count):
             sock.close()
 
 
-def request(port, path, method="GET", body=None, headers=None, source=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3, source_address=(source, 0) if source else None)
+def request(port, path, method="GET", body=None, headers=None, source=None, timeout=3):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout, source_address=(source, 0) if source else None)
     try:
         conn.request(method, path, body=body, headers=headers or {})
         response = conn.getresponse()
@@ -67,9 +66,12 @@ def stop(process):
 
 class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/slow":
+        if self.path.split("?", 1)[0] == "/slow":
             self.server.inflight.set()
-            time.sleep(1.5)
+            if self.path == "/slow?upgrade=1":
+                self.server.upgrade_release.wait(15)
+            else:
+                time.sleep(1.5)
         content = self.server.identity.encode()
         self.send_response(200)
         self.send_header("Cache-Control", "public, max-age=120")
@@ -91,6 +93,7 @@ def main():
                 server = ThreadingHTTPServer(("127.0.0.1", 0), Origin)
                 server.identity = identity
                 server.inflight = threading.Event()
+                server.upgrade_release = threading.Event()
                 threading.Thread(target=server.serve_forever, daemon=True).start()
                 origins.append(server)
             web_a, web_b, admin = ports(3)
@@ -99,7 +102,7 @@ def main():
   threads: 2
   pid_file: "{run}/orbweb.pid"
   upgrade_sock: "{run}/orbweb.sock"
-  grace_period: 1s
+  grace_period: 5s
   cache:
     max_bytes: 8m
     max_object_size: 1m
@@ -262,35 +265,94 @@ sites:
                 assert request(admin, "/whoami", headers=auth, source="127.0.0.1")[0] == 200
                 print("login and bearer share the source limit without blocking another source or an existing session")
 
+            test_args = [BIN, "run", "-c", str(cfg), "--test"]
+            busy_test = subprocess.run(test_args, capture_output=True, timeout=10)
+            assert busy_test.returncode != 0, "--test did not detect occupied listeners"
             if sys.platform.startswith("linux"):
-                inflight = []
-                def slow_request():
-                    try:
-                        inflight.append(request(web_a, "/slow", headers=headers))
-                    except Exception as error:
-                        inflight.append(error)
-                thread = threading.Thread(target=slow_request)
-                thread.start()
-                assert origins[0].inflight.wait(10), "slow request did not reach origin"
-                upgraded = launch(True)
-                assert upgraded.wait(timeout=10) != 0, "unauthenticated upgrade was accepted"
-                logs[-1].flush()
-                rejection = Path(logs[-1].name).read_text(errors="replace")
-                assert "--upgrade is unavailable" in rejection, rejection
-                assert old.poll() is None, "upgrade attempt stopped the old process"
+                preflight = subprocess.run(test_args + ["--upgrade"], capture_output=True, timeout=10)
+                assert preflight.returncode == 0, preflight.stderr
+                assert old.poll() is None, "--test --upgrade stopped the old process"
+                assert (run / "orbweb.pid").read_text().strip() == str(old.pid)
                 for port, expected in ((web_a, b"origin-a"), (web_b, b"origin-b")):
                     status, _, body = request(port, "/same", headers=headers)
                     assert (status, body) == (200, expected), (port, status, body)
-                old.send_signal(signal.SIGQUIT)
+
+                inflight = []
+                origins[0].inflight.clear()
+                def slow_request():
+                    try:
+                        inflight.append(request(web_a, "/slow?upgrade=1", headers=headers, timeout=20))
+                    except Exception as error:
+                        inflight.append(error)
+                thread = threading.Thread(target=slow_request, daemon=True)
+                thread.start()
+                assert origins[0].inflight.wait(10), "slow request did not reach origin"
+                assert old.poll() is None, "old process exited before handover"
+
+                traffic = {web_a: [], web_b: []}
+                ready = {web_a: threading.Event(), web_b: threading.Event()}
+                finish = threading.Event()
+                def probe(port):
+                    while not finish.is_set():
+                        try:
+                            traffic[port].append(request(port, "/same", headers=headers))
+                        except Exception as error:
+                            traffic[port].append(error)
+                        ready[port].set()
+                        finish.wait(0.05)
+                probes = [threading.Thread(target=probe, args=(port,), daemon=True) for port in traffic]
+                for probe_thread in probes:
+                    probe_thread.start()
+                try:
+                    assert all(event.wait(10) for event in ready.values()), "traffic probes did not start"
+                    upgraded = launch(True)
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        if "SIGQUIT received" in Path(logs[0].name).read_text(errors="replace"):
+                            break
+                        assert old.poll() is None and upgraded.poll() is None, "process exited before SIGQUIT"
+                        time.sleep(0.05)
+                    else:
+                        raise AssertionError("old process did not receive SIGQUIT")
+                    assert thread.is_alive(), "slow request finished before handover"
+                    origins[0].upgrade_release.set()
+                    assert old.wait(timeout=40) == 0, "old process failed during handover"
+                    assert upgraded.poll() is None, "upgraded process exited"
+                    for port, expected in ((web_a, b"origin-a"), (web_b, b"origin-b")):
+                        status, _, body = request(port, "/same", headers=headers)
+                        assert (status, body) == (200, expected), (port, status, body)
+                finally:
+                    origins[0].upgrade_release.set()
+                    finish.set()
+                    for probe_thread in probes:
+                        probe_thread.join(timeout=5)
+                for port, expected in ((web_a, b"origin-a"), (web_b, b"origin-b")):
+                    assert traffic[port] and all(isinstance(item, tuple) and (item[0], item[2]) == (200, expected) for item in traffic[port]), (port, traffic[port])
                 thread.join(timeout=10)
                 assert not thread.is_alive() and inflight and isinstance(inflight[0], tuple), inflight
                 assert (inflight[0][0], inflight[0][2]) == (200, b"origin-a"), inflight
-                assert old.poll() is None, "SIGQUIT stopped the old process"
+                assert (run / "orbweb.pid").read_text().strip() == str(upgraded.pid)
+                wait_http(admin, "/healthz")
+                print("Linux upgrade drains the old process while both listeners and in-flight requests continue")
+
+                stop(upgraded)
+                cold = launch(True)
+                wait_http(admin, "/healthz")
+                assert cold.poll() is None, "cold --upgrade exited"
+                assert (run / "orbweb.pid").read_text().strip() == str(cold.pid)
                 for port, expected in ((web_a, b"origin-a"), (web_b, b"origin-b")):
                     status, _, body = request(port, "/same", headers=headers)
                     assert (status, body) == (200, expected), (port, status, body)
-                assert request(admin, "/healthz")[0] == 200
-                print("Linux refuses upgrade and keeps serving after SIGQUIT")
+                status, _, body = request(admin, "/status", headers=auth)
+                assert status == 200 and json.loads(body).get("handover") is None, body
+                logs[-1].flush()
+                assert "holds no running orbweb" in Path(logs[-1].name).read_text(errors="replace")
+                print("cold --upgrade binds fresh; --test --upgrade leaves the running process alone")
+            else:
+                rejected_upgrade = subprocess.run([BIN, "run", "-c", str(cfg), "--upgrade"], capture_output=True, timeout=10)
+                assert rejected_upgrade.returncode != 0 and b"Linux only" in rejected_upgrade.stderr, rejected_upgrade.stderr
+                assert old.poll() is None, "rejected upgrade stopped the old process"
+                print("--upgrade is rejected on this platform; Linux handover was not tested")
         except Exception:
             for log in locals().get("logs", []):
                 log.flush()

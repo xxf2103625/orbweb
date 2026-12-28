@@ -66,7 +66,11 @@ use crate::config::{
 use crate::limits::{Limiters, MAX_BUCKETS};
 use crate::pool::{Pools, build_pools};
 use crate::proxy::Orbweb;
-use crate::reload::{Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload};
+use crate::reload::{
+    Applier, ConfigWatcher, ReloadService, ReloadableTable, check_upgrade_sock, handover_begins,
+    handover_phase, signal_reload, sock_inode, upgrade_lock, upgrade_receiver_ready,
+    upgrade_source,
+};
 use crate::router::SiteTable;
 use crate::tls::{AlpnPicker, CertPair, CertStore, Origin, SniSelector, install_site_certs};
 
@@ -93,7 +97,7 @@ enum Command {
         /// Detach into the background.
         #[arg(long)]
         daemon: bool,
-        /// Hot upgrade is unavailable until an authenticated handoff protocol is implemented.
+        /// Take listening sockets over from a running instance (Linux only).
         #[arg(long)]
         upgrade: bool,
         /// Parse TLS material, bind every listener, then exit without serving.
@@ -267,6 +271,14 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     // can ever read back. Decided once here, because the answer cannot change without a restart.
     live::set_enabled(cfg.server.admin.is_some());
 
+    // Pingora's listener descriptor handoff is available only on Linux.
+    if upgrade && !cfg!(target_os = "linux") {
+        return fail(vec![
+            "--upgrade hands listening sockets to the new process, which pingora supports on Linux only"
+                .to_string(),
+        ]);
+    }
+
     let daemon = cfg.server.daemon || daemon;
     warn_daemon_only(&cfg, daemon);
 
@@ -275,6 +287,14 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         Err(errors) => return fail(errors),
     };
     let mut server = Server::new_with_opt_and_conf(Some(launch.opt), launch.conf);
+    // Serialize the receiver until bootstrap has consumed the inherited descriptors.
+    let handover_lock = launch.handover_lock;
+    if let Some(pid) = launch.previous {
+        let sock_before = sock_inode(Path::new(&launch.upgrade_sock));
+        handover_begins(pid);
+        watch_handover_phases(&server);
+        spawn_upgrade_signal(pid, &launch.upgrade_sock, sock_before);
+    }
     // With `--test` pingora exits 0 right after bootstrap.
     server.bootstrap();
     if !daemon {
@@ -283,6 +303,8 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             log::warn!("cannot write {pid_file}: {e}; `orbweb reload` will not find this process");
         }
     }
+    drop(handover_lock);
+
     log::info!(
         "config {}: {} listener(s), {} site(s), {} upstream(s), {} thread(s)",
         cfg.path.display(),
@@ -363,10 +385,17 @@ fn warn_daemon_only(cfg: &Config, daemon: bool) {
     }
 }
 
-/// How this process comes up: pingora's own `Opt` and our `ServerConf`.
+/// How this process comes up: pingora's own `Opt`, our `ServerConf`, the instance we would take
+/// listeners from, and the socket those descriptors arrive on.
 struct Launch {
     opt: Opt,
     conf: ServerConf,
+    /// The instance we are upgrading from, once we know there is one.
+    previous: Option<i32>,
+    upgrade_sock: String,
+    /// Held while the handover window is open, so a second `--upgrade` cannot start alongside this
+    /// one. Dropped as soon as our receiving end has run.
+    handover_lock: Option<std::fs::File>,
 }
 
 fn plan_launch(
@@ -375,14 +404,6 @@ fn plan_launch(
     upgrade: bool,
     test: bool,
 ) -> Result<Launch, Vec<String>> {
-    if upgrade {
-        return Err(vec![
-            "--upgrade is unavailable: the legacy listener handoff does not authenticate both \
-             processes; restart the service instead. A trusted manager and authenticated handoff \
-             protocol are required before hot upgrades can be enabled"
-                .to_string(),
-        ]);
-    }
     let pid_file = cfg
         .server
         .pid_file
@@ -421,8 +442,41 @@ fn plan_launch(
         ..ServerConf::default()
     };
 
+    // Who we are taking the listeners from, read before our own pid goes into that file. pingora's
+    // handover is push-based on the old side: it sends the descriptors only when it is told to
+    // upgrade, and nothing in pingora does the telling -- the supervisor is expected to `SIGQUIT`
+    // it (`SIGTERM` shuts it down without sending anything). So `--upgrade` with nothing running
+    // would wait for descriptors nobody is going to send, give up after a few seconds and exit;
+    // with something running it would wait just as long while the old process served on, both of
+    // them oblivious to the fact that the other was waiting.
+    let previous = if upgrade && !test {
+        upgrade_source(Path::new(&pid_file))
+    } else {
+        None
+    };
+    if upgrade && !test && previous.is_none() {
+        log::warn!(
+            "--upgrade: {} holds no running orbweb, so there is nothing to take listeners from; \
+             binding fresh instead",
+            pid_file
+        );
+    }
+    // A handover we cannot finish is worse than one we refuse to start: by the time the receiving
+    // end fails, the old process is already draining. Refuse first -- and refuse before our own pid
+    // goes into the pid file, so a refusal leaves nothing pointing at a process that never came up.
+    let handover_lock = if upgrade && !test {
+        if let Err(e) = check_upgrade_sock(Path::new(&upgrade_sock)) {
+            return Err(vec![e]);
+        }
+        match upgrade_lock(Path::new(&upgrade_sock)) {
+            Ok(lock) => Some(lock),
+            Err(e) => return Err(vec![e]),
+        }
+    } else {
+        None
+    };
     let opt = Opt {
-        upgrade: false,
+        upgrade: previous.is_some(),
         daemon,
         nocapture: false,
         test,
@@ -431,8 +485,14 @@ fn plan_launch(
     };
     // Pingora's own `--test` exits inside bootstrap before any socket is created, so the
     // preflight that actually catches an unparseable key or a busy port is ours.
-    preflight(cfg, test)?;
-    Ok(Launch { opt, conf })
+    preflight(cfg, test && !upgrade)?;
+    Ok(Launch {
+        opt,
+        conf,
+        previous,
+        upgrade_sock,
+        handover_lock,
+    })
 }
 
 /// The parts every service shares, allocated once before any of them is built.
@@ -780,6 +840,62 @@ fn add_background_services(
     ));
 }
 
+/// Tell the process we are upgrading from that it may hand its listeners over, once our own
+/// receiving end can be reached.
+///
+/// It cannot be done inline: `Server::bootstrap()` blocks until the descriptors arrive, and they only
+/// arrive once the old process has been told to send them, so the signal has to come from a second
+/// thread. The old process keeps accepting until the handover has actually happened, so nothing is
+/// dropped while this thread waits.
+///
+/// The old process retries its `connect()` five times at one-second intervals, so a receiver that is
+/// merely *late* is fine. What is not fine is signalling a receiver that never appears at all: the
+/// old process would drain and exit while we cold-bind behind it, and the ports go empty in between.
+/// So wait for the socket to be ours (`upgrade_receiver_ready`) and give up on the signal if it never
+/// is -- then the old process keeps serving and this start-up fails loudly instead.
+fn spawn_upgrade_signal(previous: i32, upgrade_sock: &str, sock_before: Option<u64>) {
+    let sock = upgrade_sock.to_string();
+    std::thread::spawn(move || {
+        if !upgrade_receiver_ready(Path::new(&sock), sock_before, Duration::from_secs(5)) {
+            log::error!(
+                "--upgrade: no receiving end appeared on {sock} within 5s, so pid {previous} is not \
+                 signalled: it keeps the ports and this process will not take them over"
+            );
+            return;
+        }
+        match crate::reload::signal_upgrade(previous) {
+            Ok(()) => log::info!(
+                "upgrading from pid {previous}: it sends its listeners to {sock} and then exits; \
+                 a supervisor that prefers to signal it itself should send SIGQUIT, never SIGTERM"
+            ),
+            Err(e) => log::error!(
+                "--upgrade cannot signal pid {previous}: {e}; it keeps the ports and this process \
+                 gives up waiting for listeners nobody will send"
+            ),
+        }
+    });
+}
+
+/// Log and stamp every phase pingora moves through, so a handover can be read back from `/status`
+/// rather than transcribed from journald. Only started when there is something to take over: in a
+/// cold start the phases say nothing the start-up log does not already say.
+fn watch_handover_phases(server: &Server) {
+    let mut phases = server.watch_execution_phase();
+    std::thread::spawn(move || {
+        loop {
+            match phases.blocking_recv() {
+                Ok(phase) => {
+                    let name = format!("{phase:?}");
+                    log::info!("handover: entering {name}");
+                    handover_phase(&name);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+}
+
 /// Record our pid so `orbweb reload` can signal this process.
 fn write_pid_file(path: &str) -> std::io::Result<()> {
     if let Some(dir) = Path::new(path).parent() {
@@ -918,22 +1034,37 @@ fn fail(errors: Vec<String>) -> ExitCode {
 }
 
 #[cfg(test)]
-mod upgrade_refusal_tests {
+mod upgrade_launch_tests {
     use super::*;
 
     #[test]
-    fn upgrade_is_rejected_including_preflight() {
-        let yaml = "server:\n  mime_types: ''\nlisten:\n  - id: web\n    addr: 127.0.0.1:0\nsites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n    locations:\n      - path: /\n        return: 200\n";
-        let cfg =
-            Config::load_with(Path::new("upgrade-refusal.yaml"), &|_| Ok(yaml.into())).unwrap();
-        let errors = plan_launch(&cfg, false, true, false).err().unwrap();
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.contains("authenticate") && error.contains("restart"))
+    fn cold_upgrade_and_test_upgrade_keep_the_original_launch_behavior() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("orbweb-launch-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let yaml = format!(
+            "server:\n  mime_types: ''\n  pid_file: {}/orbweb.pid\n  upgrade_sock: {}/orbweb.sock\nlisten:\n  - id: web\n    addr: 127.0.0.1:0\nsites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n    locations:\n      - path: /\n        return: 200\n",
+            dir.display(),
+            dir.display()
         );
-        assert!(plan_launch(&cfg, false, true, true).is_err());
-        assert!(plan_launch(&cfg, false, false, false).is_ok());
+        let cfg =
+            Config::load_with(Path::new("upgrade-launch.yaml"), &|_| Ok(yaml.clone())).unwrap();
+        let cold = plan_launch(&cfg, false, true, false).unwrap();
+        assert!(!cold.opt.upgrade, "a cold start binds fresh");
+        assert!(cold.previous.is_none());
+        drop(cold);
+        let test = plan_launch(&cfg, false, true, true).unwrap();
+        assert!(test.opt.test);
+        assert!(
+            !test.opt.upgrade,
+            "test mode must not signal a running process"
+        );
+        assert!(test.handover_lock.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

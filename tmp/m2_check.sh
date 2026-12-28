@@ -1096,8 +1096,19 @@ want 'the redirected location serves normally over TLS' \
 want 'an explicit rewrite is the more specific instruction' "$(hdrs part.test /both | grep '^location:')" 'location: /plain'
 want 'and it stays the status that was written' "$(status part.test /both)" "302"
 
-# No process may start the legacy unauthenticated fd handover.
-has "--upgrade refuses the unauthenticated handover" "$($BIN run -c $CFG --upgrade 2>&1)" "does not authenticate"
+# A preflight for an upgrade must not signal the process that owns the listeners.
+if [ "$(uname -s)" = Linux ]; then
+  want "run --test --upgrade preflights without binding occupied listeners" \
+    "$($BIN run -c $CFG --test --upgrade >/dev/null 2>&1; echo $?)" "0"
+  kill -0 "$ORB" 2>/dev/null && ok "upgrade preflight leaves the running process alone" \
+    || bad "upgrade preflight leaves the running process alone" "old process exited"
+  want "the old process still serves after upgrade preflight" "$(status rw.test /)" "200"
+else
+  upgrade_output=$($BIN run -c $CFG --upgrade 2>&1); upgrade_rc=$?
+  [ "$upgrade_rc" -ne 0 ] && ok "--upgrade is rejected outside Linux" \
+    || bad "--upgrade is rejected outside Linux" "exit 0"
+  has "the platform restriction is explained" "$upgrade_output" "Linux only"
+fi
 
 # --- hot reload --------------------------------------------------------------
 python3 - <<'PY'

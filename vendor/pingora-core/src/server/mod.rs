@@ -44,6 +44,8 @@ use std::time::{Instant, SystemTime};
 #[cfg(unix)]
 use tokio::signal::unix;
 use tokio::sync::{broadcast, watch};
+#[cfg(unix)]
+use tokio::time::sleep;
 use tokio::time::Duration;
 
 use crate::prelude::background_service;
@@ -61,6 +63,10 @@ use pingora_error::{Error, ErrorType, Result};
 /* Time to wait before exiting the program.
 This is the graceful period for all existing sessions to finish */
 const EXIT_TIMEOUT: u64 = 60 * 5;
+/// Allow the new process to start accepting before closing the old listeners.
+#[cfg(unix)]
+const CLOSE_TIMEOUT: u64 = 5;
+
 enum ShutdownType {
     Graceful,
     Quick,
@@ -268,14 +274,61 @@ impl Server {
                     ShutdownType::Graceful
                 }
                 ShutdownSignal::GracefulUpgrade => {
-                    // The legacy protocol has no trusted peer registration or receipt/ready
-                    // acknowledgement. Sending descriptors to any socket at this path, even
-                    // after a SIGQUIT, would permit an unauthenticated process to steal them.
-                    error!("SIGQUIT upgrade refused: authenticated handoff is unavailable; continuing to serve");
+                    // TODO: still need to select! on signals in case a fast shutdown is needed
+                    // aka: move below to another task and only kick it off here
+                    info!("SIGQUIT received, sending socks and gracefully exiting");
+
                     self.execution_phase_watch
-                        .send(ExecutionPhase::Running)
+                        .send(ExecutionPhase::GracefulUpgradeTransferringFds)
                         .ok();
-                    continue;
+
+                    let sent_fds = {
+                        let fds = self.listen_fds();
+                        let fds = fds.lock();
+                        if fds.is_empty() {
+                            info!("No socks to send, shutting down.");
+                            false
+                        } else {
+                            info!("Trying to send socks");
+                            match fds
+                                .send_to_sock(self.configuration.as_ref().upgrade_sock.as_str())
+                            {
+                                Ok(_) => {
+                                    info!("listener sockets sent");
+                                }
+                                Err(e) => {
+                                    error!("Unable to send listener sockets to new process: {e}; continuing to serve");
+                                    #[cfg(all(not(debug_assertions), feature = "sentry"))]
+                                    sentry::capture_error(&e);
+                                    self.execution_phase_watch
+                                        .send(ExecutionPhase::Running)
+                                        .ok();
+                                    continue;
+                                }
+                            }
+                            true
+                        }
+                    };
+                    if sent_fds {
+                        self.execution_phase_watch
+                            .send(ExecutionPhase::GracefulUpgradeCloseTimeout)
+                            .ok();
+                        sleep(Duration::from_secs(CLOSE_TIMEOUT)).await;
+                    }
+                    info!("Broadcasting graceful shutdown");
+                    // gracefully exiting
+                    match self.shutdown_watch.send(true) {
+                        Ok(_) => {
+                            info!("Graceful shutdown started!");
+                        }
+                        Err(e) => {
+                            error!("Graceful shutdown broadcast failed: {e}");
+                            // switch to fast shutdown
+                            return ShutdownType::Graceful;
+                        }
+                    }
+                    info!("Broadcast graceful shutdown complete");
+                    ShutdownType::Graceful
                 }
             };
         }
@@ -839,95 +892,6 @@ mod listen_address_tests {
         fn name(&self) -> &str {
             "unknown"
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn unauthenticated_upgrade_keeps_serving_without_connecting() {
-        use std::future::Future;
-        use std::io::ErrorKind;
-        use std::os::fd::AsRawFd;
-        use std::os::unix::net::{UnixListener, UnixStream};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::Poll;
-
-        struct UpgradeOnce(AtomicUsize);
-        #[async_trait]
-        impl ShutdownSignalWatch for UpgradeOnce {
-            async fn recv(&self) -> ShutdownSignal {
-                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                    ShutdownSignal::GracefulUpgrade
-                } else {
-                    std::future::pending().await
-                }
-            }
-        }
-        struct SocketPath(std::path::PathBuf);
-        impl Drop for SocketPath {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = SocketPath(
-            std::env::temp_dir().join(format!("pingora-refuse-{}-{nonce}", std::process::id())),
-        );
-        let listener = UnixListener::bind(&path.0).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        for with_fds in [false, true] {
-            let mut conf = ServerConf::default();
-            conf.upgrade_sock = path.0.to_str().unwrap().to_string();
-            let server = Server::new_with_opt_and_conf(None, conf);
-            let (_peer, fd) = UnixStream::pair().unwrap();
-            if with_fds {
-                server
-                    .listen_fds()
-                    .lock()
-                    .add("127.0.0.1:1234".into(), fd.as_raw_fd());
-            }
-            tokio_test::block_on(async {
-                let mut main = Box::pin(server.main_loop(RunArgs {
-                    shutdown_signal: Box::new(UpgradeOnce(AtomicUsize::new(0))),
-                }));
-                futures::future::poll_fn(|cx| {
-                    assert!(
-                        main.as_mut().poll(cx).is_pending(),
-                        "upgrade stopped the server"
-                    );
-                    Poll::Ready(())
-                })
-                .await;
-                assert!(!*server.shutdown_recv.borrow());
-                assert!(matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
-            });
-        }
-    }
-
-    #[test]
-    fn termination_still_works_after_upgrade_refusal() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct UpgradeThenTerminate(AtomicUsize);
-        #[async_trait]
-        impl ShutdownSignalWatch for UpgradeThenTerminate {
-            async fn recv(&self) -> ShutdownSignal {
-                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                    ShutdownSignal::GracefulUpgrade
-                } else {
-                    ShutdownSignal::GracefulTerminate
-                }
-            }
-        }
-        let server = Server::new_with_opt_and_conf(None, ServerConf::default());
-        let result = tokio_test::block_on(server.main_loop(RunArgs {
-            shutdown_signal: Box::new(UpgradeThenTerminate(AtomicUsize::new(0))),
-        }));
-        assert!(matches!(result, ShutdownType::Graceful));
-        assert!(*server.shutdown_recv.borrow());
     }
 
     #[test]

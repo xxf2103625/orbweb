@@ -368,6 +368,7 @@ impl AdminService {
         let Some(listener) = bind_waiting_unix(&path, self.bind_wait, &mut shutdown).await else {
             return;
         };
+        crate::reload::handover_phase("admin_api");
         // This API rewrites the configuration, so the socket is not another user's to talk to:
         // the file mode is the access control a unix listener has.
         if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
@@ -946,7 +947,10 @@ async fn bind_waiting(
     let mut waiting = false;
     loop {
         match TcpListener::bind(listen).await {
-            Ok(listener) => return Some(listener),
+            Ok(listener) => {
+                crate::reload::handover_phase("admin_api");
+                return Some(listener);
+            }
             Err(e) => {
                 if tokio::time::Instant::now() >= deadline {
                     // A management port we cannot bind must not take the proxy down with it.
@@ -1726,8 +1730,15 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         "upstreams": snapshot.pools(),
         "cache": cache,
         "static_io": { "rejected": crate::proxy::static_io_rejected() },
-        // Handover is unavailable; preserve the status field as an explicit absence.
-        "handover": serde_json::Value::Null,
+        // Milliseconds from the start of this process's handover, absent on a cold start.
+        "handover": crate::reload::handover_trace().map(|(from_pid, phases)| {
+            serde_json::json!({
+                "from_pid": from_pid,
+                "phases": phases.into_iter()
+                    .map(|(phase, ms)| serde_json::json!({"phase": phase, "ms": ms}))
+                    .collect::<Vec<_>>(),
+            })
+        }),
     }))
     .into_response()
 }
