@@ -5,6 +5,7 @@
 //! (access phase), then location match, `rewrite`, and the location's action
 //! (`root`/`alias` file, `return`, or the upstream).
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -34,7 +35,7 @@ use crate::logging::{self, AccessFields};
 use crate::metrics::{self, ActiveGuard, RejectKind, StatusClass};
 use crate::pool::{InflightGuard, Pools, UpstreamGroup};
 use crate::reload::ReloadableTable;
-use crate::router::{Location, Site, match_location, normalize_host};
+use crate::router::{Location, Site, normalize_host};
 use crate::staticfile::{self, Decision, FileMeta, Range, RangeOutcome, RequestInfo, StaticSite};
 
 /// The token in `/.well-known/acme-challenge/<token>`, if this is that path.
@@ -447,17 +448,17 @@ impl ProxyHttp for Orbweb {
             return Ok(true);
         }
 
-        let mut matched = match_location(&site, &routing_path(session));
+        let mut route = site.match_location(&routing_path(session));
 
         // An internal `rewrite` re-enters location matching with the new path (nginx's
         // `last`); landing back in the same location stops the chain (nginx's `break`).
         let mut redirect: Option<(u16, String)> = None;
         let mut hops = 0usize;
-        if let Some(first) = matched {
-            let mut index = first;
+        if let Some(first) = route {
+            let mut current = first;
             loop {
-                ctx.location = Some(index);
-                let rewrite = match &site.locations[index].rewrite {
+                ctx.location = Some(current.index);
+                let rewrite = match &current.location.rewrite {
                     Some(rewrite) => rewrite,
                     None => break,
                 };
@@ -472,9 +473,9 @@ impl ProxyHttp for Orbweb {
                             ctx.orig_target = Some(request_target(session).into_boxed_str());
                         }
                         set_path(session, &target);
-                        match match_location(&site, &routing_path(session)) {
-                            Some(next) if next != index => {
-                                index = next;
+                        match site.match_location(&routing_path(session)) {
+                            Some(next) if next.index != current.index => {
+                                current = next;
                                 hops += 1;
                                 // nginx answers 500 for a rewrite cycle. Serving the request with
                                 // the previous location and the new path would be a silent
@@ -495,7 +496,7 @@ impl ProxyHttp for Orbweb {
                     }
                 }
             }
-            matched = Some(index);
+            route = Some(current);
         }
 
         // The location's own `redirect_https`, on the location the request ended up in and ahead of
@@ -504,7 +505,7 @@ impl ProxyHttp for Orbweb {
         // `rewrite ... 30x` from that location is the more specific instruction, so it wins.
         if redirect.is_none()
             && !is_tls(session)
-            && matched.is_some_and(|i| site.locations[i].redirect_https)
+            && route.is_some_and(|route| route.location.redirect_https)
         {
             let target = expand_vars("https://$host$request_uri", session);
             ctx.status = 301;
@@ -517,32 +518,30 @@ impl ProxyHttp for Orbweb {
         // location was given. A request that matched no location runs the site's own gates before
         // its 404, so a site behind `basic_auth` never hands out which paths exist.
         if let GateOutcome::Answered = self
-            .run_gates(session, ctx, &site, matched.map(|i| &site.locations[i]))
+            .run_gates(session, ctx, &site, route.map(|route| route.location))
             .await?
         {
             return Ok(true);
         }
-        let Some(index) = matched else {
+        let Some(route) = route else {
             ctx.status = 404;
             respond_error(session, 404).await?;
             return Ok(true);
         };
 
-        if let Some((status, location)) = redirect {
+        let location = route.location;
+        if let Some((status, location_target)) = redirect {
             ctx.status = status;
             respond_with(
                 session,
                 status,
-                &[("location", location)],
+                &[("location", location_target)],
                 "redirecting\n",
-                Some(&site.locations[index]),
+                Some(location),
             )
             .await?;
             return Ok(true);
         }
-
-        let location = &site.locations[index];
-        ctx.location = Some(index);
 
         // `0` is a configured "no cap", which is how a location lifts the cap its site set.
         if let Some(cap) = location.max_body_size.or(site.max_body_size)
@@ -1658,12 +1657,25 @@ fn encode_header_value(value: &str) -> String {
 /// `/admin/` rule, not the catch-all. A target that does not decode to UTF-8 keeps the spelling
 /// the client sent; the file lookup refuses those, and a proxy location has nothing to be fooled
 /// by.
-fn routing_path(session: &Session) -> String {
-    let raw = session.req_header().uri.path();
-    // The same decoding the static lookup runs, so a location guard cannot be slipped past with
-    // `/%61dmin/`. A path that does not decode to text keeps the escaped spelling the client sent:
-    // that is what it was on the wire, and what the upstream would have to be given anyway.
-    String::from_utf8(staticfile::decode_path(raw)).unwrap_or_else(|_| raw.to_string())
+fn routing_path(session: &Session) -> Cow<'_, str> {
+    routing_path_of(session.req_header().uri.path())
+}
+
+/// [`routing_path`] without the session, so the borrowing rule is testable.
+///
+/// The same decoding the static lookup runs, so a location guard cannot be slipped past with
+/// `/%61dmin/`. A path that does not decode to text keeps the escaped spelling the client sent:
+/// that is what it was on the wire, and what the upstream would have to be given anyway.
+///
+/// Borrowed whenever the path carries no `%`: `decode_path` returns the input bytes untouched in
+/// exactly that case, and `uri.path()` is already UTF-8, so the two answers are the same bytes --
+/// and this runs once per request plus once per `rewrite` hop, where an owned `String` was one
+/// allocation each time.
+fn routing_path_of(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('%') {
+        return Cow::Borrowed(raw);
+    }
+    String::from_utf8(staticfile::decode_path(raw)).map_or(Cow::Borrowed(raw), Cow::Owned)
 }
 
 fn content_length(session: &Session) -> Option<u64> {
@@ -2377,6 +2389,27 @@ async fn serve_file(
 
 #[cfg(test)]
 mod tests {
+    /// Matching runs on the decoded path, once per request plus once per `rewrite` hop. A path with
+    /// no `%` in it *is* its own decoded form -- `decode_path` hands back the input bytes untouched
+    /// -- so copying it was one allocation per hop for bytes the caller already held.
+    #[test]
+    fn routing_path_borrows_unless_the_path_carries_an_escape() {
+        assert!(matches!(
+            routing_path_of("/api/user/create"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(routing_path_of("/%61dmin/x"), "/admin/x");
+        assert!(matches!(routing_path_of("/%61dmin/x"), Cow::Owned(_)));
+        // Decoding alone turns an escaped separator into a doubled slash -- merging those is
+        // `normalize_path`'s pass, which already ran on the request before the site lookup, so the
+        // client that sent `/%2fadmin/x` is matched on `/admin/x`. This function only decodes.
+        assert_eq!(routing_path_of("/%2fadmin/x"), "//admin/x");
+        // A bare `%` is not an escape, so the decode is a no-op there -- but the copy already
+        // happened inside `decode_path` before anything could notice, which is the price of a path
+        // written like this rather than of an escaped one.
+        assert_eq!(routing_path_of("/100%"), "/100%");
+    }
+
     #[test]
     fn normalising_the_path_keeps_the_authority_that_carries_the_h2_host() {
         // An h2 request carries its host in the URI's authority (`:authority`) and sends no `Host`
@@ -2402,6 +2435,7 @@ mod tests {
     }
 
     use super::*;
+    use std::borrow::Cow;
     use std::io::Read;
 
     fn request(accept_encoding: &str) -> RequestHeader {

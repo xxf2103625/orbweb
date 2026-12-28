@@ -80,7 +80,7 @@ flowchart LR
   LG --> P1
 ```
 
-- `Config` 只在启动与热加载时解析;`SiteTable` 是它的编译产物:Host 模式表、已编译的 location 匹配(含 regex)、头改写表(`HeaderName`/`HeaderValue` 已解析)、`Acl`、`BasicAuth`(htpasswd 已读进内存)、`LimitsConfig`、`StaticSite`。
+- `Config` 只在启动与热加载时解析;`SiteTable` 是它的编译产物:Host 模式表、已编译的 location 匹配(前缀树 + 已编译的 regex,`router.rs::RouteTree`)、头改写表(`HeaderName`/`HeaderValue` 已解析)、`Acl`、`BasicAuth`(htpasswd 已读进内存)、`LimitsConfig`、`StaticSite`。
 - 请求路径通过 `Arc<SiteTable>` 快照工作,**热加载不会让进行中的请求看到半新半旧的状态**:它们继续用开始时 load 到的那个 `Arc`。
 - `Ctx`(每请求)记录站点/location 索引、后端、尝试次数、上游耗时、`response_written` 的状态码。日志用后者而不是前者,避免「上游中途断流,客户端已收到 200,日志写 502」。
 - 并发槽位是 `Permit`,挂在 `Ctx` 上随请求 drop 归还;客户端提前断开也会归还,因为 drop 发生在 session 结束时。

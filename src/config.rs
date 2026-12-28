@@ -2300,6 +2300,12 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 }
             }
         }
+        // What the compiled matcher knows about the list *as a whole*: locations no request can
+        // ever reach. The per-location checks above cannot see this -- it is the relation between
+        // two entries that kills one of them.
+        for warning in crate::router::unreachable_locations(&site.locations) {
+            warnings.push(format!("{at} {warning}"));
+        }
     }
     if let Some(auto) = &cfg.server.auto_tls {
         if auto_tls_sites == 0 {

@@ -1495,3 +1495,20 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 文档不用改:`docs/04:34` 说的是「location 匹配读归一化之后的路径」,这条一直成立,坏的是站点查找;实现约束写在 `rebuilt_uri` 的注释里。
 
 
+
+
+
+### 6.54 location 匹配编译成前缀树:每请求两趟扫描换成走一遍路径(已执行)
+**结论:「从配置生成高效内存对象」这一步早就做了 —— `SiteTable` 是编译产物,请求路径不解析字符串;缺的是**索引**。现在 `Site::routes` 是一棵字节前缀树,每请求走一遍路径就把四档判完,代价与 location 条数无关;顺带把「永远走不到的 location」做成 `check` 告警。**
+
+- 发现之一(匹配本身线性):`match_location` 每请求两趟遍历 `Vec<Location>` —— 第一趟找最长前缀并逐条比 `exact` 全等,第二趟按声明序跑 regex。`Location` 实测 816 字节(`StaticSite` 280、`CachePolicy` 96、4 个 `Vec<HeaderEdit>` 各 72),扫描只读其中 40 字节的 `matching`/`path`/`regex`。
+- 发现之二(每请求一次分配,与 `docs/01`「每请求分配尽量少」不符):`routing_path` 每请求 `String::from_utf8(decode_path(..))` 一次,`rewrite` 每一跳再来一次(上限 10 跳)。
+- 先测再改(临时夹具 `tmp/matchbench`,跑完已删)。旧实现每查询:10 条 location 46.7 ns、60 条 146.0、200 条 403.7。单独隔离 regex 那一档:第一条就命中时 13.5 ns 且与条数无关,最后一条命中时 3 条 25.2 / 60 条 667.6。**据此否掉「regex 整档换成 `RegexSet`」**:它必须整趟跑完,第一条就命中那一格反而慢 2.5 倍(13.5 → 34.6),而 `conf/conf.d/example.yaml` 的写法(`^/v[0-9]+/` 声明在第 3 条)正是那一格;真正赢的是字面量门控(60 条 667.6 → 110.5)。
+- 修法:`RouteTree`(`src/router.rs`)—— 字节 trie,节点上挂三样:前缀 / `prefix_stop` 终点、`exact` 终点、regex 候选。`exact` 不进 HashMap,它就是「走完全程且没有剩余字节」落到的那个节点(`/api` 路过 `/api/ping` 的节点不算命中,靠 `consumed` 一个 bool 区分)—— 先写过 HashMap 版,SipHash 让 `/api/user/create`、`/v1/licenses/status` 比旧实现慢 6%,挪进树之后消失。regex 仍按声明序逐条试(nginx 也这样),只是每条先被 `regex_literal_prefix` 提出的字面前缀挡一道,字面前缀挂在同一棵树上 —— 于是「最长前缀」与「哪些 pattern 还可能被问」是同一趟行走。
+- 字面量提取器保守得有明确理由:无 `^`、含 `|`、含 `(?flags)`、首个元字符就开头 → 放弃;零次量词(`?`/`*`/`{0,`)会把前一个字也退回,退让不许切开多字节字符。第一版按「截到第一个元字符」实现,`^~?/x` 得出 `~` —— 字面量取长了会把本该匹配的 pattern 跳过,是静默错路;取短了只多跑一次 `is_match`。
+- 顺带收口:`Location` 去掉 `matching`/`regex` 两个字段(档位与模式只活在树里),`match_location` 从返回 `usize` 改成返回 `Route { index, location }`,`src/proxy.rs` 五处 `site.locations[i]` 收成一个 `route.location`,`ctx.location` 仍是索引(访问日志要它)。匹配器内部再换结构不动调用方。
+- 复验(等价性优先):`the_route_tree_agrees_with_the_precedence_it_replaced` 把被替换掉的逐条扫描原样抄成参考实现,对一张「每个坑都在里面」的表(重复 `exact`、重复前缀、比 `^~` 更长的普通前缀、有/无字面前缀的 pattern、嵌套字面量、零长前缀)跑 29×29=841 条路径逐条比对;另有 `a_regex_outranks_a_longer_plain_prefix`、`a_stop_prefix_that_is_not_the_longest_does_not_stop_the_patterns`、`a_pattern_commits_only_to_what_it_cannot_match_without`、`routing_path_borrows_unless_the_path_carries_an_escape`。真机(临时站点:四档 + rewrite + 转义 + `.`/`..`)14 条路径逐条对上:`/api/v2/x.json` 落 `/api/v2/` 而不是 `^~ /api`、`/assets/app.css` 落 regex 而不是更长的 `/assets/`、`/legacy/anything` 重写后重匹配落 `exact`、`/%61pi/ping` 与 `/%2E/api/ping` 都落 `exact`。
+- 实测(release、同机同类型;旧代码 stash 回 HEAD 现测的基线):每查询 10 条 46.7 → 24.0、60 条 146.0 → 29.2、200 条 403.7 → 29.1;单条 `/` 25.2 → 5.1、`/assets/app.css` 48.3 → 29.8、`/api/user/create` 24.1 → 21.5、`/v1/licenses/status` 37.8 → 34.9,无一条变慢。
+- 顺带(告警):`unreachable_locations` 挂进 `validate_features`,走 `Config::load` 已有的 warn 通道,`check` / 启动 / `reload` 一起生效。报两类:同一条 `path` 被两条前缀类 location 抢(后一条一条请求也接不到,它的 `prefix_stop` 于是也停不住)、某条 `prefix_stop` 是某条 regex 唯一可能命中的那些路径的最长前缀。原计划的「重复 `exact`」砍掉 —— `validate` 早把 `match`+`path` 相同的两条判成 error(`src/config.rs:1777`),再 warn 是重复报告。判不出来的一律不报:提不出字面前缀的、有更长的前缀能在这段里压过那条 stop 的、stop 自己刚输给同路径更早一条的。演示夹具三站点:该报的三条报、该静的两处静,`conf/orbweb.yaml`(3 站点)零新增噪声。
+- 复验(全套):`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features -- -D warnings` 无告警、`cargo test` 全绿(本改动 +9 项;工作副本里另有在途的 5 项,合起来 270 项)、`orbweb check -c conf/orbweb.yaml` 3 站点 valid。
+- 文档:`docs/01` 性能取向、`docs/02` 编译产物清单、`docs/03`(新增「`check` 也看 location **之间**的关系」)、`docs/04`(优先级那节补树与字面量门控)、`docs/05` 排障表加「某条 location 一条请求都接不到」、`docs/06` 加字段的第 3 步、`TODO.md` 的 location 那一格。**单测条数在 `docs/06`/`docs/11`/`docs/README` 三处仍写 255(本轮改前实测已是 256),没动 —— 在途那轮正在改这批数,本提交只含自己的 9 项,写 265 还是 270 都会与别人的口径撞。**

@@ -88,7 +88,7 @@ CI 在 `.github/workflows/ci.yml`,`push` 到 `main` 与每个 PR 都跑两格。
 
 1. `config.rs`:在对应 struct 加字段,`#[serde(default)]` 结构里给默认值,同步 `Default` 实现。
 2. `config.rs::validate` / `validate_features`:能静态判定的错误(取值范围、互斥、路径存在、正则可编译)在这里报错,不要让运行期才发现。文案格式沿用现有的 `{位置}: `字段名` 说明`,`位置`由外层拼好。
-3. `router.rs::build_site` / `build_location`:解析成运行期形态(数值、`HeaderName`、`Regex`),放进 `Site`/`Location`。请求路径只读这个形态,不再解析字符串。
+3. `router.rs::build_site` / `build_location`:解析成运行期形态(数值、`HeaderName`、`Regex`),放进 `Site`/`Location`;匹配用的形态另走一层 `RouteTree::build`(前缀树 + `exact` 终点 + 带字面量前缀的 regex 候选)。请求路径只读这两个形态,不再解析字符串,也不按 location 条数扫描。
 4. `proxy.rs` / `staticfile.rs` / 相应模块:实现行为。
 5. `conf/conf.d/example.yaml`:给一个能跑的示例;`docs/03-config-reference.md` 与 `docs/04-features.md` 补字段与语义;`TODO.md` 第 2/3/4/5 节勾掉对应项。
 6. 页面要显示或编辑它:`web/src/api/types.ts` 加字段,再到对应页面(`web/src/pages/`)接线。真源是 YAML,所以「不加也不坏」是常态 —— 只有运维真的要在浏览器里改它才值得动前端。

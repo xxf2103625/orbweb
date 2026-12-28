@@ -30,7 +30,7 @@
 - [x] 配置模型(YAML):`server` + `listen` + `upstreams` + `sites`;主配置 `conf/orbweb.yaml` + `include: conf.d`(目录按文件名排序合并,递归 include,重名即报错)
 - [x] `listen` 定义:`id` + `addr` + 可选 `tls{cert,key,h2}`;站点用 `listen: [id]` 绑定监听口,`default_site: true` 兜底未匹配 Host
 - [x] 站点匹配:`server_names` 精确 / 通配 `*.example.com` / 正则 `~^api\.`;Host 归一化(小写、去端口、去尾点);TLS 握手按 SNI 选证书(精确名 → 通配名 → listener 自带的默认证书),见 [docs/08-tls-acme.md](docs/08-tls-acme.md)
-- [x] `location` 匹配:`exact` > `prefix_stop`(`^~`) > `regex`(声明顺序) > 最长 `prefix`,与 nginx 一致
+- [x] `location` 匹配:`exact` > `prefix_stop`(`^~`) > `regex`(声明顺序) > 最长 `prefix`,与 nginx 一致;热加载编译成前缀树(`RouteTree`),每请求走一遍路径就判完四档,代价与 location 条数无关,`regex` 那档先被它的字面前缀挡一道;`check` 报出永远走不到的 location(同一条 `path` 被两条前缀类抢、`prefix_stop` 盖住整条 pattern)
 - [x] upstream:`servers`(字符串或 `{addr, weight}`)+ `round_robin` / `random` / `ip_hash`;前两者尊重 `weight`(1:2 权重实测 10:20 分配)
 - [x] 健康检查:主动 `tcp`/`http`(path、host、interval、fall、rise、port、tls/sni)+ 被动(连续 `fall` 次连接失败摘除 `fail_timeout`,收到响应即恢复);实测摘除与恢复均生效
 - [x] 超时:`connect/read/write timeout` 每 upstream 可配;默认流式转发不缓冲整包。`max_body_size` 未做 → 见第 2 节

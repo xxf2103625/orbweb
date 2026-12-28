@@ -37,9 +37,7 @@ pub struct Rewrite {
 
 /// A compiled `locations` entry.
 pub struct Location {
-    pub matching: MatchKind,
     pub path: String,
-    pub regex: Option<Regex>,
     pub upstream: Option<Arc<str>>,
     pub ret: Option<ReturnRule>,
     /// `root`/`alias` file serving, `None` for proxying and `return` locations.
@@ -92,6 +90,9 @@ pub struct Site {
     pub name: Arc<str>,
     pub patterns: Vec<NamePattern>,
     pub locations: Vec<Location>,
+    /// `locations` as a matcher: one trie walk resolves the prefix half and decides which regexes
+    /// can still apply, so a request no longer scans the whole list twice.
+    pub routes: RouteTree,
     /// Site setting already merged with the `server.access_log` default.
     pub access_log: AccessLog,
     /// Compiled `access:` list; empty allows everything. Shared with every location that did not
@@ -336,9 +337,16 @@ fn build_site(
         name: &sc.name,
     };
     let mut locations = Vec::with_capacity(sc.locations.len());
+    let mut entries: Vec<RouteEntry<'_>> = Vec::with_capacity(sc.locations.len());
     for lc in &sc.locations {
-        locations
-            .push(build_location(lc, &inherited).map_err(|e| format!("site `{}`: {e}", sc.name))?);
+        let (location, regex) =
+            build_location(lc, &inherited).map_err(|e| format!("site `{}`: {e}", sc.name))?;
+        entries.push(RouteEntry {
+            matching: lc.matching,
+            path: &lc.path,
+            regex,
+        });
+        locations.push(location);
     }
     let max_body_size = sc
         .max_body_size
@@ -349,6 +357,7 @@ fn build_site(
         name: sc.name.as_str().into(),
         patterns,
         locations,
+        routes: RouteTree::build(entries),
         access_log: sc.effective_access_log(defaults),
         acl,
         real_ip,
@@ -368,7 +377,13 @@ struct Inherited<'a> {
     name: &'a str,
 }
 
-fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Location, String> {
+/// Compile one `locations` entry. The second half of the answer is the compiled pattern of a
+/// `match: regex` location: it belongs to the [`RouteTree`], which is what matches, not to the
+/// location, which is only what happens once a match is found.
+fn build_location(
+    lc: &LocationConfig,
+    inherited: &Inherited<'_>,
+) -> Result<(Location, Option<Regex>), String> {
     let regex = if lc.matching == MatchKind::Regex {
         Some(Regex::new(&lc.path).map_err(|e| format!("location `{}`: bad regex: {e}", lc.path))?)
     } else {
@@ -436,10 +451,8 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
             policy.varies_by_encoding = !codings.none();
             policy
         });
-    Ok(Location {
-        matching: lc.matching,
+    let location = Location {
         path: lc.path.clone(),
-        regex,
         acl,
         basic_auth,
         limits,
@@ -466,7 +479,8 @@ fn build_location(lc: &LocationConfig, inherited: &Inherited<'_>) -> Result<Loca
         write_timeout: lc.write_timeout,
         cache,
         codings,
-    })
+    };
+    Ok((location, regex))
 }
 
 fn build_static(lc: &LocationConfig) -> Option<StaticSite> {
@@ -532,50 +546,358 @@ fn header_names(names: &[String], what: &str) -> Result<Vec<HeaderName>, String>
         .collect()
 }
 
-/// nginx-style location precedence: `exact` wins, then `prefix_stop` (`^~`) on the longest
-/// matching prefix, then `regex` in declaration order, then the longest plain prefix.
+/// What [`RouteTree::build`] needs from one `locations` entry.
+pub(crate) struct RouteEntry<'a> {
+    pub matching: MatchKind,
+    pub path: &'a str,
+    /// The compiled pattern of a `match: regex` location; `build_location` produced it so a bad
+    /// pattern is reported with the location's name, here or not at all.
+    pub regex: Option<Regex>,
+}
+
+/// One node of the prefix trie.
+#[derive(Default)]
+struct TrieNode {
+    /// Child edges sorted by byte, so the walk binary-searches instead of scanning siblings.
+    kids: Vec<(u8, u32)>,
+    /// The prefix / `prefix_stop` location ending here. The first declaration wins a tie, which is
+    /// what the old scan's strictly-greater length comparison did.
+    loc: Option<u32>,
+    stop: bool,
+    /// The `match: exact` location whose path *is* this node's whole key: it answers only a path
+    /// that ends here, which is the walk finishing on this node with nothing left over.
+    exact: Option<u32>,
+    /// Ordinals into [`RouteTree::regexes`] whose mandatory literal prefix ends here, so the walk
+    /// that finds the longest prefix also finds which patterns can still apply.
+    regex_cands: Vec<u32>,
+}
+
+/// `locations` as a matcher, compiled once per site at load and reload.
 ///
-/// Returns the index into [`Site::locations`].
-pub fn match_location(site: &Site, path: &str) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    let mut best_len = 0usize;
+/// Precedence is nginx's and unchanged: `exact` outright, then `prefix_stop` (`^~`) when it is the
+/// *longest* matching prefix, then `regex` in declaration order, then the longest plain prefix.
+/// What changed is what a request pays: one walk of a byte trie over the path -- `O(path length)`,
+/// flat in the number of locations -- instead of two passes over a `Vec<Location>` of 816-byte
+/// entries that matching reads 40 bytes of. `exact` costs nothing extra: it is the same walk
+/// finishing on the node whose key is the whole path, so no request hashes its path against a table
+/// of names it mostly does not have.
+///
+/// The regex half is not indexed away (nginx scans it too), but every pattern is gated by the
+/// literal its matches must start with ([`regex_literal_prefix`]), and those literals hang off the
+/// same trie: a pattern whose prefix the path does not start with is never tested. A pattern with
+/// no committed prefix sits at the root and is tested for every request, exactly as before.
+pub struct RouteTree {
+    nodes: Vec<TrieNode>,
+    /// `(locations index, pattern)` in declaration order, so the position in this list *is* the
+    /// precedence between patterns.
+    regexes: Vec<(u32, Regex)>,
+}
 
-    for (i, loc) in site.locations.iter().enumerate() {
-        match loc.matching {
-            MatchKind::Exact => {
-                if loc.path == path {
-                    return Some(i);
+impl Default for RouteTree {
+    fn default() -> Self {
+        // The root is there even for a site with no locations at all: every walk starts at it, and
+        // the patterns that committed to no literal prefix hang off it.
+        RouteTree {
+            nodes: vec![TrieNode::default()],
+            regexes: Vec::new(),
+        }
+    }
+}
+
+impl RouteTree {
+    fn build(entries: Vec<RouteEntry<'_>>) -> Self {
+        let mut tree = RouteTree::default();
+        // A literal prefix is a path in its own right, and a node's candidate list has to be in
+        // declaration order, so the prefixed patterns are grafted on after every location is placed.
+        let mut pending: Vec<(&str, u32)> = Vec::new();
+        for (index, entry) in entries.into_iter().enumerate() {
+            let index = index as u32;
+            match entry.matching {
+                MatchKind::Exact => {
+                    let node = tree.walk_create(entry.path.as_bytes());
+                    let node = &mut tree.nodes[node];
+                    if node.exact.is_none() {
+                        node.exact = Some(index);
+                    }
+                }
+                MatchKind::Prefix | MatchKind::PrefixStop => {
+                    let node = tree.walk_create(entry.path.as_bytes());
+                    let node = &mut tree.nodes[node];
+                    if node.loc.is_none() {
+                        node.loc = Some(index);
+                        node.stop = entry.matching == MatchKind::PrefixStop;
+                    }
+                }
+                MatchKind::Regex => {
+                    let ordinal = tree.regexes.len() as u32;
+                    tree.regexes
+                        .push((index, entry.regex.expect("a regex location compiles")));
+                    match regex_literal_prefix(entry.path) {
+                        Some(literal) => pending.push((literal, ordinal)),
+                        // Nothing committed: this one is tested for every request, as it was when
+                        // the whole list was scanned per request.
+                        None => tree.nodes[0].regex_cands.push(ordinal),
+                    }
                 }
             }
-            MatchKind::Prefix | MatchKind::PrefixStop => {
-                if loc.path.len() > best_len
-                    && path.len() >= loc.path.len()
-                    && path.as_bytes()[..loc.path.len()] == *loc.path.as_bytes()
-                {
-                    best = Some(i);
-                    best_len = loc.path.len();
+        }
+        for (literal, ordinal) in pending {
+            let node = tree.walk_create(literal.as_bytes());
+            tree.nodes[node].regex_cands.push(ordinal);
+        }
+        for node in &mut tree.nodes {
+            node.regex_cands.sort_unstable();
+        }
+        tree
+    }
+
+    /// Insert `key`, returning the node it ends at.
+    fn walk_create(&mut self, key: &[u8]) -> usize {
+        let mut cur = 0usize;
+        for &byte in key {
+            let next = match self.nodes[cur]
+                .kids
+                .binary_search_by_key(&byte, |(k, _)| *k)
+            {
+                Ok(at) => self.nodes[cur].kids[at].1 as usize,
+                Err(at) => {
+                    let id = self.nodes.len() as u32;
+                    self.nodes.push(TrieNode::default());
+                    self.nodes[cur].kids.insert(at, (byte, id));
+                    id as usize
+                }
+            };
+            cur = next;
+        }
+        cur
+    }
+
+    /// The `locations` index that answers `path`; `None` is a 404.
+    fn find(&self, path: &str) -> Option<usize> {
+        let mut cur = 0usize;
+        let mut longest: Option<(u32, bool)> = None;
+        let mut cands = CandidateList::default();
+        // Whether the walk consumed every byte of `path`, which is what turns the node it lands on
+        // into an `exact` answer: `/api/ping` ends at the node `/api` passes through, and `/api` is
+        // not that location.
+        let mut consumed = true;
+        // The root's candidates are in play for every path. A prefix location ending *at* the root
+        // (`path: ""`) is not, because a zero-length prefix could never win the old scan's
+        // strictly-greater length comparison either.
+        for &ordinal in &self.nodes[0].regex_cands {
+            cands.push(ordinal);
+        }
+        for &byte in path.as_bytes() {
+            match self.nodes[cur]
+                .kids
+                .binary_search_by_key(&byte, |(k, _)| *k)
+            {
+                Ok(at) => cur = self.nodes[cur].kids[at].1 as usize,
+                Err(_) => {
+                    consumed = false;
+                    break;
                 }
             }
-            MatchKind::Regex => {}
+            let node = &self.nodes[cur];
+            if let Some(index) = node.loc {
+                longest = Some((index, node.stop));
+            }
+            for &ordinal in &node.regex_cands {
+                cands.push(ordinal);
+            }
+        }
+        if consumed {
+            if let Some(index) = self.nodes[cur].exact {
+                return Some(index as usize);
+            }
+        }
+        // `^~` stops the search before the patterns only when it is the *longest* matching prefix;
+        // a `^~` some longer plain prefix outranks does not stop anything.
+        if let Some((index, true)) = longest {
+            return Some(index as usize);
+        }
+        for &ordinal in cands.sorted() {
+            let (index, re) = &self.regexes[ordinal as usize];
+            if re.is_match(path) {
+                return Some(*index as usize);
+            }
+        }
+        longest.map(|(index, _)| index as usize)
+    }
+}
+
+/// Regex candidates gathered along one walk. One or two is the overwhelmingly common case, so they
+/// live on the stack; a deeper nest of literals spills to a `Vec` instead of dropping candidates.
+#[derive(Default)]
+struct CandidateList {
+    stack: [u32; 16],
+    len: usize,
+    spill: Vec<u32>,
+}
+
+impl CandidateList {
+    fn push(&mut self, ordinal: u32) {
+        if self.len == self.stack.len() && self.spill.is_empty() {
+            self.spill.extend_from_slice(&self.stack);
+        }
+        if self.spill.is_empty() {
+            self.stack[self.len] = ordinal;
+        } else {
+            self.spill.push(ordinal);
+        }
+        self.len += 1;
+    }
+
+    /// Declaration order, which is the precedence order. An ordinal lives at exactly one node and
+    /// the walk visits each node once, so there are no duplicates to drop.
+    fn sorted(&mut self) -> &[u32] {
+        let list = if self.spill.is_empty() {
+            &mut self.stack[..self.len]
+        } else {
+            &mut self.spill[..]
+        };
+        list.sort_unstable();
+        list
+    }
+}
+
+/// The literal every match of a `^`-anchored pattern must start with, or `None` when the pattern
+/// does not commit to one.
+///
+/// Deliberately conservative in both directions it could be wrong: a literal that is too long
+/// would skip a pattern that should have matched, which is a silent misroute, so an alternation or
+/// a flag group *anywhere* in the pattern, an unanchored pattern, and a leading metacharacter all
+/// give up. A quantifier that allows zero repetitions makes the character before it optional too,
+/// so `^/ab?c` commits to `/a` and not to `/ab` -- the trap a naive "cut at the first metacharacter"
+/// walk falls straight into.
+fn regex_literal_prefix(pattern: &str) -> Option<&str> {
+    let body = pattern.strip_prefix('^')?;
+    if body.contains('|') || body.contains("(?") {
+        return None;
+    }
+    let meta = body.find(|c: char| {
+        matches!(
+            c,
+            '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '\\'
+        )
+    });
+    let mut end = meta.unwrap_or(body.len());
+    loop {
+        // Never cut inside a multi-byte character: a pattern may well name a UTF-8 path.
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        let rest = &body[end..];
+        let zero_reps = rest.starts_with('?') || rest.starts_with('*') || rest.starts_with("{0");
+        if !zero_reps {
+            break;
+        }
+        if end == 0 {
+            return None;
+        }
+        end -= 1;
+    }
+    (!body[..end].is_empty()).then(|| &body[..end])
+}
+
+/// Locations in one `locations` list that no request can ever reach, phrased as
+/// `location #{i}: ...` for `check` and the start-up log.
+///
+/// Only what is *provable* from the list is reported: a wrong "this can never match" trains people
+/// to ignore warnings, and whether one pattern subsumes another is not decidable cheaply here. What
+/// the trie's own arithmetic does settle is one path claimed by two prefix locations (the earlier
+/// declaration wins every request the later one could have taken) and a `^~` that every path of a
+/// pattern must start with. A repeated `match`/`path` pair is not here because `validate` already
+/// refuses it as an error.
+pub(crate) fn unreachable_locations(locations: &[LocationConfig]) -> Vec<String> {
+    let mut out = Vec::new();
+    // One path, two prefix locations: the earlier wins on length ties -- the comparison is
+    // strictly greater -- so the later never answers, and a `prefix_stop` that never answers stops
+    // nothing either. Only the winner is kept, which is what keeps a shadowed `^~` from being
+    // believed below when it has no effect.
+    let mut prefixes: Vec<(usize, &str)> = Vec::new();
+    for (index, loc) in locations.iter().enumerate() {
+        if loc.matching != MatchKind::Prefix && loc.matching != MatchKind::PrefixStop {
+            continue;
+        }
+        let taken = prefixes.iter().position(|(_, path)| *path == loc.path);
+        match taken {
+            Some(at) => {
+                let prev = prefixes[at].0;
+                let stop = loc.matching == MatchKind::PrefixStop
+                    && locations[prev].matching != MatchKind::PrefixStop;
+                out.push(format!(
+                    "location #{index}: `{}` is declared after location #{prev} on the same path, \
+                     which wins every request this one could have taken, so it never answers{}",
+                    loc.path,
+                    if stop {
+                        " -- and its `prefix_stop` therefore stops nothing"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            None => prefixes.push((index, loc.path.as_str())),
         }
     }
 
-    if let Some(i) = best
-        && site.locations[i].matching == MatchKind::PrefixStop
-    {
-        return Some(i);
-    }
-
-    for (i, loc) in site.locations.iter().enumerate() {
-        if loc.matching == MatchKind::Regex
-            && let Some(re) = &loc.regex
-            && re.is_match(path)
-        {
-            return Some(i);
+    // A pattern is never consulted when some `^~` prefix is the longest match for *every* path it
+    // could answer. That needs the pattern to commit to a literal prefix (`None` says nothing is
+    // known, so nothing is provable), the `^~` to be a prefix of that literal, and no prefix
+    // location to be able to outrank the `^~` inside the literal -- only a path that is
+    // prefix-of-or-prefixed-by the literal can be the longest match for a path the pattern answers.
+    let stops: Vec<(usize, &str)> = prefixes
+        .iter()
+        .filter(|(index, _)| locations[*index].matching == MatchKind::PrefixStop)
+        .copied()
+        .collect();
+    for (index, loc) in locations.iter().enumerate() {
+        if loc.matching != MatchKind::Regex {
+            continue;
+        }
+        let Some(literal) = regex_literal_prefix(&loc.path) else {
+            continue;
+        };
+        for &(stop_index, stop) in &stops {
+            if !literal.starts_with(stop) {
+                continue;
+            }
+            let outranked = prefixes.iter().any(|(_, path)| {
+                path.len() > stop.len() && (path.starts_with(literal) || literal.starts_with(*path))
+            });
+            if !outranked {
+                out.push(format!(
+                    "location #{index}: pattern `{}` can only match paths starting with `{literal}`, \
+                     and location #{stop_index} (`prefix_stop` `{stop}`) is the longest prefix for \
+                     every one of them, so this pattern is never reached",
+                    loc.path
+                ));
+                break;
+            }
         }
     }
+    out
+}
 
-    best
+/// A resolved location: the entry itself, plus its index -- `Ctx` keeps the index for the access
+/// log, everything else reads the entry.
+#[derive(Clone, Copy)]
+pub struct Route<'a> {
+    pub index: usize,
+    pub location: &'a Location,
+}
+
+impl Site {
+    /// nginx-style location precedence: `exact` wins, then `prefix_stop` (`^~`) on the longest
+    /// matching prefix, then `regex` in declaration order, then the longest plain prefix. Matching
+    /// runs on [`RouteTree`]; the returned index is into [`Site::locations`].
+    pub fn match_location(&self, path: &str) -> Option<Route<'_>> {
+        let index = self.routes.find(path)?;
+        Some(Route {
+            index,
+            location: &self.locations[index],
+        })
+    }
 }
 
 /// Lowercase, drop the port, drop the root dot: `API.Example.com:8443` → `api.example.com`.
@@ -770,7 +1092,7 @@ mod tests {
         let loopback: std::net::IpAddr = "127.0.0.1".parse().expect("loopback");
         let raw = "//admin/secret.txt";
         assert_eq!(
-            match_location(&site, raw),
+            site.match_location(raw).map(|route| route.index),
             Some(1),
             "the raw spelling picks the catch-all -- that is the bypass"
         );
@@ -781,10 +1103,358 @@ mod tests {
         let normalized =
             crate::staticfile::normalize_path(raw).expect("a doubled slash is worth normalising");
         assert_eq!(normalized, "/admin/secret.txt");
-        assert_eq!(match_location(&site, &normalized), Some(0));
+        assert_eq!(
+            site.match_location(&normalized).map(|route| route.index),
+            Some(0)
+        );
         assert!(
             !site.locations[0].acl.allows(loopback),
             "so the guard the site wrote is the one that answers"
         );
+    }
+
+    /// The tier people get wrong: a regex outranks a *longer* plain prefix, so a `\.css$` pattern
+    /// answers for `/assets/app.css` even though `/assets/` matches more of the path.
+    #[test]
+    fn a_regex_outranks_a_longer_plain_prefix() {
+        let site = build(&gated_site(vec![
+            LocationConfig {
+                matching: MatchKind::Regex,
+                path: "^/.*\\.css$".into(),
+                upstream: Some("x".into()),
+                ..Default::default()
+            },
+            LocationConfig {
+                path: "/assets/".into(),
+                upstream: Some("x".into()),
+                ..Default::default()
+            },
+        ]));
+        assert_eq!(
+            site.match_location("/assets/app.css")
+                .map(|route| route.index),
+            Some(0)
+        );
+    }
+
+    /// `^~` does not mean "stop whenever this prefix matches": it stops the patterns only when it
+    /// is the *longest* matching prefix. `/api` is `^~` here, `/api/v2/` is longer, so inside the
+    /// longer prefix the pattern still answers; outside it the `^~` wins and the pattern is skipped.
+    #[test]
+    fn a_stop_prefix_that_is_not_the_longest_does_not_stop_the_patterns() {
+        let site = build(&gated_site(vec![
+            LocationConfig {
+                matching: MatchKind::PrefixStop,
+                path: "/api".into(),
+                upstream: Some("x".into()),
+                ..Default::default()
+            },
+            LocationConfig {
+                path: "/api/v2/".into(),
+                upstream: Some("x".into()),
+                ..Default::default()
+            },
+            LocationConfig {
+                matching: MatchKind::Regex,
+                path: "^/api/v2/.*\\.json$".into(),
+                upstream: Some("x".into()),
+                ..Default::default()
+            },
+        ]));
+        assert_eq!(
+            site.match_location("/api/v2/x.json")
+                .map(|route| route.index),
+            Some(2),
+            "the `^~` is not the longest prefix here, so the pattern runs"
+        );
+        assert_eq!(
+            site.match_location("/api/x.json").map(|route| route.index),
+            Some(0),
+            "and there the `^~` is the longest, so it does not"
+        );
+    }
+
+    /// One `locations` entry as the reference matcher below sees it.
+    struct Spec {
+        matching: MatchKind,
+        path: String,
+        regex: Option<Regex>,
+    }
+
+    /// A table with every trap in it: a repeated `exact` and a repeated prefix (first declaration
+    /// wins both), a `^~` shorter than a plain prefix, patterns with and without a committed
+    /// literal prefix, nested literals, and a zero-length prefix that must keep matching nothing.
+    fn precedence_table() -> Vec<(MatchKind, &'static str)> {
+        vec![
+            (MatchKind::Exact, "/api/ping"),
+            (MatchKind::Exact, "/api/ping"),
+            (MatchKind::PrefixStop, "/api"),
+            (MatchKind::Regex, "^/v[0-9]+/"),
+            (MatchKind::Regex, "^/legacy/(.*)$"),
+            (MatchKind::Regex, "^/old-site$"),
+            (MatchKind::Regex, "(?i)^/LEGACY"),
+            (MatchKind::Regex, "unanchored"),
+            (MatchKind::Regex, "^~?/opt/x"),
+            (MatchKind::Regex, "^/ab?c"),
+            (MatchKind::Prefix, "/api/v2/"),
+            (MatchKind::Prefix, "/assets/"),
+            (MatchKind::Prefix, "/assets/v2"),
+            (MatchKind::Prefix, "/app/"),
+            (MatchKind::Prefix, "/upload"),
+            (MatchKind::Prefix, "/"),
+            (MatchKind::Prefix, ""),
+            (MatchKind::Exact, ""),
+            (MatchKind::PrefixStop, "/assets/"),
+        ]
+    }
+
+    /// The documented precedence, transcribed the way the matcher used to work -- two passes over
+    /// the list, ties to the earlier declaration, `^~` only when longest, patterns in declaration
+    /// order -- so the trie is checked against the rule it replaced rather than against itself.
+    fn documented_precedence(spec: &[Spec], path: &str) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (i, entry) in spec.iter().enumerate() {
+            match entry.matching {
+                MatchKind::Exact => {
+                    if entry.path == path {
+                        return Some(i);
+                    }
+                }
+                MatchKind::Prefix | MatchKind::PrefixStop => {
+                    if entry.path.len() > best_len
+                        && path.len() >= entry.path.len()
+                        && path.as_bytes()[..entry.path.len()] == *entry.path.as_bytes()
+                    {
+                        best = Some(i);
+                        best_len = entry.path.len();
+                    }
+                }
+                MatchKind::Regex => {}
+            }
+        }
+        if let Some(i) = best
+            && spec[i].matching == MatchKind::PrefixStop
+        {
+            return Some(i);
+        }
+        for (i, entry) in spec.iter().enumerate() {
+            if entry.matching == MatchKind::Regex
+                && entry.regex.as_ref().is_some_and(|re| re.is_match(path))
+            {
+                return Some(i);
+            }
+        }
+        best
+    }
+
+    fn loc_at(matching: MatchKind, path: &str) -> LocationConfig {
+        LocationConfig {
+            matching,
+            path: path.into(),
+            upstream: Some("x".into()),
+            ..Default::default()
+        }
+    }
+
+    /// Each of these is a *pair*: what makes a location unreachable is another location, which no
+    /// per-location check can see. A repeated `match`/`path` pair is not among them -- `validate`
+    /// refuses that as an error, so it is not a warning a working configuration can carry.
+    #[test]
+    fn one_path_claimed_by_two_prefix_locations_is_reported() {
+        let warnings = unreachable_locations(&[
+            loc_at(MatchKind::Exact, "/api/ping"),
+            loc_at(MatchKind::Prefix, "/assets/"),
+            loc_at(MatchKind::PrefixStop, "/api"),
+            loc_at(MatchKind::Exact, "/api/ping"),
+            loc_at(MatchKind::PrefixStop, "/assets/"),
+        ]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("location #4:")
+                && warnings[0].contains("location #1")
+                && warnings[0].contains("stops nothing"),
+            "{}",
+            warnings[0]
+        );
+        // The other order: the `prefix_stop` wins the path, and the plain prefix that lost it has
+        // no stop of its own to lose as well.
+        let warnings = unreachable_locations(&[
+            loc_at(MatchKind::PrefixStop, "/admin/"),
+            loc_at(MatchKind::Prefix, "/admin/"),
+        ]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("location #1:") && !warnings[0].contains("stops nothing"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn a_stop_prefix_that_covers_every_path_of_a_pattern_is_reported() {
+        let warnings = unreachable_locations(&[
+            loc_at(MatchKind::PrefixStop, "/"),
+            loc_at(MatchKind::Regex, "^/v[0-9]+/"),
+        ]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("location #1:") && warnings[0].contains("`/v`"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    /// The other side of that rule. A false "can never match" is worse than no warning -- it is one
+    /// more line nobody reads -- so anything the list does not settle stays quiet.
+    #[test]
+    fn what_the_list_does_not_settle_stays_quiet() {
+        // `/api/v2/` outranks `^~ /api` inside the pattern's own `/api/v2/...` paths, so the
+        // pattern does get its turn there.
+        assert!(
+            unreachable_locations(&[
+                loc_at(MatchKind::PrefixStop, "/api"),
+                loc_at(MatchKind::Regex, "^/api/v2/.*\\.json$"),
+                loc_at(MatchKind::Prefix, "/api/v2/"),
+            ])
+            .is_empty()
+        );
+        // `^~ /api` says nothing about paths starting with `/v`.
+        assert!(
+            unreachable_locations(&[
+                loc_at(MatchKind::PrefixStop, "/api"),
+                loc_at(MatchKind::Regex, "^/v[0-9]+/"),
+            ])
+            .is_empty()
+        );
+        // A pattern that commits to no literal prefix cannot be ruled out from its text.
+        assert!(
+            unreachable_locations(&[
+                loc_at(MatchKind::PrefixStop, "/"),
+                loc_at(MatchKind::Regex, "(?i)^/LEGACY"),
+            ])
+            .is_empty()
+        );
+        // A `^~` that lost its own path to an earlier plain prefix stops nothing, so it kills no
+        // pattern -- it is only unreachable itself, which the duplicate rule above reports.
+        let warnings = unreachable_locations(&[
+            loc_at(MatchKind::Prefix, "/"),
+            loc_at(MatchKind::PrefixStop, "/"),
+            loc_at(MatchKind::Regex, "^/v[0-9]+/"),
+        ]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("location #1:"), "{}", warnings[0]);
+    }
+
+    /// The shape `conf/conf.d/example.yaml` ships: a working configuration has to be quiet, or the
+    /// warning is noise by the second `check`.
+    #[test]
+    fn the_shipped_shape_has_no_unreachable_locations() {
+        assert!(
+            unreachable_locations(&[
+                loc_at(MatchKind::Exact, "/api/ping"),
+                loc_at(MatchKind::PrefixStop, "/api"),
+                loc_at(MatchKind::Regex, "^/v[0-9]+/"),
+                loc_at(MatchKind::Regex, "^/legacy/(.*)$"),
+                loc_at(MatchKind::Regex, "^/old-site$"),
+                loc_at(MatchKind::Prefix, "/assets/"),
+                loc_at(MatchKind::Prefix, "/files/"),
+                loc_at(MatchKind::Prefix, "/app/"),
+                loc_at(MatchKind::Prefix, "/upload"),
+                loc_at(MatchKind::Prefix, "/"),
+            ])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_pattern_commits_only_to_what_it_cannot_match_without() {
+        assert_eq!(regex_literal_prefix("^/v[0-9]+/"), Some("/v"));
+        assert_eq!(regex_literal_prefix("^/legacy/(.*)$"), Some("/legacy/"));
+        assert_eq!(regex_literal_prefix("^/old-site$"), Some("/old-site"));
+        assert_eq!(
+            regex_literal_prefix("^/assets/app\\.css"),
+            Some("/assets/app")
+        );
+        // The naive "cut at the first metacharacter" answer for these three is a literal the
+        // pattern does not require, and skipping a pattern that should have matched is a misroute.
+        assert_eq!(regex_literal_prefix("^~?/opt/x"), None);
+        assert_eq!(regex_literal_prefix("^/ab?c"), Some("/a"));
+        assert_eq!(regex_literal_prefix("^/a{0,2}b"), Some("/"));
+        assert_eq!(regex_literal_prefix("^(ab)?c"), None);
+        // Unanchored, alternation and flag groups give up entirely.
+        assert_eq!(regex_literal_prefix("unanchored"), None);
+        assert_eq!(regex_literal_prefix("^/a|b"), None);
+        assert_eq!(regex_literal_prefix("(?i)^/LEGACY"), None);
+        // A literal that would be cut inside a multi-byte character is cut before it instead.
+        assert_eq!(regex_literal_prefix("^/café?"), Some("/caf"));
+    }
+
+    /// Every path a request could plausibly carry, matched by both the compiled tree and the
+    /// transcription above, over the table with every trap in it.
+    #[test]
+    fn the_route_tree_agrees_with_the_precedence_it_replaced() {
+        let table = precedence_table();
+        let spec: Vec<Spec> = table
+            .iter()
+            .map(|(matching, path)| Spec {
+                matching: *matching,
+                path: (*path).into(),
+                regex: (*matching == MatchKind::Regex).then(|| Regex::new(path).expect("compiles")),
+            })
+            .collect();
+        let site = build(&gated_site(
+            table
+                .iter()
+                .map(|(matching, path)| LocationConfig {
+                    matching: *matching,
+                    path: (*path).into(),
+                    upstream: Some("x".into()),
+                    ..Default::default()
+                })
+                .collect(),
+        ));
+
+        let atoms = [
+            "",
+            "/",
+            "//",
+            "/a",
+            "/ab",
+            "/abc",
+            "/api",
+            "/api/",
+            "/api/ping",
+            "/api/ping/",
+            "/api/v2/",
+            "/api/v2/x",
+            "/app/",
+            "/assets/",
+            "/assets/v2",
+            "/assets/v2/app.css",
+            "/deep/nested/path.css",
+            "/legacy",
+            "/legacy/anything",
+            "/LEGACY/x",
+            "/old-site",
+            "/opt/x",
+            "/~?/opt/x",
+            "/unanchored",
+            "/upload",
+            "/upload/x",
+            "/v1/",
+            "/v1/licenses/status",
+            "x unanchored y",
+        ];
+        for first in atoms {
+            for second in atoms {
+                let path = format!("{first}{second}");
+                assert_eq!(
+                    site.match_location(&path).map(|route| route.index),
+                    documented_precedence(&spec, &path),
+                    "`{path}`"
+                );
+            }
+        }
     }
 }

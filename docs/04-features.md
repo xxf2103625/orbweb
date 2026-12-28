@@ -35,7 +35,7 @@ Host 取值顺序:`Host` 请求头 → 请求 URI 的 authority(H2 的 `:authori
 
 编码变体不绕过守卫的另一半原因是两边共用 `staticfile::decode_path`:`/%61dmin/secret.txt` 与 `/admin/…` 是同一条路径。`$uri` 仍是「解码后的路径再转义」(`proxy.rs::routing_path`),转义集合含 `%`,所以 `/a%25b` 走完一圈还叫同一个名字。
 
-优先级(`router.rs::match_location`),高到低:
+优先级(`router.rs::Site::match_location`),高到低:
 
 | 优先级 | `match` | 判定 | 冲突时 |
 | --- | --- | --- | --- |
@@ -45,6 +45,8 @@ Host 取值顺序:`Host` 请求头 → 请求 URI 的 authority(H2 的 `:authori
 | 4 | `prefix` | 最长的普通前缀 | 同长度时声明靠前者生效 |
 
 没有任何 location 命中 → 404。
+
+匹配跑在热加载时编译好的前缀树上(`router.rs::RouteTree`):一条请求走一遍路径的字节就把四档一起判完,代价与 location 条数无关;`regex` 那一档仍然按声明顺序逐条试(nginx 也一样),只是每条先被它「不带上这段就不可能匹配」的字面前缀挡一下(`^/v[0-9]+/` 要求路径以 `/v` 开头),字面前缀挂在同一棵树上,所以没带上那段的路径根本不会去跑那条正则。判定结果与逐条扫描完全一致(等价性由 `router.rs` 的 `the_route_tree_agrees_with_the_precedence_it_replaced` 钉住)。
 
 `prefix_stop` 是 nginx `^~` 的等价物,但写成显式的 `match: prefix_stop` 而不是塞进 `path` 前缀,理由有两个:`path` 保持成真实路径,不必规定「`^~` 和 `=` 是魔法前缀、想匹配以它们开头的路径得转义」;正则也直接写正则,不用先去掉 `~`。代价是配置比 nginx 长一行。取舍记录在 [02-architecture.md](02-architecture.md) 的已知取舍。
 

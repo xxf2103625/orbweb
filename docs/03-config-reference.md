@@ -116,6 +116,13 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 `challenge: alpn01` 只改掉一条:站点要的是 **TLS listener**(CA 拨的是 443),只有明文口 → error,那条「验证 listener 不在 80」的 warn 同样不再说。通配名照旧签不出来 —— 握手里的答案是按主机名给的。
 
+`check` 也看 location **之间**的关系,而不只是单条写得对不对 —— 两类「永远走不到」的 location 会 warn:
+
+- 同一条路径被两条前缀类 location 抢(`path` 相同,一条 `prefix` 一条 `prefix_stop`;长度相等时声明靠前的赢)→ 后一条一条请求也接不到,它写的 `prefix_stop` 于是也什么都停不住。`match` 与 `path` 都相同的两条是 error,不会走到这条 warn。
+- 某条 `prefix_stop` 是某条 `regex` **唯一可能命中的那些路径**的最长前缀 → 那条正则永远不会被问一句。判据是它的字面前缀(`^/v[0-9]+/` 要求路径以 `/v` 开头)落在那条生效的 `prefix_stop` 之下,且列表里没有更长的前缀能在这段里压过它。
+
+判不出来的一律不报:字面前缀提不出来的正则(`(?i)^/LEGACY`、没有 `^`)、有更长的前缀能压过那条 `prefix_stop` 的,都保持安静 —— 假的「永远不会匹配」比不报更糟。
+
 `check` 也会看一眼磁盘:静态 `root`/`alias` 指向的目录打不开(不存在、是文件、没权限)→ warn `site … location #N: <路径> cannot be read (…) / is not a directory, every request here will 404`;入口文件所在目录写不下去 → warn `cannot be written (…)`,因为热加载要在它旁边写校验用的 probe(内容是整份入口文件,含 admin 密码,所以它以 0600 落盘、校验完立刻删)、`PUT /config` 要写回这里(`server.admin` 没写 `password` 时那一个密码是本次进程生成的,只打在启动日志里、不落盘,与这个目录写不写得上无关,见 [07-admin-api.md](07-admin-api.md));`fallback` 指的那个入口文件不在 → warn `is not a file, every miss here will still 404`(写成一条链时,只有每一环都不在才 warn,句子改成 `no \`fallback\` file exists, …` 并列出缺的是哪几个)。这些都是 warn:部署还没把文件放上来是合法状态,而 error 会挡住 `ExecStartPre`。
 
 两件 `check` 看不出来的事:
