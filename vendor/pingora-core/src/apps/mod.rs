@@ -355,8 +355,12 @@ where
                 Err(e) => {
                     // The peer chose h2 and closed before writing the preface: a probe, a health
                     // checker, a client that gave up. A warning, as the TLS handshake failures in
-                    // `services::listening` are -- the server did nothing wrong.
-                    warn!("H2 handshake error {e}");
+                    // `services::listening` are -- the server did nothing wrong. The stream is
+                    // already consumed by the handshake, so there is no address to key on: these
+                    // share the aggregate window.
+                    if let Some(note) = crate::services::listening::handshake_log_note(None) {
+                        warn!("H2 handshake error {e}{note}");
+                    }
                     return None;
                 }
                 Ok(c) => c,

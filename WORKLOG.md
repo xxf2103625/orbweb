@@ -1950,3 +1950,14 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **上线后 ERROR 只有 1 条** = `No incoming socket transfer`(两轮接棒时带 `--upgrade` 启动、没有可继承套接字的正常产物)。探针 5 个端点各 60/60。
 - **造不出本机的慢请求**:回环上 `curl --limit-rate` 只拖应用层读,内核缓冲把 486 KB 整个吞掉,源站的 `rt` 还是毫秒级(试过 30k 走 CF、1 B/s 直连,都不触发)。所以「非流式的慢请求照旧报」这条只能靠夹具里那个真慢上游(`tmp/logs_check.sh` 的 `/slow`)来钉,不能靠本机 curl 限速。
 
+### 6.81 日志噪音收口:配置警告每进程一次、客户端侧 `Fail to proxy` 降级、握手失败按源限流(已实现)
+
+**结论:按 48 小时的清点结果清掉三类。① 配置警告每进程只说一次(`config.rs::first_saying`)—— `audit fail-open` 210 次/48h、`no certificate` 11 次/48h 都只留第一条;② 请求头就没读完的 `Fail to proxy:`(67 条/48h,`ReadTimedout` 53 + `ConnectionClosed` 9 + 写响应失败 5)在 `vendor/pingora-proxy` 的调用点降成 `warn!`;③ 握手失败按来源限流(`vendor/pingora-core::services::listening::handshake_log_note`),每源每分钟第一条,其余计数附在下一条上。验证:`fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 干净、Rust **348/348**、vendor 单测 **1/1**、`tmp/logs_check.sh` **90/90**。**
+
+- **① 的取舍写进了代码注释**:去重是**每进程**的,不是永久静音 —— 修好又坏的那条不会重报,所以第一条就是要处理的那条;`check` 每次都是新进程,照旧全说。夹具断了两头:`POST /reload` 之后条数不变,重启后的新进程里它又出现一次。
+- **② 为什么要动 vendor**:`suppress_error_log` 钩子拿的是「会话 + 错误」,而这一路发生在**读请求头**阶段,那时还没有可判断的会话,钩子根本收不到。但那个 `else` 分支按构造只可能是客户端侧(头超时、连接断、流被撤),所以降级写在调用点是诚实的,不需要猜。为此把 `pingora-proxy` 也搬进 `vendor/`(`[patch.crates-io]` 第二条),裁剪成和 `vendor/pingora-core` 一样的形状(`Cargo.toml`、`LICENSE`、`src`)。
+- **③ 的动机不是磁盘**:管理页 `GET /logs` 的 ring 只有 **500 条**,一次扫描(实测峰值 453 条/分、六分钟 2400+ 条)能把真日志全挤出去。窗口 60 秒,`None` 表示这条不写,`Some(后缀)` 表示写并把吞掉的条数带在行尾 `(+N more in the last 60s, not written)`;没有地址可记的两类(h2 preface 之前断开、握手超时)共用一个聚合窗口。表超过 4096 项就按窗口过期清扫,防伪造源把表撑爆。
+- **窗口逻辑要能测**:把时钟做成参数(`handshake_log_note_at(addr, now)`),vendor 里那条单测一次跑完「第一条写、同窗口其余吞掉、另一个源不受影响、下一个窗口报出条数、没吞过就直说」。**踩的坑**:第一版用 `entry().or_insert(opened = now)` 判过期,新地址也算「窗口内」,结果第一条被自己吞了 —— 端到端里三类握手行全变 0 才暴露;改成 `Entry::Vacant` 直接放行才对。
+- **端到端怎么改的**:握手探针挪到实例起来之后**第一件事**(限流按分钟,窗口必须先没被用过),三次裸关同一个地址断言 1 条、两次 preface 前断开断言 1 条。中途试过用第二个回环地址(127.0.0.2)当「新源」,macOS 上 `bind` 直接失败(lo0 只有 127.0.0.1),换成了顺序方案。
+- **`tmp/m3_check.sh` 那条 429 仍在**(6.79 记过):凭据预算被前面故意的 401 打满,与本次无关。
+

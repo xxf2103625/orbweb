@@ -72,6 +72,7 @@ openssl-sys = "0.9"
 # it instead of erroring (see `docs/05-operations.md`, 日志).
 [patch.crates-io]
 pingora-core = { path = "vendor/pingora-core" }
+pingora-proxy = { path = "vendor/pingora-proxy" }
 
 [profile.release]
 lto = "thin"

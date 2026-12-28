@@ -1605,7 +1605,9 @@ impl Config {
         } = out.validate();
         warnings.extend(semantic_warnings);
         for w in &warnings {
-            log::warn!("{w}");
+            if first_saying(w) {
+                log::warn!("{w}");
+            }
         }
         errors.extend(semantic);
         if errors.is_empty() {
@@ -2987,6 +2989,23 @@ fn validate_limits(limits: &LimitsConfig, at: &str, errors: &mut Vec<String>) {
     }
 }
 
+/// Whether this warning has not been said yet in this process.
+///
+/// A configuration nobody changed says the same sentences on every apply and every reload, and the
+/// repeat carries no new fact: measured on a production box, `audit logging is fail-open` appeared
+/// 210 times in 48 hours while nothing about the audit log changed, and `no certificate for <name>`
+/// 11 times for a name whose certificate was being ordered the whole time. The one thing given up is
+/// that a warning which was fixed and then came back is not said again -- so the first occurrence is
+/// the one to act on, and `check` on a fresh process always says everything.
+fn first_saying(warning: &str) -> bool {
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let said = SAID.get_or_init(Default::default);
+    let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
+    // Bounded by the number of distinct sentences this program can produce, which is a constant.
+    said.insert(warning.to_string())
+}
+
 fn or_unknown(s: &str) -> &str {
     if s.is_empty() { "<unnamed>" } else { s }
 }
@@ -3096,6 +3115,14 @@ fn valid_host_value(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_warning_is_said_once_per_process() {
+        let first = "unique sentence 3f9a for this test";
+        assert!(first_saying(first), "the first saying is said");
+        assert!(!first_saying(first), "the second saying is not");
+        assert!(first_saying("a different sentence 7c21"));
+    }
+
     use super::*;
 
     fn cfg(total: usize, listen: &[(&str, Option<usize>)]) -> Config {

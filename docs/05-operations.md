@@ -79,10 +79,23 @@ while sending response to client`、`client terminated stream 1 with status 5 �
 分流,`Downstream`(客户端撤流)降 `WARN` 并加 `(client side)` 前缀,`Upstream`/`Internal` 留 `ERROR`;
 ② 监听阶段的握手失败在 `vendor/pingora-core` 的调用点就是 `warn!`(`services::listening` 的
 `Downstream handshake error` / `Downstream handshake timeout`、`apps` 的 `H2 handshake error`),同一段里的
-`Accept() failed`、`shutdown_signal error` 仍是 `ERROR` —— 所以这不是把整个 target 静音,真故障照打。
+`Accept() failed`、`shutdown_signal error` 仍是 `ERROR` —— 所以这不是把整个 target 静音,真故障照打;
+③ 请求头就没读完的那一路(`Fail to proxy: … while reading request headers`,出自 `vendor/pingora-proxy`
+读请求的那段,`suppress_error_log` 钩子根本收不到它 —— 那时还没有可判断的会话)也在调用点改成 `warn!`:
+那个分支按构造只可能是客户端侧,头没来、连接断了、流被撤了,服务端还没开始动手。
 公开端口上这两路是量最大的一类(部署机 48 小时里 4726 条同一句 `unexpected eof while reading`,一次分布式
 扫描的六分钟里 2400+ 条),降到 `warn` 之后 `GET /logs`、`/logs/stream` 与页面的等级筛选就能把它们整段滤掉,
 不必再动 `RUST_LOG`。
+
+**同一句话不重复说,同一件事不重复写。** 两处:
+
+- **配置警告每进程一次**(`config.rs::first_saying`):同一份配置每次 apply/reload 都要重判一遍,但重复的那
+  一遍不写日志 —— 部署机 48 小时里 `audit logging is fail-open` 报了 210 次,期间审计日志什么都没变。代价是
+  某条警告修好之后又变坏不会重报,所以**第一条就是要处理的那条**;`check` 每次都是新进程,照旧全说。
+- **握手失败按来源限流**(`vendor/pingora-core` 的 `services::listening::handshake_log_note`):每个源地址
+  每分钟第一条照写,其余只计数,下一条放行时带上 `(+N more in the last 60s, not written)`;没有地址可记的
+  (h2 preface 之前断开、握手超时)共用一个聚合窗口。要保的不是磁盘,是 `GET /logs` 那个 ring 的 500 条
+  容量 —— 一次扫描(实测峰值 453 条/分)能把真日志全挤出去。
 
 级别存在一个原子里,每条日志读它,所以**运行中就能调**、不需要重启也不需要 `RUST_LOG` 重来一遍:
 
@@ -377,7 +390,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | reload 被拒 `cannot write <入口文件>.probe: Read-only file system` 或 `Permission denied` | 配置目录对服务用户不可写:`ProtectSystem=strict` 把 `/etc` 挂成只读,或者目录属主是 root 而进程跑在 `User=orbweb` 下 | 把配置目录加进 `ReadWritePaths` 并让它对服务账号可写(见 systemd 一节)。`check`、启动日志与 `orbweb reload` 的退出码现在都会说出这件事,但测的是**跑这条命令的那个用户**:root 手跑通过,不代表 `User=orbweb` 的服务写得进去 |
 | 静态站点全 404,`root` 指向 `/home/...` | unit 的 `ProtectHome=true` 给服务看到的是空的 `/home` | 改 `ProtectHome=read-only`;`check` 会先 warn(见 systemd 一节),确认方式是 `systemctl edit` 加一行 `ProtectHome=false` 再请求一次 |
 | 带 `.`/`..` 段的路径 404,而 nginx 回 200 | orbweb 不规范化点段,逐段拼接时直接拒绝 | 让客户端或前面那层代理先规范化;复现方式 `curl --path-as-is`,见 [04-features.md](04-features.md) 的静态文件 |
-| journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话。pingora 把这些报成 ERROR | 客户端侧行为,与业务无关。按 target 关掉那几路就清静了:`RUST_LOG='info,pingora_proxy=off'`;`H2 handshake error` 在 `pingora_core::apps`、`Downstream handshake error` 在 `pingora_core::services::listening`,写法同理。运行中也能关:`PUT /log/level {"level":"off","target":"pingora_proxy"}`(不写回配置,重启失效)。别调全局级别,那会连真错误一起丢。**客户端侧那一路已经不用关了**:代理最终错误里来源是下游的(浏览器提前撤流、响应写进已断的连接、请求头没来)由 orbweb 降成 `WARN`,行首改成 `Fail to proxy (client side)`;上游与内部错误照旧 `ERROR`。管理页日志页每次切标签页留下的那条 `Client closed H2` 属于前者。请求头都没读完的那种(`while reading request headers`)出自 pingora 读请求那一段,不经过这个钩子,仍然 `ERROR` |
+| journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话。pingora 把这些报成 ERROR | 客户端侧行为,与业务无关。**默认就已经清静**(见上面「客户端造成的失败不打 ERROR」),要再压一层才用 target 阈值:`RUST_LOG='info,pingora_proxy=off'`;`H2 handshake error` 在 `pingora_core::apps`、`Downstream handshake error` 在 `pingora_core::services::listening`,写法同理。运行中也能关:`PUT /log/level {"level":"off","target":"pingora_proxy"}`(不写回配置,重启失效)。别调全局级别,那会连真错误一起丢。**客户端侧那一路已经不用关了**:代理最终错误里来源是下游的(浏览器提前撤流、响应写进已断的连接、请求头没来)由 orbweb 降成 `WARN`,行首改成 `Fail to proxy (client side)`;上游与内部错误照旧 `ERROR`。管理页日志页每次切标签页留下的那条 `Client closed H2` 属于前者。请求头都没读完的那种(`while reading request headers`)出自 pingora 读请求那一段,不经过这个钩子,现在也在调用点降成 `WARN`(整类都是客户端侧)。握手失败那一整类还按来源限流:每个地址每分钟只写第一条,其余计数附在下一条上 |
 | `cargo` 打印 `failed to auto-clean cache data … Permission denied` | 全局 registry 里有 root 属主的旧目录挡住 cargo 的缓存 GC | 与 orbweb 运行无关,只是构建期告警。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。 |
 | 启动就一条 `server.error_log only takes effect …` | 前景模式跑,配了 `error_log` | 预期告警。systemd 下让 journald/stderr 收日志,或改 `daemon: true`。 |
 | 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |
