@@ -107,7 +107,7 @@ flowchart LR
 
 Linux 上 `orbweb run --upgrade` 的新进程先绑定 `server.upgrade_sock`,再向 `pid_file` 指向的旧进程发送 `SIGQUIT`;旧进程将监听 fd 发给新进程,停止接受新连接并排空后退出。`SIGTERM` 则只优雅停机,不发送 fd。非 Linux 不支持 fd 继承,`--upgrade` 会报错。
 
-交接缺少可信对端认证,目录权限不能代替身份校验,S04 尚未解决。现行禁用版旧进程不通过 `SIGQUIT` 交接,首次迁移须正常重启一次;其他版本之间的交接兼容性需集成方确认,不要假定可以平滑切换。操作细节见 [05-operations.md](05-operations.md)。
+交接缺少可信对端认证,目录权限不能代替身份校验。现行禁用版旧进程不通过 `SIGQUIT` 交接,首次迁移须正常重启一次;其他版本之间的交接兼容性需集成方确认,不要假定可以平滑切换。操作细节见 [05-operations.md](05-operations.md)。
 
 ## 模块划分
 
