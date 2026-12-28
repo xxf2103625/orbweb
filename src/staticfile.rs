@@ -299,7 +299,10 @@ impl StaticSite {
     pub fn open_beneath(&self, path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::fd::{AsRawFd, FromRawFd};
         use std::path::Component;
-        let base = self.root.as_ref().or(self.alias.as_ref())
+        let base = self
+            .root
+            .as_ref()
+            .or(self.alias.as_ref())
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
         let base = std::fs::canonicalize(base)?;
         let target = std::fs::canonicalize(path)?;
@@ -307,19 +310,26 @@ impl StaticSite {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
         let mut current = std::fs::File::open("/")?;
-        let components: Vec<_> = target.components().filter_map(|component| match component {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        }).collect();
+        let components: Vec<_> = target
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect();
         for (index, component) in components.iter().enumerate() {
             let name = std::ffi::CString::new(component.as_bytes())
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
             let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-            if index + 1 != components.len() { flags |= libc::O_DIRECTORY; }
+            if index + 1 != components.len() {
+                flags |= libc::O_DIRECTORY;
+            }
             // Each lookup is relative to an already-open directory; no later component can
             // redirect the descriptor through a concurrently replaced symlink.
             let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
-            if fd < 0 { return Err(std::io::Error::last_os_error()); }
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             current = unsafe { std::fs::File::from_raw_fd(fd) };
         }
         Ok(current)
@@ -1021,18 +1031,42 @@ impl Drop for DirectoryStream {
 
 /// The platform's thread-local errno slot, used to distinguish EOF from a `readdir` error.
 fn errno_slot() -> *mut libc::c_int {
-    #[cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "hurd", target_os = "emscripten", target_os = "redox"))]
-    unsafe { libc::__errno_location() }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "hurd",
+        target_os = "emscripten",
+        target_os = "redox"
+    ))]
+    unsafe {
+        libc::__errno_location()
+    }
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-    unsafe { libc::__error() }
-    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd", target_os = "cygwin", target_os = "nuttx"))]
-    unsafe { libc::__errno() }
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(any(
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "nuttx"
+    ))]
+    unsafe {
+        libc::__errno()
+    }
     #[cfg(any(target_os = "solaris", target_os = "illumos"))]
-    unsafe { libc::___errno() }
+    unsafe {
+        libc::___errno()
+    }
     #[cfg(target_os = "aix")]
-    unsafe { libc::_Errno() }
+    unsafe {
+        libc::_Errno()
+    }
     #[cfg(target_os = "haiku")]
-    unsafe { libc::_errnop() }
+    unsafe {
+        libc::_errnop()
+    }
 }
 
 /// nginx style directory listing: one row per entry with a relative link, the modification time
@@ -1081,7 +1115,15 @@ pub fn render_autoindex(dir: std::fs::File, request_path: &str) -> std::io::Resu
         }
         let mut meta = std::mem::MaybeUninit::<libc::stat>::uninit();
         // Look up the entry relative to the open directory without following a symlink.
-        if unsafe { libc::fstatat(fd, raw.as_ptr(), meta.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        if unsafe {
+            libc::fstatat(
+                fd,
+                raw.as_ptr(),
+                meta.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::NotFound {
                 continue;
@@ -1093,9 +1135,12 @@ pub fn render_autoindex(dir: std::fs::File, request_path: &str) -> std::io::Resu
         // The link uses the actual bytes; the display may use U+FFFD for invalid UTF-8.
         let href = format!("{}{}", href_encode(bytes), if is_dir { "/" } else { "" });
         let name = String::from_utf8_lossy(bytes).into_owned();
+        // libc's time_t is narrower than i64 on some supported Unix targets.
+        #[allow(clippy::unnecessary_cast)]
+        let modified = meta.st_mtime as i64;
         entries.push(Entry {
             name: if is_dir { format!("{name}/") } else { name },
-            modified: DateTime::<Utc>::from_timestamp(meta.st_mtime as i64, 0)
+            modified: DateTime::<Utc>::from_timestamp(modified, 0)
                 .unwrap_or_else(|| DateTime::<Utc>::from(UNIX_EPOCH))
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string(),
@@ -1829,7 +1874,10 @@ mod tests {
         let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let site = site_at(&sandbox.dir, false, &[]);
-        assert!(matches!(site.decide("/", &request("/pipe", &HeaderMap::new())), Decision::NotFound));
+        assert!(matches!(
+            site.decide("/", &request("/pipe", &HeaderMap::new())),
+            Decision::NotFound
+        ));
     }
 
     #[test]
@@ -1842,7 +1890,10 @@ mod tests {
         fs::write(&path, "inside").unwrap();
         let secret = sandbox.write("secret", "outside");
         let site = site_at(&base, false, &[]);
-        assert!(matches!(site.decide("/", &request("/file", &HeaderMap::new())), Decision::Serve { .. }));
+        assert!(matches!(
+            site.decide("/", &request("/file", &HeaderMap::new())),
+            Decision::Serve { .. }
+        ));
         fs::remove_file(&path).unwrap();
         symlink(secret, &path).unwrap();
         assert!(site.open_beneath(&path).is_err());
@@ -1867,9 +1918,14 @@ mod tests {
         site.fallback.push(PathBuf::from("index.html"));
         let none = HeaderMap::new();
         let read = |path: &str| {
-            let Decision::Serve { path } = site.decide("/", &request(path, &none)) else { panic!("missing path"); };
+            let Decision::Serve { path } = site.decide("/", &request(path, &none)) else {
+                panic!("missing path");
+            };
             let mut result = String::new();
-            site.open_beneath(&path).unwrap().read_to_string(&mut result).unwrap();
+            site.open_beneath(&path)
+                .unwrap()
+                .read_to_string(&mut result)
+                .unwrap();
             result
         };
         assert_eq!(read("/direct.txt"), "old direct");
@@ -1889,19 +1945,34 @@ mod tests {
         let sandbox = Sandbox::new("same-time");
         let path = sandbox.write("data.txt", "first");
         let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let set_time = || fs::OpenOptions::new().write(true).open(&path).unwrap()
-            .set_times(fs::FileTimes::new().set_modified(when)).unwrap();
+        let set_time = || {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(when))
+                .unwrap()
+        };
         set_time();
         let old_tag = etag(&meta_of(&path));
         fs::write(&path, "other").unwrap();
         set_time();
         let meta = meta_of(&path);
         let conditions = headers(&[("if-none-match", &old_tag)]);
-        assert_eq!(header_for(&path, &meta, &request("/data.txt", &conditions), None).status, StatusCode::OK);
+        assert_eq!(
+            header_for(&path, &meta, &request("/data.txt", &conditions), None).status,
+            StatusCode::OK
+        );
         let conditions = headers(&[("if-match", &old_tag)]);
-        assert_eq!(header_for(&path, &meta, &request("/data.txt", &conditions), None).status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            header_for(&path, &meta, &request("/data.txt", &conditions), None).status,
+            StatusCode::PRECONDITION_FAILED
+        );
         let conditions = headers(&[("range", "bytes=1-"), ("if-range", &old_tag)]);
-        assert_eq!(range_for(&meta, &request("/data.txt", &conditions)), RangeOutcome::Full);
+        assert_eq!(
+            range_for(&meta, &request("/data.txt", &conditions)),
+            RangeOutcome::Full
+        );
     }
 
     #[test]
@@ -2323,8 +2394,8 @@ mod tests {
         symlink("gone.txt", sandbox.dir.join("broken.txt")).expect("symlink");
 
         let dir = fs::File::open(&sandbox.dir).expect("open directory");
-        let listing = String::from_utf8(render_autoindex(dir, "/f/").expect("list"))
-            .expect("utf-8 listing");
+        let listing =
+            String::from_utf8(render_autoindex(dir, "/f/").expect("list")).expect("utf-8 listing");
         assert!(
             listing.contains("broken.txt"),
             "the dead link is listed: {listing}"
@@ -2366,15 +2437,16 @@ mod tests {
 
         // At the site root there is nothing above to link to.
         let dir = fs::File::open(&sandbox.dir).expect("open directory");
-        let root = String::from_utf8(render_autoindex(dir, "/").expect("list"))
-            .expect("utf-8 listing");
+        let root =
+            String::from_utf8(render_autoindex(dir, "/").expect("list")).expect("utf-8 listing");
         assert!(!root.contains("<a href=\"../\">../</a>"));
 
         // Names that would break the link or the markup are encoded.
         sandbox.write("a&b c?q#d", "x");
         sandbox.write("100%.txt", "x");
         let dir = fs::File::open(&sandbox.dir).expect("open directory");
-        let listing = String::from_utf8(render_autoindex(dir, "/f/").expect("list")).expect("utf-8");
+        let listing =
+            String::from_utf8(render_autoindex(dir, "/f/").expect("list")).expect("utf-8");
         assert!(listing.contains("a%26b%20c%3Fq%23d"));
         assert!(listing.contains("100%25.txt"));
     }
@@ -2397,7 +2469,10 @@ mod tests {
         let listing = String::from_utf8(render_autoindex(dir, "/listed/").unwrap()).unwrap();
         assert!(listing.contains("original.txt"), "{listing}");
         assert!(!listing.contains("replacement.txt"), "{listing}");
-        assert!(listing.contains("<a href=\"link\" title=\"link\">link</a>"), "{listing}");
+        assert!(
+            listing.contains("<a href=\"link\" title=\"link\">link</a>"),
+            "{listing}"
+        );
         assert!(!listing.contains("<a href=\"link/\""), "{listing}");
         assert!(!listing.contains("<a href=\".\""), "{listing}");
     }
@@ -2408,7 +2483,11 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let sandbox = Sandbox::new("listing-bytes");
-        fs::write(sandbox.dir.join(OsStr::from_bytes(b"bad\xffname.txt")), b"x").unwrap();
+        fs::write(
+            sandbox.dir.join(OsStr::from_bytes(b"bad\xffname.txt")),
+            b"x",
+        )
+        .unwrap();
         let dir = fs::File::open(&sandbox.dir).unwrap();
         let listing = String::from_utf8(render_autoindex(dir, "/").unwrap()).unwrap();
         assert!(listing.contains("href=\"bad%FFname.txt\""), "{listing}");
@@ -2576,7 +2655,13 @@ mod tests {
                 .write()
                 .unwrap();
             // The canonical root is part of the key so switching the configured root misses.
-            let mut key = sandbox.dir.canonicalize().unwrap().as_os_str().as_bytes().to_vec();
+            let mut key = sandbox
+                .dir
+                .canonicalize()
+                .unwrap()
+                .as_os_str()
+                .as_bytes()
+                .to_vec();
             key.push(0);
             key.extend_from_slice(b"/current/");
             let entry = table.get_mut(&key).expect("one entry");

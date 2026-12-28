@@ -66,11 +66,7 @@ use crate::config::{
 use crate::limits::{Limiters, MAX_BUCKETS};
 use crate::pool::{Pools, build_pools};
 use crate::proxy::Orbweb;
-use crate::reload::{
-    Applier, ConfigWatcher, ReloadService, ReloadableTable, check_upgrade_sock, handover_begins,
-    handover_phase, signal_reload, sock_inode, upgrade_lock, upgrade_receiver_ready,
-    upgrade_source,
-};
+use crate::reload::{Applier, ConfigWatcher, ReloadService, ReloadableTable, signal_reload};
 use crate::router::SiteTable;
 use crate::tls::{AlpnPicker, CertPair, CertStore, Origin, SniSelector, install_site_certs};
 
@@ -97,7 +93,7 @@ enum Command {
         /// Detach into the background.
         #[arg(long)]
         daemon: bool,
-        /// Take listening sockets over from a running instance.
+        /// Hot upgrade is unavailable until an authenticated handoff protocol is implemented.
         #[arg(long)]
         upgrade: bool,
         /// Parse TLS material, bind every listener, then exit without serving.
@@ -271,16 +267,6 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     // can ever read back. Decided once here, because the answer cannot change without a restart.
     live::set_enabled(cfg.server.admin.is_some());
 
-    // The new process fetches the listening sockets from the old one over the upgrade socket,
-    // which pingora only implements on Linux. Without this the attempt dies inside bootstrap
-    // with a bare `ECONNREFUSED` and nothing says why.
-    if upgrade && !cfg!(target_os = "linux") {
-        return fail(vec![
-            "--upgrade hands listening sockets to the new process, which pingora supports on Linux only"
-                .to_string(),
-        ]);
-    }
-
     let daemon = cfg.server.daemon || daemon;
     warn_daemon_only(&cfg, daemon);
 
@@ -289,28 +275,14 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         Err(errors) => return fail(errors),
     };
     let mut server = Server::new_with_opt_and_conf(Some(launch.opt), launch.conf);
-    // Held until `bootstrap()` returns: that is when our receiving end has run, which is the window
-    // in which a second `--upgrade` could take the socket path out from under us.
-    let handover_lock = launch.handover_lock;
-    if let Some(pid) = launch.previous {
-        // Read before `bootstrap()` unlinks and rebinds the path: the file that is there now is
-        // either nothing or a leftover, and a *different* inode later is the proof we need.
-        let sock_before = sock_inode(Path::new(&launch.upgrade_sock));
-        handover_begins(pid);
-        watch_handover_phases(&server);
-        spawn_upgrade_signal(pid, &launch.upgrade_sock, sock_before);
-    }
     // With `--test` pingora exits 0 right after bootstrap.
     server.bootstrap();
-    // Do not replace the old process's pid until fd reception has succeeded.
     if !daemon {
         let pid_file = cfg.server.pid_file.as_deref().unwrap_or(DEFAULT_PID_FILE);
         if let Err(e) = write_pid_file(pid_file) {
             log::warn!("cannot write {pid_file}: {e}; `orbweb reload` will not find this process");
         }
     }
-    drop(handover_lock);
-
     log::info!(
         "config {}: {} listener(s), {} site(s), {} upstream(s), {} thread(s)",
         cfg.path.display(),
@@ -362,7 +334,9 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         // `apply` only ever runs for a *change*, so the configuration the process started with has
         // to be snapshotted here -- it is the thing a bad start afterwards falls back to.
         None => {
-            if let Err(why) = reload::write_last_good_checked(path, &reload::config_paths(&cfg, path), &cfg) {
+            if let Err(why) =
+                reload::write_last_good_checked(path, &reload::config_paths(&cfg, path), &cfg)
+            {
                 log::warn!("上一次能用的配置没写全({why})");
             }
         }
@@ -389,17 +363,10 @@ fn warn_daemon_only(cfg: &Config, daemon: bool) {
     }
 }
 
-/// How this process comes up: pingora's own `Opt`, our `ServerConf`, the instance we would take
-/// listeners from, and the socket those descriptors arrive on.
+/// How this process comes up: pingora's own `Opt` and our `ServerConf`.
 struct Launch {
     opt: Opt,
     conf: ServerConf,
-    /// The instance we are upgrading from, once we know there is one.
-    previous: Option<i32>,
-    upgrade_sock: String,
-    /// Held while the handover window is open, so a second `--upgrade` cannot start alongside this
-    /// one. Dropped as soon as our receiving end has run.
-    handover_lock: Option<std::fs::File>,
 }
 
 fn plan_launch(
@@ -408,6 +375,14 @@ fn plan_launch(
     upgrade: bool,
     test: bool,
 ) -> Result<Launch, Vec<String>> {
+    if upgrade {
+        return Err(vec![
+            "--upgrade is unavailable: the legacy listener handoff does not authenticate both \
+             processes; restart the service instead. A trusted manager and authenticated handoff \
+             protocol are required before hot upgrades can be enabled"
+                .to_string(),
+        ]);
+    }
     let pid_file = cfg
         .server
         .pid_file
@@ -446,41 +421,8 @@ fn plan_launch(
         ..ServerConf::default()
     };
 
-    // Who we are taking the listeners from, read before our own pid goes into that file. pingora's
-    // handover is push-based on the old side: it sends the descriptors only when it is told to
-    // upgrade, and nothing in pingora does the telling -- the supervisor is expected to `SIGQUIT`
-    // it (`SIGTERM` shuts it down without sending anything). So `--upgrade` with nothing running
-    // would wait for descriptors nobody is going to send, give up after a few seconds and exit;
-    // with something running it would wait just as long while the old process served on, both of
-    // them oblivious to the fact that the other was waiting.
-    let previous = if upgrade && !test {
-        upgrade_source(Path::new(&pid_file))
-    } else {
-        None
-    };
-    if upgrade && !test && previous.is_none() {
-        log::warn!(
-            "--upgrade: {} holds no running orbweb, so there is nothing to take listeners from; \
-             binding fresh instead",
-            pid_file
-        );
-    }
-    // A handover we cannot finish is worse than one we refuse to start: by the time the receiving
-    // end fails, the old process is already draining. Refuse first -- and refuse before our own pid
-    // goes into the pid file, so a refusal leaves nothing pointing at a process that never came up.
-    let handover_lock = if upgrade && !test {
-        if let Err(e) = check_upgrade_sock(Path::new(&upgrade_sock)) {
-            return Err(vec![e]);
-        }
-        match upgrade_lock(Path::new(&upgrade_sock)) {
-            Ok(lock) => Some(lock),
-            Err(e) => return Err(vec![e]),
-        }
-    } else {
-        None
-    };
     let opt = Opt {
-        upgrade: previous.is_some(),
+        upgrade: false,
         daemon,
         nocapture: false,
         test,
@@ -489,14 +431,8 @@ fn plan_launch(
     };
     // Pingora's own `--test` exits inside bootstrap before any socket is created, so the
     // preflight that actually catches an unparseable key or a busy port is ours.
-    preflight(cfg, test && !upgrade)?;
-    Ok(Launch {
-        opt,
-        conf,
-        previous,
-        upgrade_sock,
-        handover_lock,
-    })
+    preflight(cfg, test)?;
+    Ok(Launch { opt, conf })
 }
 
 /// The parts every service shares, allocated once before any of them is built.
@@ -645,7 +581,9 @@ fn build_listeners(
     for (idx, listen) in cfg.listen.iter().enumerate() {
         let sites = SiteTable::build(cfg, &listen.id)?;
         if let Some(epoch) = shared.cache_epoch.as_deref() {
-            sites.set_cache_epoch(epoch).map_err(|e| vec![e.to_string()])?;
+            sites
+                .set_cache_epoch(epoch)
+                .map_err(|e| vec![e.to_string()])?;
         }
         let table = Arc::new(ReloadableTable::new(
             listen.id.clone(),
@@ -659,7 +597,6 @@ fn build_listeners(
         let app = Orbweb::new(
             listen.id.clone(),
             table.clone(),
-            shared.pools.clone(),
             shared.limits.clone(),
             cfg.server.access_log.clone(),
             shared.cache,
@@ -839,68 +776,8 @@ fn add_background_services(
     // covers the flush-everything-before-we-exit duty for all three.
     server.add_service(background_service(
         "onexit",
-        onexit::ExitService::new(
-            cfg.server
-                .grace_period
-                .unwrap_or(Duration::from_secs(15)),
-        ),
+        onexit::ExitService::new(cfg.server.grace_period.unwrap_or(Duration::from_secs(15))),
     ));
-}
-
-/// Tell the process we are upgrading from that it may hand its listeners over, once our own
-/// receiving end can be reached.
-///
-/// It cannot be done inline: `Server::bootstrap()` blocks until the descriptors arrive, and they only
-/// arrive once the old process has been told to send them, so the signal has to come from a second
-/// thread. The old process keeps accepting until the handover has actually happened, so nothing is
-/// dropped while this thread waits.
-///
-/// The old process retries its `connect()` five times at one-second intervals, so a receiver that is
-/// merely *late* is fine. What is not fine is signalling a receiver that never appears at all: the
-/// old process would drain and exit while we cold-bind behind it, and the ports go empty in between.
-/// So wait for the socket to be ours (`upgrade_receiver_ready`) and give up on the signal if it never
-/// is -- then the old process keeps serving and this start-up fails loudly instead.
-fn spawn_upgrade_signal(previous: i32, upgrade_sock: &str, sock_before: Option<u64>) {
-    let sock = upgrade_sock.to_string();
-    std::thread::spawn(move || {
-        if !upgrade_receiver_ready(Path::new(&sock), sock_before, Duration::from_secs(5)) {
-            log::error!(
-                "--upgrade: no receiving end appeared on {sock} within 5s, so pid {previous} is not \
-                 signalled: it keeps the ports and this process will not take them over"
-            );
-            return;
-        }
-        match crate::reload::signal_upgrade(previous) {
-            Ok(()) => log::info!(
-                "upgrading from pid {previous}: it sends its listeners to {sock} and then exits; \
-                 a supervisor that prefers to signal it itself should send SIGQUIT, never SIGTERM"
-            ),
-            Err(e) => log::error!(
-                "--upgrade cannot signal pid {previous}: {e}; it keeps the ports and this process \
-                 gives up waiting for listeners nobody will send"
-            ),
-        }
-    });
-}
-
-/// Log and stamp every phase pingora moves through, so a handover can be read back from `/status`
-/// rather than transcribed from journald. Only started when there is something to take over: in a
-/// cold start the phases say nothing the start-up log does not already say.
-fn watch_handover_phases(server: &Server) {
-    let mut phases = server.watch_execution_phase();
-    std::thread::spawn(move || {
-        loop {
-            match phases.blocking_recv() {
-                Ok(phase) => {
-                    let name = format!("{phase:?}");
-                    log::info!("handover: entering {name}");
-                    handover_phase(&name);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            }
-        }
-    });
 }
 
 /// Record our pid so `orbweb reload` can signal this process.
@@ -1041,12 +918,32 @@ fn fail(errors: Vec<String>) -> ExitCode {
 }
 
 #[cfg(test)]
+mod upgrade_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_is_rejected_including_preflight() {
+        let yaml = "server:\n  mime_types: ''\nlisten:\n  - id: web\n    addr: 127.0.0.1:0\nsites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n    locations:\n      - path: /\n        return: 200\n";
+        let cfg =
+            Config::load_with(Path::new("upgrade-refusal.yaml"), &|_| Ok(yaml.into())).unwrap();
+        let errors = plan_launch(&cfg, false, true, false).err().unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("authenticate") && error.contains("restart"))
+        );
+        assert!(plan_launch(&cfg, false, true, true).is_err());
+        assert!(plan_launch(&cfg, false, false, false).is_ok());
+    }
+}
+
+#[cfg(test)]
 mod transport_timeout_tests {
     use std::time::Duration;
 
     use pingora::http::ResponseHeader;
-    use pingora::protocols::http::v1::server::HttpSession;
     use pingora::prelude::ErrorType;
+    use pingora::protocols::http::v1::server::HttpSession;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio::time::{sleep, timeout};
 
@@ -1054,7 +951,11 @@ mod transport_timeout_tests {
     async fn slow_header_is_closed_even_when_bytes_keep_arriving() {
         let (mut client, server) = duplex(1024);
         let mut session = HttpSession::new(Box::new(server));
-        session.set_request_header_timeouts(Some(Duration::from_millis(120)), Some(Duration::from_secs(1)), false);
+        session.set_request_header_timeouts(
+            Some(Duration::from_millis(120)),
+            Some(Duration::from_secs(1)),
+            false,
+        );
         let task = tokio::spawn(async move { session.read_request().await });
         client.write_all(b"GET / HTTP/1.1\r\nHost: ").await.unwrap();
         for _ in 0..5 {
@@ -1063,7 +964,11 @@ mod transport_timeout_tests {
                 break;
             }
         }
-        let error = timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap_err();
+        let error = timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
         assert!(matches!(error.etype, ErrorType::ReadTimedout));
         let mut byte = [0; 1];
         assert_eq!(client.read(&mut byte).await.unwrap(), 0);
@@ -1073,9 +978,20 @@ mod transport_timeout_tests {
     async fn reused_connection_closes_after_idle_timeout() {
         let (mut client, server) = duplex(1024);
         let mut session = HttpSession::new(Box::new(server));
-        session.set_request_header_timeouts(Some(Duration::from_secs(1)), Some(Duration::from_millis(60)), true);
+        session.set_request_header_timeouts(
+            Some(Duration::from_secs(1)),
+            Some(Duration::from_millis(60)),
+            true,
+        );
         let task = tokio::spawn(async move { session.read_request().await });
-        assert!(timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap().is_none());
+        assert!(
+            timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
         let mut byte = [0; 1];
         assert_eq!(client.read(&mut byte).await.unwrap(), 0);
     }
@@ -1093,12 +1009,21 @@ mod transport_timeout_tests {
             }
             body
         });
-        client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n").await.unwrap();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n")
+            .await
+            .unwrap();
         for byte in b"data" {
             sleep(Duration::from_millis(90)).await;
             client.write_all(&[*byte]).await.unwrap();
         }
-        assert_eq!(timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), b"data");
+        assert_eq!(
+            timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            b"data"
+        );
     }
 
     #[tokio::test]
@@ -1106,14 +1031,25 @@ mod transport_timeout_tests {
         let (mut client, server) = duplex(1024);
         let mut session = HttpSession::new(Box::new(server));
         session.set_read_timeout(Some(Duration::from_millis(100)));
-        client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n").await.unwrap();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n")
+            .await
+            .unwrap();
         session.read_request().await.unwrap();
         // Cancel a pending read as the proxy's select loop does, then model a
         // longer pause while it is applying backpressure to the upstream.
-        assert!(timeout(Duration::from_millis(20), session.read_body_bytes()).await.is_err());
+        assert!(
+            timeout(Duration::from_millis(20), session.read_body_bytes())
+                .await
+                .is_err()
+        );
         sleep(Duration::from_millis(150)).await;
         client.write_all(b"x").await.unwrap();
-        let body = timeout(Duration::from_secs(1), session.read_body_bytes()).await.unwrap().unwrap().unwrap();
+        let body = timeout(Duration::from_secs(1), session.read_body_bytes())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(&body[..], b"x");
     }
 
@@ -1126,8 +1062,15 @@ mod transport_timeout_tests {
             session.read_request().await.unwrap();
             session.read_body_bytes().await
         });
-        client.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n").await.unwrap();
-        let error = timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap_err();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n")
+            .await
+            .unwrap();
+        let error = timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
         assert!(matches!(error.etype, ErrorType::ReadTimedout));
         let mut byte = [0; 1];
         assert_eq!(client.read(&mut byte).await.unwrap(), 0);
@@ -1141,8 +1084,15 @@ mod transport_timeout_tests {
             header.insert_header("x-large", "x".repeat(1024)).unwrap();
             session.write_response_header(Box::new(header)).await
         });
-        client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
-        let error = timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap_err();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
+        let error = timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
         assert!(matches!(error.etype, ErrorType::WriteTimedout));
         let mut output = Vec::new();
         client.read_to_end(&mut output).await.unwrap();
@@ -1158,20 +1108,34 @@ mod transport_timeout_tests {
             session.read_request().await.unwrap();
             let mut header = ResponseHeader::build(200, None).unwrap();
             header.insert_header("content-length", "256").unwrap();
-            session.write_response_header(Box::new(header)).await.unwrap();
+            session
+                .write_response_header(Box::new(header))
+                .await
+                .unwrap();
             session.write_body(&[b'x'; 256]).await.unwrap();
             session.finish_body().await.unwrap();
         });
-        client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+            .await
+            .unwrap();
         let mut output = Vec::new();
         let mut buf = [0; 16];
         loop {
-            let n = timeout(Duration::from_secs(2), client.read(&mut buf)).await.unwrap().unwrap();
-            if n == 0 { break; }
+            let n = timeout(Duration::from_secs(2), client.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if n == 0 {
+                break;
+            }
             output.extend_from_slice(&buf[..n]);
             sleep(Duration::from_millis(30)).await;
         }
-        timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
         let split = output.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
         assert_eq!(&output[split..], &[b'x'; 256]);
     }
@@ -1190,7 +1154,10 @@ mod transport_timeout_tests {
             while let Some(event) = server::HttpSession::from_h2_conn(
                 &mut connection,
                 std::sync::Arc::new(Digest::default()),
-            ).await.unwrap() {
+            )
+            .await
+            .unwrap()
+            {
                 if let H2Accept::Session(mut session) = event {
                     if session.req_header().uri.path() == "/slow" {
                         let result_tx = result_tx.take().unwrap();
@@ -1200,7 +1167,12 @@ mod transport_timeout_tests {
                             let _ = result_tx.send(matches!(error.etype, ErrorType::ReadTimedout));
                         });
                     } else {
-                        session.write_response_header(Box::new(ResponseHeader::build(200, None).unwrap()), true).unwrap();
+                        session
+                            .write_response_header(
+                                Box::new(ResponseHeader::build(200, None).unwrap()),
+                                true,
+                            )
+                            .unwrap();
                     }
                 }
             }
@@ -1208,14 +1180,29 @@ mod transport_timeout_tests {
         let (client, connection) = h2::client::handshake(client_io).await.unwrap();
         let client_driver = tokio::spawn(connection);
         let mut client = client.ready().await.unwrap();
-        let slow = http::Request::builder().method("POST").uri("https://a/slow").body(()).unwrap();
+        let slow = http::Request::builder()
+            .method("POST")
+            .uri("https://a/slow")
+            .body(())
+            .unwrap();
         let (_slow_response, _slow_body) = client.send_request(slow, false).unwrap();
         let mut client = client.ready().await.unwrap();
-        let fast = http::Request::builder().uri("https://a/fast").body(()).unwrap();
+        let fast = http::Request::builder()
+            .uri("https://a/fast")
+            .body(())
+            .unwrap();
         let (fast_response, _) = client.send_request(fast, true).unwrap();
-        let response = timeout(Duration::from_secs(1), fast_response).await.unwrap().unwrap();
+        let response = timeout(Duration::from_secs(1), fast_response)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
-        assert!(timeout(Duration::from_secs(1), result_rx).await.unwrap().unwrap());
+        assert!(
+            timeout(Duration::from_secs(1), result_rx)
+                .await
+                .unwrap()
+                .unwrap()
+        );
         drop(client);
         client_driver.abort();
         server.abort();
@@ -1235,13 +1222,23 @@ mod transport_timeout_tests {
             while let Some(event) = server::HttpSession::from_h2_conn(
                 &mut connection,
                 std::sync::Arc::new(Digest::default()),
-            ).await.unwrap() {
+            )
+            .await
+            .unwrap()
+            {
                 if let H2Accept::Session(mut session) = event {
                     let done_tx = done_tx.take().unwrap();
                     tokio::spawn(async move {
                         session.set_write_timeout(Some(Duration::from_millis(400)));
-                        session.write_response_header(Box::new(ResponseHeader::build(200, None).unwrap()), false).unwrap();
-                        let result = session.write_body(bytes::Bytes::from(vec![b'x'; 320 * 1024]), true).await;
+                        session
+                            .write_response_header(
+                                Box::new(ResponseHeader::build(200, None).unwrap()),
+                                false,
+                            )
+                            .unwrap();
+                        let result = session
+                            .write_body(bytes::Bytes::from(vec![b'x'; 320 * 1024]), true)
+                            .await;
                         let _ = done_tx.send(result.is_ok());
                     });
                 }
@@ -1250,9 +1247,16 @@ mod transport_timeout_tests {
         let (client, connection) = h2::client::handshake(client_io).await.unwrap();
         let client_driver = tokio::spawn(connection);
         let mut client = client.ready().await.unwrap();
-        let request = http::Request::builder().uri("https://a/download").body(()).unwrap();
+        let request = http::Request::builder()
+            .uri("https://a/download")
+            .body(())
+            .unwrap();
         let (response, _) = client.send_request(request, true).unwrap();
-        let mut body = timeout(Duration::from_secs(2), response).await.unwrap().unwrap().into_body();
+        let mut body = timeout(Duration::from_secs(2), response)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_body();
         let mut received = 0;
         while let Some(chunk) = timeout(Duration::from_secs(2), body.data()).await.unwrap() {
             let chunk = chunk.unwrap();
@@ -1262,7 +1266,12 @@ mod transport_timeout_tests {
             sleep(Duration::from_millis(60)).await;
         }
         assert_eq!(received, 320 * 1024);
-        assert!(timeout(Duration::from_secs(2), done_rx).await.unwrap().unwrap());
+        assert!(
+            timeout(Duration::from_secs(2), done_rx)
+                .await
+                .unwrap()
+                .unwrap()
+        );
         drop(client);
         client_driver.abort();
         server.abort();
@@ -1277,15 +1286,29 @@ mod transport_timeout_tests {
             session.read_request().await.unwrap();
             let mut header = ResponseHeader::build(101, None).unwrap();
             header.set_version(http::Version::HTTP_11);
-            session.write_response_header(Box::new(header)).await.unwrap();
+            session
+                .write_response_header(Box::new(header))
+                .await
+                .unwrap();
             session.read_body_bytes().await.unwrap().unwrap()
         });
-        client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
+        client
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
         let mut response = [0; 128];
         let n = client.read(&mut response).await.unwrap();
         assert!(response[..n].starts_with(b"HTTP/1.1 101"));
         sleep(Duration::from_millis(150)).await;
         client.write_all(b"hello").await.unwrap();
-        assert_eq!(&timeout(Duration::from_secs(1), task).await.unwrap().unwrap()[..], b"hello");
+        assert_eq!(
+            &timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()[..],
+            b"hello"
+        );
     }
 }

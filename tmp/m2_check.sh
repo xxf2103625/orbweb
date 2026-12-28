@@ -1096,10 +1096,8 @@ want 'the redirected location serves normally over TLS' \
 want 'an explicit rewrite is the more specific instruction' "$(hdrs part.test /both | grep '^location:')" 'location: /plain'
 want 'and it stays the status that was written' "$(status part.test /both)" "302"
 
-# fd handover is a Linux-only pingora feature; elsewhere orbweb must say so up front
-if [ "$(uname -s)" != Linux ]; then
-  has "--upgrade names its platform limit" "$($BIN run -c $CFG --upgrade 2>&1)" "Linux only"
-fi
+# No process may start the legacy unauthenticated fd handover.
+has "--upgrade refuses the unauthenticated handover" "$($BIN run -c $CFG --upgrade 2>&1)" "does not authenticate"
 
 # --- hot reload --------------------------------------------------------------
 python3 - <<'PY'

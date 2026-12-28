@@ -128,7 +128,15 @@ pub fn variant_key(headers: &http::HeaderMap, vary: &[http::HeaderName]) -> Stri
 
 /// The primary key remains a URL for management purges; the tag isolates its owners and generation.
 pub fn namespace_tag(listener: &str, site: &str, generation: &str) -> String {
-    format!("N2:{}:{}{}:{}{}:{}", listener.len(), listener, site.len(), site, generation.len(), generation)
+    format!(
+        "N2:{}:{}{}:{}{}:{}",
+        listener.len(),
+        listener,
+        site.len(),
+        site,
+        generation.len(),
+        generation
+    )
 }
 
 /// Match a site across listeners and configuration generations without interpreting the URL.
@@ -140,7 +148,9 @@ pub fn tag_for_site(mut tag: &str, site: &str) -> bool {
         *input = rest.get(length..)?;
         Some(value)
     }
-    let Some(rest) = tag.strip_prefix("N2:") else { return false; };
+    let Some(rest) = tag.strip_prefix("N2:") else {
+        return false;
+    };
     tag = rest;
     field(&mut tag).is_some() && field(&mut tag) == Some(site)
 }
@@ -169,8 +179,12 @@ fn coding_quality(headers: &http::HeaderMap, coding: &str) -> u16 {
             return None;
         }
         let mut n = 0u16;
-        for b in fraction.bytes() { n = n * 10 + u16::from(b - b'0'); }
-        for _ in fraction.len()..3 { n *= 10; }
+        for b in fraction.bytes() {
+            n = n * 10 + u16::from(b - b'0');
+        }
+        for _ in fraction.len()..3 {
+            n *= 10;
+        }
         match whole {
             "0" => Some(n),
             "1" if n == 0 => Some(1000),
@@ -180,28 +194,43 @@ fn coding_quality(headers: &http::HeaderMap, coding: &str) -> u16 {
     let mut explicit: Option<u16> = None;
     let mut wildcard: Option<u16> = None;
     for value in headers.get_all(http::header::ACCEPT_ENCODING) {
-        let Ok(raw) = value.to_str() else { return 0; };
+        let Ok(raw) = value.to_str() else {
+            return 0;
+        };
         for item in raw.split(',') {
             let mut parts = item.trim().split(';');
             let name = parts.next().unwrap_or("").trim();
             let mut q = Some(1000);
             let mut seen = false;
             for parameter in parts {
-                let Some((key, value)) = parameter.trim().split_once('=') else { q = None; break; };
-                if seen || !key.trim().eq_ignore_ascii_case("q") { q = None; break; }
+                let Some((key, value)) = parameter.trim().split_once('=') else {
+                    q = None;
+                    break;
+                };
+                if seen || !key.trim().eq_ignore_ascii_case("q") {
+                    q = None;
+                    break;
+                }
                 seen = true;
                 q = quality(value.trim());
             }
             let q = q.unwrap_or(0);
-            let slot = if name.eq_ignore_ascii_case(coding) { &mut explicit }
-                else if name == "*" { &mut wildcard } else { continue };
+            let slot = if name.eq_ignore_ascii_case(coding) {
+                &mut explicit
+            } else if name == "*" {
+                &mut wildcard
+            } else {
+                continue;
+            };
             *slot = Some(slot.map_or(q, |old| old.min(q)));
         }
     }
     if coding == "identity" {
         return explicit.unwrap_or(if wildcard == Some(0) { 0 } else { 1000 });
     }
-    if !headers.contains_key(http::header::ACCEPT_ENCODING) { return 1000; }
+    if !headers.contains_key(http::header::ACCEPT_ENCODING) {
+        return 1000;
+    }
     explicit.or(wildcard).unwrap_or(0)
 }
 
@@ -209,16 +238,24 @@ pub(crate) fn identity_allowed(headers: &http::HeaderMap) -> bool {
     coding_quality(headers, "identity") > 0
 }
 
-pub(crate) fn response_encoding_allowed(request: &http::HeaderMap, response: &http::HeaderMap) -> bool {
+pub(crate) fn response_encoding_allowed(
+    request: &http::HeaderMap,
+    response: &http::HeaderMap,
+) -> bool {
     if !response.contains_key(http::header::CONTENT_ENCODING) {
         return identity_allowed(request);
     }
-    response.get_all(http::header::CONTENT_ENCODING).iter().all(|value| {
-        value.to_str().ok().is_some_and(|text| text.split(',').all(|coding| {
-            let coding = coding.trim();
-            !coding.is_empty() && coding_quality(request, coding) > 0
-        }))
-    })
+    response
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| {
+            value.to_str().ok().is_some_and(|text| {
+                text.split(',').all(|coding| {
+                    let coding = coding.trim();
+                    !coding.is_empty() && coding_quality(request, coding) > 0
+                })
+            })
+        })
 }
 
 impl Codings {
@@ -242,10 +279,18 @@ impl Codings {
                 Some((_, q)) if q >= next.1 => best,
                 _ => Some(next),
             });
-        let identity_explicit = headers.get_all(http::header::ACCEPT_ENCODING).iter()
+        let identity_explicit = headers
+            .get_all(http::header::ACCEPT_ENCODING)
+            .iter()
             .filter_map(|value| value.to_str().ok())
             .flat_map(|value| value.split(','))
-            .any(|item| item.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("identity"));
+            .any(|item| {
+                item.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("identity")
+            });
         if identity_explicit && best.is_some_and(|(_, q)| coding_quality(headers, "identity") > q) {
             None
         } else {
@@ -276,6 +321,7 @@ pub fn encoding_class(headers: &http::HeaderMap, codings: Codings) -> Option<Str
 /// The host a stored key was built from: the text between `//` and the next `/`, `?` or `#`, with
 /// userinfo and port removed. `None` when the text is not a key at all, which is a stored entry
 /// nobody asked for — never a host match.
+#[cfg(test)]
 pub fn url_host(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
     let authority = rest
@@ -309,7 +355,13 @@ pub fn decide(
     resp: &ResponseHeader,
     authorization_present: bool,
 ) -> RespCacheable {
-    decide_at(policy, resp, authorization_present, SystemTime::now(), Duration::ZERO)
+    decide_at(
+        policy,
+        resp,
+        authorization_present,
+        SystemTime::now(),
+        Duration::ZERO,
+    )
 }
 
 pub(crate) fn decide_at(
@@ -372,14 +424,20 @@ pub(crate) fn decide_at(
         .map(|secs| Duration::from_secs(secs as u64));
     let no_cache = control.as_ref().is_some_and(|c| c.no_cache());
     let must_revalidate = control.as_ref().is_some_and(|c| c.must_revalidate());
-    let date = resp.headers.get(http::header::DATE)
+    let date = resp
+        .headers
+        .get(http::header::DATE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| chrono::DateTime::parse_from_rfc2822(v).ok())
         .map(SystemTime::from)
         .unwrap_or(now);
     let mut age = Duration::ZERO;
     for value in resp.headers.get_all(http::header::AGE) {
-        let Some(seconds) = value.to_str().ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
+        let Some(seconds) = value
+            .to_str()
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        else {
             return uncacheable("invalid age");
         };
         age = age.max(Duration::from_secs(seconds));
@@ -410,11 +468,16 @@ pub(crate) fn decide_at(
         None if no_cache && control.is_some() => Duration::ZERO,
         None => return RespCacheable::Uncacheable(NoCacheReason::OriginNotCache),
     };
-    let lifetime = if no_cache { Duration::ZERO } else { ttl.min(policy.max_ttl) };
+    let lifetime = if no_cache {
+        Duration::ZERO
+    } else {
+        ttl.min(policy.max_ttl)
+    };
     let fresh_until = if current_age <= lifetime {
         now.checked_add(lifetime - current_age).unwrap_or(now)
     } else {
-        now.checked_sub(current_age - lifetime).unwrap_or(SystemTime::UNIX_EPOCH)
+        now.checked_sub(current_age - lifetime)
+            .unwrap_or(SystemTime::UNIX_EPOCH)
     };
     // RFC 9111 §4.2.4 lets an override in the stored response forbid serving it stale at all.
     // `must-revalidate` and `proxy-revalidate` demand a check with the origin, and serving a body
@@ -448,7 +511,8 @@ pub(crate) fn decide_at(
 
     RespCacheable::Cacheable(CacheMeta::new(
         fresh_until,
-        now.checked_sub(current_age).unwrap_or(SystemTime::UNIX_EPOCH),
+        now.checked_sub(current_age)
+            .unwrap_or(SystemTime::UNIX_EPOCH),
         stale_while_revalidate.as_secs() as u32,
         stale_if_error.as_secs() as u32,
         strip_listed_headers(resp, control.as_ref()),
@@ -507,9 +571,13 @@ pub trait Store: Storage + Send + Sync {
     fn entry_count(&self) -> usize;
     /// Drop every stored response whose key text `matches` accepts, reporting how many went and how
     /// many bytes came back.
+    #[cfg(test)]
     fn purge_matching(&self, matches: &(dyn Fn(&str) -> bool + Sync)) -> (usize, usize);
     /// Purge by URL and internal tag, for site-scoped invalidation.
-    fn purge_matching_scoped(&self, matches: &(dyn Fn(&str, &str) -> bool + Sync)) -> (usize, usize);
+    fn purge_matching_scoped(
+        &self,
+        matches: &(dyn Fn(&str, &str) -> bool + Sync),
+    ) -> (usize, usize);
 }
 
 impl Store for MemoryCache {
@@ -537,11 +605,15 @@ impl Store for MemoryCache {
         MemoryCache::entry_count(self)
     }
 
+    #[cfg(test)]
     fn purge_matching(&self, matches: &(dyn Fn(&str) -> bool + Sync)) -> (usize, usize) {
         MemoryCache::purge_matching(self, matches)
     }
 
-    fn purge_matching_scoped(&self, matches: &(dyn Fn(&str, &str) -> bool + Sync)) -> (usize, usize) {
+    fn purge_matching_scoped(
+        &self,
+        matches: &(dyn Fn(&str, &str) -> bool + Sync),
+    ) -> (usize, usize) {
         self.purge_scoped_with(matches, &mut |_| {})
     }
 }
@@ -552,7 +624,9 @@ pub(crate) type MapKey = ([u8; 16], Box<str>);
 
 pub(crate) fn map_key(key: &impl CacheHashKey) -> MapKey {
     let tag = key.user_tag();
-    let stored = tag.split_once('#').filter(|(version, _)| version.parse::<u64>().is_ok())
+    let stored = tag
+        .split_once('#')
+        .filter(|(version, _)| version.parse::<u64>().is_ok())
         .map_or(tag, |(_, tag)| tag);
     (key.primary_bin(), stored.into())
 }
@@ -710,8 +784,14 @@ impl MemoryCache {
     }
 
     fn remove_if_same(&self, key: &MapKey, expected: &Arc<Entry>) -> bool {
-        let Ok(mut guard) = self.entries.lock() else { return false; };
-        if !guard.map.get(key).is_some_and(|entry| Arc::ptr_eq(entry, expected)) {
+        let Ok(mut guard) = self.entries.lock() else {
+            return false;
+        };
+        if !guard
+            .map
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(entry, expected))
+        {
             return false;
         }
         if let Some(entry) = guard.map.remove(key) {
@@ -748,12 +828,14 @@ impl MemoryCache {
     /// The question has to be one the text can answer — this URL, this URL as a prefix, this host.
     /// Who is asking (a site, a tenant, a deploy) is decided by the caller, which is the only place
     /// that knows what a name means.
+    #[cfg(test)]
     pub fn purge_matching(&self, matches: impl Fn(&str) -> bool + Sync) -> (usize, usize) {
         self.purge_scoped_with(&|url, _| matches(url), &mut |_| {})
     }
 
     /// [`Self::purge_matching`] with a word for each key that went, so the disk backend can delete
     /// the file behind it.
+    #[cfg(test)]
     pub(crate) fn purge_matching_with(
         &self,
         matches: &(dyn Fn(&str) -> bool + Sync),
@@ -767,7 +849,9 @@ impl MemoryCache {
         matches: &(dyn Fn(&str, &str) -> bool + Sync),
         on_victim: &mut dyn FnMut(&MapKey),
     ) -> (usize, usize) {
-        let Ok(_publish) = self.publish_lock.lock() else { return (0, 0); };
+        let Ok(_publish) = self.publish_lock.lock() else {
+            return (0, 0);
+        };
         self.purge_version.fetch_add(1, Ordering::AcqRel);
         let Ok(mut table) = self.entries.lock() else {
             return (0, 0);
@@ -864,20 +948,46 @@ struct FillBudget {
 
 impl FillBudget {
     fn new(limit: usize) -> Self {
-        Self { bytes: AtomicUsize::new(0), active: AtomicUsize::new(0), rejected: AtomicU64::new(0), discarded: AtomicU64::new(0), limit }
+        Self {
+            bytes: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            rejected: AtomicU64::new(0),
+            discarded: AtomicU64::new(0),
+            limit,
+        }
     }
 
     fn stats(&self) -> (usize, usize, u64, u64) {
-        (self.bytes.load(Ordering::Relaxed), self.active.load(Ordering::Relaxed),
-         self.rejected.load(Ordering::Relaxed), self.discarded.load(Ordering::Relaxed))
+        (
+            self.bytes.load(Ordering::Relaxed),
+            self.active.load(Ordering::Relaxed),
+            self.rejected.load(Ordering::Relaxed),
+            self.discarded.load(Ordering::Relaxed),
+        )
     }
 
     fn acquire(&'static self) -> Option<FillLease> {
-        if self.active.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n < 128).then_some(n + 1)).is_err() {
+        if !reserve_atomic(&self.active, 1, 128) {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        Some(FillLease { budget: self, bytes: 0 })
+        Some(FillLease {
+            budget: self,
+            bytes: 0,
+        })
+    }
+}
+
+fn reserve_atomic(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = current.checked_add(amount).filter(|next| *next <= limit) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
     }
 }
 
@@ -888,9 +998,7 @@ struct FillLease {
 
 impl FillLease {
     fn reserve(&mut self, amount: usize) -> bool {
-        if self.budget.bytes.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-            n.checked_add(amount).filter(|n| *n <= self.budget.limit)
-        }).is_err() {
+        if !reserve_atomic(&self.budget.bytes, amount, self.budget.limit) {
             self.budget.rejected.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -919,8 +1027,12 @@ struct DiscardMiss;
 
 #[async_trait]
 impl HandleMiss for DiscardMiss {
-    async fn write_body(&mut self, _data: Bytes, _eof: bool) -> Result<()> { Ok(()) }
-    async fn finish(self: Box<Self>) -> Result<MissFinishType> { Ok(MissFinishType::Created(0)) }
+    async fn write_body(&mut self, _data: Bytes, _eof: bool) -> Result<()> {
+        Ok(())
+    }
+    async fn finish(self: Box<Self>) -> Result<MissFinishType> {
+        Ok(MissFinishType::Created(0))
+    }
 }
 
 /// The process-wide cache. pingora's [`Storage`] takes `&'static self`, and there is exactly one
@@ -988,24 +1100,37 @@ pub fn handle() -> Option<&'static dyn Store> {
 fn random_generation() -> std::result::Result<String, String> {
     use std::fmt::Write;
     let mut random = [0u8; 16];
-    openssl::rand::rand_bytes(&mut random).map_err(|e| format!("cache generation randomness: {e}"))?;
+    openssl::rand::rand_bytes(&mut random)
+        .map_err(|e| format!("cache generation randomness: {e}"))?;
     let mut result = String::with_capacity(32);
-    for byte in random { let _ = write!(result, "{byte:02x}"); }
+    for byte in random {
+        let _ = write!(result, "{byte:02x}");
+    }
     Ok(result)
 }
 
 /// Prepare an isolated generation before committing a configuration. Failure must abort publication.
-pub fn prepare_generation(cfg: &crate::config::Config) -> std::result::Result<Option<String>, String> {
-    let Some(store) = handle() else { return Ok(None); };
-    store.generation(&crate::router::cache_fingerprint(cfg), true).map(Some)
+pub fn prepare_generation(
+    cfg: &crate::config::Config,
+) -> std::result::Result<Option<String>, String> {
+    let Some(store) = handle() else {
+        return Ok(None);
+    };
+    store
+        .generation(&crate::router::cache_fingerprint(cfg), true)
+        .map(Some)
 }
 
 /// Recover the last matching generation at startup, or persist a new one on mismatch.
 pub fn load_generation(cfg: &crate::config::Config) -> std::result::Result<Option<String>, String> {
-    let Some(store) = handle() else { return Ok(None); };
+    let Some(store) = handle() else {
+        return Ok(None);
+    };
     // Configured CA bytes are part of the immutable config snapshot and its fingerprint. System
     // roots use the trust decision made when the response was filled, within its cache lifetime.
-    store.generation(&crate::router::cache_fingerprint(cfg), false).map(Some)
+    store
+        .generation(&crate::router::cache_fingerprint(cfg), false)
+        .map(Some)
 }
 
 /// `X-Cache` for a proxied response: what the cache did for this request, in the vocabulary
@@ -1031,7 +1156,9 @@ impl Storage for MemoryCache {
         key: &CacheKey,
         _trace: &SpanHandle,
     ) -> Result<Option<(CacheMeta, HitHandler)>> {
-        if key_version(key).is_some_and(|version| version != self.purge_version.load(Ordering::Acquire)) {
+        if key_version(key)
+            .is_some_and(|version| version != self.purge_version.load(Ordering::Acquire))
+        {
             return Ok(None);
         }
         let entry = match self.get(&map_key(key)) {
@@ -1063,7 +1190,9 @@ impl Storage for MemoryCache {
         meta: &CacheMeta,
         _trace: &SpanHandle,
     ) -> Result<MissHandler> {
-        let Some(lease) = self.fill.acquire() else { return Ok(Box::new(DiscardMiss)); };
+        let Some(lease) = self.fill.acquire() else {
+            return Ok(Box::new(DiscardMiss));
+        };
         // Serialised now, while the caller still holds the meta: `finish` only gets `self`.
         let meta = meta.serialize()?;
         Ok(Box::new(Miss {
@@ -1088,7 +1217,9 @@ impl Storage for MemoryCache {
             PurgeTarget::Active(key) => map_key(key),
             PurgeTarget::Exact(entry) => map_key(entry.key()),
         };
-        let Ok(_publish) = self.publish_lock.lock() else { return Ok(PurgeOutcome::NotFound); };
+        let Ok(_publish) = self.publish_lock.lock() else {
+            return Ok(PurgeOutcome::NotFound);
+        };
         self.purge_version.fetch_add(1, Ordering::AcqRel);
         if self.remove(&key) {
             Ok(PurgeOutcome::Purged(None))
@@ -1103,8 +1234,12 @@ impl Storage for MemoryCache {
         meta: &CacheMeta,
         _trace: &SpanHandle,
     ) -> Result<bool> {
-        let Ok(_publish) = self.publish_lock.lock() else { return Ok(false); };
-        if key_version(key).is_some_and(|version| version != self.purge_version.load(Ordering::Acquire)) {
+        let Ok(_publish) = self.publish_lock.lock() else {
+            return Ok(false);
+        };
+        if key_version(key)
+            .is_some_and(|version| version != self.purge_version.load(Ordering::Acquire))
+        {
             return Ok(false);
         }
         Ok(self.replace_meta(&map_key(key), meta))
@@ -1211,7 +1346,9 @@ impl HandleMiss for Miss {
             return Ok(());
         }
         if required > self.body.capacity() {
-            let capacity = required.max(self.body.capacity().saturating_mul(2)).min(self.store.max_object);
+            let capacity = required
+                .max(self.body.capacity().saturating_mul(2))
+                .min(self.store.max_object);
             if !self.lease.reserve(capacity) {
                 self.lease.discard();
                 self.body = Vec::new();
@@ -1250,7 +1387,9 @@ impl HandleMiss for Miss {
             // a zero size keeps the cache layer's own accounting honest.
             return Ok(MissFinishType::Created(0));
         }
-        let Ok(_publish) = self.store.publish_lock.lock() else { return Ok(MissFinishType::Created(0)); };
+        let Ok(_publish) = self.store.publish_lock.lock() else {
+            return Ok(MissFinishType::Created(0));
+        };
         if self.version != self.store.purge_version.load(Ordering::Acquire) {
             self.lease.discard();
             return Ok(MissFinishType::Created(0));
@@ -1258,7 +1397,12 @@ impl HandleMiss for Miss {
         // Bytes retains the Vec allocation, so charge unused capacity instead of reallocating it.
         let extra = self.body.capacity() - self.body.len();
         let stored = self.store.put_with(
-            self.key, self.primary, self.meta, Bytes::from(self.body), extra, &mut |_| {},
+            self.key,
+            self.primary,
+            self.meta,
+            Bytes::from(self.body),
+            extra,
+            &mut |_| {},
         );
         Ok(MissFinishType::Created(stored))
     }
@@ -2065,7 +2209,8 @@ mod tests {
 
     #[tokio::test]
     async fn purge_prevents_old_fill_from_reappearing() {
-        static STORE: std::sync::LazyLock<MemoryCache> = std::sync::LazyLock::new(|| MemoryCache::new(4096, 1024));
+        static STORE: std::sync::LazyLock<MemoryCache> =
+            std::sync::LazyLock::new(|| MemoryCache::new(4096, 1024));
         let store: &'static MemoryCache = &STORE;
         let key = CacheKey::new(b"https://example.test/a".to_vec(), "0#N2:1:l1:s1:g");
         let mut miss = Box::new(Miss {
@@ -2078,9 +2223,14 @@ mod tests {
             too_big: false,
             store,
         });
-        miss.write_body(Bytes::from_static(b"old response"), false).await.unwrap();
+        miss.write_body(Bytes::from_static(b"old response"), false)
+            .await
+            .unwrap();
         store.purge_matching(|url| url == "https://example.test/a");
-        assert!(matches!(miss.finish().await.unwrap(), MissFinishType::Created(0)));
+        assert!(matches!(
+            miss.finish().await.unwrap(),
+            MissFinishType::Created(0)
+        ));
         assert!(store.get(&map_key(&key)).is_none());
         assert_eq!(store.fill.stats().0, 0);
         assert_eq!(store.fill.stats().1, 0);
@@ -2088,7 +2238,8 @@ mod tests {
 
     #[test]
     fn concurrent_fill_reservations_release_on_drop() {
-        static BUDGET: std::sync::LazyLock<FillBudget> = std::sync::LazyLock::new(|| FillBudget::new(100));
+        static BUDGET: std::sync::LazyLock<FillBudget> =
+            std::sync::LazyLock::new(|| FillBudget::new(100));
         let budget = &*BUDGET;
         let mut first = budget.acquire().unwrap();
         let mut second = budget.acquire().unwrap();
@@ -2103,18 +2254,28 @@ mod tests {
 
     #[test]
     fn encoding_quality_and_cache_variants() {
-        let codings = Codings { br: Some(4), zstd: Some(3), gzip: Some(6) };
+        let codings = Codings {
+            br: Some(4),
+            zstd: Some(3),
+            gzip: Some(6),
+        };
         let h = |value: &str| request_headers(&[("accept-encoding", value)]);
         assert_eq!(codings.produced(&h("gzip;q=0")), None);
         assert_eq!(codings.produced(&h("gzip;q=0.9, br;q=0.2")), Some("gzip"));
         assert_eq!(codings.produced(&h("gzip;q=0.5, identity;q=1")), None);
         assert_eq!(codings.produced(&h("*;q=0.5, br;q=0")), Some("zstd"));
         assert_eq!(codings.produced(&h("gzip;q=garbage")), None);
-        assert_eq!(codings.offer(&h("gzip;q=0.9, br;q=0.2")), Some("gzip".into()));
+        assert_eq!(
+            codings.offer(&h("gzip;q=0.9, br;q=0.2")),
+            Some("gzip".into())
+        );
         assert!(!identity_allowed(&h("identity;q=0, *;q=0")));
         assert!(identity_allowed(&h("gzip;q=0")));
         assert!(identity_allowed(&request_headers(&[])));
-        assert_ne!(encoding_class(&h("gzip;q=0"), codings), encoding_class(&h("gzip"), codings));
+        assert_ne!(
+            encoding_class(&h("gzip;q=0"), codings),
+            encoding_class(&h("gzip"), codings)
+        );
     }
 
     #[test]
@@ -2132,7 +2293,9 @@ mod tests {
         let keys = [&absent, &dash, &empty, &multiple, &opaque_a, &opaque_b]
             .map(|headers| variant_key(headers, &vary));
         for (i, key) in keys.iter().enumerate() {
-            for other in &keys[i + 1..] { assert_ne!(key, other); }
+            for other in &keys[i + 1..] {
+                assert_ne!(key, other);
+            }
         }
     }
 
@@ -2143,7 +2306,10 @@ mod tests {
         assert_ne!(a, b);
         assert!(tag_for_site(&a, "site:b"));
         assert!(!tag_for_site(&b, "site:b"));
-        assert!(tag_for_site(&namespace_tag("other", "site:b", "two"), "site:b"));
+        assert!(tag_for_site(
+            &namespace_tag("other", "site:b", "two"),
+            "site:b"
+        ));
     }
 
     #[test]
@@ -2151,41 +2317,100 @@ mod tests {
         let date = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
         let received = date + Duration::from_millis(900);
         let date_header = chrono::DateTime::<chrono::Utc>::from(date)
-            .format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-        let short = response(200, &[
-            ("cache-control", "max-age=1, stale-while-revalidate=30"),
-            ("date", &date_header),
-        ]);
-        let meta = meta_of(decide_at(&CachePolicy::default(), &short, false, received, Duration::ZERO));
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let short = response(
+            200,
+            &[
+                ("cache-control", "max-age=1, stale-while-revalidate=30"),
+                ("date", &date_header),
+            ],
+        );
+        let meta = meta_of(decide_at(
+            &CachePolicy::default(),
+            &short,
+            false,
+            received,
+            Duration::ZERO,
+        ));
         assert_eq!(meta.fresh_until(), date + Duration::from_secs(1));
         assert_eq!(meta.stale_while_revalidate_sec(), 30);
         assert_eq!(
-            (received + Duration::from_millis(600)).duration_since(meta.fresh_until()).unwrap(),
+            (received + Duration::from_millis(600))
+                .duration_since(meta.fresh_until())
+                .unwrap(),
             Duration::from_millis(500),
         );
 
-        let longer = response(200, &[
-            ("cache-control", "max-age=3, stale-while-revalidate=30"),
-            ("date", &date_header),
-        ]);
-        let meta = meta_of(decide_at(&CachePolicy::default(), &longer, false, received, Duration::ZERO));
+        let longer = response(
+            200,
+            &[
+                ("cache-control", "max-age=3, stale-while-revalidate=30"),
+                ("date", &date_header),
+            ],
+        );
+        let meta = meta_of(decide_at(
+            &CachePolicy::default(),
+            &longer,
+            false,
+            received,
+            Duration::ZERO,
+        ));
         assert_eq!(meta.fresh_until(), date + Duration::from_secs(3));
-        assert_eq!(meta.fresh_until().duration_since(received).unwrap(), Duration::from_millis(2100));
+        assert_eq!(
+            meta.fresh_until().duration_since(received).unwrap(),
+            Duration::from_millis(2100)
+        );
     }
 
     #[test]
     fn age_and_response_delay_reduce_freshness() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
         let resp = response(200, &[("cache-control", "max-age=100"), ("age", "35")]);
-        let meta = meta_of(decide_at(&CachePolicy::default(), &resp, false, now, Duration::from_secs(5)));
-        assert_eq!(meta.fresh_until().duration_since(now).unwrap(), Duration::from_secs(60));
+        let meta = meta_of(decide_at(
+            &CachePolicy::default(),
+            &resp,
+            false,
+            now,
+            Duration::from_secs(5),
+        ));
+        assert_eq!(
+            meta.fresh_until().duration_since(now).unwrap(),
+            Duration::from_secs(60)
+        );
         let expired = response(200, &[("cache-control", "max-age=20"), ("age", "35")]);
-        let meta = meta_of(decide_at(&CachePolicy::default(), &expired, false, now, Duration::ZERO));
-        assert_eq!(now.duration_since(meta.fresh_until()).unwrap(), Duration::from_secs(15));
+        let meta = meta_of(decide_at(
+            &CachePolicy::default(),
+            &expired,
+            false,
+            now,
+            Duration::ZERO,
+        ));
+        assert_eq!(
+            now.duration_since(meta.fresh_until()).unwrap(),
+            Duration::from_secs(15)
+        );
         let date = chrono::DateTime::<chrono::Utc>::from(now - Duration::from_secs(30))
-            .format("%a, %d %b %Y %H:%M:%S GMT").to_string();
-        let dated = response(200, &[("cache-control", "max-age=100, must-revalidate"), ("date", &date), ("age", "10")]);
-        let meta = meta_of(decide_at(&CachePolicy::default(), &dated, false, now, Duration::from_secs(2)));
-        assert_eq!(meta.fresh_until().duration_since(now).unwrap(), Duration::from_secs(70));
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let dated = response(
+            200,
+            &[
+                ("cache-control", "max-age=100, must-revalidate"),
+                ("date", &date),
+                ("age", "10"),
+            ],
+        );
+        let meta = meta_of(decide_at(
+            &CachePolicy::default(),
+            &dated,
+            false,
+            now,
+            Duration::from_secs(2),
+        ));
+        assert_eq!(
+            meta.fresh_until().duration_since(now).unwrap(),
+            Duration::from_secs(70)
+        );
     }
 }

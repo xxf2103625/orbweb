@@ -313,7 +313,8 @@ impl<T: Default> Registry<T> {
     /// A table rebuilt during reload takes the existing handle, keeping its counters. Once the
     /// final table or request drops it, the old label remains only for the bounded grace period.
     fn get(&self, key: &str, fill: impl FnOnce(&mut T)) -> Arc<T> {
-        let mut state = self.state
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = state.slots.get_mut(key) {
@@ -338,7 +339,8 @@ impl<T: Default> Registry<T> {
     }
 
     fn visit(&self, mut each: impl FnMut(&Arc<T>)) {
-        let mut state = self.state
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.prune(Instant::now());
@@ -445,7 +447,12 @@ pub fn render(snapshot: &Snapshot) -> String {
             "gauge",
             "Log lines queued for the writer thread right now.",
         );
-        sample(&mut out, "orbweb_log_queue_depth", "", logs.queue_depth as f64);
+        sample(
+            &mut out,
+            "orbweb_log_queue_depth",
+            "",
+            logs.queue_depth as f64,
+        );
         family(
             &mut out,
             "orbweb_log_open_files",
@@ -618,10 +625,30 @@ pub fn render(snapshot: &Snapshot) -> String {
         );
         let (bytes, active, rejected, discarded) = cache.fill_stats();
         for (name, kind, description, value) in [
-            ("orbweb_cache_fill_bytes", "gauge", "Bytes held by in-flight cache fills.", bytes as f64),
-            ("orbweb_cache_fills_active", "gauge", "In-flight cache fills.", active as f64),
-            ("orbweb_cache_fill_rejected_total", "counter", "Cache fill admissions rejected.", rejected as f64),
-            ("orbweb_cache_fill_discarded_total", "counter", "Cache fills discarded.", discarded as f64),
+            (
+                "orbweb_cache_fill_bytes",
+                "gauge",
+                "Bytes held by in-flight cache fills.",
+                bytes as f64,
+            ),
+            (
+                "orbweb_cache_fills_active",
+                "gauge",
+                "In-flight cache fills.",
+                active as f64,
+            ),
+            (
+                "orbweb_cache_fill_rejected_total",
+                "counter",
+                "Cache fill admissions rejected.",
+                rejected as f64,
+            ),
+            (
+                "orbweb_cache_fill_discarded_total",
+                "counter",
+                "Cache fills discarded.",
+                discarded as f64,
+            ),
         ] {
             family(&mut out, name, kind, description);
             sample(&mut out, name, "", value);
@@ -857,7 +884,10 @@ mod tests {
         }
         let again = registry.get("active", |_| {});
         assert!(Arc::ptr_eq(&active, &again));
-        assert_eq!(again.requests[StatusClass::S2.index()].load(Ordering::Relaxed), 1);
+        assert_eq!(
+            again.requests[StatusClass::S2.index()].load(Ordering::Relaxed),
+            1
+        );
     }
 
     #[test]

@@ -148,18 +148,28 @@ impl Sessions {
     }
 
     fn attempt_at(&self, addr: IpAddr, now: Instant) -> Result<Instant, Duration> {
-        let Ok(mut inner) = self.inner.lock() else { return Err(WINDOW) };
+        let Ok(mut inner) = self.inner.lock() else {
+            return Err(WINDOW);
+        };
         if !inner.attempts.contains_key(&addr) && inner.attempts.len() >= ATTEMPT_CAP {
             // A distributed attack must not force an O(capacity) sweep for every new address.
-            if inner.last_attempt_sweep.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1)) {
-                inner.attempts.retain(|_, entry| now.saturating_duration_since(entry.window) < WINDOW);
+            if inner
+                .last_attempt_sweep
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1))
+            {
+                inner
+                    .attempts
+                    .retain(|_, entry| now.saturating_duration_since(entry.window) < WINDOW);
                 inner.last_attempt_sweep = Some(now);
             }
             if inner.attempts.len() >= ATTEMPT_CAP {
                 return Err(WINDOW);
             }
         }
-        let entry = inner.attempts.entry(addr).or_insert(Attempts { window: now, failures: 0 });
+        let entry = inner.attempts.entry(addr).or_insert(Attempts {
+            window: now,
+            failures: 0,
+        });
         let elapsed = now.saturating_duration_since(entry.window);
         if elapsed >= WINDOW {
             entry.window = now;
@@ -178,7 +188,9 @@ impl Sessions {
             && entry.window == window
         {
             entry.failures = entry.failures.saturating_sub(1);
-            if entry.failures == 0 { inner.attempts.remove(&addr); }
+            if entry.failures == 0 {
+                inner.attempts.remove(&addr);
+            }
         }
     }
 
@@ -218,7 +230,9 @@ mod tests {
         let sessions = Sessions::default();
         let address: IpAddr = "192.0.2.1".parse().unwrap();
         let success = sessions.attempt(address).unwrap();
-        for _ in 1..MAX_FAILURES { assert!(sessions.attempt(address).is_ok()); }
+        for _ in 1..MAX_FAILURES {
+            assert!(sessions.attempt(address).is_ok());
+        }
         assert!(sessions.attempt(address).is_err());
         sessions.authenticated(address, success);
         assert!(sessions.attempt(address).is_ok());
@@ -318,7 +332,11 @@ mod tests {
             assert!(sessions.attempt_at(addr, now).is_ok());
         }
         assert_eq!(sessions.attempt_at(addr, now), Err(WINDOW));
-        assert!(sessions.attempt_at("10.0.0.8".parse().expect("addr"), now).is_ok());
+        assert!(
+            sessions
+                .attempt_at("10.0.0.8".parse().expect("addr"), now)
+                .is_ok()
+        );
         assert!(sessions.attempt_at(addr, now + WINDOW).is_ok());
     }
 
@@ -329,7 +347,9 @@ mod tests {
         let addr = "10.0.0.7".parse::<IpAddr>().expect("addr");
         let old = sessions.attempt_at(addr, now).unwrap();
         let next = now + WINDOW;
-        for _ in 0..MAX_FAILURES { assert!(sessions.attempt_at(addr, next).is_ok()); }
+        for _ in 0..MAX_FAILURES {
+            assert!(sessions.attempt_at(addr, next).is_ok());
+        }
         sessions.authenticated(addr, old);
         assert_eq!(sessions.attempt_at(addr, next), Err(WINDOW));
     }

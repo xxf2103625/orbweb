@@ -16,21 +16,23 @@
 use log::{debug, error, warn};
 use nix::errno::Errno;
 #[cfg(target_os = "linux")]
-use nix::sys::socket::{self, AddressFamily, Backlog, RecvMsg, SockFlag, SockType, UnixAddr};
+use nix::sys::socket::{self, AddressFamily, Backlog, SockFlag, SockType, UnixAddr};
 #[cfg(target_os = "linux")]
 use nix::sys::stat;
 use nix::{Error, NixPath};
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::io::IoSlice;
 use std::io::Write;
 #[cfg(target_os = "linux")]
-use std::io::{IoSlice, IoSliceMut};
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::os::unix::io::RawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::{thread, time};
 
 // Utilities to transfer file descriptors between sockets, e.g. during graceful upgrades.
+
+const MAX_TRANSFER_FDS: usize = 32;
 
 /// Container for open file descriptors and their associated bind addresses.
 pub struct Fds {
@@ -73,6 +75,16 @@ impl Fds {
     {
         let (vec_key, vec_fds) = self.serialize();
         let mut ser_buf: [u8; 2048] = [0; 2048];
+        let key_bytes =
+            vec_key.iter().map(String::len).sum::<usize>() + vec_key.len().saturating_sub(1);
+        if vec_fds.len() > MAX_TRANSFER_FDS
+            || key_bytes > ser_buf.len()
+            || vec_key
+                .iter()
+                .any(|key| key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()))
+        {
+            return Err(Errno::EMSGSIZE);
+        }
         let ser_key_size = serialize_vec_string(&vec_key, &mut ser_buf);
         send_fds_to(vec_fds, &ser_buf[..ser_key_size], path, None)
     }
@@ -83,8 +95,31 @@ impl Fds {
     {
         let mut de_buf: [u8; 2048] = [0; 2048];
         let (fds, bytes) = get_fds_from(path, &mut de_buf, None)?;
-        let keys = deserialize_vec_string(&de_buf[..bytes])?;
-        self.deserialize(keys, fds);
+        // SCM_RIGHTS installed these descriptors in this process. Own them before parsing
+        // anything, so malformed payloads and mismatched counts cannot leak them.
+        let fds = fds
+            .into_iter()
+            .map(|fd| {
+                // SAFETY: each fd was just received and has no other owner here.
+                unsafe { OwnedFd::from_raw_fd(fd) }
+            })
+            .collect();
+        self.store_received_fds(fds, &de_buf[..bytes])
+    }
+
+    fn store_received_fds(&mut self, fds: Vec<OwnedFd>, payload: &[u8]) -> Result<(), Error> {
+        let keys = deserialize_vec_string(payload)?;
+        if fds.is_empty() || keys.len() != fds.len() {
+            return Err(Errno::EINVAL);
+        }
+        let mut unique = HashSet::with_capacity(keys.len());
+        if keys
+            .iter()
+            .any(|key| self.map.contains_key(key) || !unique.insert(key))
+        {
+            return Err(Errno::EINVAL);
+        }
+        self.deserialize(keys, fds.into_iter().map(IntoRawFd::into_raw_fd).collect());
         Ok(())
     }
 
@@ -135,16 +170,13 @@ where
     P: ?Sized + NixPath + std::fmt::Display,
 {
     let max_retry = max_retry.unwrap_or(MAX_RETRY);
-    const MAX_FDS: usize = 32;
-
     let listen_fd = socket::socket(
         AddressFamily::Unix,
         SockType::Stream,
-        SockFlag::SOCK_NONBLOCK,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
         None,
-    )
-    .unwrap();
-    let unix_addr = UnixAddr::new(path).unwrap();
+    )?;
+    let unix_addr = UnixAddr::new(path)?;
     // clean up old sock
     match nix::unistd::unlink(path) {
         Ok(()) => {
@@ -156,74 +188,98 @@ where
             // TODO: warn if exist but not able to unlink
         }
     };
-    socket::bind(listen_fd.as_raw_fd(), &unix_addr).unwrap();
+    socket::bind(listen_fd.as_raw_fd(), &unix_addr)?;
 
-    /* sock is created before we change user, need to give permission */
-    stat::fchmodat(
-        // SAFETY: AT_FDCWD is a well-defined POSIX sentinel constant used by *at() syscalls
-        // to indicate the current working directory. It is not a real file descriptor and does
-        // not require ownership or lifetime guarantees.
-        unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) },
-        path,
-        stat::Mode::from_bits_truncate(0o666),
-        stat::FchmodatFlags::FollowSymlink,
-    )
-    .unwrap();
+    // Once bound, remove the socket on every outcome, not only after a successful receive.
+    let result = (|| {
+        /* sock is created before we change user, need to give permission */
+        stat::fchmodat(
+            // SAFETY: AT_FDCWD is the POSIX current-directory sentinel, not an owned fd.
+            unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) },
+            path,
+            stat::Mode::from_bits_truncate(0o666),
+            stat::FchmodatFlags::FollowSymlink,
+        )?;
 
-    socket::listen(
-        &listen_fd,
-        Backlog::new(8).expect("8 is well within SOMAXCONN"),
-    )
-    .unwrap();
+        socket::listen(
+            &listen_fd,
+            Backlog::new(8).expect("8 is well within SOMAXCONN"),
+        )?;
 
-    let fd = match accept_with_retry_timeout(listen_fd.as_raw_fd(), max_retry) {
-        Ok(fd) => fd,
-        Err(e) => {
-            error!("Giving up reading socket from: {path}, error: {e:?}");
-            //cleanup
-            if nix::unistd::close(listen_fd).is_ok() {
-                nix::unistd::unlink(path).unwrap();
-            }
-            return Err(e);
-        }
+        let fd = accept_with_retry_timeout(listen_fd.as_raw_fd(), max_retry)?;
+        // SAFETY: accept returned a new descriptor with no other owner.
+        let conn = unsafe { OwnedFd::from_raw_fd(fd) };
+
+        receive_rights(conn.as_raw_fd(), payload)
+    })();
+    drop(listen_fd);
+    if let Err(e) = nix::unistd::unlink(path) {
+        warn!("Failed to remove transfer socket {path}: {e}");
+    }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn receive_rights(conn: RawFd, payload: &mut [u8]) -> Result<(Vec<RawFd>, usize), Error> {
+    // usize alignment is sufficient for Linux cmsghdr and SCM_RIGHTS data.
+    const WORDS: usize = std::mem::size_of::<libc::cmsghdr>()
+        .div_ceil(std::mem::size_of::<usize>())
+        + (MAX_TRANSFER_FDS * std::mem::size_of::<RawFd>()).div_ceil(std::mem::size_of::<usize>());
+    let mut control = [0usize; WORDS];
+    let mut iov = libc::iovec {
+        iov_base: payload.as_mut_ptr().cast(),
+        iov_len: payload.len(),
     };
+    // SAFETY: a zeroed msghdr is valid, and the pointers below refer to live, writable buffers.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&control);
+    // SAFETY: msg and its buffers remain valid for the duration of recvmsg.
+    let bytes = unsafe { libc::recvmsg(conn, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if bytes < 0 {
+        return Err(Errno::last());
+    }
 
-    // The accepted connection is only needed for this transfer. Take ownership of it so
-    // that it is closed on every path out of this function, including the early return
-    // from `cmsgs()?` below; otherwise every graceful upgrade leaks one unix socket.
-    //
-    // SAFETY: `fd` was just returned by accept(2) and is not owned or closed anywhere else.
-    let conn = unsafe { OwnedFd::from_raw_fd(fd) };
-
-    let mut io_vec = [IoSliceMut::new(payload); 1];
-    let mut cmsg_buf = nix::cmsg_space!([RawFd; MAX_FDS]);
-    // MSG_CMSG_CLOEXEC sets FD_CLOEXEC on the received descriptors atomically. These
-    // listening sockets are kept for the rest of the process's lifetime, so without it any
-    // subprocess an application built on pingora execs inherits them, and can keep the
-    // port bound after the server itself is gone.
-    let msg: RecvMsg<UnixAddr> = socket::recvmsg(
-        conn.as_raw_fd(),
-        &mut io_vec,
-        Some(&mut cmsg_buf),
-        socket::MsgFlags::MSG_CMSG_CLOEXEC,
-    )
-    .unwrap();
-
-    let mut fds: Vec<RawFd> = Vec::new();
-    for cmsg in msg.cmsgs()? {
-        if let socket::ControlMessageOwned::ScmRights(mut vec_fds) = cmsg {
-            fds.append(&mut vec_fds)
-        } else {
-            warn!("Unexpected control messages: {cmsg:?}")
+    // Linux may install some rights even with MSG_CTRUNC. nix's cmsgs() refuses to
+    // iterate such a message, so walk the kernel-produced headers to own every fd
+    // before checking the flags. The kernel supplies aligned, complete headers here.
+    let mut fds = Vec::new();
+    // SAFETY: the kernel filled msg and control through recvmsg; CMSG_FIRSTHDR checks
+    // the available header length. CMSG_NXTHDR checks the next header against it.
+    let mut header = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    while !header.is_null() {
+        // SAFETY: header is a complete, aligned header returned by CMSG_FIRSTHDR/NXTHDR.
+        let cmsg = unsafe { &*header };
+        let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
+        let offset = header as usize - control.as_ptr() as usize;
+        let length = cmsg.cmsg_len as usize;
+        if length < header_len || length > msg.msg_controllen - offset {
+            return Err(Errno::EINVAL);
         }
+        if cmsg.cmsg_level == libc::SOL_SOCKET && cmsg.cmsg_type == libc::SCM_RIGHTS {
+            let data_len = length - header_len;
+            if data_len % std::mem::size_of::<RawFd>() != 0 {
+                return Err(Errno::EINVAL);
+            }
+            // SAFETY: validated cmsg length bounds the rights array; the kernel has
+            // installed each distinct descriptor and no other owner exists here.
+            let data = unsafe { libc::CMSG_DATA(header).cast::<RawFd>() };
+            for i in 0..data_len / std::mem::size_of::<RawFd>() {
+                let fd = unsafe { data.add(i).read_unaligned() };
+                fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+        }
+        header = unsafe { libc::CMSG_NXTHDR(&msg, header) };
     }
-
-    //cleanup
-    if nix::unistd::close(listen_fd).is_ok() {
-        nix::unistd::unlink(path).unwrap();
+    if msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 {
+        return Err(Errno::EMSGSIZE);
     }
-
-    Ok((fds, msg.bytes))
+    Ok((
+        fds.into_iter().map(IntoRawFd::into_raw_fd).collect(),
+        bytes as usize,
+    ))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -248,7 +304,7 @@ const RETRY_INTERVAL: time::Duration = time::Duration::from_secs(1);
 fn accept_with_retry_timeout(listen_fd: i32, max_retry: usize) -> Result<i32, Error> {
     let mut retried = 0;
     loop {
-        match socket::accept(listen_fd) {
+        match socket::accept4(listen_fd, SockFlag::SOCK_CLOEXEC) {
             Ok(fd) => return Ok(fd),
             Err(e) => {
                 if retried > max_retry {
@@ -289,7 +345,7 @@ where
     let send_fd = socket::socket(
         AddressFamily::Unix,
         SockType::Stream,
-        SockFlag::SOCK_NONBLOCK,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
         None,
     )?;
     let unix_addr = UnixAddr::new(path)?;
@@ -348,7 +404,8 @@ where
                     socket::MsgFlags::empty(),
                     None::<&UnixAddr>,
                 ) {
-                    Ok(result) => break Ok(result),
+                    Ok(result) if result == payload.len() => break Ok(result),
+                    Ok(_) => break Err(Errno::EMSGSIZE),
                     Err(e) => match e {
                         /* handle nonblocking IO */
                         Errno::EAGAIN => {
@@ -374,7 +431,7 @@ where
         Err(_) => conn_result,
     };
 
-    nix::unistd::close(send_fd).unwrap();
+    drop(send_fd);
     result
 }
 
@@ -440,6 +497,98 @@ mod tests {
         assert_eq!(de_vec_string.len(), 2);
         assert_eq!(de_vec_string[0], "aaaa");
         assert_eq!(de_vec_string[1], "bbb");
+    }
+
+    #[test]
+    fn oversized_transfer_is_rejected_before_connecting() {
+        let mut fds = Fds::new();
+        fds.add("x".repeat(2049), 0);
+        assert_eq!(fds.send_to_sock("/unused"), Err(Errno::EMSGSIZE));
+
+        let mut fds = Fds::new();
+        for n in 0..=MAX_TRANSFER_FDS {
+            fds.add(n.to_string(), 0);
+        }
+        assert_eq!(fds.send_to_sock("/unused"), Err(Errno::EMSGSIZE));
+    }
+
+    #[test]
+    fn duplicate_existing_key_leaves_original_open() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let (mut original_peer, original) = UnixStream::pair().unwrap();
+        let (mut received_peer, received) = UnixStream::pair().unwrap();
+        original_peer.set_nonblocking(true).unwrap();
+        received_peer.set_nonblocking(true).unwrap();
+        let mut fds = Fds::new();
+        fds.add("same".into(), original.into_raw_fd());
+        assert_eq!(
+            fds.store_received_fds(vec![OwnedFd::from(received)], b"same"),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(received_peer.read(&mut [0u8; 1]).unwrap(), 0);
+        assert!(
+            matches!(original_peer.read(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        fds.close_unclaimed(&HashSet::new());
+        assert_eq!(original_peer.read(&mut [0u8; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn invalid_received_metadata_closes_all_descriptors() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        for payload in [&b"\xff"[..], &b"one"[..], &b"same same"[..]] {
+            let (mut peer_a, fd_a) = UnixStream::pair().unwrap();
+            let (mut peer_b, fd_b) = UnixStream::pair().unwrap();
+            peer_a.set_nonblocking(true).unwrap();
+            peer_b.set_nonblocking(true).unwrap();
+            let fds = vec![OwnedFd::from(fd_a), OwnedFd::from(fd_b)];
+            let mut table = Fds::new();
+            assert_eq!(table.store_received_fds(fds, payload), Err(Errno::EINVAL));
+            assert!(table.is_empty());
+            assert_eq!(peer_a.read(&mut [0u8; 1]).unwrap(), 0);
+            assert_eq!(peer_b.read(&mut [0u8; 1]).unwrap(), 0);
+        }
+        assert_eq!(
+            Fds::new().store_received_fds(Vec::new(), b""),
+            Err(Errno::EINVAL)
+        );
+    }
+
+    #[test]
+    fn truncated_control_message_closes_received_descriptors() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let mut peers = Vec::new();
+        let mut originals = Vec::new();
+        for _ in 0..33 {
+            let (peer, original) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            peers.push(peer);
+            originals.push(original);
+        }
+        let raw: Vec<_> = originals.iter().map(AsRawFd::as_raw_fd).collect();
+        socket::sendmsg::<UnixAddr>(
+            sender.as_raw_fd(),
+            &[IoSlice::new(b"x")],
+            &[socket::ControlMessage::ScmRights(&raw)],
+            socket::MsgFlags::empty(),
+            None,
+        )
+        .unwrap();
+        drop(originals);
+        assert_eq!(
+            receive_rights(receiver.as_raw_fd(), &mut [0u8; 1]),
+            Err(Errno::EMSGSIZE)
+        );
+        for mut peer in peers {
+            assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0);
+        }
     }
 
     #[test]

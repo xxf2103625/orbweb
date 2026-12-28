@@ -1559,7 +1559,8 @@ impl Config {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         errors.push(format!(
                             "server.mime_types: {} does not exist ({e}); write an empty string to \
-                             use only the table compiled into the binary", p.display()
+                             use only the table compiled into the binary",
+                            p.display()
                         ));
                     } else {
                         errors.push(format!("server.mime_types: {}: {e}", p.display()));
@@ -1577,9 +1578,12 @@ impl Config {
                 let pem = match ca_pems.get(path) {
                     Some(pem) => Arc::clone(pem),
                     None => {
-                        let text = read(path).map_err(|e| vec![format!(
-                            "upstream `{name}`: cannot read CA file {}: {e}", path.display()
-                        )])?;
+                        let text = read(path).map_err(|e| {
+                            vec![format!(
+                                "upstream `{name}`: cannot read CA file {}: {e}",
+                                path.display()
+                            )]
+                        })?;
                         let pem: Arc<str> = Arc::from(text);
                         ca_pems.insert(path.clone(), Arc::clone(&pem));
                         pem
@@ -1624,10 +1628,22 @@ impl Config {
             err("no `sites` defined".into());
         }
         for (field, timeout) in [
-            ("downstream_header_timeout", self.server.downstream_header_timeout),
-            ("downstream_body_timeout", self.server.downstream_body_timeout),
-            ("downstream_write_timeout", self.server.downstream_write_timeout),
-            ("downstream_idle_timeout", self.server.downstream_idle_timeout),
+            (
+                "downstream_header_timeout",
+                self.server.downstream_header_timeout,
+            ),
+            (
+                "downstream_body_timeout",
+                self.server.downstream_body_timeout,
+            ),
+            (
+                "downstream_write_timeout",
+                self.server.downstream_write_timeout,
+            ),
+            (
+                "downstream_idle_timeout",
+                self.server.downstream_idle_timeout,
+            ),
         ] {
             if timeout.is_zero() {
                 err(format!("server.{field} must be greater than zero"));
@@ -1830,9 +1846,14 @@ impl Config {
             }
             if let Some(ca_file) = &u.ca_file {
                 if !u.tls || !u.verify_cert {
-                    err(format!("upstream `{name}`: `ca_file` requires `tls: true` and `verify_cert: true`"));
+                    err(format!(
+                        "upstream `{name}`: `ca_file` requires `tls: true` and `verify_cert: true`"
+                    ));
                 } else if !ca_file.is_file() {
-                    err(format!("upstream `{name}`: CA file not found: {}", ca_file.display()));
+                    err(format!(
+                        "upstream `{name}`: CA file not found: {}",
+                        ca_file.display()
+                    ));
                 }
             }
             if u.tls && u.sni.is_none() {
@@ -2763,9 +2784,17 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             ));
         }
 
-        if socket.is_none() && admin.listen.parse::<SocketAddr>().is_ok_and(|a| !a.ip().is_loopback()) {
-            warnings.push("server.admin: non-loopback HTTP exposes credentials and management data; \
-                restrict network access and use a trusted TLS proxy that cannot be bypassed".into());
+        if socket.is_none()
+            && admin
+                .listen
+                .parse::<SocketAddr>()
+                .is_ok_and(|a| !a.ip().is_loopback())
+        {
+            warnings.push(
+                "server.admin: non-loopback HTTP exposes credentials and management data; \
+                restrict network access and use a trusted TLS proxy that cannot be bypassed"
+                    .into(),
+            );
         }
         if admin.audit_log.is_none() {
             warnings.push("server.admin: audit logging is disabled; configuration changes have no durable audit record".into());
@@ -2776,14 +2805,18 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             if token.is_empty() {
                 errors.push("server.admin: `metrics_token` must not be empty".into());
             } else if admin.password.as_ref() == Some(token) {
-                errors.push("server.admin: `metrics_token` must differ from the admin password".into());
+                errors.push(
+                    "server.admin: `metrics_token` must differ from the admin password".into(),
+                );
             } else if token.chars().count() < 12 {
                 warnings.push("server.admin: `metrics_token` is shorter than 12 characters".into());
             }
         }
         for name in &admin.ready_upstreams {
             if !cfg.upstreams.contains_key(name) {
-                errors.push(format!("server.admin: `ready_upstreams` names unknown upstream `{name}`"));
+                errors.push(format!(
+                    "server.admin: `ready_upstreams` names unknown upstream `{name}`"
+                ));
             }
         }
         // The name goes into a start-up line, a `/whoami` string, and every audit row, and a login is
@@ -2973,19 +3006,28 @@ fn validate_limits(limits: &LimitsConfig, at: &str, errors: &mut Vec<String>) {
 /// matched leniently: a stray space here is a warning plus the error the parser already raises,
 /// not a silently dropped warning.
 fn trusts_all_warning(at: &str, entries: &[String], consequence: &str) -> Option<String> {
-    if entries.iter().any(|entry| matches!(entry.trim().to_ascii_lowercase().as_str(), "all" | "any")) {
-        return Some(format!("{at}: `real_ip_from` trusts `all`, so {consequence}"));
+    if entries
+        .iter()
+        .any(|entry| matches!(entry.trim().to_ascii_lowercase().as_str(), "all" | "any"))
+    {
+        return Some(format!(
+            "{at}: `real_ip_from` trusts `all`, so {consequence}"
+        ));
     }
     let broad = entries.iter().any(|entry| {
-        crate::access::parse_networks(entry).is_some_and(|nets| nets.iter().any(|net| {
-            match net {
+        crate::access::parse_networks(entry).is_some_and(|nets| {
+            nets.iter().any(|net| match net {
                 ipnet::IpNet::V4(net) => net.prefix_len() < 24,
                 ipnet::IpNet::V6(net) => net.prefix_len() < 64,
-            }
-        }))
+            })
+        })
     });
-    broad.then(|| format!("{at}: `real_ip_from` trusts a broad network; \
-        use only actual proxy addresses, because {consequence}"))
+    broad.then(|| {
+        format!(
+            "{at}: `real_ip_from` trusts a broad network; \
+        use only actual proxy addresses, because {consequence}"
+        )
+    })
 }
 
 fn or_unknown(s: &str) -> &str {
@@ -3070,13 +3112,18 @@ pub(crate) fn issuable_name(name: &str, dns01: bool) -> bool {
 /// DNS name used for certificate verification and SNI (not a wildcard or IP literal).
 fn valid_tls_name(name: &str) -> bool {
     let name = name.strip_suffix('.').unwrap_or(name);
-    !name.is_empty() && name.len() <= 253 && name.parse::<std::net::IpAddr>().is_err()
+    !name.is_empty()
+        && name.len() <= 253
+        && name.parse::<std::net::IpAddr>().is_err()
         && name.split('.').all(|label| {
             let bytes = label.as_bytes();
-            !bytes.is_empty() && bytes.len() <= 63
+            !bytes.is_empty()
+                && bytes.len() <= 63
                 && bytes[0].is_ascii_alphanumeric()
                 && bytes[bytes.len() - 1].is_ascii_alphanumeric()
-                && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
         })
 }
 
@@ -3131,12 +3178,21 @@ mod tests {
         fs::write(&ca, "different disk contents").unwrap();
         let yaml = format!(
             "server:\n  mime_types: ''\nlisten:\n  - id: web\n    addr: 127.0.0.1:8080\n    tls:\n      cert: {}\n      key: {}\nupstreams:\n  backend:\n    servers: ['127.0.0.1:9000']\n    tls: true\n    sni: upstream.example.test\n    ca_file: {}\nsites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n    locations:\n      - path: /\n        upstream: backend\n",
-            dir.join("missing-cert.pem").display(), dir.join("missing-key.pem").display(), original_ca.display()
+            dir.join("missing-cert.pem").display(),
+            dir.join("missing-key.pem").display(),
+            original_ca.display()
         );
         let read = |path: &Path| {
-            if path == entry.as_path() { Ok(yaml.clone()) }
-            else if path == original_ca.as_path() { Ok("captured CA".into()) }
-            else { Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not in snapshot")) }
+            if path == entry.as_path() {
+                Ok(yaml.clone())
+            } else if path == original_ca.as_path() {
+                Ok("captured CA".into())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "not in snapshot",
+                ))
+            }
         };
         assert!(Config::load_with(&entry, &read).is_err());
         let loaded = Config::load_with_mapped(&entry, &read, &|cfg| {
@@ -3150,11 +3206,16 @@ mod tests {
             assert_eq!(upstream.ca_pem.as_deref(), Some("captured CA"));
             upstream.ca_file = Some(ca.clone());
             Ok(())
-        }).expect("mapped snapshot resources are validated instead of deleted originals");
+        })
+        .expect("mapped snapshot resources are validated instead of deleted originals");
         assert_eq!(loaded.listen[0].tls.as_ref().unwrap().cert, cert);
-        assert_eq!(loaded.upstreams["backend"].ca_pem.as_deref(), Some("captured CA"));
         assert_eq!(
-            Config::load_with_mapped(&entry, &read, &|_| Err(vec!["manifest mismatch".into()])).unwrap_err(),
+            loaded.upstreams["backend"].ca_pem.as_deref(),
+            Some("captured CA")
+        );
+        assert_eq!(
+            Config::load_with_mapped(&entry, &read, &|_| Err(vec!["manifest mismatch".into()]))
+                .unwrap_err(),
             vec!["manifest mismatch"]
         );
         fs::remove_dir_all(&dir).unwrap();
@@ -3163,19 +3224,37 @@ mod tests {
     #[test]
     fn mime_table_is_read_from_the_configuration_snapshot() {
         let entry = std::env::temp_dir().join("orbweb-mime-snapshot-test.yaml");
-        let mime = entry.parent().unwrap().join("orbweb-virtual-snapshot.types");
+        let mime = entry
+            .parent()
+            .unwrap()
+            .join("orbweb-virtual-snapshot.types");
         let yaml = "server:\n  mime_types: orbweb-virtual-snapshot.types\n\
 listen:\n  - id: web\n    addr: 127.0.0.1:8080\n\
 sites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n    locations:\n      - path: /\n        return: 200\n";
-        let load = |present: bool| Config::load_with(&entry, &|path| {
-            if path == entry.as_path() { return Ok(yaml.to_string()); }
-            if path == mime.as_path() && present { return Ok("application/x-snapshot snapshot;\n".to_string()); }
-            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not in snapshot"))
-        });
+        let load = |present: bool| {
+            Config::load_with(&entry, &|path| {
+                if path == entry.as_path() {
+                    return Ok(yaml.to_string());
+                }
+                if path == mime.as_path() && present {
+                    return Ok("application/x-snapshot snapshot;\n".to_string());
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "not in snapshot",
+                ))
+            })
+        };
         let config = load(true).expect("MIME data came from the snapshot reader");
-        assert_eq!(config.mime.content_type(Path::new("x.snapshot")), "application/x-snapshot");
+        assert_eq!(
+            config.mime.content_type(Path::new("x.snapshot")),
+            "application/x-snapshot"
+        );
         assert_eq!(config.mime.origin.as_deref(), Some(mime.as_path()));
-        assert!(load(false).is_err(), "a missing explicitly configured MIME file must fail");
+        assert!(
+            load(false).is_err(),
+            "a missing explicitly configured MIME file must fail"
+        );
     }
 
     #[test]
@@ -3188,7 +3267,14 @@ sites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n   
         assert!(trusts_all_warning("admin", &["10.0.0.0/8".into()], "spoofing").is_some());
         assert!(trusts_all_warning("admin", &["192.0.2.4/32".into()], "spoofing").is_none());
         assert!(valid_tls_name("upstream.example.test"));
-        for invalid in ["", "127.0.0.1", "*.example.test", "bad name", "bad/name", "-bad.test"] {
+        for invalid in [
+            "",
+            "127.0.0.1",
+            "*.example.test",
+            "bad name",
+            "bad/name",
+            "-bad.test",
+        ] {
             assert!(!valid_tls_name(invalid), "{invalid}");
         }
     }

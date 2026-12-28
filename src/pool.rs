@@ -1,9 +1,10 @@
 //! Backend pools: load balancing, active health checks, passive failure marking.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -11,8 +12,10 @@ use async_trait::async_trait;
 use pingora::lb::Backend;
 use pingora::lb::discovery::ServiceDiscovery;
 use pingora::lb::health_check::{HealthCheck, HttpHealthCheck, TcpHealthCheck};
-use pingora::lb::selection::{BackendIter, BackendSelection, Consistent, Random, RoundRobin};
-use pingora::lb::{Backends, LoadBalancer};
+use pingora::lb::selection::{
+    BackendIter, BackendSelection, Consistent, Random, RoundRobin, UniqueIterator,
+};
+use pingora::lb::{Backends, HealthCheckService, HealthRegistry, LoadBalancer};
 use pingora::prelude::{Result, background_service};
 use pingora::protocols::l4::socket::SocketAddr;
 use pingora::protocols::tls::ALPN;
@@ -25,8 +28,8 @@ use crate::config::{
 use pingora::http::RequestHeader;
 
 static PICK_COUNTER: AtomicU64 = AtomicU64::new(0);
-// Pingora's peer reuse hash omits custom CA certificates. A fresh key for every prepared
-// options snapshot prevents connections authenticated under old trust from crossing generations.
+// Pingora's peer reuse hash omits custom CA certificates. Trust changes receive a fresh key;
+// unchanged captured trust can continue using connections authenticated with that same trust.
 static TRUST_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// Requests in flight per backend, the picture `least_conn` ranks on.
 ///
@@ -71,7 +74,9 @@ impl InflightTable {
             let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = slots.get(addr) {
                 slot.fetch_add(1, Ordering::Relaxed);
-                return InflightGuard { slot: Arc::clone(slot) };
+                return InflightGuard {
+                    slot: Arc::clone(slot),
+                };
             }
         }
         let mut slots = match self.slots.write() {
@@ -165,14 +170,8 @@ impl BackendSelection for LeastConn {
     }
 }
 
-/// The backend set of one pool, replaceable while the process runs.
-///
-/// pingora's own `Static` discovery is frozen once built — its `set`/`add`/`remove` are
-/// crate-private in 0.9.1 — and building a *new* pool would mean building a new service, which
-/// only a new process can do. So orbweb brings its own: the load balancer re-reads this every
-/// refresh cycle and [`Pools::apply`] swaps the set on a reload. Membership changes then reach
-/// traffic without touching the listener, the pooled connections, or the health state of the
-/// backends that stayed in.
+/// Discovery membership for the shared health service. Requests use immutable generation views,
+/// not this mutable set; live old views keep their own targets registered with the health registry.
 #[derive(Debug, Default)]
 pub struct BackendSet {
     backends: ArcSwap<BTreeSet<Backend>>,
@@ -220,11 +219,8 @@ impl ServiceDiscovery for BackendDiscovery {
 
 /// What a reload may change under an existing `upstreams:` entry.
 ///
-/// Every field is read per request (or per backend selection), so swapping the snapshot is
-/// enough for the next request to act on it; requests already in flight keep the one they started
-/// with. What is deliberately *not* here is what a reload cannot apply: the balancer algorithm
-/// (a different `BackendSelection` type, so a different service) and the active health check
-/// (owned by that service).
+/// One snapshot is attached to each generation's selector and retained through every request
+/// attempt. The active health check itself remains owned by the shared probe service.
 #[derive(Debug)]
 pub struct UpstreamOptions {
     pub algorithm: LbAlgorithm,
@@ -232,6 +228,7 @@ pub struct UpstreamOptions {
     pub sni: String,
     pub verify_cert: bool,
     ca: Option<Arc<Box<[openssl::x509::X509]>>>,
+    ca_source: Option<Arc<str>>,
     trust_generation: u64,
     pub h2: bool,
     pub connect_timeout: Option<Duration>,
@@ -255,19 +252,26 @@ impl UpstreamOptions {
             return Err("TLS certificate verification requires a nonempty SNI".into());
         }
         let ca = if let Some(path) = &u.ca_file {
-            let pem = u.ca_pem.as_deref()
+            let pem = u
+                .ca_pem
+                .as_deref()
                 .ok_or_else(|| format!("{}: CA contents were not loaded", path.display()))?;
             let certs = openssl::x509::X509::stack_from_pem(pem.as_bytes())
                 .map_err(|e| format!("{}: invalid CA bundle: {e}", path.display()))?;
             if certs.is_empty() {
-                return Err(format!("{}: CA bundle contains no certificates", path.display()));
+                return Err(format!(
+                    "{}: CA bundle contains no certificates",
+                    path.display()
+                ));
             }
             // Pingora constructs a store from this list with unwrap(); reject duplicates and other
             // store errors now instead of panicking during a live handshake.
             let mut store = openssl::x509::store::X509StoreBuilder::new()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             for cert in &certs {
-                store.add_cert(cert.clone()).map_err(|e| format!("{}: {e}", path.display()))?;
+                store
+                    .add_cert(cert.clone())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
             }
             Some(Arc::new(certs.into_boxed_slice()))
         } else {
@@ -279,6 +283,7 @@ impl UpstreamOptions {
             sni,
             verify_cert: u.verify_cert,
             ca,
+            ca_source: u.ca_file.as_ref().and(u.ca_pem.clone()),
             trust_generation: TRUST_GENERATION.fetch_add(1, Ordering::Relaxed),
             h2: u.h2,
             connect_timeout: u.connect_timeout,
@@ -297,6 +302,8 @@ pub struct UpstreamGroup {
     /// Membership, swappable by a reload.
     backends: Arc<BackendSet>,
     balancer: Balancer,
+    registry: Arc<HealthRegistry>,
+    views: Mutex<Vec<Weak<UpstreamView>>>,
     passive: Passive,
     opts: ArcSwap<UpstreamOptions>,
     /// Requests in flight per backend: what `least_conn` ranks on, and what `GET /status`
@@ -317,6 +324,7 @@ enum Balancer {
 }
 
 impl Balancer {
+    #[cfg(test)]
     fn pick(
         &self,
         key: &[u8],
@@ -333,6 +341,7 @@ impl Balancer {
 
     /// Pool size without cloning the backend set: `get_backend()` already hands back an
     /// `Arc`, and this runs on every selection attempt.
+    #[cfg(test)]
     fn pool_size(&self) -> usize {
         match self {
             Balancer::RoundRobin(lb) => lb.backends().get_backend().len(),
@@ -378,10 +387,25 @@ impl Balancer {
 }
 
 impl UpstreamGroup {
+    fn prune_passive(&self) {
+        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keep = BTreeSet::new();
+        views.retain(|view| {
+            if let Some(view) = view.upgrade() {
+                keep.extend(view.backends.iter().cloned());
+                true
+            } else {
+                false
+            }
+        });
+        self.passive.forget_except(&keep);
+    }
+
     /// Pick a backend that is both actively healthy and not passively marked down.
     ///
     /// `select_with` dedupes internally (`UniqueIterator`), so one pass over the pool is the
     /// whole search; a retry gets a different candidate from the perturbed key instead.
+    #[cfg(test)]
     pub fn select(&self, key: &[u8]) -> Option<Backend> {
         // Enough iterations to walk the whole pool a couple of times even when several
         // backends are excluded.
@@ -390,18 +414,6 @@ impl UpstreamGroup {
         self.balancer.pick(key, max_iterations, |b, health| {
             health && self.passive.available(b, &opts.passive)
         })
-    }
-
-    /// Pool size; a single-backend pool has nobody to fail over to.
-    pub fn backend_count(&self) -> usize {
-        self.balancer.pool_size()
-    }
-
-    /// Last resort when every backend is excluded: take whatever the algorithm offers so the
-    /// request gets a real upstream error instead of a synthetic 502.
-    pub fn select_any(&self, key: &[u8]) -> Option<Backend> {
-        let max_iterations = self.balancer.pool_size().saturating_mul(4).max(8);
-        self.balancer.pick(key, max_iterations, |_, _| true)
     }
 
     /// Count this request against its backend until the returned guard is dropped. Every
@@ -425,6 +437,7 @@ impl UpstreamGroup {
         self.passive.available(backend, &opts.passive)
     }
 
+    #[cfg(test)]
     pub fn note_failure(&self, backend: &Backend) {
         let opts = self.opts.load_full();
         self.passive.note_failure(backend, &opts.passive);
@@ -438,51 +451,246 @@ impl UpstreamGroup {
     /// (round robin ignores the key, weighted random wants it to differ per request).
     /// `attempt` shifts the key so a retry walks on to the next backend instead of the one
     /// that just failed.
+    #[cfg(test)]
     pub fn select_key(&self, client_ip: Option<IpAddr>, attempt: usize) -> [u8; 16] {
-        let mut key = [0u8; 16];
-        let algorithm = self.opts.load().algorithm;
-        match (algorithm, client_ip) {
-            (LbAlgorithm::IpHash, Some(IpAddr::V4(ip))) => {
-                key[..4].copy_from_slice(&ip.octets());
-                key[15] = attempt as u8;
-            }
-            (LbAlgorithm::IpHash, Some(IpAddr::V6(ip))) => {
-                key.copy_from_slice(&ip.octets());
-                key[15] ^= attempt as u8;
-            }
-            _ => {
-                let n = PICK_COUNTER.fetch_add(1, Ordering::Relaxed);
-                key[..8].copy_from_slice(&n.to_le_bytes());
-            }
-        }
-        key
+        selection_key(self.opts.load().algorithm, client_ip, attempt)
     }
 
     /// Build the upstream peer for a selected backend.
+    #[cfg(test)]
     pub fn peer(&self, backend: &Backend) -> HttpPeer {
-        let opts = self.opts.load_full();
-        let mut peer = HttpPeer::new(backend, opts.tls, opts.sni.clone());
-        peer.options.connection_timeout = opts.connect_timeout;
-        peer.options.read_timeout = opts.read_timeout;
-        peer.options.write_timeout = opts.write_timeout;
-        peer.options.verify_cert = opts.verify_cert;
-        peer.options.verify_hostname = opts.verify_cert;
-        peer.options.ca = opts.ca.clone();
-        peer.group_key = opts.trust_generation;
-        peer.options.alpn = if opts.h2 { ALPN::H2H1 } else { ALPN::H1 };
-        peer
+        peer_with_options(backend, &self.opts.load())
     }
 
-    /// The per-request options in force right now. A reload swaps them; a request that already
-    /// read them keeps the snapshot it started with.
+    /// The per-request options in force right now.
     pub fn options(&self) -> Arc<UpstreamOptions> {
         self.opts.load_full()
+    }
+}
+
+fn selection_key(algorithm: LbAlgorithm, client_ip: Option<IpAddr>, attempt: usize) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    match (algorithm, client_ip) {
+        (LbAlgorithm::IpHash, Some(IpAddr::V4(ip))) => {
+            key[..4].copy_from_slice(&ip.octets());
+            key[15] = attempt as u8;
+        }
+        (LbAlgorithm::IpHash, Some(IpAddr::V6(ip))) => {
+            key.copy_from_slice(&ip.octets());
+            key[15] ^= attempt as u8;
+        }
+        _ => {
+            let n = PICK_COUNTER.fetch_add(1, Ordering::Relaxed);
+            key[..8].copy_from_slice(&n.to_le_bytes());
+        }
+    }
+    key
+}
+
+fn peer_with_options(backend: &Backend, opts: &UpstreamOptions) -> HttpPeer {
+    let mut peer = HttpPeer::new(backend, opts.tls, opts.sni.clone());
+    peer.options.connection_timeout = opts.connect_timeout;
+    peer.options.read_timeout = opts.read_timeout;
+    peer.options.write_timeout = opts.write_timeout;
+    peer.options.verify_cert = opts.verify_cert;
+    peer.options.verify_hostname = opts.verify_cert;
+    peer.options.ca = opts.ca.clone();
+    peer.group_key = opts.trust_generation;
+    peer.options.alpn = if opts.h2 { ALPN::H2H1 } else { ALPN::H1 };
+    peer
+}
+
+#[derive(Clone)]
+enum GenerationSelector {
+    RoundRobin(Arc<RoundRobin>),
+    Random(Arc<Random>),
+    IpHash(Arc<Consistent>),
+    LeastConn(Arc<LeastConn>),
+}
+
+impl GenerationSelector {
+    fn new(group: &UpstreamGroup, backends: &BTreeSet<Backend>, algorithm: LbAlgorithm) -> Self {
+        match algorithm {
+            LbAlgorithm::RoundRobin => Self::RoundRobin(Arc::new(RoundRobin::build(backends))),
+            LbAlgorithm::Random => Self::Random(Arc::new(Random::build(backends))),
+            LbAlgorithm::IpHash => Self::IpHash(Arc::new(Consistent::build(backends))),
+            LbAlgorithm::LeastConn => Self::LeastConn(Arc::new(LeastConn::build_with_config(
+                backends,
+                &group.inflight,
+            ))),
+        }
+    }
+
+    fn pick(&self, key: &[u8], max: usize, accept: impl Fn(&Backend) -> bool) -> Option<Backend> {
+        fn choose<S: BackendSelection>(
+            selector: &Arc<S>,
+            key: &[u8],
+            max: usize,
+            accept: &impl Fn(&Backend) -> bool,
+        ) -> Option<Backend>
+        where
+            S::Iter: BackendIter,
+        {
+            let mut iter = UniqueIterator::new(selector.iter(key), max);
+            while let Some(backend) = iter.get_next() {
+                if accept(&backend) {
+                    return Some(backend);
+                }
+            }
+            None
+        }
+        match self {
+            Self::RoundRobin(selector) => choose(selector, key, max, &accept),
+            Self::Random(selector) => choose(selector, key, max, &accept),
+            Self::IpHash(selector) => choose(selector, key, max, &accept),
+            Self::LeastConn(selector) => choose(selector, key, max, &accept),
+        }
+    }
+}
+
+/// One immutable selector and options snapshot, with health and counters shared across generations.
+pub struct UpstreamView {
+    pub name: String,
+    pub metrics: Arc<crate::metrics::UpstreamMetrics>,
+    group: Arc<UpstreamGroup>,
+    backends: Arc<BTreeSet<Backend>>,
+    selector: GenerationSelector,
+    health: Backends,
+    opts: Arc<UpstreamOptions>,
+}
+
+impl UpstreamView {
+    fn shared(
+        group: Arc<UpstreamGroup>,
+        backends: BTreeSet<Backend>,
+        selector: GenerationSelector,
+        opts: Arc<UpstreamOptions>,
+    ) -> Arc<Self> {
+        let (_, discovery) = BackendSet::pair(backends.clone());
+        let health = Backends::new_with_health_registry(discovery, Arc::clone(&group.registry));
+        // Static discovery cannot suspend or fail. Only registry enrollment remains after disk
+        // persistence; the selector itself was built during fallible candidate preparation.
+        {
+            let mut future = std::pin::pin!(health.update(|_| {}));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match Future::poll(future.as_mut(), &mut context) {
+                std::task::Poll::Ready(Ok(())) => {}
+                std::task::Poll::Ready(Err(error)) => {
+                    panic!("static backend discovery failed: {error}")
+                }
+                std::task::Poll::Pending => {
+                    panic!("static backend discovery unexpectedly suspended")
+                }
+            }
+        }
+        let view = Arc::new(Self {
+            name: group.name.clone(),
+            metrics: Arc::clone(&group.metrics),
+            group: Arc::clone(&group),
+            backends: Arc::new(backends),
+            selector,
+            health,
+            opts,
+        });
+        group
+            .views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&view));
+        view
+    }
+
+    pub fn select(&self, key: &[u8]) -> Option<Backend> {
+        self.selector.pick(
+            key,
+            self.backends.len().saturating_mul(4).max(8),
+            |backend| {
+                self.health.ready(backend)
+                    && self.group.passive.available(backend, &self.opts.passive)
+            },
+        )
+    }
+
+    pub fn select_any(&self, key: &[u8]) -> Option<Backend> {
+        self.selector
+            .pick(key, self.backends.len().saturating_mul(4).max(8), |_| true)
+    }
+
+    pub fn backend_count(&self) -> usize {
+        self.backends.len()
+    }
+    pub fn track(&self, backend: &Backend) -> InflightGuard {
+        self.group.track(backend)
+    }
+    pub fn note_failure(&self, backend: &Backend) {
+        self.group.passive.note_failure(backend, &self.opts.passive);
+    }
+    pub fn note_success(&self, backend: &Backend) {
+        self.group.note_success(backend);
+    }
+    pub fn options(&self) -> &UpstreamOptions {
+        &self.opts
+    }
+    pub fn select_key(&self, client_ip: Option<IpAddr>, attempt: usize) -> [u8; 16] {
+        selection_key(self.opts.algorithm, client_ip, attempt)
+    }
+    pub fn peer(&self, backend: &Backend) -> HttpPeer {
+        peer_with_options(backend, &self.opts)
+    }
+}
+
+/// The selectors and options belonging to a single published runtime generation.
+pub(crate) struct PoolGeneration {
+    groups: BTreeMap<String, Arc<UpstreamView>>,
+}
+
+impl PoolGeneration {
+    pub(crate) fn get(&self, name: &str) -> Option<&Arc<UpstreamView>> {
+        self.groups.get(name)
+    }
+
+    pub(crate) fn status(&self) -> Vec<UpstreamStatus> {
+        self.groups
+            .values()
+            .map(|view| UpstreamStatus {
+                name: view.name.clone(),
+                algorithm: algorithm_name(view.opts.algorithm),
+                tls: view.opts.tls,
+                h2: view.opts.h2,
+                backends: view
+                    .backends
+                    .iter()
+                    .map(|backend| {
+                        let passive = view.group.passive.snapshot(backend);
+                        BackendStatus {
+                            addr: backend.addr.to_string(),
+                            weight: backend.weight,
+                            marked_down: !view.group.passive.available(backend, &view.opts.passive),
+                            healthy: view.health.ready(backend),
+                            passive_fails: passive.fails,
+                            passive_down_secs_left: passive.down_secs_left,
+                            inflight: view.group.inflight(backend),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
+fn algorithm_name(algorithm: LbAlgorithm) -> &'static str {
+    match algorithm {
+        LbAlgorithm::RoundRobin => "round_robin",
+        LbAlgorithm::Random => "random",
+        LbAlgorithm::IpHash => "ip_hash",
+        LbAlgorithm::LeastConn => "least_conn",
     }
 }
 
 /// All pools, shared by every listener service.
 pub struct Pools {
     groups: BTreeMap<String, Arc<UpstreamGroup>>,
+    runtime: OnceLock<Arc<ArcSwap<crate::reload::RuntimeGeneration>>>,
 }
 
 /// One backend, as `GET /status` reports it.
@@ -521,6 +729,7 @@ pub struct UpstreamStatus {
 }
 
 impl Pools {
+    #[cfg(test)]
     pub fn get(&self, name: &str) -> Option<&Arc<UpstreamGroup>> {
         self.groups.get(name)
     }
@@ -531,20 +740,38 @@ impl Pools {
     pub fn empty() -> Self {
         Pools {
             groups: BTreeMap::new(),
+            runtime: OnceLock::new(),
         }
     }
 
-    /// Move the live pools onto a new configuration: membership and per-request options, in
-    /// place. Nothing is rebuilt, so listeners, pooled connections and the health state of the
-    /// backends that stayed all survive.
-    ///
-    /// The caller has already established that the pool set, each balancer algorithm and each
-    /// active health check are unchanged — that is what makes this sound, because those are the
-    /// parts owned by services built at start-up.
-    ///
-    /// Every upstream is turned into backends before any pool is touched, so a configuration that
-    /// cannot be applied cannot leave some pools on the old servers and some on the new.
-    pub fn apply(&self, cfg: &Config) -> Result<(), Vec<String>> {
+    pub(crate) fn bind_runtime(&self, runtime: Arc<ArcSwap<crate::reload::RuntimeGeneration>>) {
+        assert!(
+            self.runtime.set(runtime).is_ok(),
+            "pools already bound to a runtime"
+        );
+    }
+
+    pub(crate) fn generation(&self) -> Arc<PoolGeneration> {
+        Arc::new(PoolGeneration {
+            groups: self
+                .groups
+                .iter()
+                .map(|(name, group)| {
+                    let backends = (*group.backends.membership()).clone();
+                    let opts = group.options();
+                    let selector = GenerationSelector::new(group, &backends, opts.algorithm);
+                    (
+                        name.clone(),
+                        UpstreamView::shared(Arc::clone(group), backends, selector, opts),
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    /// Exercise discovery independently in pool tests; live reloads publish through the runtime.
+    #[cfg(test)]
+    fn apply(&self, cfg: &Config) -> Result<(), Vec<String>> {
         self.prepare(cfg).map(|prepared| prepared.commit())
     }
 
@@ -554,7 +781,7 @@ impl Pools {
         for (name, u) in &cfg.upstreams {
             let Some(group) = self.groups.get(name) else {
                 return Err(vec![format!(
-                    "upstream `{name}` is new; apply with `orbweb run --upgrade`"
+                    "upstream `{name}` is new; restart the process to apply"
                 )]);
             };
             let mut backends: BTreeSet<Backend> = BTreeSet::new();
@@ -573,14 +800,32 @@ impl Pools {
             if !errors.is_empty() {
                 return Err(errors);
             }
-            let opts = UpstreamOptions::new(u)
-                .map_err(|e| vec![format!("upstream `{name}`: {e}")])?;
-            updates.push((group, backends, opts));
+            let mut opts =
+                UpstreamOptions::new(u).map_err(|e| vec![format!("upstream `{name}`: {e}")])?;
+            let old = group.options();
+            // System roots can change independently of configuration, so a verified TLS reload
+            // without a captured custom CA always starts a fresh trust generation.
+            if (opts.ca_source.is_some() || !opts.tls || !opts.verify_cert)
+                && opts.ca_source == old.ca_source
+                && opts.tls == old.tls
+                && opts.verify_cert == old.verify_cert
+                && opts.sni == old.sni
+                && opts.h2 == old.h2
+            {
+                opts.trust_generation = old.trust_generation;
+            }
+            let selector = GenerationSelector::new(group, &backends, opts.algorithm);
+            updates.push(PoolUpdate {
+                group,
+                backends,
+                options: Arc::new(opts),
+                selector,
+            });
         }
         for name in self.groups.keys() {
             if !cfg.upstreams.contains_key(name) {
                 return Err(vec![format!(
-                    "upstream `{name}` was removed; apply with `orbweb run --upgrade`"
+                    "upstream `{name}` was removed; restart the process to apply"
                 )]);
             }
         }
@@ -590,10 +835,8 @@ impl Pools {
 
     /// Ask every load balancer to re-read its backends now rather than on its next refresh cycle.
     ///
-    /// A reload calls this so a changed `servers:` line moves traffic as soon as the new
-    /// configuration is applied. It is a nudge, not a promise: `LoadBalancer::update` rebuilds the
-    /// selector from whatever discovery returns, so a call that overlaps the scheduled one simply
-    /// builds the same selector twice.
+    /// This updates the shared service's discovery view. Request selectors were already prepared
+    /// and published atomically, and are not changed by this asynchronous refresh.
     pub async fn refresh(&self) {
         for group in self.groups.values() {
             group.balancer.update(&group.name).await;
@@ -602,6 +845,9 @@ impl Pools {
 
     /// Snapshot of every pool: which backends are in it and which are marked down.
     pub fn status(&self) -> Vec<UpstreamStatus> {
+        if let Some(runtime) = self.runtime.get() {
+            return runtime.load().pools.status();
+        }
         self.groups
             .values()
             .map(|group| UpstreamStatus {
@@ -651,24 +897,79 @@ pub(crate) fn validate_candidate(cfg: &Config) -> std::result::Result<(), Vec<St
             errors.push(format!("upstream `{name}`: {e}"));
         }
     }
-    if errors.is_empty() { Ok(()) } else { Err(errors) }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+struct PoolUpdate<'a> {
+    group: &'a Arc<UpstreamGroup>,
+    backends: BTreeSet<Backend>,
+    options: Arc<UpstreamOptions>,
+    selector: GenerationSelector,
 }
 
 /// A validated pool update; publishing it cannot fail.
 pub(crate) struct PreparedPools<'a> {
-    updates: Vec<(&'a Arc<UpstreamGroup>, BTreeSet<Backend>, UpstreamOptions)>,
+    updates: Vec<PoolUpdate<'a>>,
 }
 
 impl PreparedPools<'_> {
-    pub(crate) fn commit(self) {
-        for (group, backends, opts) in self.updates {
+    pub(crate) fn generation(&self) -> Arc<PoolGeneration> {
+        Arc::new(PoolGeneration {
+            groups: self
+                .updates
+                .iter()
+                .map(|update| {
+                    (
+                        update.group.name.clone(),
+                        UpstreamView::shared(
+                            Arc::clone(update.group),
+                            update.backends.clone(),
+                            update.selector.clone(),
+                            Arc::clone(&update.options),
+                        ),
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) fn publish(self) {
+        self.commit_inner(false);
+    }
+
+    #[cfg(test)]
+    fn commit(self) {
+        self.commit_inner(true);
+    }
+
+    fn commit_inner(self, forget_removed: bool) {
+        for PoolUpdate {
+            group,
+            backends,
+            options,
+            ..
+        } in self.updates
+        {
             if *group.backends.membership() != backends {
                 let addrs: Vec<String> = backends.iter().map(|b| b.addr.to_string()).collect();
-                log::info!("upstream `{}`: backends now {}", group.name, addrs.join(", "));
+                log::info!(
+                    "upstream `{}`: backends now {}",
+                    group.name,
+                    addrs.join(", ")
+                );
             }
-            group.passive.forget_except(&backends);
+            if forget_removed {
+                group.passive.forget_except(&backends);
+            }
             group.backends.set(backends);
-            group.opts.store(Arc::new(opts));
+            group.opts.store(options);
+            if !forget_removed {
+                group.prune_passive();
+            }
         }
     }
 }
@@ -714,23 +1015,45 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
             .unwrap_or(Duration::from_secs(10));
 
         let configured = backends.len();
+        let registry = health_registry();
+        if let Some(hc) = hc {
+            registry.set_health_check(hc);
+            let mut checks = HealthCheckService::new(Arc::clone(&registry));
+            checks.health_check_frequency = Some(interval);
+            server.add_service(background_service(&format!("health:{name}"), checks));
+        }
         let (backends, discovery) = BackendSet::pair(backends);
         // One table per pool, shared between the balancer that ranks on it and the group that
         // counts onto it: a reload rebuilds the balancer, the load picture carries over.
         let inflight = Arc::new(InflightTable::default());
         let balancer = match u.algorithm {
-            LbAlgorithm::RoundRobin => {
-                Balancer::RoundRobin(spawn(discovery, hc, interval, name, server, None))
-            }
-            LbAlgorithm::Random => {
-                Balancer::Random(spawn(discovery, hc, interval, name, server, None))
-            }
-            LbAlgorithm::IpHash => {
-                Balancer::IpHash(spawn(discovery, hc, interval, name, server, None))
-            }
+            LbAlgorithm::RoundRobin => Balancer::RoundRobin(spawn(
+                discovery,
+                Arc::clone(&registry),
+                interval,
+                name,
+                server,
+                None,
+            )),
+            LbAlgorithm::Random => Balancer::Random(spawn(
+                discovery,
+                Arc::clone(&registry),
+                interval,
+                name,
+                server,
+                None,
+            )),
+            LbAlgorithm::IpHash => Balancer::IpHash(spawn(
+                discovery,
+                Arc::clone(&registry),
+                interval,
+                name,
+                server,
+                None,
+            )),
             LbAlgorithm::LeastConn => Balancer::LeastConn(spawn(
                 discovery,
-                hc,
+                Arc::clone(&registry),
                 interval,
                 name,
                 server,
@@ -742,6 +1065,8 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
             name: name.clone(),
             backends,
             balancer,
+            registry,
+            views: Mutex::new(Vec::new()),
             inflight,
             metrics: crate::metrics::upstream(name),
             // Counters only: the thresholds are read from the options snapshot on every call, so
@@ -762,45 +1087,42 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
     }
 
     if errors.is_empty() {
-        Ok(Arc::new(Pools { groups }))
+        Ok(Arc::new(Pools {
+            groups,
+            runtime: OnceLock::new(),
+        }))
     } else {
         Err(errors)
     }
 }
 
-/// Build a typed `LoadBalancer` over `discovery`, with the active health check and the refresh
-/// cycle wired up. Split out of [`spawn`] so a test can drive one without a `Server`.
-/// `config` is whatever the selection algorithm needs to be built (for [`LeastConn`], the
-/// in-flight table); the algorithms pingora ships take `()` and are passed `None`.
-fn make_balancer<S>(
+fn health_registry() -> Arc<HealthRegistry> {
+    Arc::new(HealthRegistry::with_equivalence(|backend| {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        backend.addr.hash(&mut hash);
+        hash.finish()
+    }))
+}
+
+fn make_shared_balancer<S>(
     discovery: Box<BackendDiscovery>,
-    hc: Option<Box<dyn HealthCheck + Send + Sync>>,
-    interval: Duration,
+    registry: Arc<HealthRegistry>,
     config: Option<S::Config>,
 ) -> LoadBalancer<S>
 where
     S: BackendSelection + 'static,
     S::Iter: BackendIter,
 {
-    // The config is kept, so a later rebuild (discovery changed) rebuilds the selector with the
-    // same table it started with rather than a fresh empty one.
-    let mut lb = LoadBalancer::<S>::from_backends_with_config(Backends::new(discovery), config);
-    if let Some(hc) = hc {
-        lb.set_health_check(hc);
-        lb.health_check_frequency = Some(interval);
-    }
-    // Discovery re-runs on the same cycle as the probes. That is how a reload that only touched
-    // `servers:` reaches traffic without a restart; `Pools::refresh` nudges it so the operator
-    // does not have to wait for the cycle to come round.
-    lb.update_frequency = Some(interval);
-    lb
+    LoadBalancer::from_backends_with_config(
+        Backends::new_with_health_registry(discovery, registry),
+        config,
+    )
 }
 
-/// Build a `LoadBalancer` and register the background service that runs its discovery and
-/// health checks.
+/// Build a `LoadBalancer` and register its discovery service.
 fn spawn<S>(
     discovery: Box<BackendDiscovery>,
-    hc: Option<Box<dyn HealthCheck + Send + Sync>>,
+    registry: Arc<HealthRegistry>,
     interval: Duration,
     name: &str,
     server: &mut Server,
@@ -810,7 +1132,8 @@ where
     S: BackendSelection + Send + Sync + 'static,
     S::Iter: BackendIter,
 {
-    let lb = make_balancer(discovery, hc, interval, config);
+    let mut lb = make_shared_balancer(discovery, registry, config);
+    lb.update_frequency = Some(interval);
     // The background service is what populates the pool: its first run performs service
     // discovery, and with a health check installed it then keeps re-checking. Skipping it
     // would leave the pool empty, so it is registered even without a health check.
@@ -898,7 +1221,7 @@ fn strip_port(addr: &str) -> String {
 /// backend was just failing.
 #[derive(Debug, Default)]
 struct Passive {
-    state: Mutex<BTreeMap<Backend, PassiveState>>,
+    state: Mutex<BTreeMap<SocketAddr, PassiveState>>,
     /// Whether something may be marked down. A healthy fleet leaves this `false` for the whole
     /// life of the process, and that is worth a flag: [`Passive::note_success`] runs on every
     /// successful response and [`Passive::available`] on every selection candidate, so without it
@@ -931,7 +1254,8 @@ impl Passive {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.retain(|backend, _| keep.contains(backend));
+        let addresses: BTreeSet<_> = keep.iter().map(|backend| &backend.addr).collect();
+        state.retain(|address, _| addresses.contains(address));
         self.marked.store(!state.is_empty(), Ordering::Relaxed);
     }
 
@@ -941,7 +1265,7 @@ impl Passive {
             Ok(state) => state,
             Err(_) => return PassiveSnapshot::default(),
         };
-        let Some(entry) = state.get(backend) else {
+        let Some(entry) = state.get(&backend.addr) else {
             return PassiveSnapshot::default();
         };
         // An expired cooldown is not a marked-down backend: `available` already let it back in, so
@@ -963,7 +1287,7 @@ impl Passive {
         let Ok(state) = self.state.lock() else {
             return true; // poisoned lock: fall back to trusting the active checks
         };
-        match state.get(backend).and_then(|s| s.down_until) {
+        match state.get(&backend.addr).and_then(|s| s.down_until) {
             Some(until) => until <= Instant::now(),
             None => true,
         }
@@ -978,7 +1302,7 @@ impl Passive {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let entry = state.entry(backend.clone()).or_insert(PassiveState {
+        let entry = state.entry(backend.addr.clone()).or_insert(PassiveState {
             fails: 0,
             down_until: None,
         });
@@ -1006,10 +1330,10 @@ impl Passive {
             return;
         };
         if state
-            .get(backend)
+            .get(&backend.addr)
             .is_some_and(|s| s.fails != 0 || s.down_until.is_some())
         {
-            state.remove(backend);
+            state.remove(&backend.addr);
         }
         if state.is_empty() {
             self.marked.store(false, Ordering::Relaxed);
@@ -1027,9 +1351,13 @@ mod tests {
     #[test]
     fn collection_keeps_new_and_reused_active_slots_visible() {
         let table = Arc::new(InflightTable::default());
-        let backends: Vec<_> = (0..70).map(|i| Backend::new(&format!("127.0.0.1:{}", 20000 + i)).unwrap()).collect();
+        let backends: Vec<_> = (0..70)
+            .map(|i| Backend::new(&format!("127.0.0.1:{}", 20000 + i)).unwrap())
+            .collect();
         let held: Vec<_> = backends.iter().map(|b| table.track(&b.addr)).collect();
-        for b in &backends { assert_eq!(table.count(&b.addr), 1); }
+        for b in &backends {
+            assert_eq!(table.count(&b.addr), 1);
+        }
         let second = table.track(&backends[0].addr);
         assert_eq!(table.count(&backends[0].addr), 2);
         drop(second);
@@ -1055,7 +1383,8 @@ mod tests {
                 barrier.wait();
                 let held = table.track(&address);
                 for i in 0..80 {
-                    let other = Backend::new(&format!("127.0.0.1:{}", 22000 + worker * 100 + i)).unwrap();
+                    let other =
+                        Backend::new(&format!("127.0.0.1:{}", 22000 + worker * 100 + i)).unwrap();
                     drop(table.track(&other.addr));
                 }
                 barrier.wait();
@@ -1067,7 +1396,9 @@ mod tests {
         barrier.wait();
         assert_eq!(table.count(&address), 2);
         barrier.wait();
-        for thread in threads { thread.join().unwrap(); }
+        for thread in threads {
+            thread.join().unwrap();
+        }
         assert_eq!(table.count(&address), 0);
     }
 
@@ -1237,10 +1568,10 @@ mod tests {
                 .map(|s| Backend::new_with_weight(s.addr(), s.weight()).expect("backend address"))
                 .collect();
             let (backends, discovery) = BackendSet::pair(backends);
-            let lb = Arc::new(make_balancer::<RoundRobin>(
+            let registry = health_registry();
+            let lb = Arc::new(make_shared_balancer::<RoundRobin>(
                 discovery,
-                None,
-                Duration::from_secs(10),
+                Arc::clone(&registry),
                 None,
             ));
             groups.insert(
@@ -1249,6 +1580,8 @@ mod tests {
                     name: name.clone(),
                     backends,
                     balancer: Balancer::RoundRobin(lb),
+                    registry,
+                    views: Mutex::new(Vec::new()),
                     passive: Passive::default(),
                     opts: ArcSwap::from_pointee(UpstreamOptions::new(u).expect("valid options")),
                     inflight: Arc::new(InflightTable::default()),
@@ -1256,7 +1589,10 @@ mod tests {
                 }),
             );
         }
-        let pools = Arc::new(Pools { groups });
+        let pools = Arc::new(Pools {
+            groups,
+            runtime: OnceLock::new(),
+        });
         // The first discovery, which in production the background service performs when the
         // service starts: until then the selectors are empty.
         refresh(&pools);
@@ -1423,29 +1759,380 @@ mod tests {
     }
 
     #[test]
-    fn rejected_certificate_does_not_change_live_pool_or_discovery() {
+    fn successful_reload_pins_routes_selectors_options_and_health() {
         use crate::reload::{Applier, ReloadableTable, Source};
-        let dir = std::env::temp_dir().join(format!("orbweb-pool-cert-refusal-{}", std::process::id()));
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Probe(Arc<Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl HealthCheck for Probe {
+            async fn check(&self, backend: &Backend) -> Result<()> {
+                let address = backend.addr.to_string();
+                self.0.lock().unwrap().push(address.clone());
+                if address.ends_with(":9001") {
+                    Err(pingora::prelude::Error::new_str("test health failure"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn health_threshold(&self, _: bool) -> usize {
+                1
+            }
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "orbweb-runtime-generation-{}-{nonce}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for name in ["one.test", "two.test"] {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::new(vec![name.into()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let cert_path = dir.join(format!("{name}.crt"));
+            let key_path = dir.join(format!("{name}.key"));
+            std::fs::write(&cert_path, cert.pem()).unwrap();
+            std::fs::write(&key_path, key.serialize_pem()).unwrap();
+            files.push((cert_path, key_path));
+        }
         let path = dir.join("config.yaml");
-        let before = "listen:\n  - id: web\n    addr: 127.0.0.1:18099\nupstreams:\n  app:\n    servers: ['127.0.0.1:9001']\nsites:\n  - name: one\n    listen: [web]\n    server_names: [one.test]\n    locations:\n      - path: /\n        return: {status: 200}\n";
-        std::fs::write(&path, before).unwrap();
+        let before = format!(
+            "listen:\n  - id: web\n    addr: 127.0.0.1:18099\n  - id: web2\n    addr: 127.0.0.1:18100\nupstreams:\n  app:\n    verify_cert: false\n    passive: {{fall: 1, fail_timeout: 30s}}\n    servers: ['127.0.0.1:9001', '127.0.0.1:9003']\nsites:\n  - name: one\n    listen: [web, web2]\n    server_names: [one.test]\n    tls: {{cert: '{}', key: '{}'}}\n    locations:\n      - path: /\n        upstream: app\n",
+            files[0].0.display(),
+            files[0].1.display()
+        );
+        std::fs::write(&path, &before).unwrap();
         let cfg = Config::load(&path).unwrap();
         let pools = pools(&[("app", cfg.upstreams.get("app").unwrap())]);
         let group = Arc::clone(pools.get("app").unwrap());
-        let tables = crate::router::SiteTable::build_all(&cfg).unwrap().into_iter().map(|table| {
-            Arc::new(ReloadableTable::new("web".into(), "127.0.0.1:18099".into(), table, false, false, 1))
-        }).collect();
-        let applier = Applier::new(path.clone(), tables, Arc::clone(&pools), Arc::new(crate::tls::CertStore::empty()), crate::logging::LogFiles::new(), &cfg, None);
-        let candidate = before.replace("127.0.0.1:9001", "127.0.0.1:9002")
-            .replace("    listen: [web]", "    tls: {cert: missing.crt, key: missing.key}\n    listen: [web]")
-            .replace("    servers:", "    read_timeout: 7s\n    servers:");
-        assert!(applier.apply(Source::Text(&candidate), "test", None).is_err());
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        group
+            .registry
+            .set_health_check(Box::new(Probe(Arc::clone(&probes))));
+        let tables: Vec<_> = crate::router::SiteTable::build_all(&cfg)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, table)| {
+                Arc::new(ReloadableTable::new(
+                    cfg.listen[i].id.clone(),
+                    cfg.listen[i].addr.clone(),
+                    table,
+                    false,
+                    false,
+                    1,
+                ))
+            })
+            .collect();
+        let certs = Arc::new(crate::tls::CertStore::empty());
+        crate::tls::install_site_certs(&cfg, &certs).unwrap();
+        let applier = Applier::new(
+            path.clone(),
+            tables.clone(),
+            Arc::clone(&pools),
+            Arc::clone(&certs),
+            crate::logging::LogFiles::new(),
+            &cfg,
+            None,
+        );
+        let old = tables[0].generation().unwrap();
+        let old_view = Arc::clone(old.pools.get("app").unwrap());
+        let old_backend = Backend::new("127.0.0.1:9001").unwrap();
+        old_view.note_failure(&old_backend);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(group.registry.run_health_check(false));
+        assert!(!old_view.health.ready(&old_backend));
+
+        let candidate = before.replace("one.test", "two.test")
+            .replace(&files[0].0.display().to_string(), &files[1].0.display().to_string())
+            .replace(&files[0].1.display().to_string(), &files[1].1.display().to_string())
+            .replace("    verify_cert: false", "    tls: true\n    sni: upstream.test\n    verify_cert: true\n    read_timeout: 7s\n    retries: 5")
+            .replace("['127.0.0.1:9001', '127.0.0.1:9003']", "[{addr: '127.0.0.1:9001', weight: 2}, '127.0.0.1:9002']");
+        let start = std::sync::Barrier::new(3);
+        let published = std::sync::Barrier::new(2);
+        let done = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let pinned = tables[0].generation().unwrap();
+                start.wait();
+                published.wait();
+                let view = pinned.pools.get("app").unwrap();
+                assert!(
+                    pinned
+                        .tables
+                        .iter()
+                        .all(|table| table.find("one.test").is_some())
+                );
+                assert!(pinned.certs.contains_key("one.test"));
+                assert!(!view.options().verify_cert);
+                assert_eq!(
+                    view.peer(&old_backend).options.read_timeout,
+                    Some(Duration::from_secs(30))
+                );
+                for attempt in 0..10 {
+                    let backend = view.select_any(&view.select_key(None, attempt)).unwrap();
+                    assert!(matches!(
+                        backend.addr.to_string().as_str(),
+                        "127.0.0.1:9001" | "127.0.0.1:9003"
+                    ));
+                }
+            });
+            scope.spawn(|| {
+                start.wait();
+                loop {
+                    let generation = tables[1].generation().unwrap();
+                    let view = generation.pools.get("app").unwrap();
+                    if generation.tables[0].find("one.test").is_some() {
+                        assert!(generation.tables[1].find("one.test").is_some());
+                        assert!(generation.certs.contains_key("one.test"));
+                        assert!(!view.options().verify_cert);
+                        assert!(
+                            view.backends
+                                .iter()
+                                .any(|backend| backend.addr.to_string().ends_with(":9003"))
+                        );
+                    } else {
+                        assert!(
+                            generation
+                                .tables
+                                .iter()
+                                .all(|table| table.find("two.test").is_some())
+                        );
+                        assert!(generation.certs.contains_key("two.test"));
+                        assert!(view.options().verify_cert);
+                        assert!(
+                            view.backends
+                                .iter()
+                                .any(|backend| backend.addr.to_string().ends_with(":9002"))
+                        );
+                    }
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            start.wait();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                applier.apply(Source::Text(&candidate), "test", None)
+            }));
+            done.store(true, Ordering::Release);
+            published.wait();
+            result
+        });
+        let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        result.expect("the valid generation applies");
+        let next = tables[0].generation().unwrap();
+        assert!(Arc::ptr_eq(&next, &tables[1].generation().unwrap()));
+        let next_view = next.pools.get("app").unwrap();
+        let retained = Backend::new_with_weight("127.0.0.1:9001", 2).unwrap();
+        assert!(
+            !next_view.health.ready(&retained),
+            "active health survives a weight change"
+        );
+        assert!(
+            !next_view
+                .group
+                .passive
+                .available(&retained, &next_view.options().passive),
+            "passive health survives a weight change"
+        );
+        assert_eq!(
+            next_view
+                .select(&next_view.select_key(None, 0))
+                .unwrap()
+                .addr
+                .to_string(),
+            "127.0.0.1:9002"
+        );
+        assert_eq!(next_view.options().retries, 5);
+        refresh(&pools);
+        probes.lock().unwrap().clear();
+        rt.block_on(group.registry.run_health_check(false));
+        let seen = probes.lock().unwrap();
+        assert!(
+            seen.iter().any(|address| address.ends_with(":9003")),
+            "an old in-flight generation is still probed"
+        );
+        assert!(
+            seen.iter().any(|address| address.ends_with(":9002")),
+            "the new generation is also probed"
+        );
+        drop(seen);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejected_certificate_does_not_change_live_pool_or_discovery() {
+        use crate::reload::{Applier, ReloadableTable, Source};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "orbweb-pool-cert-refusal-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("site.crt");
+        let key_path = dir.join("site.key");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["one.test".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(&cert_path, cert.pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        let path = dir.join("config.yaml");
+        let before = format!(
+            "listen:\n  - id: web\n    addr: 127.0.0.1:18099\n  - id: web2\n    addr: 127.0.0.1:18100\nupstreams:\n  app:\n    verify_cert: false\n    servers: ['127.0.0.1:9001']\nsites:\n  - name: one\n    listen: [web, web2]\n    server_names: [one.test]\n    tls: {{cert: '{}', key: '{}'}}\n    locations:\n      - path: /\n        return: {{status: 200}}\n",
+            cert_path.display(),
+            key_path.display()
+        );
+        std::fs::write(&path, &before).unwrap();
+        let cfg = Config::load(&path).unwrap();
+        let pools = pools(&[("app", cfg.upstreams.get("app").unwrap())]);
+        let group = Arc::clone(pools.get("app").unwrap());
+        let tables: Vec<_> = crate::router::SiteTable::build_all(&cfg)
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(i, table)| {
+                Arc::new(ReloadableTable::new(
+                    cfg.listen[i].id.clone(),
+                    cfg.listen[i].addr.clone(),
+                    table,
+                    false,
+                    false,
+                    1,
+                ))
+            })
+            .collect();
+        let old_sites: Vec<_> = tables
+            .iter()
+            .map(|table| table.load().find("one.test").unwrap())
+            .collect();
+        let certs = Arc::new(crate::tls::CertStore::empty());
+        crate::tls::install_site_certs(&cfg, &certs).unwrap();
+        let old_cert = certs.lookup("one.test").unwrap();
+        let applier = Applier::new(
+            path.clone(),
+            tables.clone(),
+            Arc::clone(&pools),
+            Arc::clone(&certs),
+            crate::logging::LogFiles::new(),
+            &cfg,
+            None,
+        );
+        let candidate = before
+            .replace("127.0.0.1:9001", "127.0.0.1:9002")
+            .replace(
+                "    verify_cert: false",
+                "    tls: true\n    sni: one.test\n    verify_cert: true\n    read_timeout: 7s",
+            )
+            .replace("status: 200", "status: 201")
+            .replace(
+                &cert_path.display().to_string(),
+                &dir.join("missing.crt").display().to_string(),
+            );
+
+        let done = AtomicBool::new(false);
+        let start = std::sync::Barrier::new(2);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // A request can retain its matched site while a rejected reload is in flight.
+                let held_site = Arc::clone(&old_sites[0]);
+                start.wait();
+                loop {
+                    assert!(Arc::ptr_eq(
+                        &tables[0].load().find("one.test").unwrap(),
+                        &held_site
+                    ));
+                    for (table, site) in tables.iter().zip(&old_sites).skip(1) {
+                        assert!(Arc::ptr_eq(&table.load().find("one.test").unwrap(), site));
+                    }
+                    assert!(Arc::ptr_eq(&certs.lookup("one.test").unwrap(), &old_cert));
+                    let options = group.options();
+                    assert!(!options.verify_cert);
+                    assert_eq!(options.read_timeout, Some(Duration::from_secs(30)));
+                    let backend = group.select(&group.select_key(None, 0)).unwrap();
+                    assert_eq!(backend.addr.to_string(), "127.0.0.1:9001");
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            start.wait();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                applier.apply(Source::Text(&candidate), "test", None)
+            }));
+            done.store(true, Ordering::Release);
+            result
+        });
+        let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let error = result.expect_err("the unreadable site certificate must reject the candidate");
+        assert!(
+            error.message().contains("site `one`: tls"),
+            "unexpected rejection: {}",
+            error.message()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         assert_eq!(applier.version(), 1);
-        assert_eq!(group.options().read_timeout, Some(Duration::from_secs(30)));
         refresh(&pools);
         assert_eq!(serving(&group), ["127.0.0.1:9001"]);
+        assert!(!group.options().verify_cert);
+        assert_eq!(group.options().read_timeout, Some(Duration::from_secs(30)));
+        assert!(Arc::ptr_eq(&certs.lookup("one.test").unwrap(), &old_cert));
+        for (table, site) in tables.iter().zip(&old_sites) {
+            assert!(Arc::ptr_eq(&table.load().find("one.test").unwrap(), site));
+        }
+
+        // The candidate is valid, but the file replacement fails after preparation. A symlink to
+        // a directory makes the final rename fail without relying on process UID or permissions.
+        let valid = before
+            .replace("127.0.0.1:9001", "127.0.0.1:9002")
+            .replace(
+                "    verify_cert: false",
+                "    tls: true\n    sni: one.test\n    verify_cert: true\n    read_timeout: 7s",
+            )
+            .replace("status: 200", "status: 201");
+        assert!(applier.check_text(&valid).is_empty());
+        let saved = dir.join("original.yaml");
+        let blocked = dir.join("blocked");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        std::os::unix::fs::symlink(&blocked, &path).unwrap();
+        let error = applier
+            .apply(Source::Text(&valid), "test", None)
+            .expect_err("replacing a directory with a file must fail");
+        assert!(
+            error.message().contains(&path.display().to_string()),
+            "unexpected rejection: {}",
+            error.message()
+        );
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), before);
+        assert_eq!(applier.version(), 1);
+        refresh(&pools);
+        assert_eq!(serving(&group), ["127.0.0.1:9001"]);
+        assert!(!group.options().verify_cert);
+        assert_eq!(group.options().read_timeout, Some(Duration::from_secs(30)));
+        assert!(Arc::ptr_eq(&certs.lookup("one.test").unwrap(), &old_cert));
+        for (table, site) in tables.iter().zip(&old_sites) {
+            assert!(Arc::ptr_eq(&table.load().find("one.test").unwrap(), site));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1455,15 +2142,30 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ca.pem");
         let key = rcgen::KeyPair::generate().unwrap();
-        let cert = rcgen::CertificateParams::new(vec!["app.test".into()]).unwrap().self_signed(&key).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["app.test".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
         std::fs::write(&path, cert.pem()).unwrap();
-        let mut u = upstream(&format!("servers: ['127.0.0.1:9001']\ntls: true\nsni: app.test\nverify_cert: true\nca_file: {}", path.display()));
+        let mut u = upstream(&format!(
+            "servers: ['127.0.0.1:9001']\ntls: true\nsni: app.test\nverify_cert: true\nca_file: {}",
+            path.display()
+        ));
         u.ca_pem = Some(Arc::from(cert.pem()));
         let pools = pools(&[("app", &u)]);
         let group = pools.get("app").unwrap();
         let backend = Backend::new("127.0.0.1:9001").unwrap();
         let old = group.peer(&backend);
         assert!(old.options.ca.is_some());
+        pools.apply(&config(&[("app", &u)])).unwrap();
+        let same_trust = group.peer(&backend);
+        assert_eq!(old.reuse_hash(), same_trust.reuse_hash());
+        let rotated_key = rcgen::KeyPair::generate().unwrap();
+        let rotated = rcgen::CertificateParams::new(vec!["app.test".into()])
+            .unwrap()
+            .self_signed(&rotated_key)
+            .unwrap();
+        u.ca_pem = Some(Arc::from(rotated.pem()));
         pools.apply(&config(&[("app", &u)])).unwrap();
         let new = group.peer(&backend);
         assert_ne!(old.reuse_hash(), new.reuse_hash());

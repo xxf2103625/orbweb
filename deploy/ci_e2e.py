@@ -167,6 +167,40 @@ sites:
             assert request(web_a, "/same", headers=headers)[2] == b"origin-a"
             print("rejected configuration leaves running config and traffic unchanged")
 
+            # A request already in flight must finish against its original pool, while both
+            # listeners see the new generation immediately after the successful reload.
+            inflight_reload = []
+            origins[0].inflight.clear()
+            def old_request():
+                try:
+                    inflight_reload.append(request(web_a, "/slow", headers=headers))
+                except Exception as error:
+                    inflight_reload.append(error)
+            thread = threading.Thread(target=old_request, daemon=True)
+            thread.start()
+            assert origins[0].inflight.wait(3), "slow request did not reach the old backend"
+            source = f'servers: ["127.0.0.1:{origins[0].server_port}"]'.encode()
+            target = f'servers: ["127.0.0.1:{origins[1].server_port}"]'.encode()
+            assert source in before
+            updated = before.replace(source, target, 1)
+            status, _, _ = request(admin, "/config", "PUT", updated, {**auth, "If-Match": etag})
+            assert status == 200, f"backend reload failed: {status}"
+            for port in (web_a, web_b):
+                status, _, body = request(port, "/fresh-generation", headers=headers)
+                assert (status, body) == (200, b"origin-b"), (port, status, body)
+            thread.join(timeout=3)
+            assert not thread.is_alive() and inflight_reload and isinstance(inflight_reload[0], tuple), inflight_reload
+            assert (inflight_reload[0][0], inflight_reload[0][2]) == (200, b"origin-a"), inflight_reload
+            status, current_headers, _ = request(admin, "/config", headers=auth)
+            assert status == 200
+            status, _, _ = request(admin, "/config", "PUT", before, {**auth, "If-Match": current_headers["etag"]})
+            assert status == 200, f"restoring original backend failed: {status}"
+            status, restored_headers, _ = request(admin, "/config", headers=auth)
+            assert status == 200
+            etag = restored_headers["etag"]
+            origins[0].inflight.clear()
+            print("reload keeps in-flight requests on their original backend across listeners")
+
             status, login_headers, _ = request(admin, "/login", "POST", json.dumps({"password": PASSWORD}), {"Content-Type": "application/json"})
             assert status == 200 and any(k.lower() == "set-cookie" for k in login_headers)
             status, _, html = request(admin, "/ui/")
@@ -239,25 +273,24 @@ sites:
                 thread.start()
                 assert origins[0].inflight.wait(10), "slow request did not reach origin"
                 upgraded = launch(True)
-                traffic = []
-                deadline = time.monotonic() + 40
-                while old.poll() is None and time.monotonic() < deadline:
-                    try:
-                        traffic.append(request(web_a, "/same", headers=headers))
-                    except OSError as error:
-                        traffic.append(error)
-                    time.sleep(0.05)
-                old.wait(timeout=1)
+                assert upgraded.wait(timeout=10) != 0, "unauthenticated upgrade was accepted"
+                logs[-1].flush()
+                rejection = Path(logs[-1].name).read_text(errors="replace")
+                assert "--upgrade is unavailable" in rejection, rejection
+                assert old.poll() is None, "upgrade attempt stopped the old process"
+                for port, expected in ((web_a, b"origin-a"), (web_b, b"origin-b")):
+                    status, _, body = request(port, "/same", headers=headers)
+                    assert (status, body) == (200, expected), (port, status, body)
+                old.send_signal(signal.SIGQUIT)
                 thread.join(timeout=10)
                 assert not thread.is_alive() and inflight and isinstance(inflight[0], tuple), inflight
                 assert (inflight[0][0], inflight[0][2]) == (200, b"origin-a"), inflight
-                assert traffic and all(isinstance(item, tuple) and (item[0], item[2]) == (200, b"origin-a") for item in traffic), traffic
-                assert old.returncode == 0, f"old process failed during upgrade: {old.returncode}"
-                assert upgraded.poll() is None, "upgraded process exited"
-                wait_http(web_a, "/same")
-                assert request(web_a, "/same", headers=headers)[2] == b"origin-a"
-                assert request(web_b, "/same", headers=headers)[2] == b"origin-b"
-                print("Linux upgrade preserves in-flight and continuous traffic across both listeners")
+                assert old.poll() is None, "SIGQUIT stopped the old process"
+                for port, expected in ((web_a, b"origin-a"), (web_b, b"origin-b")):
+                    status, _, body = request(port, "/same", headers=headers)
+                    assert (status, body) == (200, expected), (port, status, body)
+                assert request(admin, "/healthz")[0] == 200
+                print("Linux refuses upgrade and keeps serving after SIGQUIT")
         except Exception:
             for log in locals().get("logs", []):
                 log.flush()

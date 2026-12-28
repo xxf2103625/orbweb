@@ -29,6 +29,7 @@ pub mod subrequest;
 mod timeout_budget;
 pub mod v1;
 pub mod v2;
+pub(crate) mod write_deadline;
 
 pub use server::{ReusableHttpStream, Session as ServerSession};
 

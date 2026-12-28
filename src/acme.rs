@@ -457,7 +457,8 @@ impl Acme {
             return None;
         }
         let pair = Arc::new(pair);
-        self.store.insert_many(pair.names.iter().map(String::as_str), Arc::clone(&pair));
+        self.store
+            .insert_many(pair.names.iter().map(String::as_str), Arc::clone(&pair));
         mark_issued(primary);
         Some(pair)
     }
@@ -1051,7 +1052,8 @@ impl Acme {
         self.write_private(&chain_path, chain_pem)?;
         let not_after = pair.not_after_unix();
         let pair = Arc::new(pair);
-        self.store.insert_many(names.iter().map(String::as_str), Arc::clone(&pair));
+        self.store
+            .insert_many(names.iter().map(String::as_str), Arc::clone(&pair));
         // From now on the sweep owns this name: renewals are automatic, which is exactly what they
         // are not before the first certificate exists.
         mark_issued(primary);
@@ -1234,7 +1236,8 @@ impl Acme {
                             pair.names.join(", ")
                         );
                     }
-                    self.store.insert_many(pair.names.iter().map(String::as_str), Arc::clone(&pair));
+                    self.store
+                        .insert_many(pair.names.iter().map(String::as_str), Arc::clone(&pair));
                     // Issued by us in an earlier run, so its renewals are ours again.
                     mark_issued(&name);
                     loaded += 1;

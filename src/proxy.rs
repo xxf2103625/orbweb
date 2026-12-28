@@ -33,8 +33,8 @@ use crate::limits::{Limiters, Permit, limit_key};
 use crate::live;
 use crate::logging::{self, AccessFields};
 use crate::metrics::{self, ActiveGuard, RejectKind, StatusClass};
-use crate::pool::{InflightGuard, Pools, UpstreamGroup};
-use crate::reload::ReloadableTable;
+use crate::pool::{InflightGuard, UpstreamView};
+use crate::reload::{ReloadableTable, RuntimeGeneration};
 use crate::router::{Location, Site, normalize_host};
 use crate::staticfile::{self, Decision, FileMeta, Range, RangeOutcome, RequestInfo, StaticSite};
 
@@ -96,14 +96,15 @@ async fn static_io<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static)
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         task()
-    }).await.ok()
+    })
+    .await
+    .ok()
 }
 
 /// One proxy service per listener; the routing table only holds the sites bound to it.
 pub struct Orbweb {
     listen_id: String,
     table: Arc<ReloadableTable>,
-    pools: Arc<Pools>,
     limits: Arc<Limiters>,
     /// Access log for requests that never reached a site (unknown `Host`, no location).
     default_log: AccessLog,
@@ -130,7 +131,6 @@ impl Orbweb {
     pub fn new(
         listen_id: String,
         table: Arc<ReloadableTable>,
-        pools: Arc<Pools>,
         limits: Arc<Limiters>,
         default_log: AccessLog,
         cache: Option<&'static dyn Store>,
@@ -143,7 +143,6 @@ impl Orbweb {
         Orbweb {
             listen_id,
             table,
-            pools,
             limits,
             default_log,
             cache,
@@ -165,7 +164,8 @@ impl Orbweb {
 pub struct Ctx {
     site: Option<Arc<Site>>,
     location: Option<usize>,
-    group: Option<Arc<UpstreamGroup>>,
+    group: Option<Arc<UpstreamView>>,
+    runtime: Option<Arc<RuntimeGeneration>>,
     backend: Option<Backend>,
     attempts: usize,
     /// The selected backend was only handed over because everything was excluded.
@@ -222,6 +222,7 @@ impl Default for Ctx {
             site: None,
             location: None,
             group: None,
+            runtime: None,
             backend: None,
             attempts: 0,
             fallback: false,
@@ -378,6 +379,7 @@ impl ProxyHttp for Orbweb {
     fn new_ctx(&self) -> Self::CTX {
         Ctx {
             _active: Some(self.active.enter()),
+            runtime: self.table.generation(),
             ..Ctx::default()
         }
     }
@@ -450,12 +452,12 @@ impl ProxyHttp for Orbweb {
             }
         }
 
-        // Snapshot the routing table. `arc_swap::Guard` is not `Send`, so it must not be held
-        // across an await: take the site out of it and drop the guard right away.
-        let site = {
-            let table = self.table.load();
-            table.find(&host_of(session))
-        };
+        // One generation was pinned in new_ctx and remains in the context through retries.
+        let generation = ctx
+            .runtime
+            .as_ref()
+            .expect("runtime initialized before serving");
+        let site = self.table.table_in(generation).find(&host_of(session));
         let Some(site) = site else {
             ctx.status = 404;
             respond_error(session, 404).await?;
@@ -632,7 +634,13 @@ impl ProxyHttp for Orbweb {
             respond_error(session, 404).await?;
             return Ok(true);
         };
-        match self.pools.get(name) {
+        match ctx
+            .runtime
+            .as_ref()
+            .expect("runtime initialized before serving")
+            .pools
+            .get(name)
+        {
             Some(group) => ctx.group = Some(group.clone()),
             None => {
                 // Only reachable if a pool failed to build, which is a start-up error anyway.
@@ -761,7 +769,9 @@ impl ProxyHttp for Orbweb {
         if !upstream_request.headers.contains_key(header::HOST)
             && let Some(authority) = session.req_header().uri.authority()
         {
-            upstream_request.insert_header(header::HOST, authority.as_str()).ok();
+            upstream_request
+                .insert_header(header::HOST, authority.as_str())
+                .ok();
         }
 
         // These three headers are the reason an upstream can name its client, so they go out on
@@ -786,9 +796,13 @@ impl ProxyHttp for Orbweb {
                 )
                 .ok();
             if let Some(host) = session.req_header().headers.get(&header::HOST) {
-                upstream_request.insert_header("X-Forwarded-Host", host.clone()).ok();
+                upstream_request
+                    .insert_header("X-Forwarded-Host", host.clone())
+                    .ok();
             } else if let Some(authority) = session.req_header().uri.authority() {
-                upstream_request.insert_header("X-Forwarded-Host", authority.as_str()).ok();
+                upstream_request
+                    .insert_header("X-Forwarded-Host", authority.as_str())
+                    .ok();
             }
         }
 
@@ -844,7 +858,10 @@ impl ProxyHttp for Orbweb {
             encoder.filter_header(upstream_response, matches!(status, 204 | 304));
         }
         if !matches!(status, 100..=199 | 204 | 304)
-            && !cache::response_encoding_allowed(&session.req_header().headers, &upstream_response.headers)
+            && !cache::response_encoding_allowed(
+                &session.req_header().headers,
+                &upstream_response.headers,
+            )
         {
             return Err(Error::new(HTTPStatus(406)));
         }
@@ -927,7 +944,11 @@ impl ProxyHttp for Orbweb {
             // curl, not to be a contract.
             if location.cache.is_some() {
                 let verdict = if !cache_eligible(session.req_header())
-                    || ctx.site.as_ref().and_then(|site| site.cache_epoch.get()).is_none()
+                    || ctx
+                        .site
+                        .as_ref()
+                        .and_then(|site| site.cache_epoch.get())
+                        .is_none()
                 {
                     "BYPASS"
                 } else if ctx.stale_on_error {
@@ -971,7 +992,11 @@ impl ProxyHttp for Orbweb {
             return Ok(());
         }
         if !cache_eligible(session.req_header())
-            || ctx.site.as_ref().and_then(|site| site.cache_epoch.get()).is_none()
+            || ctx
+                .site
+                .as_ref()
+                .and_then(|site| site.cache_epoch.get())
+                .is_none()
         {
             return Ok(());
         }
@@ -1018,8 +1043,13 @@ impl ProxyHttp for Orbweb {
             Some(query) => format!("{scheme}://{host}{path}?{query}"),
             None => format!("{scheme}://{host}{path}"),
         };
-        let site = ctx.site.as_ref().ok_or_else(|| Error::new_str("cache key requested without a site"))?;
-        let generation = site.cache_epoch.get()
+        let site = ctx
+            .site
+            .as_ref()
+            .ok_or_else(|| Error::new_str("cache key requested without a site"))?;
+        let generation = site
+            .cache_epoch
+            .get()
             .ok_or_else(|| Error::new_str("cache generation is not initialized"))?;
         let mut tag = cache::namespace_tag(&self.listen_id, &site.name, generation);
         if let Some(policy) = self.location(ctx).and_then(|l| l.cache.as_ref()) {
@@ -1038,7 +1068,10 @@ impl ProxyHttp for Orbweb {
             tag.push_str(&class);
             tag.push('\u{1}');
         }
-        let version = self.cache.map(|store| store.purge_version()).unwrap_or_default();
+        let version = self
+            .cache
+            .map(|store| store.purge_version())
+            .unwrap_or_default();
         Ok(CacheKey::new(key, format!("{version}#{tag}")))
     }
 
@@ -1092,7 +1125,9 @@ impl ProxyHttp for Orbweb {
             resp,
             authorization,
             std::time::SystemTime::now(),
-            ctx.upstream_start.map(|start| start.elapsed()).unwrap_or_default(),
+            ctx.upstream_start
+                .map(|start| start.elapsed())
+                .unwrap_or_default(),
         ))
     }
 
@@ -1928,9 +1963,19 @@ async fn serve_static(session: &mut Session, site: &Arc<Site>, index: usize) -> 
     let decision = match static_io(move || {
         let location = &decision_site.locations[index];
         let headers = http::HeaderMap::new();
-        let info = RequestInfo { path: &request_path, method: &method, headers: &headers };
-        location.static_site.as_ref().expect("static location").decide(&location.path, &info)
-    }).await {
+        let info = RequestInfo {
+            path: &request_path,
+            method: &method,
+            headers: &headers,
+        };
+        location
+            .static_site
+            .as_ref()
+            .expect("static location")
+            .decide(&location.path, &info)
+    })
+    .await
+    {
         Some(decision) => decision,
         None => {
             respond_error(session, 503).await?;
@@ -1969,13 +2014,17 @@ async fn serve_static(session: &mut Session, site: &Arc<Site>, index: usize) -> 
             let listing_site = Arc::clone(site);
             let listing_dir = dir.clone();
             let result = static_io(move || {
-                let files = listing_site.locations[index].static_site.as_ref().expect("static location");
+                let files = listing_site.locations[index]
+                    .static_site
+                    .as_ref()
+                    .expect("static location");
                 let directory = files.open_beneath(&listing_dir)?;
                 if !directory.metadata()?.is_dir() {
                     return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
                 }
                 staticfile::render_autoindex(directory, &path)
-            }).await;
+            })
+            .await;
             let Some(result) = result else {
                 respond_error(session, 503).await?;
                 return Ok(503);
@@ -2206,7 +2255,10 @@ fn open_static(files: &StaticSite, path: &Path) -> std::io::Result<Opened> {
     let file = files.open_beneath(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not a regular file"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "not a regular file",
+        ));
     }
     let file_meta = FileMeta {
         len: meta.len(),
@@ -2216,21 +2268,36 @@ fn open_static(files: &StaticSite, path: &Path) -> std::io::Result<Opened> {
     // The descriptor has already been opened beneath the root. Cache identity comes from that
     // descriptor, never from a sidecar name that might have failed to open or from a path raced
     // after authorization. ctime changes on replacement and in-place writes.
-    let key = std::path::PathBuf::from(format!("/{}/{}/{}/{}/{}/{}/{}",
-        meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.mtime(), meta.mtime_nsec(), meta.len()));
+    let key = std::path::PathBuf::from(format!(
+        "/{}/{}/{}/{}/{}/{}/{}",
+        meta.dev(),
+        meta.ino(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.len()
+    ));
     if let Some((head, cached_meta)) = crate::filecache::handle().and_then(|cache| cache.get(&key))
         && cached_meta == file_meta
     {
-        return Ok(Opened { meta: file_meta, file: None, head });
+        return Ok(Opened {
+            meta: file_meta,
+            file: None,
+            head,
+        });
     }
     let head = if meta.len() <= READ_CHUNK as u64 {
         let mut head = vec![0u8; meta.len() as usize];
         std::io::Read::read_exact(&mut &file, &mut head)?;
         let bytes = Bytes::from(head);
         if let Ok(after) = file.metadata()
-            && after.dev() == meta.dev() && after.ino() == meta.ino()
-            && after.ctime() == meta.ctime() && after.ctime_nsec() == meta.ctime_nsec()
-            && after.mtime() == meta.mtime() && after.mtime_nsec() == meta.mtime_nsec()
+            && after.dev() == meta.dev()
+            && after.ino() == meta.ino()
+            && after.ctime() == meta.ctime()
+            && after.ctime_nsec() == meta.ctime_nsec()
+            && after.mtime() == meta.mtime()
+            && after.mtime_nsec() == meta.mtime_nsec()
             && after.len() == meta.len()
             && let Some(cache) = crate::filecache::handle()
         {
@@ -2240,13 +2307,22 @@ fn open_static(files: &StaticSite, path: &Path) -> std::io::Result<Opened> {
     } else {
         Bytes::new()
     };
-    Ok(Opened { meta: file_meta, file: Some(file), head })
+    Ok(Opened {
+        meta: file_meta,
+        file: Some(file),
+        head,
+    })
 }
 
 /// Stream one file, honouring `If-None-Match`/`If-Modified-Since` (304) and a single `Range`
 /// (206). The body is copied in 64 KiB pieces, so a large download does not have to fit in
 /// memory.
-async fn serve_file(session: &mut Session, path: &Path, site: &Arc<Site>, index: usize) -> Result<u16> {
+async fn serve_file(
+    session: &mut Session,
+    path: &Path,
+    site: &Arc<Site>,
+    index: usize,
+) -> Result<u16> {
     let location = &site.locations[index];
     let files = location.static_site.as_ref().expect("static location");
     // Which bytes answer this request: the file, or the precompressed one the operator shipped
@@ -2272,7 +2348,10 @@ async fn serve_file(session: &mut Session, path: &Path, site: &Arc<Site>, index:
     let original = path.to_path_buf();
     let open_site = Arc::clone(site);
     let result = static_io(move || {
-        let files = open_site.locations[index].static_site.as_ref().expect("static location");
+        let files = open_site.locations[index]
+            .static_site
+            .as_ref()
+            .expect("static location");
         if let Some(candidate) = candidate
             && std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_file())
             && let Ok(opened) = open_static(files, &candidate)
@@ -2280,7 +2359,8 @@ async fn serve_file(session: &mut Session, path: &Path, site: &Arc<Site>, index:
             return Ok((opened, candidate, true));
         }
         open_static(files, &original).map(|opened| (opened, original, false))
-    }).await;
+    })
+    .await;
     let Some(result) = result else {
         respond_error(session, 503).await?;
         return Ok(503);
@@ -2295,8 +2375,10 @@ async fn serve_file(session: &mut Session, path: &Path, site: &Arc<Site>, index:
             respond_error(session, 403).await?;
             return Ok(403);
         }
-        Err(e) => return Err(Error::new_str("static file open failed")
-            .more_context(format!("{}: {e}", path.display()))),
+        Err(e) => {
+            return Err(Error::new_str("static file open failed")
+                .more_context(format!("{}: {e}", path.display())));
+        }
     };
     let precompressed = if is_sidecar { coding } else { None };
     let meta = opened.meta;
@@ -2421,7 +2503,8 @@ async fn serve_file(session: &mut Session, path: &Path, site: &Arc<Site>, index:
             compress = None;
         }
     }
-    if precompressed.is_none() && compress.is_none()
+    if precompressed.is_none()
+        && compress.is_none()
         && !cache::identity_allowed(&session.req_header().headers)
     {
         respond_error(session, 406).await?;
@@ -2516,7 +2599,8 @@ mod tests {
     fn request_no_store_bypasses_cache() {
         let mut req = RequestHeader::build(Method::GET, b"/", None).unwrap();
         assert!(cache_eligible(&req));
-        req.insert_header(header::CACHE_CONTROL, "no-store").unwrap();
+        req.insert_header(header::CACHE_CONTROL, "no-store")
+            .unwrap();
         assert!(!cache_eligible(&req));
     }
 
@@ -2527,7 +2611,10 @@ mod tests {
         assert_eq!(rewritten.authority().unwrap().as_str(), "example.test");
         assert_eq!(rewritten.path(), "/private/secret");
         assert_eq!(rewritten.query(), Some("old=1"));
-        assert_eq!(rewrite_uri(&rewritten, "/other?new=2").unwrap().query(), Some("new=2"));
+        assert_eq!(
+            rewrite_uri(&rewritten, "/other?new=2").unwrap().query(),
+            Some("new=2")
+        );
         assert_eq!(rewrite_uri(&rewritten, "/other?").unwrap().query(), None);
         assert!(rewrite_uri(&current, "https://other.test/x").is_none());
         assert!(rewrite_uri(&current, "relative").is_none());
@@ -2609,26 +2696,60 @@ mod tests {
     fn an_empty_terminal_chunk_closes_each_encoded_stream() {
         let plain = "small chunk ".repeat(12);
         for (coding, codings) in [
-            ("gzip", Codings { gzip: Some(6), ..Default::default() }),
-            ("br", Codings { br: Some(4), ..Default::default() }),
-            ("zstd", Codings { zstd: Some(3), ..Default::default() }),
+            (
+                "gzip",
+                Codings {
+                    gzip: Some(6),
+                    ..Default::default()
+                },
+            ),
+            (
+                "br",
+                Codings {
+                    br: Some(4),
+                    ..Default::default()
+                },
+            ),
+            (
+                "zstd",
+                Codings {
+                    zstd: Some(3),
+                    ..Default::default()
+                },
+            ),
         ] {
             let mut encoder = compressor(codings, &request(coding)).unwrap();
             let mut headers = ResponseHeader::build(200, Some(2)).unwrap();
-            headers.insert_header(header::CONTENT_TYPE, "text/plain").unwrap();
-            headers.insert_header(header::CONTENT_LENGTH, plain.len().to_string()).unwrap();
+            headers
+                .insert_header(header::CONTENT_TYPE, "text/plain")
+                .unwrap();
+            headers
+                .insert_header(header::CONTENT_LENGTH, plain.len().to_string())
+                .unwrap();
             encoder.filter_header(&mut headers, false);
             let mut data = Some(Bytes::copy_from_slice(plain.as_bytes()));
             encoder.filter_body(&mut data, false);
             let mut encoded = data.map(|bytes| bytes.to_vec()).unwrap_or_default();
             let mut end = None;
             encoder.filter_body(&mut end, true);
-            if let Some(bytes) = end { encoded.extend_from_slice(&bytes); }
+            if let Some(bytes) = end {
+                encoded.extend_from_slice(&bytes);
+            }
             let mut decoded = Vec::new();
             match coding {
-                "gzip" => { flate2::read::GzDecoder::new(&encoded[..]).read_to_end(&mut decoded).unwrap(); }
-                "br" => { brotli::Decompressor::new(&encoded[..], 4096).read_to_end(&mut decoded).unwrap(); }
-                "zstd" => { decoded = zstd::stream::decode_all(&encoded[..]).unwrap(); }
+                "gzip" => {
+                    flate2::read::GzDecoder::new(&encoded[..])
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                }
+                "br" => {
+                    brotli::Decompressor::new(&encoded[..], 4096)
+                        .read_to_end(&mut decoded)
+                        .unwrap();
+                }
+                "zstd" => {
+                    decoded = zstd::stream::decode_all(&encoded[..]).unwrap();
+                }
                 _ => unreachable!(),
             }
             assert_eq!(decoded, plain.as_bytes(), "{coding}");
@@ -2637,11 +2758,24 @@ mod tests {
 
     #[test]
     fn existing_encoding_is_not_modified_or_given_a_brotli_footer() {
-        let mut encoder = compressor(Codings { br: Some(4), ..Default::default() }, &request("br")).unwrap();
+        let mut encoder = compressor(
+            Codings {
+                br: Some(4),
+                ..Default::default()
+            },
+            &request("br"),
+        )
+        .unwrap();
         let mut response = ResponseHeader::build(200, Some(3)).unwrap();
-        response.insert_header(header::CONTENT_TYPE, "text/plain").unwrap();
-        response.insert_header(header::CONTENT_LENGTH, "100").unwrap();
-        response.insert_header(header::CONTENT_ENCODING, "gzip").unwrap();
+        response
+            .insert_header(header::CONTENT_TYPE, "text/plain")
+            .unwrap();
+        response
+            .insert_header(header::CONTENT_LENGTH, "100")
+            .unwrap();
+        response
+            .insert_header(header::CONTENT_ENCODING, "gzip")
+            .unwrap();
         encoder.filter_header(&mut response, false);
         let mut body = Some(Bytes::from_static(b"already encoded"));
         encoder.filter_body(&mut body, true);
@@ -2653,16 +2787,44 @@ mod tests {
         let chunks = vec!["tiny chunk "; 128];
         let expected = chunks.concat();
         for (coding, codings) in [
-            ("gzip", Codings { gzip: Some(6), ..Default::default() }),
-            ("br", Codings { br: Some(4), ..Default::default() }),
-            ("zstd", Codings { zstd: Some(3), ..Default::default() }),
+            (
+                "gzip",
+                Codings {
+                    gzip: Some(6),
+                    ..Default::default()
+                },
+            ),
+            (
+                "br",
+                Codings {
+                    br: Some(4),
+                    ..Default::default()
+                },
+            ),
+            (
+                "zstd",
+                Codings {
+                    zstd: Some(3),
+                    ..Default::default()
+                },
+            ),
         ] {
             let encoded = compress(codings, coding, &chunks);
             let mut plain = Vec::new();
             match coding {
-                "gzip" => { flate2::read::GzDecoder::new(&encoded[..]).read_to_end(&mut plain).unwrap(); }
-                "br" => { brotli::Decompressor::new(&encoded[..], 4096).read_to_end(&mut plain).unwrap(); }
-                "zstd" => { plain = zstd::stream::decode_all(&encoded[..]).unwrap(); }
+                "gzip" => {
+                    flate2::read::GzDecoder::new(&encoded[..])
+                        .read_to_end(&mut plain)
+                        .unwrap();
+                }
+                "br" => {
+                    brotli::Decompressor::new(&encoded[..], 4096)
+                        .read_to_end(&mut plain)
+                        .unwrap();
+                }
+                "zstd" => {
+                    plain = zstd::stream::decode_all(&encoded[..]).unwrap();
+                }
                 _ => unreachable!(),
             }
             assert_eq!(plain, expected.as_bytes(), "{coding}");

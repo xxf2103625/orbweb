@@ -93,7 +93,13 @@ pub struct HeaderEdit {
 pub fn cache_fingerprint(cfg: &Config) -> String {
     let material = format!(
         "{:?}",
-        (&cfg.server.cache, cfg.server.max_retries, &cfg.listen, &cfg.upstreams, &cfg.sites)
+        (
+            &cfg.server.cache,
+            cfg.server.max_retries,
+            &cfg.listen,
+            &cfg.upstreams,
+            &cfg.sites
+        )
     );
     let digest = openssl::sha::sha256(material.as_bytes());
     let mut fingerprint = String::with_capacity(digest.len() * 2);
@@ -278,7 +284,11 @@ impl SiteTable {
 
     /// Install the cache publication generation on a freshly built table before it is served.
     pub fn set_cache_epoch(&self, epoch: &str) -> Result<(), &'static str> {
-        if self.sites.iter().any(|site| site.cache_epoch.get().is_some()) {
+        if self
+            .sites
+            .iter()
+            .any(|site| site.cache_epoch.get().is_some())
+        {
             return Err("cache generation has already been installed");
         }
         for site in &self.sites {
@@ -1056,12 +1066,24 @@ mod tests {
         assert_eq!(first.site_count(), 2);
         assert_eq!(first.find("regex.example").unwrap().name.as_ref(), "regex");
         assert_eq!(
-            first.sites().iter().map(|s| s.name.as_ref()).collect::<Vec<_>>(),
+            first
+                .sites()
+                .iter()
+                .map(|s| s.name.as_ref())
+                .collect::<Vec<_>>(),
             ["mixed", "regex"]
         );
         let fingerprint = cache_fingerprint(&cfg);
         first.set_cache_epoch("epoch-one").unwrap();
-        assert_eq!(first.find("regex.example").unwrap().cache_epoch.get().map(String::as_str), Some("epoch-one"));
+        assert_eq!(
+            first
+                .find("regex.example")
+                .unwrap()
+                .cache_epoch
+                .get()
+                .map(String::as_str),
+            Some("epoch-one")
+        );
         assert!(first.set_cache_epoch("epoch-two").is_err());
         assert_eq!(cache_fingerprint(&cfg), fingerprint);
         cfg.sites[0].redirect_https = true;

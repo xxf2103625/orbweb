@@ -45,21 +45,23 @@ pub struct Line {
 
 /// Every line the process has published, in order, across both kinds: a stream that carries both
 /// has to be able to say which lines it skipped.
- static SEQ: AtomicU64 = AtomicU64::new(1);
- static BUS: LazyLock<broadcast::Sender<Arc<Line>>> = LazyLock::new(|| broadcast::channel(QUEUE).0);
- static GENERATION: LazyLock<String> = LazyLock::new(|| {
-     let mut bytes = [0u8; 16];
-     openssl::rand::rand_bytes(&mut bytes).expect("randomness for log stream generation");
-     bytes.iter().map(|b| format!("{b:02x}")).collect()
- });
+static SEQ: AtomicU64 = AtomicU64::new(1);
+static BUS: LazyLock<broadcast::Sender<Arc<Line>>> = LazyLock::new(|| broadcast::channel(QUEUE).0);
+static GENERATION: LazyLock<String> = LazyLock::new(|| {
+    let mut bytes = [0u8; 16];
+    openssl::rand::rand_bytes(&mut bytes).expect("randomness for log stream generation");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+});
 
- /// Process-unique generation for SSE cursors.
- pub(crate) fn generation() -> &'static str {
-     GENERATION.as_str()
- }
+/// Process-unique generation for SSE cursors.
+pub(crate) fn generation() -> &'static str {
+    GENERATION.as_str()
+}
 
 pub(crate) fn current_sequence() -> u64 {
-    let _rings = RINGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _rings = RINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     SEQ.load(Ordering::Relaxed).saturating_sub(1)
 }
 
@@ -134,7 +136,9 @@ fn publish_inner(
     let bytes = text.len();
     // Allocation of the sequence, insertion and broadcast form one short synchronous transaction.
     // A broadcast send never waits for a receiver, so slow readers cannot hold this lock.
-    let mut rings = rings.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut rings = rings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let seq = seq.fetch_add(1, Ordering::Relaxed);
     let line = Arc::new(Line { seq, kind, text });
     let ring = rings.entry(kind).or_insert_with(|| Ring {
@@ -183,11 +187,15 @@ pub struct Replay {
 /// Snapshot all selected kinds under one lock, after subscribing to the broadcast channel.
 /// Taking per-kind snapshots separately can otherwise skip a line across the replay/live seam.
 pub(crate) fn snapshot(kinds: &[&str], after: Option<u64>, want: usize) -> Replay {
-    let rings = RINGS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let rings = RINGS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut lines = Vec::new();
     let mut dropped = 0;
     for kind in kinds {
-        let Some(ring) = rings.get(kind) else { continue };
+        let Some(ring) = rings.get(kind) else {
+            continue;
+        };
         match after {
             Some(seq) => {
                 dropped += u64::from(ring.evicted_through > seq);
@@ -356,22 +364,46 @@ mod tests {
         let sequence = Arc::new(AtomicU64::new(1));
         let (bus, mut receiver) = broadcast::channel(QUEUE);
         let barrier = Arc::new(std::sync::Barrier::new(3));
-        let threads: Vec<_> = (0..2).map(|thread| {
-            let (rings, sequence, bus, barrier) = (rings.clone(), sequence.clone(), bus.clone(), barrier.clone());
-            std::thread::spawn(move || {
-                barrier.wait();
-                for n in 0..100 {
-                    publish_inner(&rings, &sequence, &bus, "test-concurrent-order", format!("{thread}-{n}"));
-                }
+        let threads: Vec<_> = (0..2)
+            .map(|thread| {
+                let (rings, sequence, bus, barrier) = (
+                    rings.clone(),
+                    sequence.clone(),
+                    bus.clone(),
+                    barrier.clone(),
+                );
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for n in 0..100 {
+                        publish_inner(
+                            &rings,
+                            &sequence,
+                            &bus,
+                            "test-concurrent-order",
+                            format!("{thread}-{n}"),
+                        );
+                    }
+                })
             })
-        }).collect();
+            .collect();
         barrier.wait();
-        for thread in threads { thread.join().unwrap(); }
+        for thread in threads {
+            thread.join().unwrap();
+        }
         let mut sequences = Vec::new();
-        for _ in 0..200 { sequences.push(recv_kind(&mut receiver, "test-concurrent-order").seq); }
+        for _ in 0..200 {
+            sequences.push(recv_kind(&mut receiver, "test-concurrent-order").seq);
+        }
         assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
         let held = rings.lock().unwrap();
-        assert_eq!(sequences, held["test-concurrent-order"].lines.iter().map(|line| line.seq).collect::<Vec<_>>());
+        assert_eq!(
+            sequences,
+            held["test-concurrent-order"]
+                .lines
+                .iter()
+                .map(|line| line.seq)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -382,15 +414,23 @@ mod tests {
         for _ in 0..QUEUE + 1 {
             publish_inner(&rings, &sequence, &bus, "test-lagged", "x".to_string());
         }
-        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Lagged(_))));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
     }
 
     #[test]
     fn evictions_before_cursor_do_not_report_a_gap() {
-        for _ in 0..CAPACITY + 2 { publish("test-eviction-before", "x"); }
+        for _ in 0..CAPACITY + 2 {
+            publish("test-eviction-before", "x");
+        }
         let last = tail("test-eviction-before", 1)[0].seq;
         publish("test-eviction-before", "new");
-        assert_eq!(snapshot(&["test-eviction-before"], Some(last), CAPACITY).dropped, 0);
+        assert_eq!(
+            snapshot(&["test-eviction-before"], Some(last), CAPACITY).dropped,
+            0
+        );
     }
 
     #[test]

@@ -92,9 +92,127 @@ done
 want "the origin negotiates h2 with a client that asks" \
   "$(echo | openssl s_client -connect 127.0.0.1:18743 -servername h2.test -alpn h2 2>/dev/null | sed -n 's/ALPN protocol: //p')" \
   "h2"
+if python3 -c '
+import socket, time
+s = socket.create_connection(("127.0.0.1", 18743), timeout=3)
+s.settimeout(3)
+start = time.monotonic()
+try:
+    data = s.recv(1)
+except ConnectionResetError:
+    data = b""
+elapsed = time.monotonic() - start
+assert not data and 0.8 <= elapsed < 2.8, (data, elapsed)
+' 2>/dev/null; then
+  ok "an incomplete TLS handshake respects the configured header deadline"
+else
+  bad "an incomplete TLS handshake respects the configured header deadline" "connection stayed open or closed outside the configured deadline"
+fi
 want "dialling the origin directly with --http2 speaks h2" \
   "$(curl -k -sS -m 10 --http2 -o /dev/null -w '%{http_version}' -H 'Host: h2.test' "$ORIGIN/probe" 2>/dev/null)" \
   "2"
+if python3 -c '
+import socket, ssl, struct, time
+
+def frame(kind, flags, stream, payload):
+    return len(payload).to_bytes(3, "big") + bytes((kind, flags)) + struct.pack("!I", stream) + payload
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.set_alpn_protocols(["h2"])
+raw = socket.socket()
+raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+raw.settimeout(3)
+raw.connect(("127.0.0.1", 18743))
+s = ctx.wrap_socket(raw, server_hostname="h2.test")
+assert s.selected_alpn_protocol() == "h2"
+body_size = 64 * 1024 * 1024
+path = f"/size?n={body_size}".encode()
+headers = b"\x82\x87\x04" + bytes((len(path),)) + path + b"\x01\x07h2.test"
+s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b"\x00\x04\x7f\xff\xff\xff") + frame(8, 0, 0, b"\x7f\xff\x00\x00") + frame(1, 5, 1, headers))
+received = bytearray()
+def has_data(buf):
+    pos = 0
+    while pos + 9 <= len(buf):
+        size = int.from_bytes(buf[pos:pos + 3], "big")
+        if pos + 9 + size > len(buf):
+            break
+        if buf[pos + 3] == 0 and int.from_bytes(buf[pos + 5:pos + 9], "big") & 0x7fffffff == 1:
+            return True
+        pos += 9 + size
+    return False
+while not has_data(received):
+    chunk = s.recv(65536)
+    assert chunk, "response closed before the first DATA frame"
+    received.extend(chunk)
+time.sleep(3)
+s.settimeout(3)
+timed_out = False
+try:
+    while chunk := s.recv(65536):
+        received.extend(chunk)
+except ssl.SSLEOFError:
+    pass
+except TimeoutError:
+    timed_out = True
+pos = 0
+data_bytes = 0
+while pos + 9 <= len(received):
+    size = int.from_bytes(received[pos:pos + 3], "big")
+    if pos + 9 + size > len(received):
+        break
+    kind = received[pos + 3]
+    stream = int.from_bytes(received[pos + 5:pos + 9], "big") & 0x7fffffff
+    if kind == 0 and stream == 1:
+        data_bytes += size
+    pos += 9 + size
+assert not timed_out, ("connection remained open", len(received), data_bytes)
+assert 65536 < data_bytes < body_size, ("write did not stall before the full response", data_bytes)
+'; then
+  ok "a stalled HTTP/2 socket write closes within the configured deadline"
+else
+  bad "a stalled HTTP/2 socket write closes within the configured deadline" "the connection stayed open or the HTTP/2 exchange failed"
+fi
+want "an active HTTP/2 stream may outlive the header deadline" \
+  "$(curl -k -sS -m 5 --http2 -H 'Host: h2.test' "$ORIGIN/slow?ms=1500" 2>/dev/null)" "echo slow"
+if python3 -c '
+import socket, ssl, struct, time
+
+def frame(kind, flags, stream, payload):
+    return len(payload).to_bytes(3, "big") + bytes((kind, flags)) + struct.pack("!I", stream) + payload
+
+def partial(kind, stream):
+    return (20).to_bytes(3, "big") + bytes((kind, 4)) + struct.pack("!I", stream) + b"\x82"
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.set_alpn_protocols(["h2"])
+path = b"/slow?ms=3000"
+headers = b"\x82\x87\x04" + bytes((len(path),)) + path + b"\x01\x07h2.test"
+for continuation in (False, True):
+    raw = socket.create_connection(("127.0.0.1", 18743), timeout=3)
+    s = ctx.wrap_socket(raw, server_hostname="h2.test")
+    assert s.selected_alpn_protocol() == "h2"
+    initial = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b"") + frame(1, 5, 1, headers)
+    second = frame(1, 1, 3, b"\x82") + partial(9, 3) if continuation else partial(1, 3)
+    started = time.monotonic()
+    s.sendall(initial + second)
+    s.settimeout(2.5)
+    try:
+        while s.recv(65536):
+            pass
+    except (ssl.SSLEOFError, ConnectionResetError):
+        pass
+    elapsed = time.monotonic() - started
+    assert 0.8 <= elapsed < 2.5, (continuation, elapsed)
+    s.close()
+' 2>/dev/null; then
+  ok "incomplete HEADERS and CONTINUATION expire while another stream is active"
+else
+  bad "incomplete HEADERS and CONTINUATION expire while another stream is active" "the connection stayed open or the HTTP/2 exchange failed"
+fi
 H2_REWRITE=$(curl -k -sS -m 10 --http2 -H 'Host: rewrite.test' "$ORIGIN/before?original=1" 2>/dev/null)
 want "downstream h2 rewrite retains authority as upstream Host" "$(jget "$H2_REWRITE" host)" "rewrite.test"
 want "downstream h2 rewrite preserves the rewritten path and query" "$(jget "$H2_REWRITE" path)" "/after?rewritten=1"

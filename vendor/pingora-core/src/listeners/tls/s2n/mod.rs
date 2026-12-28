@@ -233,9 +233,11 @@ impl Acceptor {
                 offload: None,
             };
             let rt = offload.get_runtime(stream.id() as u64);
-            rt.spawn(async move { handshake(&acceptor, stream).await })
-                .await
-                .or_err(InternalError, "TLS offload runtime failure")?
+            crate::offload::join_or_abort_on_drop(
+                rt.spawn(async move { handshake(&acceptor, stream).await }),
+            )
+            .await
+            .or_err(InternalError, "TLS offload runtime failure")?
         } else {
             handshake(self, stream).await
         }

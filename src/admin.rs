@@ -118,8 +118,14 @@ where
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Infallible> {
-        let note = parts.headers.get(NOTE_HEADER).and_then(|value| note_text(value.as_bytes()));
-        let declared = parts.extensions.get::<DeclaredActor>().map(|actor| actor.0.as_str());
+        let note = parts
+            .headers
+            .get(NOTE_HEADER)
+            .and_then(|value| note_text(value.as_bytes()));
+        let declared = parts
+            .extensions
+            .get::<DeclaredActor>()
+            .map(|actor| actor.0.as_str());
         Ok(Note(match (note, declared) {
             (Some(note), Some(actor)) => Some(format!("{note} [declared actor: {actor}]")),
             (None, Some(actor)) => Some(format!("declared actor: {actor}")),
@@ -362,8 +368,6 @@ impl AdminService {
         let Some(listener) = bind_waiting_unix(&path, self.bind_wait, &mut shutdown).await else {
             return;
         };
-        // Part of a handover's cost, and the one a deploy actually measures with curl.
-        crate::reload::handover_phase("admin_api");
         // This API rewrites the configuration, so the socket is not another user's to talk to:
         // the file mode is the access control a unix listener has.
         if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
@@ -542,40 +546,68 @@ async fn scrape(State(state): State<Arc<AdminState>>) -> Response {
 
 /// Instance readiness requires a serving site and only explicitly critical upstreams.
 async fn readyz(State(state): State<Arc<AdminState>>) -> Response {
-    let tables = state.applier.tables();
+    let snapshot = state.applier.runtime_snapshot();
+    let tables = snapshot.tables();
     if tables.is_empty() || tables.iter().all(|table| table.site_count() == 0) {
         return (StatusCode::SERVICE_UNAVAILABLE, "no site is serving\n").into_response();
     }
-    let pools = state.pools.status();
-    let dead: Vec<&str> = state.ready_upstreams.iter().filter(|name| {
-        !pools.iter().any(|pool| pool.name == **name &&
-            pool.backends.iter().any(|backend| backend.healthy && !backend.marked_down))
-    }).map(String::as_str).collect();
+    let pools = snapshot.pools();
+    let dead: Vec<&str> = state
+        .ready_upstreams
+        .iter()
+        .filter(|name| {
+            !pools.iter().any(|pool| {
+                pool.name == **name
+                    && pool
+                        .backends
+                        .iter()
+                        .any(|backend| backend.healthy && !backend.marked_down)
+            })
+        })
+        .map(String::as_str)
+        .collect();
     if dead.is_empty() {
         (StatusCode::OK, "ready\n".to_string()).into_response()
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE,
-            format!("no healthy backend behind critical upstreams: {}\n", dead.join(", "))).into_response()
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "no healthy backend behind critical upstreams: {}\n",
+                dead.join(", ")
+            ),
+        )
+            .into_response()
     }
 }
 
 /// Authenticated per-site diagnostics do not change instance readiness.
 async fn readiness_details(State(state): State<Arc<AdminState>>) -> Response {
-    let pools = state.pools.status();
+    let snapshot = state.applier.runtime_snapshot();
+    let pools = snapshot.pools();
     let mut sites = Vec::new();
-    for table in state.applier.tables() {
-        let guard = table.load();
-        for site in guard.sites() {
+    for (listener, table) in state.applier.tables().iter().zip(snapshot.tables()) {
+        for site in table.sites() {
             let mut upstreams = Vec::new();
-            for name in site.locations.iter().filter_map(|location| location.upstream.as_deref()) {
-                if upstreams.iter().any(|(held, _)| *held == name) { continue; }
-                let healthy = pools.iter().any(|pool| pool.name == name &&
-                    pool.backends.iter().any(|backend| backend.healthy && !backend.marked_down));
+            for name in site
+                .locations
+                .iter()
+                .filter_map(|location| location.upstream.as_deref())
+            {
+                if upstreams.iter().any(|(held, _)| *held == name) {
+                    continue;
+                }
+                let healthy = pools.iter().any(|pool| {
+                    pool.name == name
+                        && pool
+                            .backends
+                            .iter()
+                            .any(|backend| backend.healthy && !backend.marked_down)
+                });
                 upstreams.push((name, healthy));
             }
             sites.push(json!({
                 "name": site.name.as_ref(),
-                "listener": table.listen_id(),
+                "listener": listener.listen_id(),
                 "healthy": upstreams.iter().all(|(_, healthy)| *healthy),
                 "upstreams": upstreams.iter().map(|(name, healthy)| json!({"name": name, "healthy": healthy})).collect::<Vec<_>>(),
             }));
@@ -644,10 +676,14 @@ fn json_event(name: &str, body: &serde_json::Value) -> Event {
 /// Legacy, malformed, future and other-process cursors must restart from the available ring.
 fn stream_cursor(value: Option<&str>, generation: &str, current: u64) -> (Option<u64>, bool) {
     let cursor = value.map(str::trim).filter(|value| !value.is_empty());
-    let after = cursor.and_then(|id| {
-        let (held, seq) = id.split_once(':')?;
-        (held == generation).then(|| seq.parse::<u64>().ok()).flatten()
-    }).filter(|seq| *seq <= current);
+    let after = cursor
+        .and_then(|id| {
+            let (held, seq) = id.split_once(':')?;
+            (held == generation)
+                .then(|| seq.parse::<u64>().ok())
+                .flatten()
+        })
+        .filter(|seq| *seq <= current);
     (after, cursor.is_some() && after.is_none())
 }
 
@@ -692,7 +728,9 @@ async fn logs_stream(
     let follow = !switched_off(query.follow.as_deref());
     // Legacy numeric IDs carry no generation and cannot safely be resumed after a restart.
     let (after, reset) = stream_cursor(
-        headers.get("last-event-id").and_then(|value| value.to_str().ok()),
+        headers
+            .get("last-event-id")
+            .and_then(|value| value.to_str().ok()),
         live::generation(),
         live::current_sequence(),
     );
@@ -723,10 +761,14 @@ async fn logs_stream(
         if reset {
             let gap = json!({"reason": "generation", "dropped": 0});
             let event = json_event("gap", &gap).id(format!("{}:0", live::generation()));
-            if sender.send(Ok(event)).await.is_err() { return; }
+            if sender.send(Ok(event)).await.is_err() {
+                return;
+            }
         } else if dropped > 0 {
             let gap = json!({"reason": "overflow", "dropped": dropped, "since": after});
-            if sender.send(Ok(json_event("gap", &gap))).await.is_err() { return; }
+            if sender.send(Ok(json_event("gap", &gap))).await.is_err() {
+                return;
+            }
         }
         for line in replay {
             if line.seq <= last {
@@ -893,12 +935,8 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Bind the management port, waiting out the process a binary upgrade is retiring.
-///
-/// The fd handover moves pingora's own listener sockets; this one belongs to axum, so during an
-/// upgrade the old process still holds it while it drains. Failing once and returning would leave a
-/// process that proxies for weeks with no management API at all, noticed only the day someone reaches
-/// for `/ui/` -- so wait for the port, and only then give up.
+/// Bind the management port, allowing a previous process time to release it.
+/// A transient bind conflict must not silently leave a running proxy without its management API.
 async fn bind_waiting(
     listen: &str,
     wait: Duration,
@@ -908,10 +946,7 @@ async fn bind_waiting(
     let mut waiting = false;
     loop {
         match TcpListener::bind(listen).await {
-            Ok(listener) => {
-                crate::reload::handover_phase("admin_api");
-                return Some(listener);
-            }
+            Ok(listener) => return Some(listener),
             Err(e) => {
                 if tokio::time::Instant::now() >= deadline {
                     // A management port we cannot bind must not take the proxy down with it.
@@ -919,19 +954,16 @@ async fn bind_waiting(
                     return None;
                 }
                 if !waiting {
-                    // Once, not on every attempt: the wait is expected during an upgrade.
+                    // Once, not on every attempt.
                     log::warn!(
-                        "admin: {listen} is still held ({}); waiting up to {}s for the process \
-                         being upgraded to let go",
+                        "admin: {listen} is still held ({}); waiting up to {}s for its owner to release it",
                         e,
                         wait.as_secs()
                     );
                     waiting = true;
                 }
                 tokio::select! {
-                    // Poll fast: the port comes free the moment the old process exits, and every
-                    // millisecond between that exit and our bind is a connection refused on the
-                    // address a deploy script is probing.
+                    // Retry promptly when the previous owner releases the port.
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                     // Stopped before the port came free: there is nothing to serve.
                     _ = shutdown.changed() => return None,
@@ -941,15 +973,8 @@ async fn bind_waiting(
     }
 }
 
-/// Bind the management socket, waiting out the process a binary upgrade is retiring.
-///
-/// The fd handover moves pingora's own listener sockets; this path belongs to whoever binds it, so
-/// during an upgrade the old process still holds it -- and on most installs it is the *only* admin
-/// address, the one a deploy is measured against. So it waits exactly as the TCP port does; without
-/// this the upgrade looks broken for as long as the old process takes to drain. A name that exists
-/// fails `bind()` whether or not anyone is listening on it, so the wait has to tell the two cases
-/// apart: something answering is the process being upgraded (wait for it to let go), a file nothing
-/// answers is what a crash left behind (remove it and bind).
+/// Bind the management socket, waiting for a previous owner or removing a stale socket after a
+/// crash. A name that exists makes `bind()` fail whether or not anyone is listening on it.
 async fn bind_waiting_unix(
     path: &std::path::Path,
     wait: Duration,
@@ -1036,7 +1061,11 @@ fn etag(version: u64) -> String {
 async fn gate(State(state): State<Arc<AdminState>>, req: Request, next: Next) -> Response {
     if !state.socket {
         match req.extensions().get::<ConnectInfo<SocketAddr>>() {
-            Some(info) if state.allow.iter().any(|net| net.contains(&crate::access::normalize(info.0.ip()))) => {}
+            Some(info)
+                if state
+                    .allow
+                    .iter()
+                    .any(|net| net.contains(&crate::access::normalize(info.0.ip()))) => {}
             Some(info) => {
                 return err(
                     StatusCode::FORBIDDEN,
@@ -1083,18 +1112,27 @@ async fn authenticate(
                 return throttled(wait);
             }
         }
-    } else { None };
+    } else {
+        None
+    };
     let caller = match who_calls(&state, &req) {
         Ok(caller) => caller,
         Err(refusal) => {
-            if bearer { log::warn!("admin: bearer authentication refused for {address}"); }
+            if bearer {
+                log::warn!("admin: bearer authentication refused for {address}");
+            }
             return refusal.into_response();
         }
     };
     // A successful request releases only its reservation, not other clients' failed attempts.
-    if let Some(window) = reservation { state.sessions.authenticated(address, window); }
+    if let Some(window) = reservation {
+        state.sessions.authenticated(address, window);
+    }
     if caller.via == "metrics" && (!reads_only(req.method()) || req.uri().path() != "/metrics") {
-        return err(StatusCode::FORBIDDEN, "the metrics credential only permits reading /metrics");
+        return err(
+            StatusCode::FORBIDDEN,
+            "the metrics credential only permits reading /metrics",
+        );
     }
     let who = caller.name.clone();
     // A cookie leaves the browser on its own, so a page under someone else's origin can get the
@@ -1135,7 +1173,11 @@ async fn authenticate(
 
 /// The audit principal comes only from authentication; the supplied actor is an untrusted claim.
 fn inject_principal(req: &mut Request, who: &str) {
-    if let Some(declared) = req.headers().get(ACTOR_HEADER).and_then(|v| note_text(v.as_bytes())) {
+    if let Some(declared) = req
+        .headers()
+        .get(ACTOR_HEADER)
+        .and_then(|v| note_text(v.as_bytes()))
+    {
         req.extensions_mut().insert(DeclaredActor(declared));
     }
     req.headers_mut().remove(ACTOR_HEADER);
@@ -1159,8 +1201,16 @@ fn who_calls(state: &AdminState, req: &Request) -> Result<Caller, ApiError> {
     if let Some(given) = given.filter(|value| value.starts_with("Bearer ")) {
         // An empty password matches nothing, not even the empty bearer header it would otherwise
         // answer to: no password means nothing gets in.
-        if state.metrics_token.as_deref().is_some_and(|token| !token.is_empty() && matches_token(given, token)) {
-            return Ok(Caller { name: "metrics".to_string(), via: "metrics", csrf: None });
+        if state
+            .metrics_token
+            .as_deref()
+            .is_some_and(|token| !token.is_empty() && matches_token(given, token))
+        {
+            return Ok(Caller {
+                name: "metrics".to_string(),
+                via: "metrics",
+                csrf: None,
+            });
         }
         if state.password.is_empty() || !matches_token(given, &state.password) {
             return Err(ApiError::Unauthorized);
@@ -1220,7 +1270,9 @@ fn client_address(req: &Request, real_ip: &crate::access::RealIp) -> std::net::I
         // Unix sockets have no IP peer: a synthetic loopback is not proof of a trusted proxy.
         return peer_address(req);
     };
-    real_ip.resolve(Some(info.0.ip()), req.headers()).unwrap_or(info.0.ip())
+    real_ip
+        .resolve(Some(info.0.ip()), req.headers())
+        .unwrap_or(info.0.ip())
 }
 
 /// Whether the client spoke TLS to a front the configuration trusts (`server.admin.real_ip_from`).
@@ -1295,11 +1347,16 @@ struct LoginBody {
 }
 
 fn throttled(wait: Duration) -> Response {
-    let secs = wait.as_secs().saturating_add(u64::from(wait.subsec_nanos() > 0)).max(1);
-    (StatusCode::TOO_MANY_REQUESTS,
+    let secs = wait
+        .as_secs()
+        .saturating_add(u64::from(wait.subsec_nanos() > 0))
+        .max(1);
+    (
+        StatusCode::TOO_MANY_REQUESTS,
         [(header::RETRY_AFTER, secs.to_string())],
         Json(json!({"error": "too many credential attempts", "retry_after": secs})),
-    ).into_response()
+    )
+        .into_response()
 }
 
 /// `POST /login`: trade a token for a session cookie, so a browser can hold the page open without
@@ -1615,21 +1672,30 @@ fn actor(headers: &HeaderMap) -> String {
 
 /// `GET /status` — what is running, and which backends are currently marked down.
 async fn status(State(state): State<Arc<AdminState>>) -> Response {
+    let snapshot = state.applier.runtime_snapshot();
+    let live_sites = snapshot
+        .tables()
+        .iter()
+        .flat_map(|table| table.sites())
+        .map(|site| Arc::clone(&site.name))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     let listeners = state
         .applier
-        .listeners()
-        .into_iter()
-        .map(|(listen, addr, sites, tls, h2, threads)| {
+        .tables()
+        .iter()
+        .zip(snapshot.tables())
+        .map(|(listener, routes)| {
             json!({
-                "listen": listen,
-                "addr": addr,
-                "sites": sites,
-                "tls": tls,
-                "h2": h2,
+                "listen": listener.listen_id(),
+                "addr": listener.addr(),
+                "sites": routes.site_count(),
+                "tls": listener.tls(),
+                "h2": listener.h2(),
                 // Worker threads this listener's runtime actually has; the page shows it next to
                 // what the file asks for, so a `listen[].threads` edit waiting for `--upgrade` is
                 // visible instead of silent.
-                "threads": threads,
+                "threads": listener.threads(),
             })
         })
         .collect::<Vec<_>>();
@@ -1655,22 +1721,13 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
             .applier
             .fallback()
             .map(|dir| dir.display().to_string()),
-        "sites": state.applier.live_site_count(),
+        "sites": live_sites,
         "listeners": listeners,
-        "upstreams": state.pools.status(),
+        "upstreams": snapshot.pools(),
         "cache": cache,
         "static_io": { "rejected": crate::proxy::static_io_rejected() },
-        // What the last `--upgrade` cost, in ms from the moment this process decided to take over;
-        // absent for a process that was cold-started. Read this instead of transcribing journald.
-        "handover": crate::reload::handover_trace().map(|(from_pid, phases)| {
-            serde_json::json!({
-                "from_pid": from_pid,
-                "phases": phases
-                    .into_iter()
-                    .map(|(phase, ms)| serde_json::json!({"phase": phase, "ms": ms}))
-                    .collect::<Vec<_>>(),
-            })
-        }),
+        // Handover is unavailable; preserve the status field as an explicit absence.
+        "handover": serde_json::Value::Null,
     }))
     .into_response()
 }
@@ -1678,19 +1735,36 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
 /// `GET /config` — the entry file as it is on disk, with the version as its `ETag`.
 async fn get_config(State(state): State<Arc<AdminState>>) -> Result<Response, ApiError> {
     let applier = state.applier.clone();
-    let snapshot = blocking(move || applier.read_snapshot()).await.map_err(ApiError::Io)?;
-    let (path, text) = snapshot.files.into_iter().next().ok_or_else(|| ApiError::Io("empty configuration snapshot".into()))?;
+    let snapshot = blocking(move || applier.read_snapshot())
+        .await
+        .map_err(ApiError::Io)?;
+    let (path, text) = snapshot
+        .files
+        .into_iter()
+        .next()
+        .ok_or_else(|| ApiError::Io("empty configuration snapshot".into()))?;
     Ok((
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, HeaderValue::from_static("text/yaml")),
-            (header::ETAG, HeaderValue::from_str(&etag(snapshot.version))
-                .unwrap_or_else(|_| HeaderValue::from_static("\"0\""))),
-            (HeaderName::from_static("x-orbweb-pending"), HeaderValue::from_static(if snapshot.pending { "true" } else { "false" })),
-            (HEADER_FILE, HeaderValue::from_str(&path.display().to_string()).unwrap_or_else(|_| HeaderValue::from_static("?"))),
+            (
+                header::ETAG,
+                HeaderValue::from_str(&etag(snapshot.version))
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            ),
+            (
+                HeaderName::from_static("x-orbweb-pending"),
+                HeaderValue::from_static(if snapshot.pending { "true" } else { "false" }),
+            ),
+            (
+                HEADER_FILE,
+                HeaderValue::from_str(&path.display().to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("?")),
+            ),
         ],
         text,
-    ).into_response())
+    )
+        .into_response())
 }
 
 /// `POST /check` — validate a body as the entry file; nothing is written or swapped.
@@ -1905,7 +1979,10 @@ async fn get_site(
                 HeaderValue::from_str(&path.display().to_string())
                     .unwrap_or_else(|_| HeaderValue::from_static("?")),
             ),
-            (HeaderName::from_static("x-orbweb-pending"), HeaderValue::from_static(if snapshot.pending { "true" } else { "false" })),
+            (
+                HeaderName::from_static("x-orbweb-pending"),
+                HeaderValue::from_static(if snapshot.pending { "true" } else { "false" }),
+            ),
         ],
         format!("{block}\n"),
     )
@@ -2107,14 +2184,31 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
     let (cfg, defined_in, pending) = blocking(move || {
         let snapshot = applier.read_snapshot().map_err(ApiError::Io)?;
         let cfg = match Config::load_with(applier.path(), &|path| {
-            snapshot.files.iter().find(|(file, _)| file == path)
+            snapshot
+                .files
+                .iter()
+                .find(|(file, _)| file == path)
                 .map(|(_, text)| text.clone())
-                .or_else(|| snapshot.mime.as_ref()
-                    .filter(|(file, _)| file == path)
-                    .and_then(|(_, text)| text.clone()))
-                .or_else(|| snapshot.ca_files.iter().find(|(file, _)| file == path)
-                    .map(|(_, text)| text.clone()))
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "file not in configuration snapshot"))
+                .or_else(|| {
+                    snapshot
+                        .mime
+                        .as_ref()
+                        .filter(|(file, _)| file == path)
+                        .and_then(|(_, text)| text.clone())
+                })
+                .or_else(|| {
+                    snapshot
+                        .ca_files
+                        .iter()
+                        .find(|(file, _)| file == path)
+                        .map(|(_, text)| text.clone())
+                })
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "file not in configuration snapshot",
+                    )
+                })
         }) {
             Ok(cfg) => cfg,
             Err(errors) => {
@@ -2126,7 +2220,9 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
         };
         // One read per file, then a name lookup per site: the same scan `locate` does, for every
         // name at once instead of one at a time.
-        let defined_in: Vec<(PathBuf, Vec<String>)> = snapshot.files.into_iter()
+        let defined_in: Vec<(PathBuf, Vec<String>)> = snapshot
+            .files
+            .into_iter()
             .filter_map(|(file, text)| defined_names(&text, "sites").map(|names| (file, names)))
             .collect();
         Ok((cfg, defined_in, snapshot.pending))
@@ -2522,7 +2618,8 @@ async fn purge_cache(
             }
             let what = format!("url `{url}`");
             (
-                Box::new(move |stored: &str, _: &str| stored == url) as Box<dyn Fn(&str, &str) -> bool + Sync>,
+                Box::new(move |stored: &str, _: &str| stored == url)
+                    as Box<dyn Fn(&str, &str) -> bool + Sync>,
                 what,
             )
         }
@@ -2538,14 +2635,21 @@ async fn purge_cache(
             )
         }
         (None, None, Some(site), _) => {
-            let tables = state.applier.tables().to_vec();
-            if !tables.iter().any(|t| t.load().sites().iter().any(|s| *s.name == site)) {
+            let snapshot = state.applier.runtime_snapshot();
+            if !snapshot
+                .tables()
+                .iter()
+                .any(|t| t.sites().iter().any(|s| *s.name == site))
+            {
                 // A deleted site can still have entries from an older generation.
                 retired_site = Some(site.clone());
             }
             let what = format!("site `{site}`");
             let matcher = move |_: &str, tag: &str| crate::cache::tag_for_site(tag, &site);
-            (Box::new(matcher) as Box<dyn Fn(&str, &str) -> bool + Sync>, what)
+            (
+                Box::new(matcher) as Box<dyn Fn(&str, &str) -> bool + Sync>,
+                what,
+            )
         }
         // The deploy-everything case the other three cannot say without first asking `GET /status`
         // which sites this process answers for.
@@ -2564,9 +2668,13 @@ async fn purge_cache(
         }
     };
     let (count, freed) = store.purge_matching_scoped(&matcher);
-    if count == 0 && let Some(site) = retired_site {
-        return Err(ApiError::Status(StatusCode::UNPROCESSABLE_ENTITY,
-            format!("no site named `{site}` is being served or has cached entries")));
+    if count == 0
+        && let Some(site) = retired_site
+    {
+        return Err(ApiError::Status(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("no site named `{site}` is being served or has cached entries"),
+        ));
     }
     log::info!(
         "admin POST /cache/purge {what}: {count} entr{} purged, {freed} bytes freed{tail}",
@@ -2702,19 +2810,30 @@ mod tests {
     #[test]
     fn unix_socket_does_not_treat_a_synthetic_loopback_as_a_trusted_proxy() {
         let real_ip = crate::access::RealIp::compile(&["127.0.0.1".to_string()]).unwrap();
-        let req = Request::builder().header("x-forwarded-for", "203.0.113.8")
-            .header("x-forwarded-proto", "https").body(axum::body::Body::empty()).unwrap();
-        assert_eq!(client_address(&req, &real_ip), "127.0.0.1".parse::<std::net::IpAddr>().unwrap());
+        let req = Request::builder()
+            .header("x-forwarded-for", "203.0.113.8")
+            .header("x-forwarded-proto", "https")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            client_address(&req, &real_ip),
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
         assert!(!served_over_https(&req, &real_ip));
     }
 
     #[test]
     fn supplied_actor_cannot_replace_the_authenticated_principal() {
-        let mut req = Request::builder().header("x-orbweb-actor", "forged")
-            .body(axum::body::Body::empty()).unwrap();
+        let mut req = Request::builder()
+            .header("x-orbweb-actor", "forged")
+            .body(axum::body::Body::empty())
+            .unwrap();
         inject_principal(&mut req, "actual-account");
         assert_eq!(actor(req.headers()), "actual-account");
-        assert_eq!(req.extensions().get::<super::DeclaredActor>().unwrap().0, "forged");
+        assert_eq!(
+            req.extensions().get::<super::DeclaredActor>().unwrap().0,
+            "forged"
+        );
     }
 
     #[test]

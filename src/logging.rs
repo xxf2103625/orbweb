@@ -25,9 +25,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{
-    self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError,
-};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -293,7 +291,10 @@ enum Sink {
 /// is what makes `Reopen` land *after* the lines buffered before it — logrotate's whole
 /// contract is queue order.
 enum Msg {
-    Line { sink: Sink, text: String },
+    Line {
+        sink: Sink,
+        text: String,
+    },
     /// Hand every buffered byte to the OS, then ack. The ack is what makes `flush`
     /// deterministic for tests; the writer's own timer covers production, so only tests
     /// construct this one.
@@ -791,7 +792,9 @@ impl Writer {
             self.err_buf.clear();
             self.err_lines = 0;
         }
-        self.stats.open_files.store(self.files.len(), Ordering::Relaxed);
+        self.stats
+            .open_files
+            .store(self.files.len(), Ordering::Relaxed);
         self.stats.dirty.store(
             self.files.values().any(|w| !w.buffer().is_empty()),
             Ordering::Relaxed,

@@ -55,6 +55,11 @@ pub trait ServerApp {
         shutdown: &ShutdownWatch,
     ) -> Option<Stream>;
 
+    /// Deadline for establishing the transport, including a downstream TLS handshake.
+    fn handshake_timeout(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+
     /// This callback will be called once after the service stops listening to its endpoints.
     async fn cleanup(&self) {}
 }
@@ -90,7 +95,8 @@ pub struct HttpServerOptions {
     /// Default: `None`
     pub h2_idle_timeout: Option<Duration>,
 
-    /// Maximum time to complete an HTTP/1 request header or the HTTP/2 preface.
+    /// Maximum time for the transport handshake, an HTTP/1 request header, or an HTTP/2
+    /// preface and individual header block. Incomplete HTTP/2 frame headers are bounded too.
     pub downstream_header_timeout: Option<Duration>,
     /// Maximum time waiting for the next request-body bytes.
     pub downstream_body_timeout: Option<Duration>,
@@ -315,9 +321,26 @@ where
                 socket_digest: stream.get_socket_digest(),
             });
 
+            let options = self.server_options();
+            let header_timeout = options.and_then(|o| o.downstream_header_timeout);
+            let write_timeout = options.and_then(|o| o.downstream_write_timeout);
+            let stream = if header_timeout.is_some() || write_timeout.is_some() {
+                Box::new(
+                    crate::protocols::http::write_deadline::H2DeadlineStream::new(
+                        stream,
+                        header_timeout,
+                        write_timeout,
+                    ),
+                ) as Stream
+            } else {
+                stream
+            };
             let h2_options = self.h2_options();
             let handshake = server::handshake(stream, h2_options);
-            let handshake_result = if let Some(t) = self.server_options().and_then(|o| o.downstream_header_timeout) {
+            let handshake_result = if let Some(t) = self
+                .server_options()
+                .and_then(|o| o.downstream_header_timeout)
+            {
                 match pingora_timeout::timeout(t, handshake).await {
                     Ok(result) => result,
                     Err(_) => {
@@ -372,7 +395,11 @@ where
             let mut session = ServerSession::new_http1(stream);
             if let Some(options) = self.server_options() {
                 if let ServerSession::H1(h1) = &mut session {
-                    h1.set_request_header_timeouts(options.downstream_header_timeout, options.downstream_idle_timeout, false);
+                    h1.set_request_header_timeouts(
+                        options.downstream_header_timeout,
+                        options.downstream_idle_timeout,
+                        false,
+                    );
                 }
                 session.set_read_timeout(options.downstream_body_timeout);
                 session.set_write_timeout(options.downstream_write_timeout);
@@ -397,7 +424,11 @@ where
                 }
                 if let Some(options) = self.server_options() {
                     if let ServerSession::H1(h1) = &mut session {
-                        h1.set_request_header_timeouts(options.downstream_header_timeout, options.downstream_idle_timeout, true);
+                        h1.set_request_header_timeouts(
+                            options.downstream_header_timeout,
+                            options.downstream_idle_timeout,
+                            true,
+                        );
                     }
                     session.set_read_timeout(options.downstream_body_timeout);
                     session.set_write_timeout(options.downstream_write_timeout);
@@ -407,6 +438,12 @@ where
             }
         }
         None
+    }
+
+    fn handshake_timeout(&self) -> Duration {
+        self.server_options()
+            .and_then(|options| options.downstream_header_timeout)
+            .unwrap_or(Duration::from_secs(60))
     }
 
     async fn cleanup(&self) {

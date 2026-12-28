@@ -15,8 +15,26 @@
 use log::debug;
 use once_cell::sync::OnceCell;
 use rand::Rng;
+use std::future::Future;
 use tokio::runtime::{Builder, Handle};
 use tokio::sync::oneshot::{channel, Sender};
+
+/// Cancel an offloaded task when its caller stops waiting, including before its first poll.
+pub(crate) fn join_or_abort_on_drop<T>(
+    task: tokio::task::JoinHandle<T>,
+) -> impl Future<Output = Result<T, tokio::task::JoinError>> {
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let abort = AbortOnDrop(task.abort_handle());
+    async move {
+        let _abort = abort;
+        task.await
+    }
+}
 
 // NOTE: use dedicated current-thread runtimes until pingora-runtime can preserve
 // the lazy-after-daemonize initialization behavior below.

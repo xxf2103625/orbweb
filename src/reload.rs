@@ -1,20 +1,14 @@
-//! Runtime configuration reload: rebuild the routing tables and swap them in place.
+//! Runtime configuration reload: prepare and publish one immutable runtime generation.
 //!
-//! `SIGHUP` (or `orbweb reload`) re-reads the entry file and its includes, validates the
-//! result and, when nothing structural changed, replaces every listener's [`SiteTable`]
-//! behind an [`ArcSwap`] and moves the backend pools onto the new `upstreams:` entries in
-//! place. Existing connections keep running on the table they started with; new requests
-//! immediately see the new one.
-//!
-//! Structural changes — threads, listeners, TLS material, the set of pools, a pool's balancer
-//! algorithm or active health check — need a new process, i.e. `orbweb run --upgrade`, because
-//! their services are built at start-up. Backend membership, weights, timeouts and retry policy
-//! do not: [`crate::pool::Pools::apply`] moves them under the running pools.
+//! Each request pins one generation containing all listener tables and upstream selectors/options.
+//! Each TLS handshake independently pins a certificate snapshot. Requests on an existing
+//! connection may therefore use a later generation than that connection's handshake.
+//! Structural changes require a process restart because their services are built at startup.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -25,9 +19,29 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::config::Config;
 use crate::router::SiteTable;
 
+/// One atomic runtime snapshot. Requests and TLS handshakes independently pin a snapshot.
+pub(crate) struct RuntimeGeneration {
+    pub(crate) tables: Vec<Arc<SiteTable>>,
+    pub(crate) pools: Arc<crate::pool::PoolGeneration>,
+    pub(crate) certs: Arc<crate::tls::CertMap>,
+}
+
+/// One snapshot for management operations that combine listener routes and upstream health.
+pub struct RuntimeSnapshot(Arc<RuntimeGeneration>);
+
+impl RuntimeSnapshot {
+    pub fn tables(&self) -> &[Arc<SiteTable>] {
+        &self.0.tables
+    }
+    pub fn pools(&self) -> Vec<crate::pool::UpstreamStatus> {
+        self.0.pools.status()
+    }
+}
+
 /// Routing state one listener serves, swappable without touching its service.
 pub struct ReloadableTable {
     swap: ArcSwap<SiteTable>,
+    runtime: OnceLock<(Arc<ArcSwap<RuntimeGeneration>>, usize)>,
     listen_id: String,
     /// What this table is actually listening on. Like [`ReloadableTable::tls`] it is carried rather
     /// than looked up, and for the same reason: `listen[].addr` is in [`structural_parts`], so the
@@ -63,6 +77,7 @@ impl ReloadableTable {
     ) -> Self {
         ReloadableTable {
             swap: ArcSwap::from_pointee(table),
+            runtime: OnceLock::new(),
             listen_id,
             addr,
             tls,
@@ -71,17 +86,28 @@ impl ReloadableTable {
         }
     }
 
-    /// Snapshot for one request; the returned guard keeps the table alive for the request.
-    pub fn load(&self) -> arc_swap::Guard<Arc<SiteTable>> {
-        self.swap.load()
+    /// Snapshot of this listener's table from the currently published generation.
+    pub fn load(&self) -> Arc<SiteTable> {
+        match self.runtime.get() {
+            Some((runtime, index)) => Arc::clone(&runtime.load().tables[*index]),
+            None => self.swap.load_full(),
+        }
     }
 
-    fn replace(&self, table: SiteTable) {
-        self.swap.store(Arc::new(table));
+    pub(crate) fn generation(&self) -> Option<Arc<RuntimeGeneration>> {
+        self.runtime.get().map(|(runtime, _)| runtime.load_full())
+    }
+
+    pub(crate) fn table_in<'a>(&self, generation: &'a RuntimeGeneration) -> &'a SiteTable {
+        let (_, index) = self
+            .runtime
+            .get()
+            .expect("listener runtime is initialized before serving");
+        &generation.tables[*index]
     }
 
     pub fn site_count(&self) -> usize {
-        self.swap.load().site_count()
+        self.load().site_count()
     }
 
     pub fn listen_id(&self) -> &str {
@@ -182,8 +208,19 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
         // weights, timeouts, TLS to the backend, retries, passive marking — is applied in place
         // by `Pools::apply`.
         let probe_options = u.health_check.as_ref().filter(|h| h.enabled).map(|_| {
-            let ca_contents = u.ca_pem.as_ref().map(|pem| openssl::sha::sha256(pem.as_bytes()));
-            (u.verify_cert, &u.ca_file, ca_contents, &u.sni, u.connect_timeout, u.read_timeout, u.servers.first())
+            let ca_contents = u
+                .ca_pem
+                .as_ref()
+                .map(|pem| openssl::sha::sha256(pem.as_bytes()));
+            (
+                u.verify_cert,
+                &u.ca_file,
+                ca_contents,
+                &u.sni,
+                u.connect_timeout,
+                u.read_timeout,
+                u.servers.first(),
+            )
         });
         parts.push((
             format!("upstream `{name}`"),
@@ -369,7 +406,7 @@ impl Reject {
         match self {
             Reject::Invalid(errors) => errors.join("; "),
             Reject::Structural(changed) => format!(
-                "{} changed; apply with `orbweb run --upgrade` (a reload applies sites, backend \
+                "{} changed; apply with a process restart (a reload applies sites, backend \
                  membership and per-upstream options)",
                 if changed.is_empty() {
                     "the configuration".to_string()
@@ -425,6 +462,11 @@ pub enum Source<'a> {
     ApiEdit,
 }
 
+struct Candidate {
+    text: String,
+    config: Config,
+}
+
 /// The `If-Match` a write arrived with, as the Admin API read it off the header.
 ///
 /// It is asked twice: once when the request comes in, and once when the write holds the apply lock
@@ -475,8 +517,13 @@ impl EditBaseline {
         Self {
             files: read_edit_files(&paths),
             mime: read_mime(mime_path(cfg, entry).as_deref()),
-            ca_paths: cfg.upstreams.values().filter_map(|u| u.ca_file.clone())
-                .collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
+            ca_paths: cfg
+                .upstreams
+                .values()
+                .filter_map(|u| u.ca_file.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             resources: captured_resource_baseline(cfg, &snapshot_resources(cfg)),
             includes: cfg.includes.clone(),
             listing: expand_includes(&cfg.includes),
@@ -486,10 +533,17 @@ impl EditBaseline {
 
 fn mime_path(cfg: &Config, entry: &Path) -> Option<PathBuf> {
     let name = cfg.server.mime_types.as_deref()?.trim();
-    if name.is_empty() { return None; }
+    if name.is_empty() {
+        return None;
+    }
     let path = PathBuf::from(name);
-    if path.is_absolute() { Some(path) } else {
-        let parent = entry.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        let parent = entry
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         Some(parent.join(path))
     }
 }
@@ -505,7 +559,10 @@ fn read_mime(path: Option<&Path>) -> Option<(PathBuf, Result<Option<String>, Str
     })
 }
 
-fn captured_resource_baseline(cfg: &Config, paths: &[PathBuf]) -> Vec<(PathBuf, Result<[u8; 32], String>)> {
+fn captured_resource_baseline(
+    cfg: &Config,
+    paths: &[PathBuf],
+) -> Vec<(PathBuf, Result<[u8; 32], String>)> {
     let mut resources = read_resources(paths);
     for upstream in cfg.upstreams.values() {
         if let (Some(path), Some(pem)) = (&upstream.ca_file, &upstream.ca_pem)
@@ -518,22 +575,36 @@ fn captured_resource_baseline(cfg: &Config, paths: &[PathBuf]) -> Vec<(PathBuf, 
 }
 
 fn read_resources(paths: &[PathBuf]) -> Vec<(PathBuf, Result<[u8; 32], String>)> {
-    paths.iter().map(|path| {
-        (path.clone(), std::fs::read(path).map(|bytes| openssl::sha::sha256(&bytes))
-            .map_err(|e| format!("{}: {e}", path.display())))
-    }).collect()
+    paths
+        .iter()
+        .map(|path| {
+            (
+                path.clone(),
+                std::fs::read(path)
+                    .map(|bytes| openssl::sha::sha256(&bytes))
+                    .map_err(|e| format!("{}: {e}", path.display())),
+            )
+        })
+        .collect()
 }
 
 fn read_edit_files(paths: &[PathBuf]) -> Vec<(PathBuf, Result<String, String>)> {
-    paths.iter().map(|path| {
-        (path.clone(), std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display())))
-    }).collect()
+    paths
+        .iter()
+        .map(|path| {
+            (
+                path.clone(),
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display())),
+            )
+        })
+        .collect()
 }
 
 pub struct Applier {
     path: PathBuf,
     editable: Mutex<EditBaseline>,
     tables: Vec<Arc<ReloadableTable>>,
+    runtime: Arc<ArcSwap<RuntimeGeneration>>,
     /// Backend pools to move along with the tables. They outlive every reload; only the data
     /// they read changes.
     pools: Arc<crate::pool::Pools>,
@@ -593,29 +664,44 @@ fn secure_snapshot_tree(root: &Path, dir: &Path, entry: &Path) -> Result<(), Str
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(format!("{}: snapshot directory is not a real directory", dir.display()));
+        return Err(format!(
+            "{}: snapshot directory is not a real directory",
+            dir.display()
+        ));
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("{}: {e}", dir.display()))?;
-    let sources: Option<Vec<PathBuf>> = std::fs::read(dir.join("manifest.json")).ok()
+    let sources: Option<Vec<PathBuf>> = std::fs::read(dir.join("manifest.json"))
+        .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     for item in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let item = item.map_err(|e| format!("{}: {e}", dir.display()))?;
         let path = item.path();
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta =
+            std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if meta.is_dir() {
             secure_snapshot_tree(root, &path, entry)?;
         } else if meta.is_file() {
             let mut mode = meta.permissions().mode() & 0o600;
             if let Some(sources) = &sources
-                && let Some(index) = item.file_name().to_str().and_then(|name| name.parse::<usize>().ok())
+                && let Some(index) = item
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<usize>().ok())
             {
-                mode &= sources.get(index).and_then(|source| std::fs::metadata(source).ok())
-                    .map(|source| source.permissions().mode()).unwrap_or(0o600);
+                mode &= sources
+                    .get(index)
+                    .and_then(|source| std::fs::metadata(source).ok())
+                    .map(|source| source.permissions().mode())
+                    .unwrap_or(0o600);
             } else if sources.is_none()
                 && let Ok(relative) = path.strip_prefix(root)
                 && relative != Path::new("current")
-                && !relative.components().next().is_some_and(|part| part.as_os_str().to_string_lossy().starts_with("generation-"))
+                && !relative.components().next().is_some_and(|part| {
+                    part.as_os_str()
+                        .to_string_lossy()
+                        .starts_with("generation-")
+                })
             {
                 let base = entry.parent().unwrap_or(Path::new("."));
                 if let Ok(source) = std::fs::metadata(base.join(relative)) {
@@ -640,29 +726,42 @@ fn snapshot_resources(cfg: &Config) -> Vec<PathBuf> {
         }
     }
     for site in &cfg.sites {
-        if site.enabled && let Some(tls) = &site.tls {
+        if site.enabled
+            && let Some(tls) = &site.tls
+        {
             paths.insert(tls.cert.clone());
             paths.insert(tls.key.clone());
         }
     }
     for upstream in cfg.upstreams.values() {
-        if let Some(path) = &upstream.ca_file { paths.insert(path.clone()); }
+        if let Some(path) = &upstream.ca_file {
+            paths.insert(path.clone());
+        }
     }
     paths.into_iter().collect()
 }
 
 /// Save the complete source set into a fresh private generation, then atomically publish its name.
 /// Retired generations are kept: a concurrent fallback reader may still be using one.
+#[cfg(test)]
 pub fn write_last_good(entry: &Path, files: &[PathBuf]) -> Result<(), String> {
     write_last_good_impl(entry, files, None)
 }
 
 /// Publish only if the copied files still parse to the configuration actually prepared.
-pub fn write_last_good_checked(entry: &Path, files: &[PathBuf], cfg: &Config) -> Result<(), String> {
+pub fn write_last_good_checked(
+    entry: &Path,
+    files: &[PathBuf],
+    cfg: &Config,
+) -> Result<(), String> {
     write_last_good_impl(entry, files, Some(cfg))
 }
 
-fn write_last_good_impl(entry: &Path, files: &[PathBuf], expected: Option<&Config>) -> Result<(), String> {
+fn write_last_good_impl(
+    entry: &Path,
+    files: &[PathBuf],
+    expected: Option<&Config>,
+) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let loaded;
@@ -680,14 +779,16 @@ fn write_last_good_impl(entry: &Path, files: &[PathBuf], expected: Option<&Confi
         snapshot_files.push(path.clone());
     }
     for path in snapshot_resources(expected) {
-        if !snapshot_files.contains(&path) { snapshot_files.push(path); }
+        if !snapshot_files.contains(&path) {
+            snapshot_files.push(path);
+        }
     }
     let files = snapshot_files.as_slice();
     static GENERATION: AtomicU64 = AtomicU64::new(1);
     let dir = last_good_dir(entry);
     match std::fs::create_dir(&dir) {
-        Ok(()) => {},
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     }
     secure_snapshot_tree(&dir, &dir, entry)?;
@@ -695,7 +796,11 @@ fn write_last_good_impl(entry: &Path, files: &[PathBuf], expected: Option<&Confi
         return Err("snapshot is missing its entry file".into());
     }
     let (name, generation) = loop {
-        let name = format!("generation-{}-{}", std::process::id(), GENERATION.fetch_add(1, Ordering::Relaxed));
+        let name = format!(
+            "generation-{}-{}",
+            std::process::id(),
+            GENERATION.fetch_add(1, Ordering::Relaxed)
+        );
         let generation = dir.join(&name);
         match std::fs::create_dir(&generation) {
             Ok(()) => break (name, generation),
@@ -707,47 +812,91 @@ fn write_last_good_impl(entry: &Path, files: &[PathBuf], expected: Option<&Confi
         .map_err(|e| format!("{}: {e}", generation.display()))?;
     for (index, path) in files.iter().enumerate() {
         let captured_ca = expected.upstreams.values().find_map(|upstream| {
-            (upstream.ca_file.as_ref() == Some(path)).then_some(upstream.ca_pem.as_deref()).flatten()
+            (upstream.ca_file.as_ref() == Some(path))
+                .then_some(upstream.ca_pem.as_deref())
+                .flatten()
         });
         let (source, mode) = match std::fs::File::open(path) {
             Ok(source) => {
-                let mode = source.metadata().map_err(|e| format!("{}: {e}", path.display()))?
-                    .permissions().mode() & 0o600;
+                let mode = source
+                    .metadata()
+                    .map_err(|e| format!("{}: {e}", path.display()))?
+                    .permissions()
+                    .mode()
+                    & 0o600;
                 (Some(source), mode)
             }
-            Err(e) if captured_ca.is_some() && e.kind() == std::io::ErrorKind::NotFound => (None, 0o600),
+            Err(e) if captured_ca.is_some() && e.kind() == std::io::ErrorKind::NotFound => {
+                (None, 0o600)
+            }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         let destination = generation.join(index.to_string());
-        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
-            .open(&destination).map_err(|e| format!("{}: {e}", destination.display()))?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&destination)
+            .map_err(|e| format!("{}: {e}", destination.display()))?;
         if let Some(pem) = captured_ca {
-            output.write_all(pem.as_bytes())
+            output
+                .write_all(pem.as_bytes())
                 .map_err(|e| format!("{}: {e}", destination.display()))?;
         } else {
-            std::io::copy(&mut std::io::BufReader::new(source.expect("uncaptured source was opened")), &mut output)
-                .map_err(|e| format!("{}: {e}", destination.display()))?;
+            std::io::copy(
+                &mut std::io::BufReader::new(source.expect("uncaptured source was opened")),
+                &mut output,
+            )
+            .map_err(|e| format!("{}: {e}", destination.display()))?;
         }
-        output.set_permissions(std::fs::Permissions::from_mode(mode))
+        output
+            .set_permissions(std::fs::Permissions::from_mode(mode))
             .and_then(|_| output.sync_all())
             .map_err(|e| format!("{}: {e}", destination.display()))?;
     }
     let manifest = generation.join("manifest.json");
-    let mut output = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
-        .open(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    serde_json::to_writer(&mut output, files).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    output.flush().and_then(|_| output.sync_all()).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    std::fs::File::open(&generation).and_then(|f| f.sync_all())
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&manifest)
+        .map_err(|e| format!("{}: {e}", manifest.display()))?;
+    serde_json::to_writer(&mut output, files)
+        .map_err(|e| format!("{}: {e}", manifest.display()))?;
+    output
+        .flush()
+        .and_then(|_| output.sync_all())
+        .map_err(|e| format!("{}: {e}", manifest.display()))?;
+    std::fs::File::open(&generation)
+        .and_then(|f| f.sync_all())
         .map_err(|e| format!("{}: {e}", generation.display()))?;
-    let mut copied = load_snapshot_generation(entry, &generation, files).map_err(|e| e.join("; "))?;
+    let mut copied =
+        load_snapshot_generation(entry, &generation, files).map_err(|e| e.join("; "))?;
     restore_original_resource_paths(&mut copied, &generation, files);
-    let identity = |cfg: &Config| format!("{:?}", (&cfg.server, &cfg.listen, &cfg.upstreams, &cfg.sites, &cfg.includes));
+    let identity = |cfg: &Config| {
+        format!(
+            "{:?}",
+            (
+                &cfg.server,
+                &cfg.listen,
+                &cfg.upstreams,
+                &cfg.sites,
+                &cfg.includes
+            )
+        )
+    };
     if identity(&copied) != identity(expected) || copied.mime.as_ref() != expected.mime.as_ref() {
         return Err("configuration changed while preparing last-good snapshot".into());
     }
     write_atomic(&dir.join("current"), &name)?;
-    std::fs::File::open(&dir).and_then(|f| f.sync_all())
-        .map_err(|e| format!("{}: snapshot pointer was switched but could not be synced: {e}", dir.display()))
+    std::fs::File::open(&dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| {
+            format!(
+                "{}: snapshot pointer was switched but could not be synced: {e}",
+                dir.display()
+            )
+        })
 }
 
 /// Load only from one published generation. Include expansion is still done by the configuration
@@ -757,83 +906,144 @@ pub fn load_last_good(entry: &Path) -> Result<Config, Vec<String>> {
     let name = std::fs::read_to_string(dir.join("current"))
         .map_err(|e| vec![format!("{}: no complete snapshot: {e}", dir.display())])?;
     if !name.starts_with("generation-") || name.contains('/') || name.contains('\\') {
-        return Err(vec![format!("{}: invalid snapshot generation", dir.display())]);
+        return Err(vec![format!(
+            "{}: invalid snapshot generation",
+            dir.display()
+        )]);
     }
     let generation = dir.join(name);
     let manifest = std::fs::read(generation.join("manifest.json"))
         .map_err(|e| vec![format!("{}: {e}", generation.display())])?;
-    let files: Vec<PathBuf> = serde_json::from_slice(&manifest)
-        .map_err(|e| vec![format!("{}: invalid snapshot manifest: {e}", generation.display())])?;
+    let files: Vec<PathBuf> = serde_json::from_slice(&manifest).map_err(|e| {
+        vec![format!(
+            "{}: invalid snapshot manifest: {e}",
+            generation.display()
+        )]
+    })?;
     if files.first().is_none_or(|path| path != entry) {
-        return Err(vec![format!("{}: snapshot entry mismatch", generation.display())]);
+        return Err(vec![format!(
+            "{}: snapshot entry mismatch",
+            generation.display()
+        )]);
     }
     load_snapshot_generation(entry, &generation, &files)
 }
 
 fn restore_original_resource_paths(cfg: &mut Config, generation: &Path, files: &[PathBuf]) {
     let original = |path: &mut PathBuf| {
-        if let Some((index, _)) = files.iter().enumerate().find(|(index, _)| generation.join(index.to_string()) == *path) {
+        if let Some((index, _)) = files
+            .iter()
+            .enumerate()
+            .find(|(index, _)| generation.join(index.to_string()) == *path)
+        {
             *path = files[index].clone();
         }
     };
     for listener in &mut cfg.listen {
-        if let Some(tls) = &mut listener.tls { original(&mut tls.cert); original(&mut tls.key); }
+        if let Some(tls) = &mut listener.tls {
+            original(&mut tls.cert);
+            original(&mut tls.key);
+        }
     }
     for site in &mut cfg.sites {
-        if site.enabled && let Some(tls) = &mut site.tls { original(&mut tls.cert); original(&mut tls.key); }
+        if site.enabled
+            && let Some(tls) = &mut site.tls
+        {
+            original(&mut tls.cert);
+            original(&mut tls.key);
+        }
     }
     for upstream in cfg.upstreams.values_mut() {
-        if let Some(path) = &mut upstream.ca_file { original(path); }
+        if let Some(path) = &mut upstream.ca_file {
+            original(path);
+        }
     }
 }
 
-fn load_snapshot_generation(entry: &Path, generation: &Path, files: &[PathBuf]) -> Result<Config, Vec<String>> {
-    Config::load_with_mapped(entry, &|file| {
-        let index = files.iter().position(|path| path == file)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "file absent from snapshot"))?;
-        std::fs::read_to_string(generation.join(index.to_string()))
-    }, &|cfg| {
-        // Check the manifest while every path still has its original spelling. A new, deleted,
-        // or redirected include cannot silently change the configuration being recovered.
-        let mut expected_files = cfg.files.clone();
-        if let Some(path) = &cfg.mime.origin
-            && !expected_files.contains(path)
-        {
-            expected_files.push(path.clone());
-        }
-        let resources = snapshot_resources(cfg);
-        for path in &resources {
-            if !expected_files.contains(path) { expected_files.push(path.clone()); }
-        }
-        if expected_files.as_slice() != files {
-            return Err(vec![format!("{}: snapshot include topology changed on disk", generation.display())]);
-        }
-        // An incomplete generation is never handed to semantic validation, even for site
-        // certificates, whose source-path existence is normally checked only at installation.
-        for path in &resources {
-            let index = files.iter().position(|file| file == path).expect("resource listed above");
-            let saved = generation.join(index.to_string());
-            let file = std::fs::File::open(&saved)
-                .map_err(|e| vec![format!("{}: {e}", saved.display())])?;
-            if !file.metadata().map_err(|e| vec![format!("{}: {e}", saved.display())])?.is_file() {
-                return Err(vec![format!("{}: snapshot resource is not a file", saved.display())]);
+fn load_snapshot_generation(
+    entry: &Path,
+    generation: &Path,
+    files: &[PathBuf],
+) -> Result<Config, Vec<String>> {
+    Config::load_with_mapped(
+        entry,
+        &|file| {
+            let index = files.iter().position(|path| path == file).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "file absent from snapshot")
+            })?;
+            std::fs::read_to_string(generation.join(index.to_string()))
+        },
+        &|cfg| {
+            // Check the manifest while every path still has its original spelling. A new, deleted,
+            // or redirected include cannot silently change the configuration being recovered.
+            let mut expected_files = cfg.files.clone();
+            if let Some(path) = &cfg.mime.origin
+                && !expected_files.contains(path)
+            {
+                expected_files.push(path.clone());
             }
-        }
-        let saved = |path: &mut PathBuf| {
-            let index = files.iter().position(|file| file == path).expect("resource listed above");
-            *path = generation.join(index.to_string());
-        };
-        for listener in &mut cfg.listen {
-            if let Some(tls) = &mut listener.tls { saved(&mut tls.cert); saved(&mut tls.key); }
-        }
-        for site in &mut cfg.sites {
-            if site.enabled && let Some(tls) = &mut site.tls { saved(&mut tls.cert); saved(&mut tls.key); }
-        }
-        for upstream in cfg.upstreams.values_mut() {
-            if let Some(path) = &mut upstream.ca_file { saved(path); }
-        }
-        Ok(())
-    })
+            let resources = snapshot_resources(cfg);
+            for path in &resources {
+                if !expected_files.contains(path) {
+                    expected_files.push(path.clone());
+                }
+            }
+            if expected_files.as_slice() != files {
+                return Err(vec![format!(
+                    "{}: snapshot include topology changed on disk",
+                    generation.display()
+                )]);
+            }
+            // An incomplete generation is never handed to semantic validation, even for site
+            // certificates, whose source-path existence is normally checked only at installation.
+            for path in &resources {
+                let index = files
+                    .iter()
+                    .position(|file| file == path)
+                    .expect("resource listed above");
+                let saved = generation.join(index.to_string());
+                let file = std::fs::File::open(&saved)
+                    .map_err(|e| vec![format!("{}: {e}", saved.display())])?;
+                if !file
+                    .metadata()
+                    .map_err(|e| vec![format!("{}: {e}", saved.display())])?
+                    .is_file()
+                {
+                    return Err(vec![format!(
+                        "{}: snapshot resource is not a file",
+                        saved.display()
+                    )]);
+                }
+            }
+            let saved = |path: &mut PathBuf| {
+                let index = files
+                    .iter()
+                    .position(|file| file == path)
+                    .expect("resource listed above");
+                *path = generation.join(index.to_string());
+            };
+            for listener in &mut cfg.listen {
+                if let Some(tls) = &mut listener.tls {
+                    saved(&mut tls.cert);
+                    saved(&mut tls.key);
+                }
+            }
+            for site in &mut cfg.sites {
+                if site.enabled
+                    && let Some(tls) = &mut site.tls
+                {
+                    saved(&mut tls.cert);
+                    saved(&mut tls.key);
+                }
+            }
+            for upstream in cfg.upstreams.values_mut() {
+                if let Some(path) = &mut upstream.ca_file {
+                    saved(path);
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 impl Applier {
@@ -848,10 +1058,24 @@ impl Applier {
     ) -> Arc<Self> {
         let seen = WatchState::taken(cfg, &path);
         let editable = EditBaseline::taken(cfg, &path);
+        let runtime = Arc::new(ArcSwap::from_pointee(RuntimeGeneration {
+            tables: tables.iter().map(|table| table.swap.load_full()).collect(),
+            pools: pools.generation(),
+            certs: certs.snapshot(),
+        }));
+        for (index, table) in tables.iter().enumerate() {
+            assert!(
+                table.runtime.set((Arc::clone(&runtime), index)).is_ok(),
+                "listener already bound to a runtime"
+            );
+        }
+        pools.bind_runtime(Arc::clone(&runtime));
+        certs.bind_runtime(Arc::clone(&runtime));
         Arc::new(Applier {
             path,
             editable: Mutex::new(editable),
             tables,
+            runtime,
             logs,
             pools,
             certs,
@@ -905,7 +1129,9 @@ impl Applier {
     /// ever read.
     pub fn config_changed(&self) -> bool {
         let state = self.watch_state();
-        state.ca_mismatch || stat_key(&state.paths) != state.key || stat_key(&state.mime) != state.mime_key
+        state.ca_mismatch
+            || stat_key(&state.paths) != state.key
+            || stat_key(&state.mime) != state.mime_key
             || stat_key(&state.resources) != state.resource_key
             || expand_includes(&state.includes) != state.listing
     }
@@ -992,39 +1218,23 @@ impl Applier {
         &self.tables
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn runtime_snapshot(&self) -> RuntimeSnapshot {
+        RuntimeSnapshot(self.runtime.load_full())
     }
 
-    /// `(id, addr, sites, tls, h2)` for every socket this process is holding open.
-    ///
-    /// The page's 「新建站点」 needs the TLS flag to say which listener a site has to be added to for
-    /// `https://` to work at all -- and it must not be guessed from the listener's name. The address
-    /// is here because the file cannot answer it: the file says what *should* be listening, this
-    /// says what is, and the gap between the two is an edit waiting for `--upgrade`.
-    pub fn listeners(&self) -> Vec<(String, String, usize, bool, bool, usize)> {
-        self.tables
-            .iter()
-            .map(|t| {
-                (
-                    t.listen_id().to_string(),
-                    t.addr().to_string(),
-                    t.site_count(),
-                    t.tls(),
-                    t.h2(),
-                    t.threads(),
-                )
-            })
-            .collect()
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// How many *distinct* sites are live. A site served on two listeners is one site: [`Self::sites`]
     /// counts per listener (which is what the per-listener table wants), so anything that says
     /// "N 站点" has to use this, or a site on two ports is counted twice.
-    pub fn live_site_count(&self) -> usize {
+    #[cfg(test)]
+    fn live_site_count(&self) -> usize {
         let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for table in self.tables.iter() {
-            for site in table.load().sites() {
+        let generation = self.runtime.load_full();
+        for table in &generation.tables {
+            for site in table.sites() {
                 names.insert(site.name.to_string());
             }
         }
@@ -1045,7 +1255,11 @@ impl Applier {
         }
         let files = read_edit_files(&paths);
         let mime = read_mime(baseline.mime.as_ref().map(|(path, _)| path.as_path()));
-        let resource_paths: Vec<_> = baseline.resources.iter().map(|(path, _)| path.clone()).collect();
+        let resource_paths: Vec<_> = baseline
+            .resources
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
         let resources = read_resources(&resource_paths);
         let ca_files = read_edit_files(&baseline.ca_paths);
         if files != read_edit_files(&paths)
@@ -1054,20 +1268,41 @@ impl Applier {
             || ca_files.iter().any(|(path, text)| {
                 let expected = resources.iter().find(|(resource, _)| resource == path);
                 match (text, expected) {
-                    (Ok(text), Some((_, Ok(digest)))) => openssl::sha::sha256(text.as_bytes()) != *digest,
+                    (Ok(text), Some((_, Ok(digest)))) => {
+                        openssl::sha::sha256(text.as_bytes()) != *digest
+                    }
                     _ => true,
                 }
             })
-            || listing != expand_includes(&baseline.includes) {
+            || listing != expand_includes(&baseline.includes)
+        {
             return Err("configuration changed while reading; retry".into());
         }
-        let pending = files != baseline.files || mime != baseline.mime || resources != baseline.resources || self.fallback().is_some();
-        let files = files.into_iter().map(|(p, text)| text.map(|text| (p, text)))
+        let pending = files != baseline.files
+            || mime != baseline.mime
+            || resources != baseline.resources
+            || self.fallback().is_some();
+        let files = files
+            .into_iter()
+            .map(|(p, text)| text.map(|text| (p, text)))
             .collect::<Result<Vec<_>, _>>()?;
-        let mime = mime.map(|(path, text)| text.map(|text| (path, text))).transpose()?;
-        let ca_files = ca_files.into_iter().map(|(path, text)| text.map(|text| (path, text)))
+        let mime = mime
+            .map(|(path, text)| text.map(|text| (path, text)))
+            .transpose()?;
+        let ca_files = ca_files
+            .into_iter()
+            .map(|(path, text)| text.map(|text| (path, text)))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(ConfigSnapshot { version: self.version(), files, pending, mime, ca_files, resources, includes: baseline.includes.clone(), listing })
+        Ok(ConfigSnapshot {
+            version: self.version(),
+            files,
+            pending,
+            mime,
+            ca_files,
+            resources,
+            includes: baseline.includes.clone(),
+            listing,
+        })
     }
 
     /// The entry file as it is on disk right now.
@@ -1101,9 +1336,15 @@ impl Applier {
 
     fn check_candidate(cfg: &Config) -> Vec<String> {
         let mut errors = Vec::new();
-        if let Err(found) = SiteTable::build_all(cfg) { errors.extend(found); }
-        if let Err(found) = crate::pool::validate_candidate(cfg) { errors.extend(found); }
-        if let Err(found) = crate::tls::prepare_site_certs(cfg) { errors.extend(found); }
+        if let Err(found) = SiteTable::build_all(cfg) {
+            errors.extend(found);
+        }
+        if let Err(found) = crate::pool::validate_candidate(cfg) {
+            errors.extend(found);
+        }
+        if let Err(found) = crate::tls::prepare_site_certs(cfg) {
+            errors.extend(found);
+        }
         errors
     }
 
@@ -1167,6 +1408,7 @@ impl Applier {
     /// preparation succeeds before the file is replaced or any runtime state is published.
     ///
     /// `note` is the caller's `X-Orbweb-Note`, for the audit row.
+    #[cfg(test)]
     pub fn apply_file_edit(
         &self,
         on: IfMatch,
@@ -1200,16 +1442,28 @@ impl Applier {
         let current = self.version();
         let paths: Vec<_> = snapshot.files.iter().map(|(p, _)| p.clone()).collect();
         let files = read_edit_files(&paths);
-        let same_files = files.iter().zip(&snapshot.files)
-            .all(|((a, text), (b, expected))| a == b && text.as_ref().is_ok_and(|text| text == expected));
+        let same_files = files
+            .iter()
+            .zip(&snapshot.files)
+            .all(|((a, text), (b, expected))| {
+                a == b && text.as_ref().is_ok_and(|text| text == expected)
+            });
         let current_mime = read_mime(snapshot.mime.as_ref().map(|(path, _)| path.as_path()));
         let same_mime = match (&snapshot.mime, current_mime) {
             (None, None) => true,
-            (Some((path, expected)), Some((actual_path, Ok(actual)))) => *path == actual_path && *expected == actual,
+            (Some((path, expected)), Some((actual_path, Ok(actual)))) => {
+                *path == actual_path && *expected == actual
+            }
             _ => false,
         };
-        let resource_paths: Vec<_> = snapshot.resources.iter().map(|(path, _)| path.clone()).collect();
-        if current != snapshot.version || !same_files || !same_mime
+        let resource_paths: Vec<_> = snapshot
+            .resources
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        if current != snapshot.version
+            || !same_files
+            || !same_mime
             || read_resources(&resource_paths) != snapshot.resources
             || expand_includes(&snapshot.includes) != snapshot.listing
         {
@@ -1219,7 +1473,10 @@ impl Applier {
             }));
         }
         if !paths.iter().any(|file| file == path) {
-            return Err(EditError::Io(format!("{}: not in configuration snapshot", path.display())));
+            return Err(EditError::Io(format!(
+                "{}: not in configuration snapshot",
+                path.display()
+            )));
         }
         self.apply_file_edit_locked(on, path, text, actor, note)
     }
@@ -1245,7 +1502,9 @@ impl Applier {
         if previous == text {
             return Err(EditError::NoChange(held_note(path, &self.path)));
         }
-        let entry_text = if path == self.path { text.to_string() } else {
+        let entry_text = if path == self.path {
+            text.to_string()
+        } else {
             self.file_text().map_err(EditError::Io)?
         };
         let parsed = if path == self.path {
@@ -1261,10 +1520,24 @@ impl Applier {
             })
         };
         let cfg = parsed.map_err(|errors| EditError::Refused {
-            reject: Reject::Invalid(errors), restored: true,
+            reject: Reject::Invalid(errors),
+            restored: true,
         })?;
-        self.apply_candidate_locked(Source::ApiEdit, actor, false, note, entry_text, cfg, Some((path, text)))
-            .map_err(|reject| EditError::Refused { reject, restored: true })
+        self.apply_candidate_locked(
+            Source::ApiEdit,
+            actor,
+            false,
+            note,
+            Candidate {
+                text: entry_text,
+                config: cfg,
+            },
+            Some((path, text)),
+        )
+        .map_err(|reject| EditError::Refused {
+            reject,
+            restored: true,
+        })
     }
 
     /// A rejection the file on disk caused: take what is there as seen, so the watcher does not
@@ -1328,7 +1601,13 @@ impl Applier {
         if read_edit_files(&paths) != baseline.files
             || self.fallback().is_some()
             || read_mime(baseline.mime.as_ref().map(|(path, _)| path.as_path())) != baseline.mime
-            || read_resources(&baseline.resources.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>()) != baseline.resources
+            || read_resources(
+                &baseline
+                    .resources
+                    .iter()
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>(),
+            ) != baseline.resources
             || expand_includes(&baseline.includes) != baseline.listing
         {
             return Some(Reject::Stale {
@@ -1445,7 +1724,14 @@ impl Applier {
             Ok(cfg) => cfg,
             Err(errors) => return Err(self.rejected(Reject::Invalid(errors), &source)),
         };
-        self.apply_candidate_locked(source, actor, stage, note, text, cfg, None)
+        self.apply_candidate_locked(
+            source,
+            actor,
+            stage,
+            note,
+            Candidate { text, config: cfg },
+            None,
+        )
     }
 
     fn apply_candidate_locked(
@@ -1454,10 +1740,13 @@ impl Applier {
         actor: &str,
         stage: bool,
         note: Option<&str>,
-        mut text: String,
-        cfg: Config,
+        candidate: Candidate,
         edit: Option<(&Path, &str)>,
     ) -> Result<Applied, Reject> {
+        let Candidate {
+            mut text,
+            config: cfg,
+        } = candidate;
         let next_key = structural_parts(&cfg);
         let previous_key = self
             .key
@@ -1494,7 +1783,9 @@ impl Applier {
         }
 
         // All fallible preparation precedes both disk writes and live pool/certificate mutation.
-        let prepared_pools = self.pools.prepare(&cfg)
+        let prepared_pools = self
+            .pools
+            .prepare(&cfg)
             .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
         let prepared_certs = crate::tls::prepare_site_certs(&cfg)
             .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
@@ -1502,8 +1793,9 @@ impl Applier {
             .map_err(|error| self.rejected(Reject::Invalid(vec![error]), &source))?;
         if let Some(epoch) = epoch.as_deref() {
             for table in &built {
-                table.set_cache_epoch(epoch)
-                    .map_err(|error| self.rejected(Reject::Invalid(vec![error.to_string()]), &source))?;
+                table.set_cache_epoch(epoch).map_err(|error| {
+                    self.rejected(Reject::Invalid(vec![error.to_string()]), &source)
+                })?;
             }
         }
 
@@ -1522,20 +1814,21 @@ impl Applier {
             }
         }
 
-        prepared_pools.commit();
-        crate::tls::commit_site_certs(&self.certs, prepared_certs);
-
-        let mut sites_before = 0;
-        let mut sites_after = 0;
-        for (table, next) in self.tables.iter().zip(built) {
-            sites_before += table.site_count();
-            sites_after += next.site_count();
-            table.replace(next);
-        }
-        // A pool only re-reads its backends when a load balancer runs discovery, so nudge it:
-        // a changed `servers:` line should move traffic with the reload, not on the next refresh
-        // cycle. Outside a runtime (a unit test) the new membership is simply picked up whenever a
-        // balancer next updates.
+        let sites_before = self.tables.iter().map(|table| table.site_count()).sum();
+        let sites_after = built.iter().map(SiteTable::site_count).sum();
+        // Static discovery and selector construction complete before the one publication point.
+        // The certificate lock also serializes ACME writes, which merge with this generation.
+        let next_pools = prepared_pools.generation();
+        self.certs.publish_runtime(
+            built.into_iter().map(Arc::new).collect(),
+            next_pools,
+            prepared_certs,
+        );
+        // Legacy discovery is only the shared health service's view; requests use the immutable
+        // selectors above and do not wait for this background view to catch up.
+        prepared_pools.publish();
+        // Nudge the shared discovery view. The published request selectors are already complete;
+        // their health-registry views stay live for as long as requests retain their generation.
         if tokio::runtime::Handle::try_current().is_ok() {
             let pools = self.pools.clone();
             tokio::spawn(async move { pools.refresh().await });
@@ -1591,7 +1884,8 @@ impl Applier {
         // write must not look like an out-of-band edit a moment later. Doing it after the swap
         // also picks up fragments a new `include:` brought in.
         self.set_watch_state(WatchState::taken(&cfg, &self.path));
-        *self.editable.lock().unwrap_or_else(|e| e.into_inner()) = EditBaseline::taken(&cfg, &self.path);
+        *self.editable.lock().unwrap_or_else(|e| e.into_inner()) =
+            EditBaseline::taken(&cfg, &self.path);
         self.record(actor, version, &source, note);
         Ok(Applied {
             version,
@@ -1622,12 +1916,13 @@ impl Applier {
             return Err(Reject::Invalid(vec![e]));
         }
         self.set_watch_state(WatchState::taken(cfg, &self.path));
-        *self.editable.lock().unwrap_or_else(|e| e.into_inner()) = EditBaseline::taken(cfg, &self.path);
+        *self.editable.lock().unwrap_or_else(|e| e.into_inner()) =
+            EditBaseline::taken(cfg, &self.path);
         let version = self.version.fetch_add(1, Ordering::AcqRel) + 1;
         self.record(actor, version, source, note);
         let count = self.tables.iter().map(|t| t.site_count()).sum();
         log::info!(
-            "配置写进 {}(版本 {version}),但 {} 要 `orbweb run --upgrade` 才生效",
+            "配置写进 {}(版本 {version}),但 {} 要重启进程才生效",
             self.path.display(),
             changed.join("、")
         );
@@ -1994,398 +2289,11 @@ pub fn pid_of(pid_file: &Path) -> Result<i32, String> {
         .map_err(|_| format!("{} does not hold a pid", pid_file.display()))
 }
 
-/// Send `SIGQUIT` to one process, which is pingora's graceful *upgrade*: it hands its listening
-/// sockets to whoever is waiting on `upgrade_sock` and then exits. `SIGTERM` shuts a process down
-/// *without* handing them over, which is why a hot restart cannot be done by stopping the old
-/// process, and `SIGHUP` (a reload) is not it either.
-///
-/// This takes a pid rather than a pid file because the process that is starting up has usually
-/// written its own pid into that file before it needs the old one.
-pub fn signal_upgrade(pid: i32) -> Result<(), String> {
-    // SAFETY: kill(2) accepts any pid/signal pair and only reports an error.
-    let rc = unsafe { libc::kill(pid, libc::SIGQUIT) };
-    if rc == 0 {
-        log::info!("SIGQUIT sent to pid {pid}");
-        Ok(())
-    } else {
-        Err(format!(
-            "cannot signal pid {pid}: {}",
-            std::io::Error::last_os_error()
-        ))
-    }
-}
-
-/// Is this pid a process that is still running?
-pub fn pid_alive(pid: i32) -> bool {
-    // SAFETY: signal 0 performs the permission/existence check without delivering anything.
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
-/// The process a `--upgrade` is supposed to take its listeners from: the pid in `pid_file`, when it
-/// is alive and is an orbweb. A pid that has been recycled to some other program must not be
-/// SIGQUIT'd on the way to restarting a proxy, and a process that is not there at all means there
-/// is nothing to take over from -- waiting for descriptors nobody will send would just hang.
-pub fn upgrade_source(pid_file: &Path) -> Option<i32> {
-    let pid = pid_of(pid_file).ok()?;
-    if pid <= 0 || pid as u32 == std::process::id() || !pid_alive(pid) {
-        return None;
-    }
-    match same_program(pid) {
-        Some(true) => Some(pid),
-        Some(false) => {
-            log::warn!(
-                "{} names pid {pid}, which is not an orbweb: nothing to upgrade from",
-                pid_file.display()
-            );
-            None
-        }
-        // No /proc (or no permission to read it): the liveness check is all there is.
-        None => Some(pid),
-    }
-}
-
-/// Whether `/proc/<pid>/exe` is a binary with our name, or `None` when that cannot be told. The
-/// `(deleted)` suffix is what a replaced binary leaves behind, which is the usual reason for an
-/// upgrade in the first place.
-fn same_program(pid: i32) -> Option<bool> {
-    let ours = std::path::Path::new(&std::env::current_exe().ok()?)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())?;
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let text = exe.to_string_lossy().into_owned();
-    let text = text.strip_suffix(" (deleted)").unwrap_or(&text);
-    Some(
-        std::path::Path::new(text)
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy() == ours),
-    )
-}
-
-/// A `sockaddr_un` carries the path in `sun_path`, which is 108 bytes on Linux (104 on the BSDs)
-/// including the trailing NUL. pingora's receiving end does `UnixAddr::new(path).unwrap()` then
-/// `bind(...).unwrap()`, so a longer path is a panic -- inside `bootstrap()`, after the old process
-/// has been told to drain.
-const SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
-
-/// Refuse a `--upgrade` whose receiving end cannot come up, *before* anyone is signalled. pingora
-/// unlinks the socket path unconditionally (a regular file sitting there is deleted), and both
-/// `bind()` and `fchmodat()` are `unwrap()`, so a missing/unwritable directory or an over-long path
-/// does not fail the start-up cleanly -- it panics inside `bootstrap()` while the old process is
-/// already draining. Checking first means the old process simply keeps serving.
-pub fn check_upgrade_sock(path: &Path) -> Result<(), String> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::FileTypeExt;
-
-    let len = path.as_os_str().as_bytes().len();
-    if len > SUN_PATH_MAX {
-        return Err(format!(
-            "server.upgrade_sock: {} is {len} bytes; a unix socket path must be {SUN_PATH_MAX} or fewer",
-            path.display()
-        ));
-    }
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    if !dir.is_dir() {
-        return Err(format!(
-            "server.upgrade_sock: {} would be created in {}, which is not a directory",
-            path.display(),
-            dir.display()
-        ));
-    }
-    let c_dir = CString::new(dir.as_os_str().as_bytes())
-        .map_err(|_| format!("server.upgrade_sock: {} has an embedded NUL", dir.display()))?;
-    // SAFETY: access(2) with W_OK only asks a question about the path.
-    if unsafe { libc::access(c_dir.as_ptr(), libc::W_OK) } != 0 {
-        return Err(format!(
-            "server.upgrade_sock: {} is not writable by uid {}: {}",
-            dir.display(),
-            // SAFETY: geteuid(2) takes nothing and always succeeds.
-            unsafe { libc::geteuid() },
-            std::io::Error::last_os_error()
-        ));
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && !meta.file_type().is_socket()
-    {
-        return Err(format!(
-            "server.upgrade_sock: {} exists and is not a socket; the handover would unlink it",
-            path.display()
-        ));
-    }
-    Ok(())
-}
-
-/// The lock that keeps two handovers apart: the socket path with `.lock` next to it.
-pub fn upgrade_lock_path(sock: &Path) -> PathBuf {
-    let mut name = sock.as_os_str().to_os_string();
-    name.push(".lock");
-    PathBuf::from(name)
-}
-
-/// One handover at a time. pingora's receiving end unlinks the socket path before binding it, so two
-/// `--upgrade` processes started together fight over that name: the second takes it, the first waits
-/// for descriptors that went to the other one and then exits -- after having signalled the old
-/// process. The caller holds the returned file until its own receiving end has run, which is exactly
-/// the window the fight lives in.
-pub fn upgrade_lock(sock: &Path) -> Result<std::fs::File, String> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let path = upgrade_lock_path(sock);
-    // Nothing is ever written into this file -- it exists to be locked -- so `truncate` here is not
-    // discarding anything, it just keeps the file empty, which is what `create` alone will not do.
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("server.upgrade_sock: cannot open {}: {e}", path.display()))?;
-    // SAFETY: flock(2) on a fd we just opened; LOCK_NB so a contended lock answers us instead of
-    // blocking a start-up.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            return Err(format!(
-                "{} is held by another `--upgrade`: only one handover can run at a time",
-                path.display()
-            ));
-        }
-        return Err(format!("cannot lock {}: {e}", path.display()));
-    }
-    Ok(file)
-}
-
-/// The inode of the socket file sitting at `path`, if there is one.
-pub fn sock_inode(path: &Path) -> Option<u64> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.file_type().is_socket().then(|| meta.ino())
-}
-
-/// Has our own receiving end appeared on `sock`?
-///
-/// pingora unlinks the path and binds it inside `bootstrap()`, so "there is a socket here and it is
-/// not the one that was here before" is the proof that the bind happened. Probing with `connect()`
-/// is not an option: the receiving end accepts exactly one connection and reads the descriptors off
-/// it, so a probe would eat the handover it was checking for.
-pub fn upgrade_receiver_ready(sock: &Path, before: Option<u64>, wait: Duration) -> bool {
-    let deadline = Instant::now() + wait;
-    loop {
-        if let Some(ino) = sock_inode(sock)
-            && Some(ino) != before
-        {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// What a `--upgrade` costs, phase by phase. pingora publishes the transitions
-/// (`Server::watch_execution_phase`); this only stamps how far from "we decided to take over" each
-/// one arrived, so a deploy can be read back from `/status` instead of transcribed from journald.
-static HANDOVER: OnceLock<Mutex<Handover>> = OnceLock::new();
-
-struct Handover {
-    from_pid: i32,
-    started: Instant,
-    phases: Vec<(String, u64)>,
-}
-
-/// Start the clock. A no-op if it is already running (a process only upgrades once).
-pub fn handover_begins(from_pid: i32) {
-    let _ = HANDOVER.set(Mutex::new(Handover {
-        from_pid,
-        started: Instant::now(),
-        phases: Vec::new(),
-    }));
-}
-
-/// Stamp one handover phase, keeping the first time each name is seen. A no-op in a process that did
-/// not start with `--upgrade`, which is why the admin service can call it on every bind.
-pub fn handover_phase(name: &str) {
-    let Some(slot) = HANDOVER.get() else { return };
-    let mut trace = slot.lock().unwrap_or_else(|e| e.into_inner());
-    let ms = trace.started.elapsed().as_millis() as u64;
-    if !trace.phases.iter().any(|(seen, _)| seen == name) {
-        trace.phases.push((name.to_string(), ms));
-    }
-}
-
-/// `(from_pid, [(phase, ms since we decided to take over)])`, or `None` for a cold start.
-pub fn handover_trace() -> Option<(i32, Vec<(String, u64)>)> {
-    HANDOVER.get().map(|slot| {
-        let trace = slot.lock().unwrap_or_else(|e| e.into_inner());
-        (trace.from_pid, trace.phases.clone())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
     use crate::pool::Pools;
-
-    #[test]
-    fn a_pid_file_naming_nothing_running_is_nothing_to_upgrade_from() {
-        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let file = dir.join("orbweb.pid");
-
-        // Gone: reaped, so the pid is free again.
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("sleep");
-        let dead = child.id();
-        child.kill().expect("kill");
-        child.wait().expect("wait");
-        std::fs::write(&file, dead.to_string()).expect("write pid");
-        assert!(!pid_alive(dead as i32), "the child should be gone by now");
-        assert_eq!(
-            upgrade_source(&file),
-            None,
-            "a dead pid is no upgrade source"
-        );
-
-        // Ours: taking over from yourself is a loop, not an upgrade.
-        std::fs::write(&file, std::process::id().to_string()).expect("write pid");
-        assert_eq!(
-            upgrade_source(&file),
-            None,
-            "our own pid is no upgrade source"
-        );
-
-        // Not a pid at all.
-        std::fs::write(&file, "not-a-pid\n").expect("write pid");
-        assert_eq!(upgrade_source(&file), None);
-        std::fs::remove_dir_all(&dir).expect("clean up");
-    }
-
-    #[test]
-    fn an_upgrade_socket_that_cannot_be_bound_is_refused_first() {
-        // Why this check exists: pingora's receiving end does `UnixAddr::new(path).unwrap()`,
-        // `bind(...).unwrap()` and `fchmodat(...).unwrap()`, and unlinks whatever is on the path
-        // before any of that. Anything not caught here is a panic inside `bootstrap()` -- with the
-        // old process already draining because the signal goes out on its own thread.
-        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-sock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-
-        // A directory that is not there: bind() would fail with ENOENT.
-        let missing = dir.join("nope/orbweb.sock");
-        assert!(
-            check_upgrade_sock(&missing).is_err(),
-            "a missing directory is refused"
-        );
-
-        // A regular file on the path, which the handover would delete on its way past.
-        let sock = dir.join("orbweb.sock");
-        std::fs::write(&sock, "not a socket").expect("write");
-        assert!(
-            check_upgrade_sock(&sock).is_err(),
-            "a regular file in the way is refused"
-        );
-        std::fs::remove_file(&sock).expect("remove");
-
-        // A free path is fine, and so is the socket file a crashed process left behind -- that one
-        // is what the handover is allowed to unlink.
-        assert!(check_upgrade_sock(&sock).is_ok(), "a free path is accepted");
-        std::os::unix::net::UnixListener::bind(&sock).expect("bind");
-        assert!(
-            check_upgrade_sock(&sock).is_ok(),
-            "a leftover socket is not a reason to refuse"
-        );
-
-        // Longer than `sun_path` holds: `UnixAddr::new` would panic on it.
-        let long = dir.join(format!("{}.sock", "l".repeat(120)));
-        assert!(
-            check_upgrade_sock(&long).is_err(),
-            "a path that cannot fit in a sockaddr_un is refused"
-        );
-        std::fs::remove_dir_all(&dir).expect("clean up");
-    }
-
-    #[test]
-    fn only_one_handover_runs_at_a_time() {
-        // Two `--upgrade` processes started together fight over the socket path pingora unlinks and
-        // rebinds; the loser exits after having signalled the old process.
-        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-lock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let sock = dir.join("orbweb.sock");
-        let first = upgrade_lock(&sock).expect("first lock");
-        assert!(
-            upgrade_lock_path(&sock).exists(),
-            "the lock lives next to the socket"
-        );
-        let err = upgrade_lock(&sock).expect_err("the second cannot get in");
-        assert!(
-            err.contains("another `--upgrade`"),
-            "says who holds it: {err}"
-        );
-        drop(first);
-        upgrade_lock(&sock).expect("the window closes and the lock is free again");
-        std::fs::remove_dir_all(&dir).expect("clean up");
-    }
-
-    #[test]
-    fn the_receiving_end_is_ready_when_the_path_holds_a_new_socket() {
-        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-ready-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let sock = dir.join("orbweb.sock");
-        // Nothing on the path: not ready, and the wait has to be waited out rather than skipped.
-        let started = std::time::Instant::now();
-        assert!(
-            !upgrade_receiver_ready(&sock, None, Duration::from_millis(120)),
-            "no socket is not ready"
-        );
-        assert!(
-            started.elapsed() >= Duration::from_millis(100),
-            "the wait is honoured"
-        );
-        // A socket appears, which is what pingora's bootstrap does.
-        std::os::unix::net::UnixListener::bind(&sock).expect("bind");
-        let inode = sock_inode(&sock).expect("a socket has an inode");
-        assert!(
-            upgrade_receiver_ready(&sock, None, Duration::from_secs(1)),
-            "a socket where there was none is the signal"
-        );
-        // The inode we already knew about is not: signalling on a leftover is signalling at nothing.
-        assert!(
-            !upgrade_receiver_ready(&sock, Some(inode), Duration::from_millis(120)),
-            "the same inode is not a new receiving end"
-        );
-        std::fs::remove_dir_all(&dir).expect("clean up");
-    }
-
-    #[test]
-    fn a_live_pid_that_is_not_an_orbweb_is_not_signalled() {
-        // The hazard is a recycled pid: SIGQUIT'ing whatever reused it would stop an unrelated
-        // service on the way to restarting a proxy.
-        let dir = std::env::temp_dir().join(format!("orbweb-upgrade-live-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let file = dir.join("orbweb.pid");
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("sleep");
-        std::fs::write(&file, child.id().to_string()).expect("write pid");
-        if cfg!(target_os = "linux") {
-            assert_eq!(upgrade_source(&file), None, "`sleep` is not an orbweb");
-        }
-        child.kill().expect("kill");
-        child.wait().expect("wait");
-        std::fs::remove_dir_all(&dir).expect("clean up");
-    }
 
     const BASE: &str = r#"
 server:
@@ -2467,12 +2375,36 @@ sites:
         assert!(!first.pending);
         std::fs::write(&path, body("out-of-band")).unwrap();
         applier.forgive_change();
-        assert!(applier.apply_snapshot_edit(&first, IfMatch::Any, &path, &body("lost"), "test", None).is_err());
+        assert!(
+            applier
+                .apply_snapshot_edit(&first, IfMatch::Any, &path, &body("lost"), "test", None)
+                .is_err()
+        );
         let pending = applier.read_snapshot().unwrap();
         assert!(pending.pending);
         assert!(pending.files[0].1.contains("out-of-band"));
-        assert!(applier.apply_snapshot_edit(&pending, IfMatch::Version(pending.version), &path, &body("lost"), "test", None).is_err());
-        applier.apply_snapshot_edit(&pending, IfMatch::Any, &path, &body("explicit"), "test", None).unwrap();
+        assert!(
+            applier
+                .apply_snapshot_edit(
+                    &pending,
+                    IfMatch::Version(pending.version),
+                    &path,
+                    &body("lost"),
+                    "test",
+                    None
+                )
+                .is_err()
+        );
+        applier
+            .apply_snapshot_edit(
+                &pending,
+                IfMatch::Any,
+                &path,
+                &body("explicit"),
+                "test",
+                None,
+            )
+            .unwrap();
         let after = applier.read_snapshot().unwrap();
         assert_eq!(after.version, first.version + 1);
         assert!(!after.pending);
@@ -2491,7 +2423,9 @@ sites:
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
-                applier.apply(Source::Text(&body("new generation")), "test", None).unwrap();
+                applier
+                    .apply(Source::Text(&body("new generation")), "test", None)
+                    .unwrap();
             })
         };
         barrier.wait();
@@ -2503,7 +2437,11 @@ sites:
         }
         writer.join().unwrap();
         if read.version == 1 {
-            assert!(applier.apply_snapshot_edit(&read, IfMatch::Any, &path, &body("stale"), "test", None).is_err());
+            assert!(
+                applier
+                    .apply_snapshot_edit(&read, IfMatch::Any, &path, &body("stale"), "test", None)
+                    .is_err()
+            );
         }
     }
 
@@ -2514,21 +2452,41 @@ sites:
         let path = dir.0.join("orbweb.yaml");
         std::fs::write(&path, BASE).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_last_good(&path, &[path.clone()]).unwrap();
+        write_last_good(&path, std::slice::from_ref(&path)).unwrap();
         let snapshot = last_good_dir(&path);
         let old = std::fs::read_to_string(snapshot.join("current")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&path, body("secret")).unwrap();
         let missing = dir.0.join("missing.yaml");
         assert!(write_last_good(&path, &[path.clone(), missing]).is_err());
-        assert_eq!(std::fs::read_to_string(snapshot.join("current")).unwrap(), old);
+        assert_eq!(
+            std::fs::read_to_string(snapshot.join("current")).unwrap(),
+            old
+        );
         assert!(load_last_good(&path).is_ok());
-        write_last_good(&path, &[path.clone()]).unwrap();
+        write_last_good(&path, std::slice::from_ref(&path)).unwrap();
         let current = std::fs::read_to_string(snapshot.join("current")).unwrap();
         assert_ne!(old, current);
-        assert_eq!(std::fs::metadata(&snapshot).unwrap().permissions().mode() & 0o077, 0);
-        assert_eq!(std::fs::metadata(snapshot.join(current).join("0")).unwrap().permissions().mode() & 0o077, 0);
-        assert_eq!(std::fs::metadata(snapshot.join(old).join("0")).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(
+            std::fs::metadata(&snapshot).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(
+            std::fs::metadata(snapshot.join(current).join("0"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        assert_eq!(
+            std::fs::metadata(snapshot.join(old).join("0"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
     }
 
     #[test]
@@ -2538,14 +2496,28 @@ sites:
         let path = dir.0.join("orbweb.yaml");
         std::fs::write(&path, BASE).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        write_last_good(&path, &[path.clone()]).unwrap();
+        write_last_good(&path, std::slice::from_ref(&path)).unwrap();
         let root = last_good_dir(&path);
         let old = std::fs::read_to_string(root.join("current")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
-        write_last_good(&path, &[path.clone()]).unwrap();
+        write_last_good(&path, std::slice::from_ref(&path)).unwrap();
         let current = std::fs::read_to_string(root.join("current")).unwrap();
-        assert_eq!(std::fs::metadata(root.join(old).join("0")).unwrap().permissions().mode() & 0o777, 0o400);
-        assert_eq!(std::fs::metadata(root.join(current).join("0")).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(
+            std::fs::metadata(root.join(old).join("0"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        assert_eq!(
+            std::fs::metadata(root.join(current).join("0"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
     }
 
     #[test]
@@ -2554,19 +2526,35 @@ sites:
         let path = dir.0.join("orbweb.yaml");
         let mime = dir.0.join("mime.types");
         std::fs::write(&mime, "text/old sample;\n").unwrap();
-        std::fs::write(&path, BASE.replace("  daemon: false\n", "  daemon: false\n  mime_types: mime.types\n")).unwrap();
+        std::fs::write(
+            &path,
+            BASE.replace(
+                "  daemon: false\n",
+                "  daemon: false\n  mime_types: mime.types\n",
+            ),
+        )
+        .unwrap();
         let cfg = Config::load(&path).unwrap();
         write_last_good_checked(&path, &config_paths(&cfg, &path), &cfg).unwrap();
         let snapshot = last_good_dir(&path);
         let old = std::fs::read_to_string(snapshot.join("current")).unwrap();
         std::fs::write(&mime, "text/new sample;\n").unwrap();
         assert!(write_last_good_checked(&path, &config_paths(&cfg, &path), &cfg).is_err());
-        assert_eq!(std::fs::read_to_string(snapshot.join("current")).unwrap(), old);
+        assert_eq!(
+            std::fs::read_to_string(snapshot.join("current")).unwrap(),
+            old
+        );
         let restored = load_last_good(&path).unwrap();
-        assert_eq!(restored.mime.content_type(Path::new("one.sample")), "text/old");
+        assert_eq!(
+            restored.mime.content_type(Path::new("one.sample")),
+            "text/old"
+        );
         std::fs::remove_file(&mime).unwrap();
         let restored = load_last_good(&path).unwrap();
-        assert_eq!(restored.mime.content_type(Path::new("one.sample")), "text/old");
+        assert_eq!(
+            restored.mime.content_type(Path::new("one.sample")),
+            "text/old"
+        );
     }
 
     #[test]
@@ -2581,15 +2569,39 @@ sites:
         std::fs::write(&ca, &old_pem).unwrap();
         std::fs::write(&path, format!("{BASE}\nupstreams:\n  app:\n    servers: ['127.0.0.1:19090']\n    tls: true\n    verify_cert: true\n    sni: app.test\n    ca_file: {}\n", ca.display())).unwrap();
         let cfg = Config::load(&path).unwrap();
-        assert_eq!(cfg.upstreams["app"].ca_pem.as_deref(), Some(old_pem.as_str()));
+        assert_eq!(
+            cfg.upstreams["app"].ca_pem.as_deref(),
+            Some(old_pem.as_str())
+        );
         // A later replacement must not change the CA copied from the parsed configuration.
         std::fs::write(&ca, "a different CA").unwrap();
-        let tables = SiteTable::build_all(&cfg).unwrap().into_iter().map(|table| {
-            Arc::new(ReloadableTable::new("web".into(), "127.0.0.1:18099".into(), table, false, false, 1))
-        }).collect();
-        let applier = Applier::new(path.clone(), tables, Arc::new(Pools::empty()),
-            Arc::new(crate::tls::CertStore::empty()), crate::logging::LogFiles::new(), &cfg, None);
-        assert!(applier.config_changed(), "a CA changed during preparation must remain pending");
+        let tables = SiteTable::build_all(&cfg)
+            .unwrap()
+            .into_iter()
+            .map(|table| {
+                Arc::new(ReloadableTable::new(
+                    "web".into(),
+                    "127.0.0.1:18099".into(),
+                    table,
+                    false,
+                    false,
+                    1,
+                ))
+            })
+            .collect();
+        let applier = Applier::new(
+            path.clone(),
+            tables,
+            Arc::new(Pools::empty()),
+            Arc::new(crate::tls::CertStore::empty()),
+            crate::logging::LogFiles::new(),
+            &cfg,
+            None,
+        );
+        assert!(
+            applier.config_changed(),
+            "a CA changed during preparation must remain pending"
+        );
         let editable = applier.read_snapshot().unwrap();
         assert!(editable.pending);
         assert_eq!(editable.ca_files[0].1, "a different CA");
@@ -2604,9 +2616,15 @@ sites:
         let restored = load_last_good(&path).expect("the original CA is no longer needed");
         let saved = restored.upstreams["app"].ca_file.as_ref().unwrap();
         let bundle = std::fs::read(saved).unwrap();
-        assert_eq!(openssl::x509::X509::stack_from_pem(&bundle).unwrap().len(), 1);
+        assert_eq!(
+            openssl::x509::X509::stack_from_pem(&bundle).unwrap().len(),
+            1
+        );
         std::fs::remove_file(saved).unwrap();
-        assert!(load_last_good(&path).is_err(), "an incomplete generation must not be used");
+        assert!(
+            load_last_good(&path).is_err(),
+            "an incomplete generation must not be used"
+        );
     }
 
     #[test]
@@ -2621,8 +2639,16 @@ sites:
         let cert = params.self_signed(&key).unwrap();
         std::fs::write(&cert_path, cert.pem()).unwrap();
         std::fs::write(&key_path, key.serialize_pem()).unwrap();
-        let tls = format!("    tls:\n      cert: {}\n      key: {}\n", cert_path.display(), key_path.display());
-        let text = BASE.replace("    addr: 127.0.0.1:18099\n", &format!("    addr: 127.0.0.1:18099\n{tls}"))
+        let tls = format!(
+            "    tls:\n      cert: {}\n      key: {}\n",
+            cert_path.display(),
+            key_path.display()
+        );
+        let text = BASE
+            .replace(
+                "    addr: 127.0.0.1:18099\n",
+                &format!("    addr: 127.0.0.1:18099\n{tls}"),
+            )
             .replace("    listen: [web]\n", &format!("    listen: [web]\n{tls}"));
         std::fs::write(&path, text).unwrap();
         let cfg = Config::load(&path).unwrap();
@@ -2636,7 +2662,12 @@ sites:
         assert_eq!(listener_tls.cert, site_tls.cert);
         assert_eq!(listener_tls.key, site_tls.key);
         assert_ne!(site_tls.cert, cert_path);
-        let pair = crate::tls::CertPair::from_files(&site_tls.cert, &site_tls.key, crate::tls::Origin::Config).unwrap();
+        let pair = crate::tls::CertPair::from_files(
+            &site_tls.cert,
+            &site_tls.key,
+            crate::tls::Origin::Config,
+        )
+        .unwrap();
         assert!(pair.names.iter().any(|name| name == "one.test"));
     }
 
@@ -2646,13 +2677,27 @@ sites:
         let path = dir.0.join("orbweb.yaml");
         let mime = dir.0.join("mime.types");
         std::fs::write(&mime, "text/old sample;\n").unwrap();
-        std::fs::write(&path, BASE.replace("  daemon: false\n", "  daemon: false\n  mime_types: mime.types\n")).unwrap();
+        std::fs::write(
+            &path,
+            BASE.replace(
+                "  daemon: false\n",
+                "  daemon: false\n  mime_types: mime.types\n",
+            ),
+        )
+        .unwrap();
         let applier = applier(&path);
         let snapshot = applier.read_snapshot().unwrap();
-        assert_eq!(snapshot.mime.as_ref().and_then(|(_, text)| text.as_deref()), Some("text/old sample;\n"));
+        assert_eq!(
+            snapshot.mime.as_ref().and_then(|(_, text)| text.as_deref()),
+            Some("text/old sample;\n")
+        );
         std::fs::write(&mime, "text/new sample;\n").unwrap();
         assert!(applier.config_changed());
-        assert!(applier.apply_snapshot_edit(&snapshot, IfMatch::Any, &path, &body("stale"), "test", None).is_err());
+        assert!(
+            applier
+                .apply_snapshot_edit(&snapshot, IfMatch::Any, &path, &body("stale"), "test", None)
+                .is_err()
+        );
         assert!(applier.read_snapshot().unwrap().pending);
     }
 
@@ -2664,7 +2709,11 @@ sites:
         let config_dir = dir.0.join("config");
         std::fs::create_dir(&config_dir).unwrap();
         let path = config_dir.join("orbweb.yaml");
-        std::fs::write(&path, format!("include: [{}]\n{}", external.display(), BASE)).unwrap();
+        std::fs::write(
+            &path,
+            format!("include: [{}]\n{}", external.display(), BASE),
+        )
+        .unwrap();
         let cfg = Config::load(&path).unwrap();
         write_last_good(&path, &config_paths(&cfg, &path)).unwrap();
         std::fs::remove_file(external).unwrap();

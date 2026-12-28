@@ -23,8 +23,8 @@ use std::any::Any;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -186,10 +186,16 @@ async fn create_temp(path: PathBuf) -> Result<(TempGuard, tokio::fs::File)> {
     // The guard is created inside the blocking job. If the caller is cancelled before open
     // finishes, dropping the job's result still removes the newly-created file.
     let (guard, file) = tokio::task::spawn_blocking(move || {
-        let file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
         Ok::<_, std::io::Error>((TempGuard(path), file))
-    }).await.map_err(|e| Error::because(ErrorType::InternalError, "cache create task failed", e))?
-        .map_err(|e| Error::because(ErrorType::InternalError, "cannot create cache file", e))?;
+    })
+    .await
+    .map_err(|e| Error::because(ErrorType::InternalError, "cache create task failed", e))?
+    .map_err(|e| Error::because(ErrorType::InternalError, "cannot create cache file", e))?;
     Ok((guard, tokio::fs::File::from_std(file)))
 }
 
@@ -208,9 +214,13 @@ impl DiskCache {
                 root.display()
             )
         })?;
-        let metadata = fs::symlink_metadata(root).map_err(|e| format!("cache directory {}: {e}", root.display()))?;
+        let metadata = fs::symlink_metadata(root)
+            .map_err(|e| format!("cache directory {}: {e}", root.display()))?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(format!("cache directory {} must be a real directory", root.display()));
+            return Err(format!(
+                "cache directory {} must be a real directory",
+                root.display()
+            ));
         }
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("cannot protect cache directory {}: {e}", root.display()))?;
@@ -225,8 +235,14 @@ impl DiskCache {
         if let Ok(entries) = fs::read_dir(root.join("tmp")) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                let Some(pid) = name.to_str().and_then(|name| name.split('.').next())
-                    .and_then(|pid| pid.parse::<libc::pid_t>().ok()).filter(|pid| *pid > 0) else { continue; };
+                let Some(pid) = name
+                    .to_str()
+                    .and_then(|name| name.split('.').next())
+                    .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+                    .filter(|pid| *pid > 0)
+                else {
+                    continue;
+                };
                 // An upgrading process may still be writing here. Only a definitely dead owner is
                 // swept; unknown legacy names and PIDs we cannot inspect are left alone.
                 let alive = unsafe { libc::kill(pid, 0) } == 0;
@@ -357,7 +373,9 @@ impl DiskCache {
     /// forget the fresh entry and delete the fresh file: the good object disappears and the key is a
     /// miss until somebody fetches it again. `true` means the entry really was ours to drop.
     fn forget(&self, key: &MapKey, entry: &Arc<super::Entry>, unlink: bool) -> bool {
-        let Ok(_publish) = self.index.publish_lock.lock() else { return false; };
+        let Ok(_publish) = self.index.publish_lock.lock() else {
+            return false;
+        };
         if !self.index.remove_if_same(key, entry) {
             return false;
         }
@@ -437,18 +455,29 @@ impl DiskCache {
 impl Store for DiskCache {
     fn generation(&self, fingerprint: &str, force: bool) -> std::result::Result<String, String> {
         let lock_path = self.root.join("generation.lock");
-        let lock = fs::OpenOptions::new().read(true).write(true).create(true)
-            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&lock_path)
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
             .map_err(|e| format!("cannot open cache generation lock: {e}"))?;
         lock.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("cannot protect cache generation lock: {e}"))?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(format!("cannot lock cache generation: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "cannot lock cache generation: {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let path = self.root.join("generation");
         if !force {
             let mut stored = String::new();
-            if let Ok(mut file) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)
+            if let Ok(mut file) = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
                 && file.read_to_string(&mut stored).is_ok()
                 && let Some((old_fingerprint, epoch)) = stored.trim_end().split_once(' ')
                 && old_fingerprint == fingerprint
@@ -461,8 +490,12 @@ impl Store for DiskCache {
         let epoch = super::random_generation()?;
         let tmp = self.root.join(format!(".generation-{epoch}.tmp"));
         let result = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new().write(true).create_new(true)
-                .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
             writeln!(file, "{fingerprint} {epoch}")?;
             file.sync_all()?;
             fs::rename(&tmp, &path)?;
@@ -496,12 +529,16 @@ impl Store for DiskCache {
         self.index.entry_count()
     }
 
+    #[cfg(test)]
     fn purge_matching(&self, matches: &(dyn Fn(&str) -> bool + Sync)) -> (usize, usize) {
         self.index
             .purge_matching_with(matches, &mut |victim| self.drop_file(victim))
     }
 
-    fn purge_matching_scoped(&self, matches: &(dyn Fn(&str, &str) -> bool + Sync)) -> (usize, usize) {
+    fn purge_matching_scoped(
+        &self,
+        matches: &(dyn Fn(&str, &str) -> bool + Sync),
+    ) -> (usize, usize) {
         self.index
             .purge_scoped_with(matches, &mut |victim| self.drop_file(victim))
     }
@@ -514,7 +551,9 @@ impl Storage for DiskCache {
         key: &CacheKey,
         _trace: &SpanHandle,
     ) -> Result<Option<(CacheMeta, HitHandler)>> {
-        if super::key_version(key).is_some_and(|version| version != self.index.purge_version.load(Ordering::Acquire)) {
+        if super::key_version(key)
+            .is_some_and(|version| version != self.index.purge_version.load(Ordering::Acquire))
+        {
             return Ok(None);
         }
         let key = map_key(key);
@@ -558,7 +597,9 @@ impl Storage for DiskCache {
         meta: &CacheMeta,
         _trace: &SpanHandle,
     ) -> Result<MissHandler> {
-        let Some(mut lease) = self.index.fill.acquire() else { return Ok(Box::new(super::DiscardMiss)); };
+        let Some(mut lease) = self.index.fill.acquire() else {
+            return Ok(Box::new(super::DiscardMiss));
+        };
         // Serialised now, while the caller still holds the meta: `finish` only gets `self`.
         let meta = meta.serialize().map_err(|e| {
             Error::because(ErrorType::InternalError, "cannot serialise cache meta", e)
@@ -566,11 +607,14 @@ impl Storage for DiskCache {
         // The key text and the tag are what the frame has to carry: the first is what a purge matches
         // against, the second is what keeps two variants of one URL apart on disk.
         let primary = String::from_utf8_lossy(key.primary_key()).into_owned();
-        let version = super::key_version(key).unwrap_or_else(|| self.index.purge_version.load(Ordering::Acquire));
+        let version = super::key_version(key)
+            .unwrap_or_else(|| self.index.purge_version.load(Ordering::Acquire));
         let key = map_key(key);
         let tag = key.1.to_string();
         let frame = frame(&primary, &tag, &meta);
-        if !lease.reserve(frame.len()) { return Ok(Box::new(super::DiscardMiss)); }
+        if !lease.reserve(frame.len()) {
+            return Ok(Box::new(super::DiscardMiss));
+        }
         let path = self.path_of(&key);
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await.map_err(|e| {
@@ -583,13 +627,18 @@ impl Storage for DiskCache {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "object".into());
-        let tmp = self
-            .root
-            .join("tmp")
-            .join(format!("{}.{:08x}.{name}", std::process::id(), next_tmp_seq()));
+        let tmp = self.root.join("tmp").join(format!(
+            "{}.{:08x}.{name}",
+            std::process::id(),
+            next_tmp_seq()
+        ));
         let (guard, mut file) = create_temp(tmp).await?;
         if let Err(e) = file.write_all(&frame).await {
-            return Err(Error::because(ErrorType::InternalError, "cannot write cache meta", e));
+            return Err(Error::because(
+                ErrorType::InternalError,
+                "cannot write cache meta",
+                e,
+            ));
         }
         let tmp = guard.into_path();
         Ok(Box::new(DiskMiss {
@@ -618,7 +667,9 @@ impl Storage for DiskCache {
             PurgeTarget::Active(key) => map_key(key),
             PurgeTarget::Exact(entry) => map_key(entry.key()),
         };
-        let Ok(_publish) = self.index.publish_lock.lock() else { return Ok(PurgeOutcome::NotFound); };
+        let Ok(_publish) = self.index.publish_lock.lock() else {
+            return Ok(PurgeOutcome::NotFound);
+        };
         self.index.purge_version.fetch_add(1, Ordering::AcqRel);
         if self.index.remove(&key) {
             self.drop_file(&key);
@@ -634,7 +685,8 @@ impl Storage for DiskCache {
         meta: &CacheMeta,
         _trace: &SpanHandle,
     ) -> Result<bool> {
-        let version = super::key_version(key).unwrap_or_else(|| self.index.purge_version.load(Ordering::Acquire));
+        let version = super::key_version(key)
+            .unwrap_or_else(|| self.index.purge_version.load(Ordering::Acquire));
         let key = map_key(key);
         // The file has to be rewritten before the index is, because the offsets inside it are
         // derived from the meta the index is about to forget.
@@ -646,7 +698,9 @@ impl Storage for DiskCache {
         })?;
         let path = self.path_of(&key);
         let off = Self::body_off(&entry, key.1.as_ref());
-        let Some(mut lease) = self.index.fill.acquire() else { return Ok(false); };
+        let Some(mut lease) = self.index.fill.acquire() else {
+            return Ok(false);
+        };
         let mut file = match tokio::fs::File::open(&path).await {
             Ok(file) => file,
             Err(_) => return Ok(false),
@@ -655,11 +709,20 @@ impl Storage for DiskCache {
             Ok(meta) => usize::try_from(meta.len()).unwrap_or(usize::MAX),
             Err(_) => return Ok(false),
         };
-        if size != entry.bytes { return Ok(false); }
-        let frame_size = FRAME.saturating_add(entry.primary.len()).saturating_add(key.1.len())
-            .saturating_add(new_meta.0.len()).saturating_add(new_meta.1.len());
-        let reservation = size.saturating_mul(4).saturating_add(frame_size.saturating_mul(3));
-        if !lease.reserve(reservation) { return Ok(false); }
+        if size != entry.bytes {
+            return Ok(false);
+        }
+        let frame_size = FRAME
+            .saturating_add(entry.primary.len())
+            .saturating_add(key.1.len())
+            .saturating_add(new_meta.0.len())
+            .saturating_add(new_meta.1.len());
+        let reservation = size
+            .saturating_mul(4)
+            .saturating_add(frame_size.saturating_mul(3));
+        if !lease.reserve(reservation) {
+            return Ok(false);
+        }
         let mut data = vec![0u8; size];
         if let Err(e) = file.read_exact(&mut data).await {
             log::warn!("cannot read {} for revalidation: {e}", path.display());
@@ -683,12 +746,16 @@ impl Storage for DiskCache {
         // miss, or a purge -- of the same key must not rename away the file the other is still
         // writing, or the loser ends up pricing the index entry for a frame it never wrote.
         let tmp = self.root.join("tmp").join(format!(
-            "{}.{:08x}.{}", std::process::id(), next_tmp_seq(),
+            "{}.{:08x}.{}",
+            std::process::id(),
+            next_tmp_seq(),
             path.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "object".into())
         ));
-        let Ok((_guard, mut output)) = create_temp(tmp.clone()).await else { return Ok(false); };
+        let Ok((_guard, mut output)) = create_temp(tmp.clone()).await else {
+            return Ok(false);
+        };
         if output.write_all(&out).await.is_err() || output.flush().await.is_err() {
             return Ok(false);
         }
@@ -697,7 +764,10 @@ impl Storage for DiskCache {
             return Ok(false);
         };
         if version != self.index.purge_version.load(Ordering::Acquire)
-            || !self.index.peek(&key).is_some_and(|current| Arc::ptr_eq(&current, &entry))
+            || !self
+                .index
+                .peek(&key)
+                .is_some_and(|current| Arc::ptr_eq(&current, &entry))
         {
             let _ = fs::remove_file(&tmp);
             return Ok(false);
@@ -842,7 +912,10 @@ impl HandleMiss for DiskMiss {
         if self.too_big {
             return Ok(());
         }
-        if self.written.checked_add(data.len()).is_none_or(|n| n > self.store.index.max_object)
+        if self
+            .written
+            .checked_add(data.len())
+            .is_none_or(|n| n > self.store.index.max_object)
             || !self.lease.reserve(data.len())
         {
             self.lease.discard();
@@ -871,7 +944,9 @@ impl HandleMiss for DiskMiss {
         })?;
         // The rename is what makes the object visible, and it is atomic: a reader either sees the
         // whole body or nothing. No fsync -- see the module comment.
-        let Ok(_publish) = store.index.publish_lock.lock() else { return Ok(MissFinishType::Created(0)); };
+        let Ok(_publish) = store.index.publish_lock.lock() else {
+            return Ok(MissFinishType::Created(0));
+        };
         if self.version != store.index.purge_version.load(Ordering::Acquire) {
             self.lease.discard();
             return Ok(MissFinishType::Created(0));
@@ -1427,7 +1502,11 @@ mod tests {
         // file from a write that never finished.
         let shard = path.parent().expect("a shard");
         fs::write(shard.join("stray"), b"not an orbweb object").expect("stray");
-        fs::write(root.join("tmp").join("2147483647.00000001.leftover"), b"half a body").expect("leftover");
+        fs::write(
+            root.join("tmp").join("2147483647.00000001.leftover"),
+            b"half a body",
+        )
+        .expect("leftover");
 
         let cache: &'static DiskCache = Box::leak(Box::new(
             DiskCache::open(&root, 1 << 20, 1 << 20).expect("reopen"),

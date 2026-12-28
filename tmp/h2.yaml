@@ -8,6 +8,9 @@
 
 server:
   threads: 2
+  downstream_header_timeout: 1s
+  downstream_write_timeout: 1s
+  downstream_tls_offload: {pools: 1, threads: 1}
   daemon: false
   pid_file: /tmp/orbweb_h2.pid
   upgrade_sock: /tmp/orbweb_h2.sock

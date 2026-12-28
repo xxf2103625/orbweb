@@ -22,15 +22,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use openssl::asn1::{Asn1Time, Asn1TimeRef};
 use openssl::error::ErrorStack;
 use openssl::pkey::{PKey, Private};
-use openssl::ssl::NameType;
+use openssl::ssl::{NameType, Ssl};
 use openssl::x509::{X509, X509Ref};
 // The three handshake mutations come from pingora's own compatibility layer rather than from
 // `openssl` directly: that is how pingora sets a certificate in `TlsAccept`, and the same calls
@@ -279,8 +279,11 @@ fn key_matches(cert: &X509Ref, key: &PKey<Private>) -> bool {
 /// Keys are normalized the same way `SiteTable` normalizes `Host`, so `WWW.Example.COM.` and
 /// `www.example.com` reach the same entry. Wildcards keep the `*.` label they were issued with
 /// (`*.example.com`), because that is what an ACME order names them as.
+pub(crate) type CertMap = BTreeMap<String, Arc<CertPair>>;
+
 pub struct CertStore {
-    by_name: ArcSwap<BTreeMap<String, Arc<CertPair>>>,
+    by_name: ArcSwap<CertMap>,
+    runtime: OnceLock<Arc<ArcSwap<crate::reload::RuntimeGeneration>>>,
     write_lock: Mutex<()>,
     /// Handshakes that asked for a name the store has nothing for, which is to say handshakes that
     /// failed. Usually a site was added and its name never got a certificate -- the counter is how
@@ -292,6 +295,7 @@ impl CertStore {
     pub fn empty() -> CertStore {
         CertStore {
             by_name: ArcSwap::from_pointee(BTreeMap::new()),
+            runtime: OnceLock::new(),
             write_lock: Mutex::new(()),
             unmatched: AtomicU64::new(0),
         }
@@ -312,16 +316,20 @@ impl CertStore {
 
     /// Publish all names of one certificate together. Explicit site certificates take precedence
     /// over ACME, which takes precedence over listener defaults; same-origin writes are last-wins.
-    pub(crate) fn insert_many<'a>(&self, names: impl IntoIterator<Item = &'a str>, pair: Arc<CertPair>) {
+    pub(crate) fn insert_many<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+        pair: Arc<CertPair>,
+    ) {
         let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = (**self.by_name.load()).clone();
+        let mut map = (*self.snapshot()).clone();
         for name in names {
             let name = normalize_host(name).into_owned();
             if map.get(&name).is_none_or(|old| old.origin <= pair.origin) {
                 map.insert(name, Arc::clone(&pair));
             }
         }
-        self.by_name.store(Arc::new(map));
+        self.publish_certs(Arc::new(map));
     }
 
     /// Make `entries` exactly what `owner` files, in one swap, and say which names it held before
@@ -344,48 +352,19 @@ impl CertStore {
         entries: Vec<(String, Arc<CertPair>)>,
     ) -> Vec<String> {
         let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = (**self.by_name.load()).clone();
-        let mut keep: BTreeSet<String> = BTreeSet::new();
-        for (name, pair) in entries {
-            let name = normalize_host(&name).into_owned();
-            keep.insert(name.clone());
-            if map.get(&name).is_none_or(|old| old.origin <= pair.origin) {
-                map.insert(name, pair);
-            }
-        }
-        let gone: Vec<String> = map
-            .iter()
-            .filter(|(name, pair)| pair.origin == owner && !keep.contains(name.as_str()))
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in &gone {
-            map.remove(name);
-        }
-        if !keep.is_empty() || !gone.is_empty() {
-            self.by_name.store(Arc::new(map));
-        }
+        let mut map = (*self.snapshot()).clone();
+        let gone = replace_owned_map(&mut map, owner, entries);
+        self.publish_certs(Arc::new(map));
         gone
     }
 
     /// Exact name, then the wildcard that covers it — the same precedence as `server_names`.
     pub fn lookup(&self, host: &str) -> Option<Arc<CertPair>> {
-        let map = self.by_name.load();
-        let host = normalize_host(host);
-        if let Some(pair) = map.get(host.as_ref()) {
-            return Some(pair.clone());
-        }
-        // Only `*.example.com` covers `a.example.com`; it does not cover `a.b.example.com`, and
-        // an entry stored as `*.*.example.com` would be a misfiled wildcard, not a match.
-        if let Some((_, suffix)) = host.split_once('.') {
-            if let Some(pair) = map.get(&format!("*.{suffix}")) {
-                return Some(pair.clone());
-            }
-        }
-        None
+        lookup_map(&self.snapshot(), host)
     }
 
     pub fn len(&self) -> usize {
-        self.by_name.load().len()
+        self.snapshot().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -399,8 +378,102 @@ impl CertStore {
     /// Snapshot for `/certs` and for the renewal sweep, which must not hold anything while it
     /// talks to the CA.
     pub fn snapshot(&self) -> Arc<BTreeMap<String, Arc<CertPair>>> {
-        self.by_name.load_full()
+        match self.runtime.get() {
+            Some(runtime) => Arc::clone(&runtime.load().certs),
+            None => self.by_name.load_full(),
+        }
     }
+
+    pub(crate) fn bind_runtime(&self, runtime: Arc<ArcSwap<crate::reload::RuntimeGeneration>>) {
+        let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            self.runtime.set(runtime).is_ok(),
+            "certificate store already bound to a runtime"
+        );
+    }
+
+    /// Caller holds `write_lock`, shared with ACME and configuration publication.
+    fn publish_certs(&self, certs: Arc<CertMap>) {
+        if let Some(runtime) = self.runtime.get() {
+            let previous = runtime.load_full();
+            runtime.store(Arc::new(crate::reload::RuntimeGeneration {
+                tables: previous.tables.clone(),
+                pools: Arc::clone(&previous.pools),
+                certs,
+            }));
+        } else {
+            self.by_name.store(certs);
+        }
+    }
+
+    pub(crate) fn publish_runtime(
+        &self,
+        tables: Vec<Arc<crate::router::SiteTable>>,
+        pools: Arc<crate::pool::PoolGeneration>,
+        entries: Vec<(String, Arc<CertPair>)>,
+    ) {
+        let _lock = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = (*self.snapshot()).clone();
+        let gone = replace_owned_map(&mut map, Origin::Config, entries);
+        let runtime = self
+            .runtime
+            .get()
+            .expect("runtime initialized before reload");
+        runtime.store(Arc::new(crate::reload::RuntimeGeneration {
+            tables,
+            pools,
+            certs: Arc::new(map),
+        }));
+        for name in gone {
+            log::info!("certificate for {name} withdrawn: no enabled site points at it any more");
+        }
+    }
+}
+
+fn replace_owned_map(
+    map: &mut CertMap,
+    owner: Origin,
+    entries: Vec<(String, Arc<CertPair>)>,
+) -> Vec<String> {
+    let mut keep = BTreeSet::new();
+    for (name, pair) in entries {
+        let name = normalize_host(&name).into_owned();
+        keep.insert(name.clone());
+        if map.get(&name).is_none_or(|old| old.origin <= pair.origin) {
+            map.insert(name, pair);
+        }
+    }
+    let gone: Vec<String> = map
+        .iter()
+        .filter(|(name, pair)| pair.origin == owner && !keep.contains(name.as_str()))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in &gone {
+        map.remove(name);
+    }
+    gone
+}
+
+fn lookup_map(map: &CertMap, host: &str) -> Option<Arc<CertPair>> {
+    let host = normalize_host(host);
+    map.get(host.as_ref()).cloned().or_else(|| {
+        host.split_once('.')
+            .and_then(|(_, suffix)| map.get(&format!("*.{suffix}")).cloned())
+    })
+}
+
+// TLS 1.2 and TLS 1.3 call the certificate and ALPN hooks in opposite orders. Pin once in
+// whichever hook runs first so one handshake never combines two certificate snapshots.
+static HANDSHAKE_CERTS: LazyLock<openssl::ex_data::Index<Ssl, Arc<CertMap>>> =
+    LazyLock::new(|| Ssl::new_ex_index().expect("allocate TLS certificate snapshot index"));
+
+fn handshake_certs(ssl: &mut TlsRef, store: &CertStore) -> Arc<CertMap> {
+    if let Some(certs) = ssl.ex_data(*HANDSHAKE_CERTS) {
+        return Arc::clone(certs);
+    }
+    let certs = store.snapshot();
+    ssl.set_ex_data(*HANDSHAKE_CERTS, Arc::clone(&certs));
+    certs
 }
 
 /// Whether `pair` carries `name`, the way a handshake would use it: the name itself, or the
@@ -440,7 +513,9 @@ pub fn install_site_certs(cfg: &Config, store: &CertStore) -> Result<(), Vec<Str
     Ok(())
 }
 
-pub(crate) fn prepare_site_certs(cfg: &Config) -> Result<Vec<(String, Arc<CertPair>)>, Vec<String>> {
+pub(crate) fn prepare_site_certs(
+    cfg: &Config,
+) -> Result<Vec<(String, Arc<CertPair>)>, Vec<String>> {
     // Read every pair before touching the store: a configuration with one unreadable certificate
     // should leave the store as it was, not half-swapped, because the caller rejects the whole
     // change and keeps serving the old one.
@@ -520,11 +595,16 @@ pub enum Pick {
 /// there was worse than failing: the browser reported that the server could not prove it was
 /// `www.backrun.cn` because its certificate came from `www.rust-doc.com`, which reads like a
 /// misissued certificate or an interception and sends the operator looking at the wrong thing.
+#[cfg(test)]
 pub fn pick(store: &CertStore, sni: Option<&str>) -> Pick {
     let Some(host) = sni.map(str::to_ascii_lowercase) else {
         return Pick::NoSni;
     };
-    match store.lookup(&host) {
+    pick_from(&store.snapshot(), &host)
+}
+
+fn pick_from(map: &CertMap, host: &str) -> Pick {
+    match lookup_map(map, host) {
         Some(pair) => Pick::For(pair),
         None => Pick::Unmatched,
     }
@@ -563,6 +643,7 @@ impl SniSelector {
 #[async_trait]
 impl TlsAccept for SniSelector {
     async fn certificate_callback(&self, ssl: &mut TlsRef) {
+        let certs = handshake_certs(ssl, &self.store);
         // Copied out because `servername` borrows `ssl` and installing a certificate mutates it:
         // one small allocation per handshake, next to the several a handshake already makes.
         let sni = ssl
@@ -597,7 +678,11 @@ impl TlsAccept for SniSelector {
             }
             return;
         }
-        let pair = match pick(&self.store, sni.as_deref()) {
+        let pair = match sni
+            .as_deref()
+            .map(|name| pick_from(&certs, name))
+            .unwrap_or(Pick::NoSni)
+        {
             Pick::NoSni => Arc::clone(&self.own),
             Pick::For(pair) => pair,
             Pick::Unmatched => {
@@ -675,6 +760,7 @@ impl AlpnPicker {
         offered: &'a [u8],
         h2: bool,
     ) -> Result<&'a [u8], AlpnError> {
+        let certs = handshake_certs(ssl, &self.store);
         // What pingora does with an empty list: no opinion, and the handshake goes on without
         // ALPN. Anything else openssl has already parsed into a length-prefixed list.
         if offered.is_empty() {
@@ -706,10 +792,7 @@ impl AlpnPicker {
             let Some(name) = name.as_deref() else {
                 return Ok(chosen);
             };
-            let pair = self
-                .store
-                .lookup(name)
-                .unwrap_or_else(|| Arc::clone(&self.own));
+            let pair = lookup_map(&certs, name).unwrap_or_else(|| Arc::clone(&self.own));
             if let Err(e) = install(ssl, &pair) {
                 log::error!(
                     "cannot put the certificate back for {name}: {}",
@@ -870,6 +953,67 @@ mod tests {
     }
 
     #[test]
+    fn handshake_pins_certificates_and_acme_merges_with_runtime_reload() {
+        let store = Arc::new(CertStore::empty());
+        let old = Arc::new(owned("old.test", 30, Origin::Config));
+        let next = Arc::new(owned("new.test", 30, Origin::Config));
+        let issued = Arc::new(owned("issued.test", 30, Origin::Acme));
+        store.insert("old.test", Arc::clone(&old));
+        let initial_table = Arc::new(crate::router::SiteTable::default());
+        let next_table = Arc::new(crate::router::SiteTable::default());
+        let pools = crate::pool::Pools::empty().generation();
+        let runtime = Arc::new(ArcSwap::from_pointee(crate::reload::RuntimeGeneration {
+            tables: vec![Arc::clone(&initial_table)],
+            pools: Arc::clone(&pools),
+            certs: store.snapshot(),
+        }));
+        store.bind_runtime(Arc::clone(&runtime));
+        let context = openssl::ssl::SslContextBuilder::new(openssl::ssl::SslMethod::tls())
+            .unwrap()
+            .build();
+        let mut old_handshake = Ssl::new(&context).unwrap();
+        let pinned = handshake_certs(&mut old_handshake, &store);
+        assert!(Arc::ptr_eq(pinned.get("old.test").unwrap(), &old));
+
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                store.publish_runtime(
+                    vec![Arc::clone(&next_table)],
+                    Arc::clone(&pools),
+                    vec![("new.test".into(), Arc::clone(&next))],
+                );
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                store.insert_many(["issued.test", "also-issued.test"], Arc::clone(&issued));
+            });
+            barrier.wait();
+        });
+        let current = runtime.load_full();
+        assert!(Arc::ptr_eq(&current.tables[0], &next_table));
+        assert!(Arc::ptr_eq(&current.pools, &pools));
+        assert!(current.certs.get("old.test").is_none());
+        assert!(Arc::ptr_eq(current.certs.get("new.test").unwrap(), &next));
+        assert!(Arc::ptr_eq(
+            current.certs.get("issued.test").unwrap(),
+            &issued
+        ));
+        assert!(Arc::ptr_eq(
+            current.certs.get("also-issued.test").unwrap(),
+            &issued
+        ));
+        let still_pinned = handshake_certs(&mut old_handshake, &store);
+        assert!(Arc::ptr_eq(&pinned, &still_pinned));
+        assert!(!still_pinned.contains_key("new.test"));
+        let mut new_handshake = Ssl::new(&context).unwrap();
+        let fresh = handshake_certs(&mut new_handshake, &store);
+        assert!(Arc::ptr_eq(fresh.get("new.test").unwrap(), &next));
+        assert!(Arc::ptr_eq(fresh.get("issued.test").unwrap(), &issued));
+    }
+
+    #[test]
     fn concurrent_issuance_and_reload_preserve_ownership_and_atomic_names() {
         let store = Arc::new(CertStore::empty());
         let old = Arc::new(owned("old.test", 30, Origin::Config));
@@ -883,7 +1027,12 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
-                for _ in 0..100 { store.insert_many(["issued.test", "alias.test", "same.test"], Arc::clone(&pair)); }
+                for _ in 0..100 {
+                    store.insert_many(
+                        ["issued.test", "alias.test", "same.test"],
+                        Arc::clone(&pair),
+                    );
+                }
             })
         };
         let reloader = {
@@ -892,13 +1041,21 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
-                for _ in 0..100 { store.replace_owned(Origin::Config, vec![("same.test".into(), Arc::clone(&pair))]); }
+                for _ in 0..100 {
+                    store.replace_owned(
+                        Origin::Config,
+                        vec![("same.test".into(), Arc::clone(&pair))],
+                    );
+                }
             })
         };
         barrier.wait();
         for _ in 0..500 {
             let snapshot = store.snapshot();
-            assert_eq!(snapshot.contains_key("issued.test"), snapshot.contains_key("alias.test"));
+            assert_eq!(
+                snapshot.contains_key("issued.test"),
+                snapshot.contains_key("alias.test")
+            );
         }
         writer.join().unwrap();
         reloader.join().unwrap();
@@ -1040,13 +1197,22 @@ mod tests {
         let tree = Tree::new("san-refusal");
         let (cert, key) = tree.cert("*.wild.test");
         let store = CertStore::empty();
-        let good = tree.config(&site_yaml("wild", &["a.wild.test", "*.wild.test"], &cert, &key, ""));
+        let good = tree.config(&site_yaml(
+            "wild",
+            &["a.wild.test", "*.wild.test"],
+            &cert,
+            &key,
+            "",
+        ));
         install_site_certs(&Config::load(&good).unwrap(), &store).unwrap();
         let previous = store.lookup("a.wild.test").unwrap();
         let bad = tree.config(&site_yaml("wild", &["deep.a.wild.test"], &cert, &key, ""));
         let error = install_site_certs(&Config::load(&bad).unwrap(), &store).unwrap_err();
         assert!(error.iter().any(|e| e.contains("deep.a.wild.test")));
-        assert!(Arc::ptr_eq(&previous, &store.lookup("a.wild.test").unwrap()));
+        assert!(Arc::ptr_eq(
+            &previous,
+            &store.lookup("a.wild.test").unwrap()
+        ));
         assert!(store.lookup("deep.a.wild.test").is_none());
     }
 
