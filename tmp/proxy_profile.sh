@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Where the reverse-proxy path actually spends its time, orbweb against nginx.
 #
-# The headline number (docs/11: orbweb 12-25% behind nginx on the proxy job) says how big the gap
-# is, not where it is. This answers the second question with three cheap, unperturbed measurements
-# around the *same* 2000 requests, plus one strace pass for the syscall mix:
+# Compare the reverse-proxy paths with the same upstream, URL and worker count per listener.
+# The measurements below cover the *same* 2000 requests, plus one strace pass for the syscall mix:
 #
 #   1. RPS for both, fresh connections and keepalive, so the gap is measured on this box today.
-#   2. CPU seconds and context switches, read out of /proc around one run: same CPU with fewer
-#      requests done means scheduling, more CPU means work per request.
+#   2. CPU seconds and context switches, read out of /proc around one run. The nginx process also
+#      serves the upstream, so these numbers include backend work and are not proxy-only CPU costs.
 #   3. strace -c for the syscall counts per 2000 requests (counts only -- ptrace perturbs the
 #      timings it prints).
 #
@@ -20,17 +19,16 @@ RUN=${RUN:-tmp/prof}
 N=${N:-2000}
 C=${C:-50}
 AB_N=${AB_N:-20000}
-# Both servers default to 2 workers, which is the comparison the roadmap criterion asks for.
-# Raising both together (the box has 10 cores) says something the equal-count table cannot: which
-# server gets more out of a worker as you add them.
+# nginx defaults to 2 workers; ORB_THREADS is the thread count per orbweb listener. With two
+# orbweb listeners, server.threads is twice that count. Raising both per-port counts together
+# shows which server gets more out of a worker as you add them.
 ORB_THREADS=${ORB_THREADS:-2}
 NGINX_WORKERS=${NGINX_WORKERS:-2}
 UPSTREAM=127.0.0.1:18490
 NGINX_PROXY=127.0.0.1:18492
 ORB_PROXY=127.0.0.1:18493
-# The same site with `proxy_headers: false`: nginx's `proxy_pass` with no `proxy_set_header` adds
-# no X-Forwarded-* at all, while orbweb adds three by default. This port says how much of the gap
-# is that difference and how much is the upstream hop itself.
+# The same orbweb site with `proxy_headers: false` isolates the cost of its forwarding headers.
+# nginx's proxy below sets the same three headers as the default orbweb site.
 ORB_NOHDR=127.0.0.1:18494
 
 [ "$(uname -s)" = Linux ] || { echo 'proxy_profile: Linux container only'; exit 2; }
@@ -54,20 +52,32 @@ http {
   access_log off;
   sendfile on;
   tcp_nopush on;
+  upstream backend {
+    server $UPSTREAM;
+    keepalive 64;
+    keepalive_requests 1000;
+  }
   server {
     listen $UPSTREAM;
     root $RUN/www;
   }
   server {
     listen $NGINX_PROXY;
-    location / { proxy_pass http://$UPSTREAM; }
+    location / {
+      proxy_http_version 1.1;
+      proxy_set_header Connection "";
+      proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto \$scheme;
+      proxy_set_header X-Forwarded-Host \$http_host;
+      proxy_pass http://backend;
+    }
   }
 }
 CONF
 
 cat > "$RUN/orbweb.yaml" <<YAML
 server:
-  threads: $ORB_THREADS
+  threads: $((ORB_THREADS * 2))
   pid_file: $RUN/orbweb.pid
   upgrade_sock: $RUN/orbweb.sock
   access_log:
@@ -129,12 +139,42 @@ for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$UPSTREAM/bench.html" 
 "$BIN" run -c "$RUN/orbweb.yaml" > "$RUN/orbweb.log" 2>&1 & ORB=$!
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_PROXY/bench.html" 2>/dev/null && break; sleep 0.25; done
 
-rps() { # rps HOST EXTRA -> requests per second
-  ab -n "$AB_N" -c "$C" -r -q $extra "$1/" 2>/dev/null | sed -n 's/^Requests per second:[[:space:]]*\([0-9.]*\).*/\1/p'
+verify_response() { # verify_response URL
+  local url=$1 status
+  if ! status=$(curl -sS -m 2 -o "$RUN/.response" -w '%{http_code}' "$url"); then
+    printf 'proxy_profile: curl failed for %s\n' "$url" >&2
+    return 1
+  fi
+  if [ "$status" != 200 ]; then
+    printf 'proxy_profile: %s returned HTTP %s, expected 200\n' "$url" "$status" >&2
+    return 1
+  fi
+  if ! cmp -s "$RUN/www/bench.html" "$RUN/.response"; then
+    printf 'proxy_profile: response body differs from bench.html for %s\n' "$url" >&2
+    return 1
+  fi
+}
+for host in "$UPSTREAM" "$NGINX_PROXY" "$ORB_PROXY" "$ORB_NOHDR"; do
+  ready=0
+  for _ in $(seq 40); do
+    if verify_response "http://$host/bench.html" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [ "$ready" -eq 0 ]; then
+    verify_response "http://$host/bench.html"
+    exit 1
+  fi
+done
+
+rps() { # rps URL EXTRA -> requests per second
+  ab -n "$AB_N" -c "$C" -r -q $extra "$1" 2>/dev/null | sed -n 's/^Requests per second:[[:space:]]*\([0-9.]*\).*/\1/p'
 }
 # One run of ab on a laptop container moves 15% between runs, which is more than the difference
 # being argued about: three runs, and the middle one is the number.
-rps3() { # rps3 HOST EXTRA -> median requests per second
+rps3() { # rps3 URL EXTRA -> median requests per second
   local host=$1 extra=${2:-}
   rps "$host" "$extra" > "$RUN/.rps3"
   rps "$host" "$extra" >> "$RUN/.rps3"
@@ -212,11 +252,11 @@ HZ=$(getconf CLK_TCK)
 
 printf 'box: %s, %s cores\n' "$(uname -sr)" "$(nproc)"
 printf 'load: ab -n %s -c %s (throughput, median of 3 runs), %s requests per profiled run\n' "$AB_N" "$C" "$N"
-printf 'workers: nginx %s, orbweb %s threads\n\n' "$NGINX_WORKERS" "$ORB_THREADS"
+printf 'workers: nginx %s, orbweb %s threads per listener (%s total across 2 listeners)\n\n' "$NGINX_WORKERS" "$ORB_THREADS" "$((ORB_THREADS * 2))"
 
-# Before any request: what the two servers cost to exist. An allocator that caches freed pages
+# Before the load runs: what the two servers cost to exist. An allocator that caches freed pages
 # looks enormous measured under load and ordinary measured here, so both numbers are needed.
-footprint 'startup, before the first request'
+footprint 'startup, before the load runs'
 
 printf '| server | job | mode | RPS | RSS MiB | fds |\n'
 printf '| --- | --- | --- | --- | --- | --- |\n'
@@ -237,12 +277,12 @@ printf '\nPer %s requests (keepalive), read out of /proc around the run:\n\n' "$
 # from "waiting for one", which is the difference between doing more work and being scheduled worse.
 printf '| server | CPU ms (ticks) | on-cpu ms | runqueue ms | voluntary ctx | involuntary ctx |\n'
 printf '| --- | --- | --- | --- | --- | --- |\n'
-profile() { # profile LABEL PATTERN HOST
+profile() { # profile LABEL PATTERN URL
   local label=$1 pat=$2 host=$3
   local c0 v0 i0 c1 v1 i1 r0 w0 r1 w1
   c0=$(cpu_ticks "$pat"); v0=$(ctxt "$pat" x VOLUNTARY); i0=$(ctxt "$pat" x NONVOLUNTARY)
   r0=$(schedstat_ns "$pat" RUN); w0=$(schedstat_ns "$pat" WAIT)
-  ab -n "$N" -c "$C" -r -q -k "$host/" >/dev/null 2>&1
+  ab -n "$N" -c "$C" -r -q -k "$host" >/dev/null 2>&1
   c1=$(cpu_ticks "$pat"); v1=$(ctxt "$pat" x VOLUNTARY); i1=$(ctxt "$pat" x NONVOLUNTARY)
   r1=$(schedstat_ns "$pat" RUN); w1=$(schedstat_ns "$pat" WAIT)
   printf '| %s | %s | %s | %s | %s | %s |\n' "$label" \
@@ -267,9 +307,9 @@ footprint 'idle again, 2 s after the last request'
 # reports them properly. Keepalive only: wrk holds its connections open (there is no knob for
 # one connection per request), so the fresh-connection column stays with `ab` above.
 if command -v wrk >/dev/null; then
-  wrk_run() { # wrk_run LABEL HOST
+  wrk_run() { # wrk_run LABEL URL
     local out
-    out=$(wrk -t4 -c "$C" -d "${WRK_SECONDS:-5s}" --latency "$2/" 2>/dev/null)
+    out=$(wrk -t4 -c "$C" -d "${WRK_SECONDS:-5s}" --latency "$2" 2>/dev/null)
     printf '| %s | %s | %s | %s | %s |\n' "$1" \
       "$(sed -n 's/^Requests\/sec:[[:space:]]*\([0-9.]*\).*/\1/p' <<<"$out")" \
       "$(sed -n 's/^ *50%[[:space:]]*\(.*\)$/\1/p' <<<"$out")" \
@@ -285,7 +325,7 @@ fi
 
 # ---- syscall mix ------------------------------------------------------------------------------
 # strace makes the run slower, never shorter: read the counts, not the timings.
-strace_run() { # strace_run LABEL PATTERN HOST [AB_EXTRA]
+strace_run() { # strace_run LABEL PATTERN URL [AB_EXTRA]
   local label=$1 pat=$2 host=$3 out="$RUN/$1.strace" extra=${4:-}
   local pids
   pids=$(pgrep -f "$pat" | sed 's/^/-p /' | tr '\n' ' ')
@@ -294,7 +334,7 @@ strace_run() { # strace_run LABEL PATTERN HOST [AB_EXTRA]
   local sp=$!
   sleep 0.3
   # shellcheck disable=SC2086
-  ab -n "$N" -c "$C" -r -q $extra "$host/" >/dev/null 2>&1
+  ab -n "$N" -c "$C" -r -q $extra "$host" >/dev/null 2>&1
   kill -INT "$sp" 2>/dev/null
   wait "$sp" 2>/dev/null
   printf '\n%s, syscalls per %s requests:\n\n' "$label" "$N"

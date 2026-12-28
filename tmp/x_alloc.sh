@@ -15,7 +15,7 @@ for _ in $(seq 40); do
   curl -sS -m 2 -o /dev/null "http://127.0.0.1:18381/bench.html" 2>/dev/null && break
   sleep 0.25
 done
-ab -n "$N" -c "$C" -k -q http://127.0.0.1:18381/ > /tmp/x-alloc-ab.log 2>&1 || true
+ab -n "$N" -c "$C" -k -q http://127.0.0.1:18381/bench.html > /tmp/x-alloc-ab.log 2>&1 || true
 sed -n 's/^Requests per second:[[:space:]]*\([0-9.]*\).*/ab rps: \1/p' /tmp/x-alloc-ab.log
 sed -n 's/^Failed requests:[[:space:]]*\([0-9]*\).*/ab failed: \1/p' /tmp/x-alloc-ab.log
 sleep 1
