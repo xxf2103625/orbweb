@@ -1491,7 +1491,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 后果:凡是路径需要归一化的 h2 请求(`//`、`%2f`、`%2e` 这类)都会走错站点 —— 守卫、内容、日志与指标里的 `site=` 全换了人家那一格。兜底站点若有 `fallback: /index.html` 这种 SPA 回落,`//admin/x` 会拿 200 的回落页顶掉真站点的 401,等于 6.4x 那道归一化在 h2 上白做了一半。
 - 修复(本地已改,`src/proxy.rs`):`replace_path` 改走新的 `rebuilt_uri(current, target)`,只换 `path?query`,scheme 与 authority 原样带上。单测 `normalising_the_path_keeps_the_authority_that_carries_the_h2_host` 先证红(旧实现下 `left: None, right: Some("www.example.com")`)再证绿;`cargo test --all-features` 256/0、`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features` 无告警。
 - 端到端那条断言**没立起来**:先在 `tmp/m2.yaml` 加了个 `server_names: [part.test]`、`listen: [tls]` 的站点想区分「自己的站点」与「默认站点」,但 `part.test` 在这个监听口上已被 `redirect-part` 认领,配置直接不合法(`server name \`part.test\` is claimed by both \`redirect-part\` and \`tls-host\``),整套 m2 起不来(90 过 238 败)。夹具与断言都已还原(m2 回到 325 项那一版)。下次要补这条:给夹具证书加一个新 SAN(脚本生成 `tls.test` 那张时 `-addext subjectAltName` 多写一个名),或换一个在这个监听口上没被认领的名字。
-- 线上现状:部署机 跑的是**会丢 authority 的那一版**。今天线上带 `//` 的请求只有 1 条,还是扫描器的 `/boaform/adminformLogout//boaform/admin/login.asp`,落兜底站点回 404,没有内容错发,风险低;但带修复的二进制要尽快跟上(rsync + build + 交接约 6 分钟)。
+- 线上现状(当时):部署机 跑的是**会丢 authority 的那一版** —— 已清,带修复的二进制在 6.57 部署上去了。今天线上带 `//` 的请求只有 1 条,还是扫描器的 `/boaform/adminformLogout//boaform/admin/login.asp`,落兜底站点回 404,没有内容错发,风险低;带修复的二进制跟上(rsync + build + 交接约 6 分钟)—— 6.57 做了。
 - 文档不用改:`docs/04:34` 说的是「location 匹配读归一化之后的路径」,这条一直成立,坏的是站点查找;实现约束写在 `rebuilt_uri` 的注释里。
 
 
@@ -1592,3 +1592,15 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 告警自己也在这一轮里被验了一次:8 线程那遍 `check` 打出 `8 worker thread(s) across 1 listener(s) but this process can run on 2 CPU(s) only … (server.threads 8)`,而 2 线程那遍不响 —— 它比的确实是真实线程总数与 `available_parallelism()`(Rust 这个函数读 cgroup v2 配额,所以在这容器里给 2,而 `nproc` 给 10)。
 - 与 6.52 引的外部那组(2 vCPU pod:2 线程 p99 1.7 ms / 120 周期 0 次限流,4 线程 34.7 ms / 119 次,8 线程吞吐低 21%、p99 68 ms)对:**吞吐 −21% 这一条几乎一模一样(我们 −21.8%)**;P99 绝对值不可比(他们那台打流器不在容器里)。`docs/05` 的 `server.threads` 那行改成引这一轮自己的数。
 - 待办清了:TODO 第 7 节基准那条末尾的「超配额被 CFS 限流这一形状我们始终没在自己机器上量过,待补」已兑现。
+### 6.57 带 `:authority` 修复的二进制部署上部署机,顺带把探针的期望码改对(已部署,零掉流)
+
+**结论:线上从 `d93ffa9`(sha `01bf182e8590c0c9`,pid 3245947)换到 `9255a52`(sha `069c3644548d805e`,pid 3269640),6.51 挂着的「线上跑的是会丢 authority 的那一版」清了;交接全程公网探针 0 个 `000`/5xx。**
+
+- 流程照 `docs/05`:本地 `pnpm build` → rsync 源码到 `/root/orbweb-src`(排除 `target`/`node_modules`/`tmp`/`.git`,带上 `web/dist`)→ 部署机 上 `cargo build --release --locked` 3m50s → **新二进制先对线上配置 `check`**(`8 site(s), 3 upstream(s), 2 listener(s): configuration is valid`,无线程告警)→ 备份 `orbweb.prev-20261228-1441` → `install` + `mv -f` → drop-in 两段交接 → 归位三核对。
+- 交接时刻(`14:41`):20s 备份换二进制 → 21s `runuser -u orbweb -- setsid … --upgrade` 站好 → 24s `systemctl kill -s QUIT orbweb` → 36s `systemctl restart orbweb`(unit 是 dead,所以这是 start,带着 `--upgrade` 自己发那一枪)→ 51s 归位:`MainPID` = pid 文件 = **3269640**,`ss` 上 80/443/18080 同一个 pid,drop-in 已删。新进程日志里 `admin: 0.0.0.0:18080 is still held … waiting up to 20s` → `14:41:47 admin api on …`,就是 `docs/05` 写的 `bind_waiting`,不是故障。
+- 公网探针(`tmp/deploy_probe.sh`,三条并行循环):p443 90×200、p18080 104×200、p80 107 次全 404(见下条)——**没有一个 `000`,端口一次没空过**。
+- **修的那个 bug 在真机上的读数**:h2 `//` 404 → **200**、`//index.html` 404 → **200**、`//admin` h2 与 h1 都是 404(以前 h2 落兜底站点、h1 落真站点,现在两边一致);`http://backrun.cn/` → 301、`https://backrun.cn/` → 200(真证书链)。
+- **线程语义在真机上生效了**:线上 `server.threads: 4` + 两个监听口 —— 旧二进制是每口 4 个共 8 个 worker,新的是 2+2 共 4 个,启动日志 `listen web: 6 site(s) on 0.0.0.0:80 (plain), 2 worker thread(s)` / `listen web-tls: … (tls), 2 worker thread(s)`。部署机 是 4 核,所以旧的那份是核数的两倍,正是 6.56 量出来的那种超配形状;新的刚好压在核数上。
+- 可点名而**没点**的(等拍板,要再来一次 `--upgrade`):`web` 口上 6 个站点里 `book`/`manju`/`rust-ws` 都是 `redirect_https: true`(只答 301),按 6.53 的用法给它 `threads: 1`、`web-tls` 拿 3 是标准形状。
+- 探针脚本改了(「全绿但期望写错」的那种红下次会被当噪声):p80 原来不带 `Host` 头而期望写 301 —— 裸 IP 对不上任何 `server_names`,落默认站点就是 404。现在四条:`p80host`(带 `Host: backrun.cn`,期望 301)、`p80ip`(裸 IP,期望 404,证明 80 上有人回答)、`p443`(200)、`p18080`(200),结束按「期望 vs 实到」各打一行结论,`IP`/`DOMAIN`/`SAMPLES` 可用环境变量改。复验:`SAMPLES=12` 跑过,四条 12/12。
+- 交接后那个手工接棒进程没有立刻消失(14:41:47 松手,约一分多钟后才退出):它排空的是 WebSocket 与 keepalive 长连接,`grace_period: 15s` 是排空上限而不是长连接的强制断线;期间 `ss` 上三个口都已在新 pid 手里,老进程不再接任何新连接,流量无影响。这也侧面是 `docs/11` 那条「下游空闲连接不超时」的账单。
