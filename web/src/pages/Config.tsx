@@ -28,6 +28,7 @@ import { errorsOf, isConflict } from "../api/http";
 import { useApiReady } from "../store/session";
 import { useStatus } from "../hooks/useStatus";
 import FallbackNotice from "../components/FallbackNotice";
+import RestartNotice from "../components/RestartNotice";
 import QueryState from "../components/QueryState";
 import ErrorList from "../components/ErrorList";
 import YamlEditor, { type YamlEditorHandle } from "../components/YamlEditor";
@@ -108,7 +109,7 @@ export default function ConfigPage() {
       } else if (result.applied === false) {
         // 文件写好了,进程接不动。点名是哪几项 —— 用后端的原话,不自己另译一套(`ApplyResult.structural`)。
         message.warning(
-          `已写回 ${status.data?.config ?? "入口文件"},但这些热加载接不动,要 重启服务:${
+          `已写回 ${status.data?.config ?? "入口文件"},但这些热加载接不动,要升级或重启服务:${
             (result.structural ?? []).join("、") || "见配置"
           }`,
           10,
@@ -216,8 +217,9 @@ export default function ConfigPage() {
                 extra={
                   <>
                     <span>
-                      保存 = 整份替换,过不了校验不会写;能热应用的当场生效,热应用不了的(动 <code>listen:</code>、新增或删除后端)写进文件并点名,要重启服务。
+                      保存 = 整份替换,过不了校验不会写;能热应用的当场生效,热应用不了的(动 <code>listen:</code>、新增或删除后端)写进文件并点名。
                     </span>
+                    <RestartNotice configPath={status.data?.config} />
                   </>
                 }
               />

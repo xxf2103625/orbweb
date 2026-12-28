@@ -206,7 +206,7 @@ export default function SiteFormModal({ name, onClose }: { name: string | null; 
                   <Form.Item
                     name="listen"
                     label="监听口"
-                    extra="选项末尾那个「N 线程」是这个口现在有几个 worker 线程,只读 —— 要给它单独点名去监听口页,那是结构性改动,写完要 重启服务"
+                    extra="选项末尾那个「N 线程」是这个口现在有几个 worker 线程,只读 —— 要给它单独点名去监听口页,那是结构性改动,写完要升级或重启服务"
                     rules={[{ required: true, message: "要挂在哪个监听口上" }]}
                   >
                     <Select
@@ -267,7 +267,7 @@ export default function SiteFormModal({ name, onClose }: { name: string | null; 
                       name="upstream"
                       label="后端"
                       rules={[{ required: true, message: "要转到哪个后端" }]}
-                      extra="下拉里没有的后端是刚在后端页建好、还没重启服务 的那个,它这时候还不在路由表里。"
+                      extra="下拉里没有的后端是刚在后端页建好、还没升级或重启服务的那个,它这时候还不在路由表里。"
                     >
                       <Select
                         allowClear

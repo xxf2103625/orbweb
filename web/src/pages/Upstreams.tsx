@@ -36,6 +36,7 @@ import HealthDot, { backendNote } from "../components/HealthDot";
 import Hint from "../components/Hint";
 import ErrorList from "../components/ErrorList";
 import NoteInput from "../components/NoteInput";
+import RestartNotice from "../components/RestartNotice";
 import { duration } from "../format";
 
 /**
@@ -95,7 +96,7 @@ function UpstreamProtocolModal({
       const result = await putConfig(candidate, config.etag ?? etagOf(version ?? 0), { stage: true, note });
       message.success(
         result.applied === false
-          ? `已把后端「${row.name}」的协议写进 ${configPath};它要 重启服务 才生效`
+          ? `已把后端「${row.name}」的协议写进 ${configPath};它要升级或重启服务才生效`
           : h2
             ? `已让后端「${row.name}」可以走 h2(ALPN \`h2,http/1.1\`)`
             : `已让后端「${row.name}」只走 h1`,
@@ -290,7 +291,7 @@ export default function Upstreams() {
                 showIcon
                 style={{ marginTop: 12 }}
                 title={`文件里还写了 ${pending.length} 个没生效的后端:${pending.join("、")}`}
-                description="一个后端是一个独立服务(带自己的健康检查),热加载建不出它来。重启服务 之后它们才会出现在这张表里;在那之前站点还不能引用它们,校验会说 unknown upstream。"
+                description={<><div>一个后端是一个独立服务(带自己的健康检查),热加载建不出它来。应用改动之前站点还不能引用它们,校验会说 unknown upstream。</div><RestartNotice configPath={data.config} /></>}
               />
             ) : null}
           </Card>
@@ -371,7 +372,7 @@ function NewUpstreamModal({
       const result = await putConfig(candidate, config.etag ?? etagOf(version ?? 0), { stage: true, note });
       message.success(
         result.applied === false
-          ? `已把后端「${upstream.name}」写进 ${configPath};它要 重启服务 才接流量`
+          ? `已把后端「${upstream.name}」写进 ${configPath};它要升级或重启服务才接流量`
           : `已新建后端「${upstream.name}」`,
       );
       await client.invalidateQueries({ queryKey: ["status"] });
@@ -402,8 +403,8 @@ function NewUpstreamModal({
         type="info"
         showIcon
         style={{ marginBottom: 12 }}
-        title="新后端要重启才接流量"
-        description={`这里写的是 ${configPath} 里的 \`upstreams:\`。一个后端是一个独立服务(带自己的健康检查),热加载建不出它来 —— 写完要重启服务。在那之前站点还不能引用它。`}
+        title="新后端要升级或重启才接流量"
+        description={<><div>这里写的是 {configPath} 里的 <code>upstreams:</code>。热加载建不出后端,应用改动之前站点还不能引用它。</div><RestartNotice configPath={configPath} /></>}
       />
       <Form form={form} layout="vertical" initialValues={{ servers: [{ addr: "" }] }}>
         <Form.Item

@@ -184,7 +184,7 @@ function Issued({
                     title={
                       row.source === "config"
                         ? "sites[].tls 指的文件:orbweb 不续它,换掉文件再 reload 就是换证"
-                        : "listen[].tls 那份:换它要 重启服务"
+                        : "listen[].tls 那份:换它要升级或重启服务"
                     }
                   >
                     <Typography.Text type="secondary">手工</Typography.Text>
