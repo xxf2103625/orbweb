@@ -9,7 +9,7 @@
 
 ```text
 GET  /ui/              → index.html(内嵌,no-store)
-GET  /ui/assets/*      → 带内容哈希的前端资源(内嵌,一年 immutable)
+GET  /ui/assets/*      → 带内容哈希的前端资源(内嵌,一年 immutable,按 `Accept-Encoding` 回 br/gzip)
 GET  /config /status … → Admin API(路径没有 /api 前缀)
 GET  /logs/stream      → SSE(日志页的数据源)
 ```
@@ -25,6 +25,8 @@ GET  /logs/stream      → SSE(日志页的数据源)
 要让它走 HTTPS,就写一个指回这个端口的站点 —— orbweb 代理自己和代理别人是同一条代码路径,没有什么「内置站点」的特殊形态:一个 TLS listener(证书走 `sites[].tls` 或 `auto_tls: true`),一个 `upstreams` 条目指向 `127.0.0.1:18080`,站点把所有路径转过去。`tmp/m3_check.sh` 最后一段就是这么跑的,过口的每一样都单独断言过:页面本体、带 `immutable` 的资源、h2、`POST /login` 发的两个 cookie(前置说客户端说的是 TLS,于是两条都带 `Secure`)、会话 + CSRF 的写请求(少了 CSRF 头照样 403)、Bearer 密码的调用、日志实时流的第一帧在三秒内到(代理缓冲响应会让这条变红)。只有一件事要另外配:`server.admin.real_ip_from` 写上这个站点的地址,否则登录失败计数按代理记,十次输错口令全公司一起被锁一分钟 —— `/whoami` 的 `address` 显示的是谁,就是这个设置配对没配对。
 
 响应头:`index.html` 与资源都带 CSP(`script-src 'self'`,样式允许 `unsafe-inline` 因为 vite 把关键 CSS 内联进 HTML)、`X-Content-Type-Options: nosniff`;`/assets/` 下一年的 `immutable`,`index.html` 是 `no-store` —— 缓存错了就等于升级之后还在跑旧页面。
+
+资源按 `Accept-Encoding` 压(br 优先,gzip 其次,`identity` 原样),并一律带 `Vary: accept-encoding`。这是管理口唯一一处做压缩的地方:内容站点的压缩在 pingora 的出向流里,而 `/ui/` 是 axum 自己发的。值得做是因为入口那个 bundle 原样 487 KB、gzip 后 161 KB,手机链路上首屏两次踩过 `access_log.slow`。每个资源每个进程只编一次(哈希文件名不可能在一次运行里变,所以按内嵌字节的指针缓存),之后是同一块 buffer 的零拷贝复用。
 
 ### 壳在窄屏上
 
@@ -53,7 +55,7 @@ GET  /logs/stream      → SSE(日志页的数据源)
 | 监听口 | `listen:` 段里定义的每一条一行:**在听的地址**与**文件里写的地址**并排(两者不一致就是这次改动没生效)、TLS 与它握的证书、**协议**(明文口是 `h1 + h2c` 且不可配 —— 没有 ALPN 可谈;TLS 口显示 ALPN 的实际结果,文件里写的与在听的不一致时标黄)、**线程**(这个口的 runtime **现在实际有**几个 worker 线程,取 `GET /status` 的 `threads` —— 摊法是后端 `Config::worker_shares` 的唯一真相,页面自己算就会在它改动时说谎;文件里点了名而数对不上就标黄)、挂着的站点数、状态(在听 / 只在文件里 / 地址没生效 / 线程数没生效 / 文件里删了);「新建监听口」带 `80端口(明文)`、`443端口(TLS)` 两个快捷项(名字里带端口,中文名可以用),TLS 口默认抄文件里已有 TLS 口的 `cert`/`key`,「线程数」留空就是**不写这一行**(去摊 `server.threads`);「改地址」只替换那一条的 `addr:` 一行;「改协议」只换那一条 `tls:` 块里的 `h2:`(没有就在块尾加一行),明文口这个按钮不出;「改线程」只写那一条的 `threads:`(开关关掉 = 把这一行删掉,回到摊预算;文件里没写就在 `addr:` 之后加一行)—— 为什么要点名:各口线程只服务自己那个口、不跨口漂移,`:80` 只做 `redirect_https` 却和 `:443` 平分预算等于让 443 少一半忙时。全部写入带 `X-Orbweb-Stage`(不带就是 409,一个字节都写不进去),写完提示正常重启后生效。没有空态:一条 `listen:` 都没有的进程起不来(`check` 直接说 `no \`listen\` endpoint defined`),所以表里最少有一行,「文件里删了」那一态就是它的替身 | `GET /status`、`GET/PUT /config`、`POST /check` | 已实现 |
 | 证书页 | 已签发(到期、剩余、来源、强制续签)、`planned`(首次签发按钮)、`pending`(失败原因与下次重试) | `GET /certs`、`POST /certs/issue` | 已实现 |
 | 配置页 | 入口文件原文编辑 + 校验 + diff 写回(带 `X-Orbweb-Stage: 1`:结构性那部分写进文件、点名是哪一项并说要 正常重启,不再回一句 409 就什么都不动)、应用磁盘上的改动、日志级别、清响应缓存;入口文件坏到来不及启动时,顶部挂一条「正用上一次能用的配置顶着」的警告 | `GET/PUT /config`、`POST /reload`、`GET/PUT /log/level`、`POST /cache/purge` | 已实现 |
-| 日志页 | 访问/系统两种日志的实时流:种类切换(接口里那个 `kind=error` 在页面上叫**系统日志** —— 那条流装的是 info/warn/error 与慢请求行全部,不只错误)、按站点筛、跟随开关、重连、清空,断线补不上时说明丢了几行 | `GET /logs/stream` | 已实现 |
+| 日志页 | 访问/系统两种日志的实时流:种类切换(接口里那个 `kind=error` 在页面上叫**系统日志** —— 那条流装的是 info/warn/error 与慢请求行全部,不只错误)、**按等级筛**(阈值,只在看系统日志时出现:全部·DEBUG·INFO·WARN·ERROR;`kind=access` 时这个参数根本不发出去,后端也不拿它管访问日志的行)、按站点筛、跟随开关、重连、清空,断线补不上时说明丢了几行 | `GET /logs/stream` | 已实现 |
 | 指标页 | QPS、P50/P99、错误率、缓存命中率四张图,加活跃请求/后端健康/缓存占用/限速拒绝四个当前值;窗口 5 分钟·15 分钟·1 小时、按站点筛、暂停采样 | 读 `/metrics` 快照([10-metrics.md](10-metrics.md)) | 已实现 |
 
 ## 表单与 YAML 的关系
@@ -104,6 +106,7 @@ GET  /logs/stream      → SSE(日志页的数据源)
 
 - **不用 `EventSource`**:会话 cookie 它也会带,但重连节奏、`Last-Event-ID` 从第几行续、401 时把会话清掉这三件事它都不交出来。把密码挪进 URL 倒是能用别的写法跑,但那样它会出现在访问日志、代理日志和浏览器历史里。所以用 `fetch` 自己读流(`parseFrame`/`splitFrames` 有单测:帧解析最容易犯的错是悄悄吞掉一行)。
 - **切走标签页就断开,回来带 `Last-Event-ID` 续上**,而不是继续读一个没人看的流。后台那段时间只要还在环形缓冲里就一行不丢;真被挤掉了,后端发 `gap` 事件,页面说明丢了几行、去文件里看,而不是给一段少了几行却假装连续的列表。
+- **等级筛在后端做**:选 `warn` 就是把 `?level=warn` 发下去,由服务端在环形缓冲里筛,`tail=200` 因此是「200 行 WARN 以上」而不是「最新 200 行里剩几行算几行」。换等级与换种类一样重开这条流、清零游标;`hello` 回一行生效的 `level`,页面上看到的就是服务端在用的。
 - **贴在底部才跟着新行走**:用户翻上去之后把滚动条还给他,新来的行数进「跳到最新(+N)」。
 
 ## 认证

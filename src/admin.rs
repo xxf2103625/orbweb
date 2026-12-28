@@ -503,12 +503,104 @@ fn asset_headers(asset: &crate::ui::Asset) -> HeaderMap {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // Whether the body arrives as `br`, `gzip` or verbatim depends on a request header, so
+    // anything caching this response has to key on that header too.
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
     headers
 }
 
-fn serve_ui(path: &str) -> Response {
+/// One thing this process can do to a response body, and how.
+struct Coding {
+    name: &'static str,
+    encode: fn(&[u8]) -> Option<Vec<u8>>,
+}
+
+/// What the client said it can read, of the two codings the content sites also offer. Brotli
+/// first because it is the smaller of the two for the same text; `identity`, a header that names
+/// neither, and no header at all get the bytes as they are.
+fn chosen_coding(accept: Option<&str>) -> Option<&'static Coding> {
+    static CODINGS: [Coding; 2] = [
+        Coding {
+            name: "br",
+            encode: brotli_bytes,
+        },
+        Coding {
+            name: "gzip",
+            encode: gzip_bytes,
+        },
+    ];
+    let accept = accept?;
+    CODINGS.iter().find(|coding| {
+        accept.split(',').any(|entry| {
+            let entry = entry.split(';').next().unwrap_or("").trim();
+            entry == coding.name || entry == "*"
+        })
+    })
+}
+
+fn gzip_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    use flate2::{Compression, write::GzEncoder};
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    std::io::Write::write_all(&mut encoder, bytes).ok()?;
+    encoder.finish().ok()
+}
+
+fn brotli_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        // Quality 5, the same trade the content path makes: this runs once per asset per process,
+        // but it runs on the request that asks for it, so it is somebody's first paint.
+        let mut encoder = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+        std::io::Write::write_all(&mut encoder, bytes).ok()?;
+    }
+    Some(out)
+}
+
+/// The embedded page used to go out verbatim, which for the 487 KB bundle a browser has to fetch
+/// before it can paint anything is the one place where the management port is slower than it has
+/// to be (measured: 486 875 B on the wire, 161 KB gzipped, and two requests over a mobile link
+/// crossing the `access_log.slow` threshold on it). Content sites compress through pingora's
+/// streaming compressor on the way out; this is axum, so the codings are produced here — once per
+/// asset, then served from a cache. The hashed names under `assets/` cannot change under a running
+/// process, so the pointer to the embedded bytes is a stable key, and `Bytes` shares the buffer
+/// instead of copying it per request.
+fn encoded(asset: &crate::ui::Asset, accept: Option<&str>) -> Option<(&'static str, bytes::Bytes)> {
+    if !crate::staticfile::compressible(&asset.content_type, asset.bytes.len() as u64) {
+        return None;
+    }
+    let coding = chosen_coding(accept)?;
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, &'static str), bytes::Bytes>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let cache = &CACHE;
+    let key = (asset.bytes.as_ptr() as usize, coding.name);
+    if let Some(bytes) = cache.lock().ok()?.get(&key) {
+        return Some((coding.name, bytes.clone()));
+    }
+    let body = (coding.encode)(asset.bytes)?;
+    let bytes = bytes::Bytes::from(body);
+    // A poisoned lock only costs the cache, not the response: the bytes are still correct.
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(key, bytes.clone());
+    }
+    Some((coding.name, bytes))
+}
+
+fn serve_ui(path: &str, headers: &HeaderMap) -> Response {
     match crate::ui::lookup(path) {
-        Some(asset) => (StatusCode::OK, asset_headers(&asset), asset.bytes).into_response(),
+        Some(asset) => {
+            let mut response = asset_headers(&asset);
+            let accept = headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|value| value.to_str().ok());
+            match encoded(&asset, accept) {
+                Some((coding, body)) => {
+                    response.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+                    (StatusCode::OK, response, body).into_response()
+                }
+                None => (StatusCode::OK, response, asset.bytes).into_response(),
+            }
+        }
         None => (
             StatusCode::NOT_FOUND,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -518,12 +610,12 @@ fn serve_ui(path: &str) -> Response {
     }
 }
 
-async fn ui_shell() -> Response {
-    serve_ui("")
+async fn ui_shell(headers: HeaderMap) -> Response {
+    serve_ui("", &headers)
 }
 
-async fn ui_asset(Path(path): Path<String>) -> Response {
-    serve_ui(&path)
+async fn ui_asset(Path(path): Path<String>, headers: HeaderMap) -> Response {
+    serve_ui(&path, &headers)
 }
 
 /// `GET /metrics`: the Prometheus text exposition, rendered now rather than cached.
@@ -626,6 +718,11 @@ struct LogQuery {
     /// How many lines to start from, **per kind**. The ring's capacity is the ceiling.
     #[serde(default)]
     tail: Option<usize>,
+    /// A threshold over the system log's levels: `error`, `warn`, `info`, `debug` or `all`
+    /// (`all` when nothing is said). It says nothing about the access log, whose lines have no
+    /// level to rank — see [`log_level`].
+    #[serde(default)]
+    level: Option<String>,
     /// `0` sends the tail and stops; the default keeps the connection open and follows.
     #[serde(default)]
     follow: Option<String>,
@@ -651,6 +748,94 @@ fn log_kinds(wanted: Option<&str>) -> Result<&'static [&'static str], ApiError> 
             format!("`{other}` is not a log; `kind` is `access`, `error`, or `both`"),
         )),
     }
+}
+
+/// How loud a line has to be to pass a `?level=` threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    All,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn name(self) -> &'static str {
+        match self {
+            Level::All => "all",
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        }
+    }
+
+    /// The quietest rank this filter still answers with. `debug` and `all` share a floor because
+    /// `TRACE` counts as `debug` here: dropping to the level the runtime can actually be set to
+    /// (`PUT /log/level` stops at debug) is the useful end of the scale.
+    fn floor(self) -> u8 {
+        match self {
+            Level::Error => 3,
+            Level::Warn => 2,
+            Level::Info => 1,
+            Level::Debug | Level::All => 0,
+        }
+    }
+
+    fn keeps(self, kind: &str, text: &str) -> bool {
+        // Only the system log has a level. An access line carried by the logger arrives prefixed
+        // `INFO access`, but that is the transport's prefix, not a claim about the request -- and
+        // the same request's line reaches the ring with no prefix at all when the site's access log
+        // has a `file`, because those bytes come back off the disk. A threshold that ranked the two
+        // differently would filter by a config detail nobody asked about, so access lines pass.
+        if self == Level::All || kind != live::ERROR {
+            return true;
+        }
+        match line_level(text) {
+            Some(rank) => rank >= self.floor(),
+            // A filter may not hide a line it cannot rank: the odd real error — a wrapped
+            // continuation, a line a dependency wrote to stderr itself — is exactly the thing
+            // shaped unlike the noise it is being filtered out of.
+            None => true,
+        }
+    }
+}
+
+/// Which levels a `level=` asks for, or the answer to give a value that names none.
+fn log_level(wanted: Option<&str>) -> Result<Level, ApiError> {
+    match wanted.unwrap_or("all") {
+        "all" => Ok(Level::All),
+        "debug" => Ok(Level::Debug),
+        "info" => Ok(Level::Info),
+        "warn" => Ok(Level::Warn),
+        "error" => Ok(Level::Error),
+        other => Err(ApiError::Status(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{other}` is not a level; `level` is `error`, `warn`, `info`, `debug`, or `all`"
+            ),
+        )),
+    }
+}
+
+/// The rank of an error-log line, read from the shape the logger writes:
+/// `[2026-12-29T03:18:11+08:00 ERROR pingora_proxy] …`. `None` for anything that does not start
+/// that way — an access line, a continuation of a multi-line message, output from before the
+/// logger took over.
+fn line_level(text: &str) -> Option<u8> {
+    let inside = text.strip_prefix('[')?.split_once(']')?.0;
+    // Not at a fixed position: a line the logger wrote carries `[timestamp LEVEL target]`, while the
+    // copies it re-logs -- the slow-request line -- carry `[LEVEL target]` and nothing else. An
+    // access line's bracket holds only the timestamp, so it names no level and survives every
+    // threshold, which is what a line without a level has to do.
+    inside.split_whitespace().find_map(|token| match token {
+        "ERROR" => Some(3),
+        "WARN" => Some(2),
+        "INFO" => Some(1),
+        "DEBUG" | "TRACE" => Some(0),
+        _ => None,
+    })
 }
 
 fn line_json(line: &live::Line) -> serde_json::Value {
@@ -696,14 +881,29 @@ fn stream_cursor(value: Option<&str>, generation: &str, current: u64) -> (Option
 /// `docs/07-admin-api.md` says how big the ring is.
 async fn logs(Query(query): Query<LogQuery>) -> Result<Response, ApiError> {
     let kinds = log_kinds(query.kind.as_deref())?;
+    let level = log_level(query.level.as_deref())?;
     let want = query.tail.unwrap_or(100).clamp(1, live::CAPACITY);
     let mut lines = Vec::new();
     for kind in kinds {
-        lines.extend(live::tail(kind, want));
+        // The filter runs before the truncation: `tail=200` promises 200 lines of what was asked
+        // for, not whatever few of the newest 200 happened to survive it.
+        let mut kept = if level == Level::All {
+            live::tail(kind, want)
+        } else {
+            live::tail(kind, live::CAPACITY)
+                .into_iter()
+                .filter(|line| level.keeps(line.kind, &line.text))
+                .collect::<Vec<_>>()
+        };
+        if kept.len() > want {
+            kept.drain(..kept.len() - want);
+        }
+        lines.extend(kept);
     }
     lines.sort_by_key(|line| line.seq);
     let body = json!({
         "kinds": kinds,
+        "level": level.name(),
         "capacity": live::CAPACITY,
         "held": {
             "access": live::held(live::ACCESS),
@@ -725,6 +925,7 @@ async fn logs_stream(
     Query(query): Query<LogQuery>,
 ) -> Result<Response, ApiError> {
     let kinds = log_kinds(query.kind.as_deref())?;
+    let level = log_level(query.level.as_deref())?;
     let want = query.tail.unwrap_or(100).clamp(1, live::CAPACITY);
     let follow = !switched_off(query.follow.as_deref());
     // Legacy numeric IDs carry no generation and cannot safely be resumed after a restart.
@@ -743,6 +944,7 @@ async fn logs_stream(
     let (sender, body) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let hello = json!({
         "kinds": kinds,
+        "level": level.name(),
         "capacity": live::CAPACITY,
         "held": {
             "access": live::held(live::ACCESS),
@@ -775,7 +977,12 @@ async fn logs_stream(
             if line.seq <= last {
                 continue;
             }
+            // The cursor advances over filtered lines too: the client's `Last-Event-ID` is a
+            // sequence, and a replay that skipped over 200 INFO lines still read 200 lines.
             last = line.seq;
+            if !level.keeps(line.kind, &line.text) {
+                continue;
+            }
             if sender.send(Ok(line_event(&line))).await.is_err() {
                 return;
             }
@@ -793,6 +1000,9 @@ async fn logs_stream(
                     }
                     last = line.seq;
                     if !kinds.contains(&line.kind) {
+                        continue;
+                    }
+                    if !level.keeps(line.kind, &line.text) {
                         continue;
                     }
                     if sender.send(Ok(line_event(&line))).await.is_err() {
@@ -2801,6 +3011,7 @@ async fn reload(
 
 #[cfg(test)]
 mod tests {
+    use super::{ApiError, Level, chosen_coding, line_level, log_level};
     use super::{
         Note, actor, bind_waiting, bind_waiting_unix, client_address, inject_principal,
         matches_token, note_text, served_over_https, stream_cursor,
@@ -2808,6 +3019,97 @@ mod tests {
     use axum::extract::Request;
     use axum::extract::connect_info::ConnectInfo;
     use std::time::Duration;
+
+    #[test]
+    fn level_is_a_threshold_and_never_hides_an_unranked_line() {
+        let error = "[2026-12-29T03:18:11+08:00 ERROR pingora_proxy] Fail to proxy";
+        let warn = "[2026-12-29T03:20:40+08:00 WARN  orbweb::config] broad network";
+        let info = "[2026-12-29T03:03:53+08:00 INFO  orbweb::reload] configuration applied";
+        let access = "[2026-12-29 03:18:11 +0800] 1.2.3.4:5 - - \"GET / HTTP/1.1\" 200 12";
+        let access_carried = "[2026-12-29T03:18:11+08:00 INFO  access] [2026-12-29 03:18:11 +0800] 1.2.3.4:5 - - \"GET / HTTP/1.1\" 200 12";
+        assert_eq!(line_level(error), Some(3));
+        assert_eq!(line_level(warn), Some(2));
+        assert_eq!(line_level(info), Some(1));
+        assert_eq!(
+            line_level(access),
+            None,
+            "an access line read off the file has no level"
+        );
+        // The same request's line, carried by the logger instead, is prefixed with its own level --
+        // which is why the threshold is scoped by kind and not read off the text alone.
+        assert_eq!(line_level(access_carried), Some(1));
+        // The slow-request copy is re-logged without a timestamp of its own; a parser that reads
+        // the level at a fixed position reads `slow` where the level should be and cannot rank it.
+        assert_eq!(
+            line_level("[WARN  slow] [2026-12-29 03:18:11 +0800] GET /slow"),
+            Some(2)
+        );
+        assert!(Level::Error.keeps("error", error));
+        assert!(!Level::Error.keeps("error", warn));
+        assert!(Level::Warn.keeps("error", error) && Level::Warn.keeps("error", warn));
+        assert!(!Level::Warn.keeps("error", info));
+        assert!(Level::Info.keeps("error", info));
+        // The one line a filter must never eat is the one it cannot rank.
+        assert!(Level::Error.keeps("error", access));
+        assert!(Level::All.keeps("error", info));
+        // ... and an access line is not the threshold's to filter, either shape it arrives in.
+        assert!(Level::Error.keeps("access", access));
+        assert!(Level::Error.keeps("access", access_carried));
+        assert!(!Level::Error.keeps("error", info), "an INFO system line is");
+    }
+
+    #[test]
+    fn a_typo_in_level_is_a_422_rather_than_a_silence() {
+        assert!(matches!(log_level(None), Ok(Level::All)));
+        assert!(matches!(log_level(Some("warn")), Ok(Level::Warn)));
+        let Err(ApiError::Status(status, message)) = log_level(Some("worn")) else {
+            panic!("a level that names none must be refused, not ignored");
+        };
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            message.contains("`worn` is not a level"),
+            "the answer has to name the value it rejected: {message}"
+        );
+    }
+
+    #[test]
+    fn the_page_compresses_for_clients_that_can_read_it() {
+        // The smaller of the two codings wins when the client can take both; a client that asked
+        // for nothing gets the bytes as they are. `q=` is not parsed -- every browser sends the
+        // list without it, and the ordering below is the ordering they get.
+        assert_eq!(
+            chosen_coding(Some("gzip, br, zstd")).map(|c| c.name),
+            Some("br")
+        );
+        assert_eq!(
+            chosen_coding(Some("gzip, deflate")).map(|c| c.name),
+            Some("gzip")
+        );
+        assert_eq!(chosen_coding(Some("*")).map(|c| c.name), Some("br"));
+        assert_eq!(chosen_coding(Some("identity")).map(|c| c.name), None);
+        assert_eq!(chosen_coding(None).map(|c| c.name), None);
+        let text = "orbweb ".repeat(4096);
+        let body = super::gzip_bytes(text.as_bytes()).expect("gzip always encodes");
+        let mut back = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(body.as_slice()),
+            &mut back,
+        )
+        .expect("what we hand out decodes");
+        assert_eq!(back, text);
+        let body = super::brotli_bytes(text.as_bytes()).expect("brotli always encodes");
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(
+            &mut brotli::Decompressor::new(body.as_slice(), 4096),
+            &mut back,
+        )
+        .expect("what we hand out decodes");
+        assert_eq!(back, text.as_bytes());
+        assert!(
+            body.len() < text.len() / 10,
+            "a repetitive body must shrink"
+        );
+    }
 
     #[test]
     fn cursor_reset_never_filters_a_new_process_by_an_old_sequence() {

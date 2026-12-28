@@ -5,6 +5,11 @@ import { useSession } from "../store/session";
 
 /** `?kind=` 的三种取值,照 docs/07-admin-api.md 的口径 */
 export type LogKind = "access" | "error" | "both";
+/**
+ * `?level=` 的取值,照 docs/07-admin-api.md 的口径。它是**阈值**而不是「只看这一级」:选 `warn`
+ * 就同时看见 ERROR 与 WARN,所以页面上标签的次序与响度一致,不是字典序。
+ */
+export type LogLevelFilter = "all" | "debug" | "info" | "warn" | "error";
 /** 这条连接此刻在不在读 */
 export type StreamState = "idle" | "connecting" | "open" | "closed" | "error";
 
@@ -19,6 +24,8 @@ const BACKOFF = [500, 1000, 2000, 5000, 10000];
 
 interface Options {
   kind: LogKind;
+  /** 系统日志的等级阈值,`all` = 不过滤;访问日志的行没有等级,纯访问视图根本不带这个参数 */
+  level: LogLevelFilter;
   /** false = 只要这一波尾巴,读完就断(「跟随」关掉) */
   follow: boolean;
   /** 第一次打开往回要多少行 */
@@ -93,6 +100,32 @@ async function problemOf(res: Response): Promise<string> {
 }
 
 /**
+ * 一次连接要发出去的 URL 与请求头。
+ *
+ * 单独拿出来是因为「重连必须和第一次带同样的筛选条件」这件事最容易写漏:续传只认
+ * `Last-Event-ID`,等级却得每次都在查询串上 —— 少带一次,屏幕就从阈值筛选悄悄变回全量,
+ * 行变多了没人会去数。
+ */
+export function connectRequest(input: {
+  kind: LogKind;
+  level: LogLevelFilter;
+  follow: boolean;
+  tail: number;
+  /** 重连时的续传游标;第一次连接是 null */
+  lastId: string | null;
+}): { url: string; headers: Record<string, string> } {
+  const query = new URLSearchParams({ kind: input.kind, tail: String(input.tail) });
+  // 等级只作用于系统日志那部分行:纯访问视图带一个不起作用的筛选条件,会让人以为访问行也被筛过。
+  // 缺省的 `all` 同样不写 —— 后端本来就按 all 办,URL 短一点,报 422 时贴出来也好读。
+  if (input.kind !== "access" && input.level !== "all") query.set("level", input.level);
+  if (!input.follow) query.set("follow", "0");
+  const headers: Record<string, string> = { accept: "text/event-stream" };
+  // 只有重连才带:第一次打开要的是尾巴,不是从进程写下的第一行开始
+  if (input.lastId) headers["last-event-id"] = input.lastId;
+  return { url: `/logs/stream?${query.toString()}`, headers };
+}
+
+/**
  * `GET /logs/stream` 的读取端。
  *
  * 为什么用 `fetch` 而不是 `EventSource`:凭据是登录换来的会话 cookie(docs/07-admin-api.md),
@@ -100,7 +133,7 @@ async function problemOf(res: Response): Promise<string> {
  * `EventSource` 都不肯交出来。把密码塞进 URL 倒是能用 `EventSource`,代价是密码进访问日志、
  * 进代理日志、进浏览器历史 —— 为一个前端的方便不值。
  */
-export default function useLogStream({ kind, follow, tail, enabled }: Options): LogStream {
+export default function useLogStream({ kind, level, follow, tail, enabled }: Options): LogStream {
   const clearSession = useSession((state) => state.clear);
   const [lines, setLines] = useState<LogLine[]>([]);
   const [state, setState] = useState<StreamState>("idle");
@@ -112,7 +145,8 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
   /** 完整游标包含进程代际,不能只用进程内序号重连。 */
   const lastId = useRef<string | null>(null);
 
-  // 换一种日志就是换一条流:上一种的行留在屏幕上,只会让人以为它们属于这一种
+  // 换一种日志或换一个等级就是换一条流:旧行留在屏幕上,只会让人以为它们属于新的筛选条件;
+  // 续传游标也必须清掉,否则新流会从旧游标接着来,把筛选之前看过的行当成已经给过了
   useEffect(() => {
     setLines([]);
     setHello(null);
@@ -120,7 +154,7 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
     setGenerationReset(false);
     setProblem(null);
     lastId.current = null;
-  }, [kind]);
+  }, [kind, level]);
 
   useEffect(() => {
     if (!enabled) {
@@ -174,13 +208,9 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
 
     const connect = async () => {
       setState("connecting");
-      const headers: Record<string, string> = { accept: "text/event-stream" };
-      // 只有重连才带:第一次打开要的是尾巴,不是从进程写下的第一行开始
-      if (lastId.current) headers["last-event-id"] = lastId.current;
-      const query = new URLSearchParams({ kind, tail: String(tail) });
-      if (!follow) query.set("follow", "0");
+      const { url, headers } = connectRequest({ kind, level, follow, tail, lastId: lastId.current });
       try {
-        const res = await fetch(`/logs/stream?${query.toString()}`, { headers, signal: controller.signal });
+        const res = await fetch(url, { headers, signal: controller.signal });
         if (!res.ok) {
           // 会话失效由服务端说了算:清掉之后登录屏会回来,查询也跟着停(enabled 变 false)
           if (res.status === 401) clearSession();
@@ -227,7 +257,7 @@ export default function useLogStream({ kind, follow, tail, enabled }: Options): 
       clearTimeout(timer);
       controller.abort();
     };
-  }, [kind, follow, tail, enabled, nonce, clearSession]);
+  }, [kind, level, follow, tail, enabled, nonce, clearSession]);
 
   const restart = useCallback(() => {
     setProblem(null);

@@ -166,6 +166,11 @@ export interface LogHello {
   follow: boolean;
   /** 带了 `Last-Event-ID` 才会是 true:接着上次的地方来,不是从头给 */
   resumed: boolean;
+  /**
+   * 这条流生效的等级阈值(`all|debug|info|warn|error`)。必有:页面与接口在同一个二进制里,
+   * 不存在「新页面连旧接口」这种错配,所以这里没有可选的必要。
+   */
+  level: string;
 }
 
 /** 各写接口成功后的公共部分 */

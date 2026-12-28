@@ -1198,9 +1198,37 @@ impl ProxyHttp for Orbweb {
     /// The other place that raises `HTTPStatus` is `next_upstream.statuses`, a backend that
     /// answered 502 and gets discarded: that one comes from upstream and stays in the log, because
     /// a backend that keeps answering 502 is worth reading about.
-    fn suppress_error_log(&self, _session: &Session, _ctx: &Self::CTX, e: &Error) -> bool {
-        matches!(e.etype(), HTTPStatus(code) if (400..500).contains(code))
+    ///
+    /// The second half demotes rather than suppresses. pingora logs every final proxy error at
+    /// `ERROR`, and a large share of what lands there is a client hanging up: the management page's
+    /// `/logs/stream` is a response that never ends, so every switch of its log tab resets the
+    /// stream, and a browser that navigates away mid-download does the same to a content request.
+    /// Those requests already got their bytes -- the access log holds the `200` -- yet with an admin
+    /// page open somewhere the ERROR stream fills up with successes and buries the upstream faults
+    /// that need reading. Downstream-sourced errors are re-logged here at WARN with the same text
+    /// and the same request; upstream and internal faults keep their `ERROR`.
+    fn suppress_error_log(&self, session: &Session, _ctx: &Self::CTX, e: &Error) -> bool {
+        if matches!(e.etype(), HTTPStatus(code) if (400..500).contains(code))
             && *e.esource() != ErrorSource::Upstream
+        {
+            return true;
+        }
+        if !is_client_side(e) {
+            return false;
+        }
+        let request = session.req_header();
+        let host = request
+            .headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("-");
+        log::warn!(
+            "Fail to proxy (client side): {e}, {} {} Host: {host}, client: {:?}",
+            request.method.as_str(),
+            request.uri,
+            session.client_addr(),
+        );
+        true
     }
 
     /// Retry a `POST`/`PATCH` as well when `non_idempotent: true` says the upstream is
@@ -1379,6 +1407,14 @@ fn opt_str(value: &str) -> Option<&str> {
 /// there is no body to feed the encoder), on the static path it does (the description is ours to
 /// write, and a `HEAD` that describes a different representation than its `GET` is the same bug as
 /// the `304` [`staticfile::describe_variant`] exists to avoid).
+/// Whether a final proxy error is the client's doing. `ErrorSource::Downstream` is what pingora
+/// stamps on a stream the client reset, a response write into a dead connection, and a request
+/// header that never arrived -- the `H2Error … Client closed H2` a browser leaves behind when it
+/// walks away from `/logs/stream` is one of them.
+fn is_client_side(error: &Error) -> bool {
+    *error.esource() == ErrorSource::Downstream
+}
+
 fn compressor(codings: Codings, req: &RequestHeader) -> Option<Encoder> {
     let coding = codings.produced(&req.headers)?;
     let mut encoder = ResponseCompressionCtx::new(0, false, false);
@@ -2574,6 +2610,30 @@ async fn serve_file(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_client_hanging_up_is_not_reported_as_our_failure() {
+        use pingora::prelude::{H2Error, InternalError};
+        // What pingora stamps `Downstream` is what the hook drops to WARN: the reset stream a
+        // browser leaves when it walks away from `/logs/stream`, the write into a connection that
+        // already closed, the request header that never arrived.
+        let mut reset = Error::new(H2Error);
+        reset.as_down();
+        assert!(
+            is_client_side(&reset),
+            "a downstream reset is the client's doing"
+        );
+        assert!(
+            !is_client_side(&Error::new(InternalError)),
+            "an internal fault keeps its ERROR"
+        );
+        let mut upstream = Error::new(InternalError);
+        upstream.as_up();
+        assert!(
+            !is_client_side(&upstream),
+            "an upstream fault keeps its ERROR too"
+        );
+    }
+
     /// Matching runs on the decoded path, once per request plus once per `rewrite` hop. A path with
     /// no `%` in it *is* its own decoded form -- `decode_path` hands back the input bytes untouched
     /// -- so copying it was one allocation per hop for bytes the caller already held.

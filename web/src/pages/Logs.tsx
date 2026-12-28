@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowDownOutlined, ReloadOutlined } from "@ant-design/icons";
 import { getSites } from "../api/orbweb";
 import type { LogLine } from "../api/types";
-import useLogStream, { type LogKind } from "../hooks/useLogStream";
+import useLogStream, { type LogKind, type LogLevelFilter } from "../hooks/useLogStream";
 import useHiddenTab from "../hooks/useHiddenTab";
 import { useApiReady } from "../store/session";
 import Hint from "../components/Hint";
@@ -41,6 +41,18 @@ function toneOf(line: LogLine): Tone {
   }
 }
 
+/**
+ * 系统日志的等级阈值候选。次序按响度而不是字母序,因为它是阈值:选 `WARN` 就同时看见 WARN 与
+ * ERROR。访问日志的行没有等级,所以这个筛选只在看得见系统日志的时候出现。
+ */
+const LEVEL_OPTIONS: { value: LogLevelFilter; label: string }[] = [
+  { value: "all", label: "全部" },
+  { value: "debug", label: "DEBUG" },
+  { value: "info", label: "INFO" },
+  { value: "warn", label: "WARN" },
+  { value: "error", label: "ERROR" },
+];
+
 /** 访问行尾部的 ` site=<名字> `;错误行没有这一段,所以选了站点之后它们会被滤掉 */
 function siteOf(line: LogLine): string | null {
   const found = /(?:^|\s)site=(\S+)(?:\s|$)/.exec(line.text);
@@ -69,7 +81,9 @@ export default function Logs() {
   const [kind, setKind] = useState<LogKind>("access");
   const [follow, setFollow] = useState(true);
   const [site, setSite] = useState<string>("");
-  const stream = useLogStream({ kind, follow, tail: 200, enabled: ready && !hidden });
+  // 切回纯访问视图时不清零这个选择:控件只是不显示,回来还能看见自己刚才筛到哪一级
+  const [level, setLevel] = useState<LogLevelFilter>("all");
+  const stream = useLogStream({ kind, level, follow, tail: 200, enabled: ready && !hidden });
 
   // 站点下拉的候选来自配置而不是日志:访问行里的 site= 是渲染时才知道的字符串,而且此刻屏幕上
   // 可能一行都还没有
@@ -159,6 +173,11 @@ export default function Logs() {
               { value: "both", label: "两者" },
             ]}
           />
+          {kind === "access" ? null : (
+            <Hint title="按等级阈值筛系统日志那些行:选 WARN 就只看 WARN 与 ERROR。访问日志没有等级,不受影响">
+              <Select value={level} onChange={setLevel} options={LEVEL_OPTIONS} style={{ minWidth: 110 }} />
+            </Hint>
+          )}
           <Hint title="按访问行尾部的 site= 过滤;系统日志不分站点,所以选站点时只筛访问行">
             <Select value={site} onChange={setSite} options={siteOptions} style={{ minWidth: 160 }} disabled={kind === "error"} />
           </Hint>

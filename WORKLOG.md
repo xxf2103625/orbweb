@@ -1867,3 +1867,15 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **保持全开(已定)**:`orbweb-ui` 站点不写 `access:`,`[]` = 任何来源都放行,`/ui/` 与 API 对公网开放,拦事的只有口令与那 10 次/60 秒的每来源失败预算。拦得住扫描器的白名单要写成 `allow: <IP/32>` + `deny: all` 两条(一条都没命中是**放行**,只写 `allow` 不成白名单),热加载就能加,哪天想收随时收。
 - **没做的**:`/readyz` 的 503 支路没实测;`metrics_token` 仍空(要抓 `/metrics` 的进程得用管理口令或给它单独一个)。
 
+### 6.73 代理错误按来源降级、管理页资源压缩、系统日志加等级筛选(已实现)
+
+**结论:三件事一起做完并端到端验过 —— 代理最终错误里来源是下游的那一路从 `ERROR` 降成 `WARN`(行首改成 `Fail to proxy (client side)`),`/ui/` 的内嵌资源按 `Accept-Encoding` 回 br/gzip 并带 `Vary`,管理页日志页与 `GET /logs`、`/logs/stream` 加上系统日志的等级阈值筛选。验证:Rust 345/345、`clippy --all-targets --all-features -D warnings` 与 `fmt --check` 干净、`--no-default-features` 编得过;前端 234/234 + `tsc -b` 干净;`tmp/logs_check.sh` 从 45 项扩到 **75 项全过**;浏览器里实测选 WARN 之后流重开为 `kind=error&tail=200&level=warn`、屏幕只剩 WARN 行。**
+
+- **降级只认 `esource() == Downstream`**:`src/proxy.rs` 的 `suppress_error_log` 现在两段 —— 原来那段(我们自己答出去的 4xx,非上游来源)照旧静默丢掉;新增的一段把下游来源的最终错误用 `log::warn!` 原样重打一遍(同样的错误文本、方法、URI、Host、客户端地址)再返回 `true`,pingora 自己那条 `ERROR` 就不再出现,上游与内部错误一字不动。管理页每切一次日志标签页就留下一条 `Client closed H2`,就是这个形状。
+- **实测把 h1 与 h2 分开了**:同一个 1 MiB 静态体、同一个限速中途放弃的 curl,**HTTP/1.1 那一发根本不产生代理错误**(两个级别都没有 `Fail to proxy`),h2 那一发产生 `Downstream H2Error context: cannot reserve capacity` 并落到 WARN。所以线上 journald 里成串的那一类只有走 h2 才会撞上,`docs/05` 的排障行按这个改过:客户端侧那一路不用再把 `pingora_proxy` 整个关掉,而「请求头都没读完」那一类出自 pingora 读请求那段,不经过这个钩子,仍然 `ERROR`。
+- **压缩只做管理页,是因为它绕不过去**:内容站点的压缩在 pingora 的出向流里,`/ui/` 是 axum 自己发的响应,没人替它压。入口 bundle 原样 486.87 KB / gzip 161.74 KB,手机首屏要付两次。`chosen_coding` 按 br → gzip 选(`q=` 不解析,浏览器与 curl 发的那一串都没有 `q`),`identity`、没头、认不出的都原样发;`Vary: accept-encoding` 无条件带上。每个资源每个进程只编一次:哈希文件名不可能在一次运行里变,所以按内嵌字节的指针缓存编码结果,之后是同一块 `Bytes` 的零拷贝复用(`static LazyLock<Mutex<HashMap<…>>>`,与 `src/cache.rs:2212` 同一写法)。`brotli`/`flate2` 因此从 `[dev-dependencies]` 提到 `[dependencies]` —— 两个版本(`3.5.0`/`1.1.11`)本来就在 `Cargo.lock` 里、经 pingora 进树,这一步只是声明,不多编一个编译单元。
+- **等级筛选是阈值,而且只管系统日志**:选 `warn` 同时给 ERROR 与 WARN。两处实现细节是实测逼出来的 —— ① `tail` 必须筛完再截,否则「200 行 WARN 以上」会变成「最新 200 行里剩几行算几行」;② **访问日志的行不参与筛选**,因为站点没配 `access_log.file` 时那些行是经 logger 进环的、前缀带 `INFO access`,配了 `file` 的同一行又从前缀都没有(是从盘上读回来的),按文本排级会让同一个请求因一处配置细节被筛掉。等级从行首读,自己写的行是 `[时间 级别 target]`,再打一份的行(慢请求)只有 `[级别 target]`,两种都认 —— 第一版按固定位置取第二个 token,于是把 `slow` 当成等级读,`level=error` 筛不掉它,这条现在有单测钉住。读不出级别的行(折行、依赖自己写 stderr 的行)任何阈值都留着。
+- **接口形状**:`GET /logs` 与 `/logs/stream` 收 `?level=error|warn|info|debug|all`(默认 `all`),响应与 `hello` 事件回一行生效的 `level`,写错值 `400` 并点名是哪个值;`/logs/stream` 的等级跟着每次请求走(不是服务端记住的状态),重连必须把它重新带上 —— 续传只认 `Last-Event-ID`,少带一次屏幕就从阈值悄悄变回全量,所以 URL 与请求头的拼装抽成了 `connectRequest` 并给它单独加了 4 条单测。页面只在看得见系统日志时给这个控件(`kind=access` 时参数根本不发出去),换等级与换种类一样重开流、清零游标。
+- **本机也能验了**:本机 `rustc 1.100.1` 编不过这棵树(别人的代码里 5 处 E0308/E0599,`rustfmt` 口径也不一致),之前 fmt/clippy/test 只能上真机跑;装了 `1.101.0`(`rustup toolchain install 1.101.0 --profile minimal -c rustfmt -c clippy`,11 秒)之后本机就是可信环境,这一轮的 fmt/clippy/test/e2e 全在本机完成。
+- **没做的**:周期性重发的配置告警没收敛(`audit logging is disabled` 这类每 60 秒又一条,25 行的环里占了 11 行;`real_ip_from` 过宽那条同理,要不要每个进程只说一次是策略,等用户定);`level` 不写回配置也不影响 `PUT /log/level` 那个进程级开关(两件事:一个是读侧筛选,一个是写侧音量)。
+
