@@ -21,4 +21,6 @@ sed -n 's/^Failed requests:[[:space:]]*\([0-9]*\).*/ab failed: \1/p' /tmp/x-allo
 sleep 1
 kill -TERM "$P"
 wait "$P" 2>/dev/null
-grep -iE "allocations|total:" "$LOG" | tail -4
+# mimalloc aligns the stat names, so the row is `  total     :` -- a colon glued to `total` matches
+# nothing and the script would print only the ab lines.
+grep -iE "allocations|total[[:space:]]*:" "$LOG" | tail -4

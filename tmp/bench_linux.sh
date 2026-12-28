@@ -15,14 +15,15 @@
 # Both servers get the same jobs -- serve a 4 KiB file, the same file with the access log on, proxy
 # to the same upstream plain and through a response cache, and (orbweb only) serve that same file
 # again with `server.file_cache` on -- from the same nginx upstream process, so the difference being
-# measured is the layer and nothing else. Both get 2 threads/workers per port, which is what a small
-# entry box would run -- and "per port" is the part that has to be said out loud, because a cell
-# loads one port at a time: nginx's 2 workers are shared by its five server blocks, so the port under
-# load is served by 2 of them, and orbweb's `server.threads` is the budget for *all* its listeners
-# (`Config::worker_shares` splits it across them, floor one each). The main fixture therefore asks
-# for 6 across its three listeners: 2 each, so in the cell being measured the port answering has the
-# same 2 threads nginx's answering port has. Left at 2 it would be 1/1/1 -- half a port's worth of
-# capacity against nginx, and a regression that is only the fixture.
+# measured is the layer and nothing else. Both get `THREADS` threads/workers per port (8 by default,
+# the budget this comparison runs at; export another number for another box) -- and "per port" is the
+# part that has to be said out loud, because a cell loads one port at a time: nginx's workers are
+# shared by its five server blocks, so the port under load is served by all `THREADS` of them, while
+# orbweb's `server.threads` is the budget for *all* its listeners (`Config::worker_shares` splits it
+# across them, floor one each). The main fixture therefore asks for `THREADS * 3` across its three
+# listeners: `THREADS` each, so in the cell being measured the port answering has as many threads as
+# nginx's answering port has workers. Setting the knob as a process total instead would leave a third
+# of a port's worth of capacity against nginx, and a regression that is only the fixture.
 #
 # One cell this box cannot show is a CPU *quota* below the core count: the container above is
 # uncapped, so `nproc` and the quota agree and the scheduler never throttles. To measure that shape,
@@ -31,8 +32,8 @@
 #   docker run -d --name owlinux2 --cpus 2 --platform linux/arm64 -v "$PWD":/src:ro \
 #     -e CARGO_TARGET_DIR=/target-linux rust:1-bookworm sleep infinity
 #
-# and edit the fixture's `threads:` / `worker_processes` down to the quota before the run (a `sed`ed
-# copy of this script loses its +x, so run it with `bash ./tmp/bench-8.sh`). The number in orbweb's
+# and run it with `THREADS` at the quota (`THREADS=2 bash ./tmp/bench-8.sh`) rather than editing the
+# fixture by hand (a `sed`ed copy of this script loses its +x, so run it with `bash`). The number in orbweb's
 # fixture is the total across its three listeners, so a 2-CPU quota cannot be met by the main fixture
 # at all -- 1/1/1 is already 3 threads on the floor of one each, which is over quota and a `check`
 # warning. Measure the shape on the `logged` cell instead: it is one listener with one site, so
@@ -73,6 +74,11 @@
 #     a 000-mode permission fixture: `--exclude` it.)
 #   - `apache2-utils` and `nginx` are required; `hey` is optional, and without it the percentile
 #     columns say `n/a` (`apt-get install -y apache2-utils hey`).
+#   - Run without root and nginx cannot reach its temp dirs: Debian builds nginx with the absolute
+#     `--http-proxy-temp-path=/var/lib/nginx/proxy`, which is mode 700 `www-data`, so the cache cell
+#     dies with `open() ... failed (13: Permission denied) while reading upstream` -- and `-p` does
+#     not move a path that was baked in as absolute. The two that matter are therefore set in the
+#     config below, and their directories are created up front because nginx only makes them lazily.
 #
 # On the deployment box, measuring the binary that is actually running, with real traffic still on
 # the box (4 cores, ~7 minutes, load average peaks around the core count):
@@ -86,8 +92,21 @@ RUN=${RUN:-tmp/bench}
 ROUNDS=${ROUNDS:-3}
 N=${N:-20000}
 C=${C:-50}
+# Threads for the port under load, on both servers: nginx gets it as `worker_processes`, orbweb gets
+# it per listener (see the header).
+THREADS=${THREADS:-8}
 # Which cells to run, so one row can be measured without paying for the table.
 JOBS=${JOBS:-static staticfc cachedisk logged cache proxy}
+# The h2 cells are driven by `h2load` (ab and hey are both HTTP/1.1 generators) and need a
+# certificate; the repo's throwaway one covers 127.0.0.1. `H2_THREADS` is h2load's own thread count.
+CERT=${CERT:-conf/certs/example.crt}
+KEY=${KEY:-conf/certs/example.key}
+H2_THREADS=${H2_THREADS:-8}
+RUN_H2=${RUN_H2:-1}
+# The one-per-request cells cannot carry the big `-n`: at ~25k connections/s a 60 s TIME_WAIT means
+# 200k requests want 1.5M ephemeral ports against a ~28k range, and `tcp_tw_reuse` is a root-only
+# sysctl. So the fresh-connection cells stay at `FRESH_N` while keepalive and h2 take `N`.
+FRESH_N=${FRESH_N:-20000}
 
 NGINX_STATIC=127.0.0.1:18380
 ORB_STATIC=127.0.0.1:18381
@@ -100,6 +119,12 @@ ORB_CACHE=127.0.0.1:18387
 ORB_STATIC_FC=127.0.0.1:18388
 ORB_CACHE_DISK=127.0.0.1:18389
 UPSTREAM=127.0.0.1:18390
+NGINX_H2_STATIC=127.0.0.1:18392
+ORB_H2_STATIC=127.0.0.1:18393
+NGINX_H2_PROXY=127.0.0.1:18394
+ORB_H2_PROXY=127.0.0.1:18395
+# What `check_response` and `wait_ready` ask for; the h2 block swaps them to https for its own ports.
+SCHEME=http
 
 if [ "$(uname -s)" != Linux ]; then
   printf 'bench_linux: run this in a Linux container, this is %s\n' "$(uname -s)"
@@ -111,24 +136,33 @@ command -v nginx >/dev/null || { echo 'bench_linux: nginx is missing'; exit 2; }
 # `hey` supplies the latency percentiles; `ab`'s table rounds them to whole milliseconds, which at
 # these speeds is 1 ms for everything. Optional: the columns say `n/a` without it.
 command -v hey >/dev/null || printf 'bench_linux: hey is missing (apt-get install -y hey); percentile columns will say n/a\n'
+# The h2 cells need `h2load` (Debian/Ubuntu: `nghttp2-client`) and a key nginx and orbweb can both
+# read. Without either, the h1 table still runs and the h2 section is skipped.
+[ "$RUN_H2" = 1 ] && { command -v h2load >/dev/null && [ -r "$CERT" ] && [ -r "$KEY" ] || RUN_H2=0; }
+[ "$RUN_H2" = 1 ] || printf 'bench_linux: h2 cells skipped (need h2load plus a readable CERT and KEY)\n'
 
 
 rm -rf "$RUN"
-mkdir -p "$RUN/www"
+mkdir -p "$RUN/www" "$RUN/proxy_temp" "$RUN/client_body_temp"
 # Absolute, because nginx resolves a relative `-c` and a relative `root` against its own prefix,
 # not against our working directory.
 RUN=$(cd "$RUN" && pwd)
+CERT=$(cd "$(dirname "$CERT")" && pwd)/$(basename "$CERT")
+KEY=$(cd "$(dirname "$KEY")" && pwd)/$(basename "$KEY")
 # A little over 4 KiB of text: one packet's worth of body, so the numbers are about request handling
 # and not about copying a large file.
 python3 -c "open('$RUN/www/bench.html','w').write('orbweb-vs-nginx\n' * 293)"
 
 cat > "$RUN/nginx.conf" <<CONF
 pid $RUN/nginx.pid;
-worker_processes 2;
+worker_processes $THREADS;
 error_log $RUN/nginx-error.log crit;
 events { worker_connections 8192; }
 http {
   access_log off;
+  # Absolute in Debian's build, unwritable outside root: point them at the run directory.
+  proxy_temp_path $RUN/proxy_temp;
+  client_body_temp_path $RUN/client_body_temp;
   sendfile on;
   tcp_nopush on;
   keepalive_timeout 65s;
@@ -196,9 +230,10 @@ CONF
 
 cat > "$RUN/orbweb.yaml" <<YAML
 server:
-  # Total across the three listeners below: 2 each, so the port a cell actually loads has the same
-  # 2 threads nginx's 2 workers give its port. See the header: this is the whole comparison.
-  threads: 6
+  # Total across the three listeners below: $THREADS each, so the port a cell actually loads has the
+  # same $THREADS threads nginx's $THREADS workers give its port. See the header: this is the whole
+  # comparison.
+  threads: $((THREADS * 3))
   pid_file: $RUN/orbweb.pid
   upgrade_sock: $RUN/orbweb.sock
   access_log:
@@ -249,7 +284,7 @@ YAML
 # the point of the row is orbweb against itself, not orbweb against nginx.
 cat > "$RUN/orbweb-static-fc.yaml" <<YAML
 server:
-  threads: 2
+  threads: $THREADS
   pid_file: $RUN/orbweb-static-fc.pid
   upgrade_sock: $RUN/orbweb-static-fc.sock
   access_log:
@@ -275,7 +310,7 @@ YAML
 # and thread columns of these two rows are not comparable -- the RPS column is.
 cat > "$RUN/orbweb-cache-disk.yaml" <<YAML
 server:
-  threads: 2
+  threads: $THREADS
   pid_file: $RUN/orbweb-cache-disk.pid
   upgrade_sock: $RUN/orbweb-cache-disk.sock
   access_log:
@@ -305,7 +340,7 @@ YAML
 # cells with logging off is the point of them.
 cat > "$RUN/orbweb-logged.yaml" <<YAML
 server:
-  threads: 2
+  threads: $THREADS
   pid_file: $RUN/orbweb-logged.pid
   upgrade_sock: $RUN/orbweb-logged.sock
   access_log:
@@ -325,18 +360,61 @@ sites:
         index: [bench.html]
 YAML
 
+# The h2 cells get their own process for the same reason `logged` does: `listen[].tls` is one
+# certificate pair per address and the two h2 listeners are the only TLS in the fixture. Two
+# listeners, so the budget is THREADS * 2 to keep THREADS on the port under load.
+cat > "$RUN/orbweb-h2.yaml" <<YAML
+server:
+  threads: $((THREADS * 2))
+  pid_file: $RUN/orbweb-h2.pid
+  upgrade_sock: $RUN/orbweb-h2.sock
+  access_log:
+    enabled: false
+listen:
+  - id: h2-static
+    addr: $ORB_H2_STATIC
+    tls:
+      cert: $CERT
+      key: $KEY
+      h2: true
+  - id: h2-proxy
+    addr: $ORB_H2_PROXY
+    tls:
+      cert: $CERT
+      key: $KEY
+      h2: true
+sites:
+  - name: h2-static
+    default_site: true
+    listen: [h2-static]
+    locations:
+      - path: /
+        root: $RUN/www
+        index: [bench.html]
+  - name: h2-proxy
+    default_site: true
+    listen: [h2-proxy]
+    locations:
+      - path: /
+        upstream: up
+upstreams:
+  up:
+    servers: ["$UPSTREAM"]
+YAML
+
 cleanup() {
   [ -n "${ORB:-}" ] && kill "$ORB" 2>/dev/null
   [ -n "${ORB_LOG:-}" ] && kill "$ORB_LOG" 2>/dev/null
   [ -n "${ORB_FC:-}" ] && kill "$ORB_FC" 2>/dev/null
   [ -n "${ORB_DISK:-}" ] && kill "$ORB_DISK" 2>/dev/null
-  [ -n "${NGX:-}" ] && nginx -c "$RUN/nginx.conf" -s quit 2>/dev/null
+  [ -n "${ORB_H2P:-}" ] && kill "$ORB_H2P" 2>/dev/null
+  [ -n "${NGX:-}" ] && nginx -p "$RUN" -c "$RUN/nginx.conf" -s quit 2>/dev/null
   wait 2>/dev/null
 }
 trap cleanup EXIT
 
 ulimit -n 65536 2>/dev/null || true
-nginx -c "$RUN/nginx.conf" & NGX=$!
+nginx -p "$RUN" -c "$RUN/nginx.conf" & NGX=$!
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$UPSTREAM/bench.html" 2>/dev/null && break; sleep 0.25; done
 "$BIN" run -c "$RUN/orbweb.yaml" > "$RUN/orbweb.log" 2>&1 & ORB=$!
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_STATIC/bench.html" 2>/dev/null && break; sleep 0.25; done
@@ -346,6 +424,11 @@ for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_LOGGED/bench.html
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_STATIC_FC/bench.html" 2>/dev/null && break; sleep 0.25; done
 "$BIN" run -c "$RUN/orbweb-cache-disk.yaml" > "$RUN/orbweb-cache-disk.log" 2>&1 & ORB_DISK=$!
 for _ in $(seq 40); do curl -sS -m 2 -o /dev/null "http://$ORB_CACHE_DISK/" 2>/dev/null && break; sleep 0.25; done
+if [ "$RUN_H2" = 1 ]; then
+  # Its own `if`, because `A && B &` backgrounds a subshell and then `$!` is the subshell, which is
+  # not the process `cleanup` has to stop.
+  "$BIN" run -c "$RUN/orbweb-h2.yaml" > "$RUN/orbweb-h2.log" 2>&1 & ORB_H2P=$!
+fi
 
 # Both must actually serve the same bytes, or the comparison is between a response and an error.
 want_same() {
@@ -363,6 +446,43 @@ want_same "$ORB_STATIC" "$ORB_STATIC_FC"
 want_same "$ORB_CACHE" "$ORB_CACHE_DISK"
 
 median() { sort -n | awk '{a[NR]=$1} END{if (NR==0) print "n/a"; else print a[int((NR+1)/2)]}'; }
+# `h2load` 1.59 reports throughput on the `finished in …, N req/s, …` line and request time as a
+# min/max/mean/sd table with no percentile block (that was the pre-1.30 layout), so the h2 columns
+# are min/mean/max and the percentiles of this section simply do not exist -- `hey` cannot fill
+# them either, because hey is an HTTP/1.1 generator like ab.
+run_h2() { # run_h2 LABEL EXTRA URL -> "<rps> <min_ms> <mean_ms> <max_ms> <failed>"
+  local label=$1 extra=$2 out=$RUN/$1.h2load
+  # No verification flag: `h2load` has none (`-k` is nghttp's, not h2load's, and h2load rejects it
+  # as an invalid option) because it does not verify the peer at all -- which is what lets the
+  # repo's self-signed fixture certificate stand in for a real one here.
+  h2load -n "$N" -c "$C" -t "$H2_THREADS" $extra "$3" > "$out" 2>&1 || true
+  awk 'function ms(v, u) { u = v; gsub(/[0-9.]/, "", u); v += 0
+                          if (u == "ns") return v / 1000000
+                          if (u == "us") return v / 1000
+                          if (u == "s") return v * 1000
+                          return v }   # already ms
+       /^finished in/ { n = split($0, parts, ", ")
+                        for (i = 1; i <= n; i++) if (parts[i] ~ /req\/s/) { sub(/ req\/s.*/, "", parts[i]); rps = parts[i] } }
+       /^requests:/ { if (match($0, /[0-9]+ failed/)) failed = substr($0, RSTART, RLENGTH - 7) + 0 }
+       /^time for request:/ { mn = ms($4); mx = ms($5); mean = ms($6) }
+       END { printf "%.2f %.3f %.3f %.3f %s\n", (rps ? rps : 0), mn, mean, mx, (failed ? failed : 0) }' "$out"
+}
+
+# What a TLS port actually negotiated: `2` for h2, `1.1` for HTTP/1.1 over the same socket. Checked
+# before the run so a server that silently answers h1 cannot be read as an h2 number.
+alpn_of() { curl -sk -o /dev/null -w '%{http_version}' --http2 "https://$1$BENCH_PATH" 2>/dev/null; }
+# The four h2 ports: the same fixture check over TLS, then the ALPN assertion, so a port that
+# answers HTTP/1.1 despite the configuration cannot be read as an h2 number further down.
+if [ "$RUN_H2" = 1 ]; then
+  TLS=1 SCHEME=https
+  for host in "$NGINX_H2_STATIC" "$ORB_H2_STATIC" "$NGINX_H2_PROXY" "$ORB_H2_PROXY"; do
+    wait_ready "$host"
+    version=$(alpn_of "$host")
+    [ "$version" = 2 ] || { printf 'bench_linux: https://%s negotiated HTTP/%s, not h2\n' "$host" "$version" >&2; exit 2; }
+    printf 'bench_linux: https://%s negotiated h2\n' "$host" >&2
+  done
+  TLS= SCHEME=http
+fi
 
 # ab's percentile table is whole milliseconds, which at these speeds is 1 ms for everything; the
 # mean per-request time on the summary lines has three decimals, so that is the latency number worth
@@ -436,7 +556,8 @@ cpu_budget() { # effective CPUs: the smaller of the affinity mask and the cgroup
 }
 
 printf 'box: %s, %s cores, CPU budget %s, %s\n' "$(uname -sr)" "$(nproc)" "$(cpu_budget)" "$(sed -n 's/^model name[[:space:]]*:[[:space:]]*\(.*\)/\1/p' /proc/cpuinfo | head -1)"
-printf 'load: ab -n %s -c %s, %s rounds per cell\n' "$N" "$C" "$ROUNDS"
+printf 'load: ab -n %s -c %s (one-per-request cells capped at %s), %s rounds per cell, %s threads per port\n' \
+  "$N" "$C" "$FRESH_N" "$ROUNDS" "$THREADS"
 # stderr stays out of this: a `check` warning (an over-quota thread count is one) would otherwise
 # land in the header line where the "configuration is valid" tail was meant to be.
 printf 'servers: nginx %s, orbweb %s\n' "$(nginx -v 2>&1 | sed 's|.*/||')" "$($BIN check -c "$RUN/orbweb.yaml" 2>/dev/null | tail -1 | cut -c1-40)"
@@ -447,7 +568,8 @@ for job in $JOBS; do
   for mode in fresh keepalive; do
     extra=""
     label_conns="one per request"
-    if [ "$mode" = keepalive ]; then extra="-k"; label_conns="keepalive"; fi
+    AB_N=$FRESH_N
+    if [ "$mode" = keepalive ]; then extra="-k"; label_conns="keepalive"; AB_N=$N; fi
     for server in nginx orbweb; do
       # These rows have no nginx side: each is the same server with one key on and off.
       case "$job" in staticfc | cachedisk) [ "$server" = nginx ] && continue ;; esac
@@ -484,4 +606,41 @@ for job in $JOBS; do
   done
 done
 
-printf '\nraw ab output: %s/*.ab\n' "$RUN"
+if [ "$RUN_H2" = 1 ]; then
+  printf '\n## h2 (`h2load -n %s -c %s -t %s`, median of %s rounds)\n\n' "$N" "$C" "$H2_THREADS" "$ROUNDS"
+  printf 'The h1 rows are the same generator (`h2load --h1`) against the same four TLS ports, so\n'
+  printf 'the h2-vs-h1 delta has no load generator inside it; it is not the ab number from the table\n'
+  printf 'above. nginx answers h2 with `http2_max_concurrent_streams` 128, orbweb with pingora and\n'
+  printf 'the h2 crate default of 100 -- a layer difference, not a fixture one.\n\n'
+  printf '| server | job | protocol | RPS (median of %s) | min ms | mean ms | max ms | failed | RSS MiB | threads |\n' "$ROUNDS"
+  printf '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n'
+  for job in static proxy; do
+    for proto in h2 h1; do
+      # `--h1`, not `--http1`: that is what h2load 1.59 calls it (`--http1` is rejected as an
+      # unrecognized option, and an unusable invocation reads as a zero-throughput row).
+      extra=""; [ "$proto" = h1 ] && extra="--h1"
+      for server in nginx orbweb; do
+        case "$server/$job" in
+          nginx/static) host=$NGINX_H2_STATIC; pat='nginx: (master|worker)';;
+          nginx/proxy)  host=$NGINX_H2_PROXY;  pat='nginx: (master|worker)';;
+          orbweb/static) host=$ORB_H2_STATIC; pat="$BIN run -c $RUN/orbweb-h2.yaml";;
+          orbweb/proxy)  host=$ORB_H2_PROXY;  pat="$BIN run -c $RUN/orbweb-h2.yaml";;
+        esac
+        rps_list=""; last=""
+        for _ in $(seq "$ROUNDS"); do
+          last=$(run_h2 "$job-$proto-$server" "$extra" "https://$host$BENCH_PATH")
+          rps_list="$rps_list ${last%% *}"
+          sleep 1
+        done
+        med=$(printf '%s\n' $rps_list | median)
+        # The first field of `$last` is the per-round RPS, which the median column already carries.
+        read -r _ mn mean mx failed <<< "$last"
+        printf '| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+          "$server" "$job" "$proto" "$med" "$mn" "$mean" "$mx" "$failed" \
+          "$(rss_mib "$pat")" "$(threads "$pat")"
+      done
+    done
+  done
+fi
+
+printf '\nraw ab output: %s/*.ab, raw h2load output: %s/*.h2load\n' "$RUN" "$RUN"
