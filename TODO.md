@@ -282,6 +282,7 @@
 ## 6. 可观测性与运维
 
 这一节的逐轮记录(6.1–6.49:改了什么、怎么复验、基准数字)搬到根目录的 [WORKLOG.md](WORKLOG.md)。它占这份文件的四分之三体积且只增不减,把待决策表与里程碑表埋到十几屏之下;节号沿用,设计文档里的「见 6.x」都指 WORKLOG.md 的同名小节,新的验证记录也追加到那里。这份文件只留三样:进度勾选、待决策(需拍板)、里程碑。
+- [ ] **客户端断流那一类 `Fail to proxy (client side)` 降成 `debug`**(2026-12-29 定,下次处理)。落点 `src/proxy.rs` 的 `suppress_error_log`(现在 `is_client_side` 那支打 `warn!`),改一行 + 上面那段注释 + `docs/05` 的口径 + `tmp/logs_check.sh` 里钉 WARN 的断言。定这一条的依据是上线后的实数(见 [WORKLOG.md](WORKLOG.md) 6.82):安静窗口 5 分钟 5 条,每一条都对着**成功的**访问行 —— 管理页 `GET /logs/stream` 是 `200` 且已送 56907 字节(`ut=0.000`,那条流是 orbweb 自己吐的,切标签页/刷新就重开);`ws.rust-doc.com` 的 `GET /api/room/join/…` 是 `101`、rt 135s/125s、`attempts=1`、`ut==rt`,源站全程正常,访客只是走开了。浏览器侧不会报失败:EventSource 的关闭与自动重连是页面自己的事,WebSocket 正常结束也不是 console 错误。同一件事在访问行里已经有 `err="Downstream …"` 一格(`orbweb-ui.log` 2350 条成功行里 68 条、`rust_ws.log` 26 条里 2 条),降成 `debug` 之后访问行照旧,信息不丢。
 
 ## 7. 验证方案
 
