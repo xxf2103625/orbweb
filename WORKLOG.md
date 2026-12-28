@@ -1864,5 +1864,6 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **`/readyz` 的证据**:`/readyz` → `200 ready`;`/readyz/details` → `critical_upstreams: ["manju-api","rust-ws-api","rust-ws-room"]` 加每个站点的 upstream 健康位。**503 那一支没实测** —— 要验得停掉一个真后端,不值当为它动 8188/9080。
 - **探针改了**(`tmp/deploy_probe.sh`):公网 `18080` 的期望从 `200` 改成 `000`,新增 `pui` 打 `https://orbweb.$DOMAIN/healthz` 期望 `200`(这条跟着 fd 交接走,比原来的管理口那条更有意义)。结果:p80host 220/220、p80ip 220/220、**p443 215/220(5 次 `000`,全在两次交接的窗口里)**、pui 75/220(前 144 次 `000` 是证书还没签下来,另有 1 次 `502` 在交接瞬间管理口没人接)、p18080 197/220 是 `000` + 23 次 `200`(旧进程松手前的尾巴)。
 - **复验**(全部从公网机器打 `103.150.181.145`,绕开本机代理):`POST /login` → `{"ok":true,"via":"session","csrf":…}`;带 cookie `GET /whoami` → `via: session` + 真客户端地址;`/ui/` 200 / 1304 B;`/status` 无凭据 401、带 Bearer 200;`http://orbweb.backrun.cn/` → `301 https://orbweb.backrun.cn/`;`127.0.0.1:18080/healthz` 200 而 `103.150.181.145:18080/healthz` 连不上。
-- **没做的**:`/readyz` 的 503 支路没实测;`metrics_token` 仍空(要抓 `/metrics` 的进程得用管理口令或给它单独一个);`/ui/` 对公网全开,拦事的只有口令,没加 `access` 白名单。
+- **保持全开(已定)**:`orbweb-ui` 站点不写 `access:`,`[]` = 任何来源都放行,`/ui/` 与 API 对公网开放,拦事的只有口令与那 10 次/60 秒的每来源失败预算。拦得住扫描器的白名单要写成 `allow: <IP/32>` + `deny: all` 两条(一条都没命中是**放行**,只写 `allow` 不成白名单),热加载就能加,哪天想收随时收。
+- **没做的**:`/readyz` 的 503 支路没实测;`metrics_token` 仍空(要抓 `/metrics` 的进程得用管理口令或给它单独一个)。
 
