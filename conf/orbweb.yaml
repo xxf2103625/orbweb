@@ -13,6 +13,12 @@ server:
   daemon: false
   pid_file: /tmp/orbweb.pid
   upgrade_sock: /tmp/orbweb.sock
+  # Extension -> Content-Type table for static files, in nginx's `mime.types` format. When that
+  # file is not there the binary's own copy (compiled in from conf/mime.types) answers, so nothing
+  # has to be installed for a container to work. Edit the file, then `orbweb reload` -- no
+  # `--upgrade`. An extension the table does not list is served as application/octet-stream.
+  # `orbweb check` prints which table is in use.
+  mime_types: /etc/orbweb/mime.types
   error_log: /tmp/orbweb_error.log
   grace_period: 15s
   # Total attempts per request including the first one, so 1 means "no retries" and 0 is

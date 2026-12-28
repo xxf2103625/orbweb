@@ -1097,6 +1097,7 @@ mod tests {
             sites: Vec::new(),
             files: Vec::new(),
             includes: Vec::new(),
+            mime: crate::mime::MimeTable::builtin_arc(),
         }
     }
 

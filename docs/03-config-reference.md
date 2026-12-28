@@ -49,7 +49,7 @@
 
 ```text
 orbweb: conf/orbweb.yaml: unknown field `servr`, expected one of `server`, `include`, `listen`, `upstreams`, `sites`
-orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `keepalive_time`, `watch_config`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
+orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `mime_types`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `keepalive_time`, `watch_config`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
 orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of `rate`, `burst`, `key`, `concurrent`, `status`, `retry_after` at line 4 column 7
 ```
 
@@ -60,7 +60,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 ## `server:`
 
-进程级设置,喂给 pingora 的 `ServerConf`。除 `access_log`/`cache`/`admin` 外全在结构指纹里。
+进程级设置,喂给 pingora 的 `ServerConf`。除 `access_log`/`cache`/`admin`/`mime_types` 外全在结构指纹里。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
@@ -68,6 +68,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `daemon` | bool | `false` | 无 | `--upgrade` |
 | `pid_file` | 路径 | 未配 = `/tmp/orbweb.pid`(`DEFAULT_PID_FILE`) | 无校验;`orbweb reload` 靠它找进程 | `--upgrade` |
 | `upgrade_sock` | 路径 | 未配 = `/tmp/orbweb.sock`(`DEFAULT_UPGRADE_SOCK`) | orbweb 在**给旧进程发信号之前**预检 pingora 接收端的三条硬约束:父目录要存在且可写、路径 ≤107 字节、那个名字上不能是普通文件(pingora 会**无条件 `unlink`** 它)—— 不满足就退出并说明是哪一条,旧进程原样继续服务,而不是 panic 在它排空的路上。旁边另建一个 `<path>.lock`(0600,内容为空)把两次交接隔开,同一时刻只有一个 `--upgrade` 在交接。建出来的 socket 本身是 pingora 给的 `0666`(本机任何用户都能连上去收走监听 fd),所以路径要放在服务用户自己的目录下。只被 `--upgrade` 用 | `--upgrade` |
+| `mime_types` | 路径 | 未配 = `/etc/orbweb/mime.types`(`DEFAULT_MIME_TYPES`) | 那个文件**不存在**时安静地用编进二进制的同一份(`conf/mime.types`,127 个扩展名),所以容器与开发机上什么都不用配;**自己指的路径**不存在 → error(写了路径却读了另一张表,就是「写了没生效」);读得到但解析不过 → error 并点名行号;空串 = 只用编进来的那份。相对路径按入口文件的目录算。格式与三条口径见下面「扩展名 → `Content-Type`」 | 热加载 |
 | `error_log` | 路径 | 未配 = stderr | 无校验;只在 `daemon: true` 时被 pingora 读,前景模式会 warn | `--upgrade` |
 | `user` | 字符串 | 未配 = 不换账号 | 无校验;只在 `daemon: true` 时生效 | `--upgrade` |
 | `group` | 字符串 | 未配 = 不换组 | 同上 | `--upgrade` |
@@ -84,6 +85,16 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [WORKLOG.md](../WORKLOG.md) 的 6.18) | `--upgrade` |
 | `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 启动 |
 | `auto_tls` | 映射 | 未配 = 不自动签发 | 见 `server.auto_tls` | 启动 |
+
+### 扩展名 → `Content-Type`
+
+静态响应的类型不看文件内容,只看**扩展名**,而那张表是一个可以拿在手里改的文件:默认 `/etc/orbweb/mime.types`,格式与 nginx 的 `/etc/nginx/mime.types` 一致(一行一个类型,后面跟它的所有扩展名,分号结束;`types { }` 外壳、`#` 注释、`.css` 与 `css` 等价、大小写不敏感都认),所以那份文件可以直接抄过来。仓库里 [`conf/mime.types`](../conf/mime.types) 就是编进二进制的那一份,部署时抄到默认路径即可;改完 `orbweb reload`(或 SIGHUP)就换表。三条与 nginx 不同的口径:
+
+- 表里没有的扩展名(以及没有扩展名的文件)一律 `application/octet-stream`。nginx 的 `default_type` 默认是 `text/plain`,那是个**会渲染**的猜测:一个改名成 `.html` 的上传文件会被当页面跑。未知类型让浏览器下载。
+- 类型串**原样**进响应头,所以 `text/plain; charset=utf-8 txt;` 直接可用。nginx 把字符集放在另一个指令 `charset` 里(还配 `charset_types` 决定给哪些类型加),这里没有那两个指令。
+- 同一个扩展名写两遍,后面那行赢(与 nginx 一致)。
+
+表是配置的一部分:随配置加载解析进内存,跟站点表同一次原子替换,所以一次 reload 里「新的路由」与「新的类型表」是同一瞬间生效的。解析不过(少一个分号也算)是**配置错误**:整次启动或 reload 被拒、报错点名行号,正在用的那张表原样继续服务 —— 一张半截的表意味着全站资源都变成下载,那比启动失败难查。`orbweb check` 打一行 `mime types <路径> (N extension(s))`,说清现在用的是哪一张。完整说明见 [04-features.md](04-features.md) 的「扩展名 → `Content-Type`」。
 
 ### `server.access_log`
 

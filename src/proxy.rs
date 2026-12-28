@@ -2215,7 +2215,7 @@ async fn serve_file(
     // client that never asked for them.
     let varies = !location.codings.none()
         && (precompressed.is_some()
-            || staticfile::compressible(staticfile::content_type(path), meta.len));
+            || staticfile::compressible(files.mime.content_type(path), meta.len));
     let (mut header, outcome) = {
         let req = session.req_header();
         let info = RequestInfo {
@@ -2226,7 +2226,8 @@ async fn serve_file(
         // 排版从缓存里拿。校验符按真正发出去的那份字节算(可能是 sidecar 的 fstat),类型按被它
         // 代表的那个名字说:客户端解开的是它要的那个文件。
         let template = files.header_template_as(served, path, &meta);
-        let mut header = staticfile::response_header(path, &meta, &info, Some(&template));
+        let mut header =
+            staticfile::response_header(path, &meta, &info, Some(&template), &files.mime);
         if let Some(coding) = precompressed {
             header.insert_header(header::CONTENT_ENCODING, coding).ok();
         }

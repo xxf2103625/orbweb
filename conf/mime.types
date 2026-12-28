@@ -1,0 +1,119 @@
+# orbweb 的扩展名 → Content-Type 表。格式与 nginx 的 /etc/nginx/mime.types 一致:
+# 一行一个类型,后面跟它的所有扩展名,以分号结束;# 之后是注释;大小写不敏感。
+#
+# 这个文件是给人改的。改完 `orbweb reload`(或 SIGHUP)就生效,不用 `--upgrade`,
+# 也不用重启进程 —— 表在配置加载时解析进内存,换表与站点表同一次原子替换。
+# 解析失败(SIGHUP 时)整次 reload 一起被拒,正在用的那张表不动。
+#
+# 几条与 nginx 不同的地方,都是刻意的:
+#   * 表里没有的扩展名一律 `application/octet-stream`(nginx 的默认是 `text/plain`)。
+#     未知类型让浏览器下载而不是替你猜,免得一个改名成 `.html` 的上传文件被当页面渲染。
+#   * 类型串原样发出去,所以可以直接写 `text/plain; charset=utf-8 txt;`。
+#     nginx 把字符集放在另一个指令 `charset` 里,这里没有那个指令。
+#   * 同一个扩展名写两遍,后面那行赢(与 nginx 一致)。
+#   * 扩展名前面点不点都行,`.css` 和 `css` 是一回事。
+#
+# 想换一份:把它复制到别处改,配置里 `server.mime_types: /path/to/mine.types` 指过去。
+# 这个路径不存在时用二进制里编好的同一份(内容就是本文件),所以删掉它也不会全站变成下载。
+types {
+    text/css                            css;
+    text/csv                            csv;
+    text/html                           htm html shtml;
+    text/javascript                     js mjs;
+    text/markdown                       md;
+    text/mathml                         mml;
+    text/plain                          txt;
+    text/vnd.sun.j2me.app-descriptor    jad;
+    text/vnd.wap.wml                    wml;
+    text/x-component                    htc;
+    text/xml                            xml;
+    text/yaml                           yaml yml;
+    image/avif                          avif;
+    image/gif                           gif;
+    image/jpeg                          jpeg jpg;
+    image/png                           png;
+    image/svg+xml                       svg svgz;
+    image/tiff                          tif tiff;
+    image/vnd.wap.wbmp                  wbmp;
+    image/webp                          webp;
+    image/x-icon                        ico;
+    image/x-jng                         jng;
+    image/x-ms-bmp                      bmp;
+    audio/midi                          kar mid midi;
+    audio/mpeg                          mp3;
+    audio/ogg                           ogg;
+    audio/x-m4a                         m4a;
+    audio/x-realaudio                   ra;
+    video/3gpp                          3gp 3gpp;
+    video/mp2t                          ts;
+    video/mp4                           mp4;
+    video/mpeg                          mpeg mpg;
+    video/quicktime                     mov;
+    video/webm                          webm;
+    video/x-flv                         flv;
+    video/x-m4v                         m4v;
+    video/x-mng                         mng;
+    video/x-ms-asf                      asf asx;
+    video/x-ms-wmv                      wmv;
+    video/x-msvideo                     avi;
+    font/otf                            otf;
+    font/ttf                            ttf;
+    font/woff                           woff;
+    font/woff2                          woff2;
+    application/atom+xml                atom;
+    application/geo+json                geojson;
+    application/java-archive            ear jar war;
+    application/json                    json map;
+    application/mac-binhex40            hqx;
+    application/manifest+json           webmanifest;
+    application/msword                  doc;
+    application/octet-stream            bin deb dll dmg exe img iso msi msm msp;
+    application/pdf                     pdf;
+    application/postscript              ai eps ps;
+    application/rss+xml                 rss;
+    application/rtf                     rtf;
+    application/toml                    toml;
+    application/vnd.apple.mpegurl       m3u8;
+    application/vnd.google-earth.kml+xml kml;
+    application/vnd.google-earth.kmz    kmz;
+    application/vnd.ms-excel            xls;
+    application/vnd.ms-fontobject       eot;
+    application/vnd.ms-powerpoint       ppt;
+    application/vnd.oasis.opendocument.graphics odg;
+    application/vnd.oasis.opendocument.presentation odp;
+    application/vnd.oasis.opendocument.spreadsheet ods;
+    application/vnd.oasis.opendocument.text odt;
+    application/vnd.openxmlformats-officedocument.presentationml.presentation pptx;
+    application/vnd.openxmlformats-officedocument.spreadsheetml.sheet xlsx;
+    application/vnd.openxmlformats-officedocument.wordprocessingml.document docx;
+    application/vnd.wap.wmlc            wmlc;
+    application/wasm                    wasm;
+    application/x-7z-compressed         7z;
+    application/x-cocoa                 cco;
+    application/x-java-archive-diff     jardiff;
+    application/x-java-jnlp-file        jnlp;
+    application/x-makeself              run;
+    application/x-perl                  pl pm;
+    application/x-pilot                 pdb prc;
+    application/x-rar-compressed        rar;
+    application/x-redhat-package-manager rpm;
+    application/x-sea                   sea;
+    application/x-shockwave-flash       swf;
+    application/x-stuffit               sit;
+    application/x-tcl                   tcl tk;
+    application/x-x509-ca-cert          crt der pem;
+    application/x-xpinstall             xpi;
+    application/xhtml+xml               xhtml;
+    application/xspf+xml                xspf;
+    application/zip                     zip;
+
+    # 压缩与归档:nginx 那份文件里一个都没有(它比这些格式老),而 orbweb 的预压缩边车
+    # (.gz / .br / .zst)除了当 `index.html` 的替身发出去,也有人会直接下载那个名字 ——
+    # 那时类型说的是文件自己,不是它描述的那个页面。
+    application/gzip                    gz;
+    application/zstd                    zst;
+    application/brotli                  br;
+    application/x-bzip2                 bz2;
+    application/x-xz                    xz;
+    application/x-tar                   tar;
+}

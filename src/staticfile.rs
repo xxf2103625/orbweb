@@ -25,6 +25,8 @@ use http::{HeaderMap, StatusCode};
 use pingora::http::ResponseHeader;
 use regex::Regex;
 
+use crate::mime::MimeTable;
+
 /// File serving settings of one location.
 #[derive(Debug)]
 pub struct StaticSite {
@@ -58,6 +60,12 @@ pub struct StaticSite {
     pub resolve_cache: ResolveCache,
     /// 同一个文件的响应头排版,见 [`HeaderTemplate`]。
     pub header_cache: HeaderCache,
+    /// 扩展名 → `Content-Type` 的表(`server.mime_types` 那个文件读进来的那份)。
+    ///
+    /// 每个 location 持一份 `Arc` 而不是进程共用一张全局表:它跟着站点表同一次原子替换,所以一次
+    /// reload 里新路由和新表是同一瞬间生效的,而 `orbweb check` 与 `POST /check/site` 解析一份候选
+    /// 配置时不会顺手把正在服务的那张换掉。
+    pub mime: Arc<MimeTable>,
 }
 
 /// 一个文件的响应头里那些「要格式化」的值。
@@ -75,7 +83,7 @@ pub struct HeaderTemplate {
     meta: FileMeta,
     etag: String,
     last_modified: String,
-    content_type: &'static str,
+    content_type: Arc<str>,
     length: String,
 }
 
@@ -124,12 +132,12 @@ static COMPRESSIBLE_MIME: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 impl HeaderTemplate {
-    fn of(path: &Path, meta: &FileMeta) -> Self {
+    fn of(path: &Path, meta: &FileMeta, mime: &MimeTable) -> Self {
         Self {
             meta: *meta,
             etag: etag(meta),
             last_modified: last_modified(meta),
-            content_type: content_type(path),
+            content_type: mime.content_type_arc(path),
             length: meta.len.to_string(),
         }
     }
@@ -445,7 +453,7 @@ impl StaticSite {
         {
             return hit;
         }
-        let fresh = Arc::new(HeaderTemplate::of(described_as, meta));
+        let fresh = Arc::new(HeaderTemplate::of(described_as, meta, &self.mime));
         self.header_cache.put(key, fresh.clone());
         fresh
     }
@@ -667,15 +675,6 @@ pub fn describe_variant(header: &mut ResponseHeader, coding: &str) {
     }
 }
 
-/// What a file at this name is: the extension's guess, `application/octet-stream` when nothing
-/// matches. Also the type a precompressed sidecar has to claim, since what the client decodes is
-/// the file it asked for, not the `.gz` it was served.
-pub fn content_type(path: &Path) -> &'static str {
-    mime_guess::from_path(path)
-        .first_raw()
-        .unwrap_or("application/octet-stream")
-}
-
 /// A template cache key: the bytes being sent and the name they are described by, either one of
 /// which can change the header on its own. A path separator cannot appear in an OS string, so the
 /// NUL between them cannot be mistaken for part of either name.
@@ -723,12 +722,13 @@ pub fn response_header(
     meta: &FileMeta,
     req: &RequestInfo,
     template: Option<&HeaderTemplate>,
+    mime: &MimeTable,
 ) -> ResponseHeader {
     let built;
     let t = match template.filter(|t| t.meta == *meta) {
         Some(t) => t,
         None => {
-            built = HeaderTemplate::of(path, meta);
+            built = HeaderTemplate::of(path, meta, mime);
             &built
         }
     };
@@ -760,7 +760,7 @@ pub fn response_header(
     header.append_header("ETag", etag).ok();
     header.append_header("Last-Modified", &t.last_modified).ok();
     header
-        .append_header(http::header::CONTENT_TYPE, t.content_type)
+        .append_header(http::header::CONTENT_TYPE, t.content_type.as_ref())
         .ok();
     header
         .append_header(http::header::CONTENT_LENGTH, &t.length)
@@ -1250,7 +1250,18 @@ mod tests {
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
+            mime: MimeTable::builtin_arc(),
         }
+    }
+
+    /// 测试用的 [`response_header`]:类型表用编进二进制的那份,断言才只写它们真正在查的那四样。
+    fn header_for(
+        path: &Path,
+        meta: &FileMeta,
+        req: &RequestInfo<'_>,
+        template: Option<&HeaderTemplate>,
+    ) -> ResponseHeader {
+        response_header(path, meta, req, template, &MimeTable::default())
     }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -1369,6 +1380,7 @@ mod tests {
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
+            mime: MimeTable::builtin_arc(),
         };
         // The location prefix is replaced by the base, not looked for inside it.
         let decision = alias.decide("/static", &request("/static/a.txt", &none));
@@ -1407,6 +1419,7 @@ mod tests {
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
+            mime: MimeTable::builtin_arc(),
         };
         let decision = alias.decide("/my%20dir", &request("/my%20dir/a.txt", &none));
         assert!(
@@ -1464,6 +1477,7 @@ mod tests {
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
+            mime: MimeTable::builtin_arc(),
         };
         assert!(matches!(
             no_base.decide("/x", &request("/a.txt", &none)),
@@ -1588,6 +1602,7 @@ mod tests {
             base_canon: OnceLock::new(),
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
+            mime: MimeTable::builtin_arc(),
         };
         let decision = aliased.decide("/static", &request("/static/empty", &none));
         assert!(
@@ -1830,7 +1845,7 @@ mod tests {
         assert_eq!(meta.len, 5);
         let none = HeaderMap::new();
 
-        let resp = response_header(&html, &meta, &request("/page.html", &none), None);
+        let resp = header_for(&html, &meta, &request("/page.html", &none), None);
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(header_of(&resp, "ETag"), Some(etag(&meta).as_str()));
         assert_eq!(header_of(&resp, "Content-Length"), Some("5"));
@@ -1846,16 +1861,47 @@ mod tests {
             ("noextension", "application/octet-stream"),
         ] {
             let path = sandbox.write(name, "x");
-            let resp = response_header(&path, &meta_of(&path), &request("/x", &none), None);
+            let resp = header_for(&path, &meta_of(&path), &request("/x", &none), None);
             assert_eq!(header_of(&resp, "Content-Type"), Some(want), "{name}");
         }
 
         // A `Range` never changes this header; the caller turns it into a 206 or a 416.
         let ranged = headers(&[("range", "bytes=0-2")]);
-        let resp = response_header(&html, &meta, &request("/page.html", &ranged), None);
+        let resp = header_for(&html, &meta, &request("/page.html", &ranged), None);
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(header_of(&resp, "Content-Length"), Some("5"));
         assert!(resp.headers.get("Content-Range").is_none());
+    }
+
+    /// 类型来自那张可以改的表,不是编译期猜的:换一张表,同一个文件名的响应头就跟着换。这是
+    /// 「改完 `/etc/orbweb/mime.types`,`orbweb reload` 就生效」在代码里的落点 —— 连每文件那份
+    /// 响应头排版缓存(`header_template_as`)也得跟着新表走,不然改了文件却仍是旧类型。
+    #[test]
+    fn an_edited_table_changes_what_a_file_is_served_as() {
+        let sandbox = Sandbox::new("mime-table");
+        let css = sandbox.write("style.css", "a{}");
+        let meta = meta_of(&css);
+        let none = HeaderMap::new();
+        let ask = |mime: &MimeTable| {
+            let resp = response_header(&css, &meta, &request("/style.css", &none), None, mime);
+            header_of(&resp, "Content-Type")
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(ask(&MimeTable::default()), "text/css");
+
+        // 有人把 css 改成 `text/plain`(比如想让浏览器把样式表当文本显示而不是渲染)。
+        let edited = crate::mime::parse("text/plain css;\n", "edited.types").expect("parses");
+        assert_eq!(ask(&edited), "text/plain");
+
+        let mut site = site_at(&sandbox.dir, false, &[]);
+        site.mime = Arc::new(edited);
+        let tpl = site.header_template_as(&css, &css, &meta);
+        assert_eq!(&*tpl.content_type, "text/plain");
+        // 同一个 site 再问一次走的是缓存,答案还得是同一条。
+        let again = site.header_template_as(&css, &css, &meta);
+        assert!(Arc::ptr_eq(&tpl, &again), "排版缓存要命中");
+        assert_eq!(&*again.content_type, "text/plain");
     }
 
     /// `If-Match` and `If-Unmodified-Since` are the preconditions that decide whether a request
@@ -1868,7 +1914,7 @@ mod tests {
         let meta = meta_of(&html);
         let ours = etag(&meta);
         let ask = |pairs: &[(&str, &str)]| {
-            response_header(&html, &meta, &request("/page.html", &headers(pairs)), None)
+            header_for(&html, &meta, &request("/page.html", &headers(pairs)), None)
         };
 
         assert_eq!(
@@ -1911,7 +1957,7 @@ mod tests {
         );
 
         let since = {
-            let whole = response_header(&html, &meta, &request("/page.html", &headers(&[])), None);
+            let whole = header_for(&html, &meta, &request("/page.html", &headers(&[])), None);
             header_of(&whole, "Last-Modified")
                 .expect("the whole-file answer carries Last-Modified")
                 .to_string()
@@ -2002,7 +2048,7 @@ mod tests {
             "  \"5-1700000000\"  ",
         ] {
             let headers = headers(&[("if-none-match", given)]);
-            let resp = response_header(path, &meta, &request("/x/page.html", &headers), None);
+            let resp = header_for(path, &meta, &request("/x/page.html", &headers), None);
             assert_eq!(resp.status, StatusCode::NOT_MODIFIED, "{given}");
             // A 304 has no body, so it must not claim a length.
             assert!(resp.headers.get("Content-Length").is_none());
@@ -2015,31 +2061,31 @@ mod tests {
             "5-1700000000",
         ] {
             let headers = headers(&[("if-none-match", given)]);
-            let resp = response_header(path, &meta, &request("/x/page.html", &headers), None);
+            let resp = header_for(path, &meta, &request("/x/page.html", &headers), None);
             assert_eq!(resp.status, StatusCode::OK, "{given}");
         }
 
         // `Last-Modified` round-trips, so a client echoing it back gets a 304.
         let fresh = headers(&[("if-modified-since", &date_of(1_700_000_000))]);
         assert_eq!(
-            response_header(path, &meta, &request("/x/page.html", &fresh), None).status,
+            header_for(path, &meta, &request("/x/page.html", &fresh), None).status,
             StatusCode::NOT_MODIFIED
         );
         let newer = headers(&[("if-modified-since", &date_of(1_700_000_042))]);
         assert_eq!(
-            response_header(path, &meta, &request("/x/page.html", &newer), None).status,
+            header_for(path, &meta, &request("/x/page.html", &newer), None).status,
             StatusCode::NOT_MODIFIED
         );
         let stale = headers(&[("if-modified-since", &date_of(1_699_999_999))]);
         assert_eq!(
-            response_header(path, &meta, &request("/x/page.html", &stale), None).status,
+            header_for(path, &meta, &request("/x/page.html", &stale), None).status,
             StatusCode::OK
         );
         // Unparseable dates are ignored rather than answered with a 304.
         for value in ["nonsense", "0", "Wed, 32 Dec 2026 99:99:99 GMT"] {
             let headers = headers(&[("if-modified-since", value)]);
             assert_eq!(
-                response_header(path, &meta, &request("/x/page.html", &headers), None).status,
+                header_for(path, &meta, &request("/x/page.html", &headers), None).status,
                 StatusCode::OK,
                 "{value}"
             );
@@ -2075,7 +2121,7 @@ mod tests {
             ("if-modified-since", &date_of(1_700_000_000)),
         ]);
         assert_eq!(
-            response_header(path, &meta, &request("/x/page.html", &both), None).status,
+            header_for(path, &meta, &request("/x/page.html", &both), None).status,
             StatusCode::OK
         );
     }
@@ -2317,10 +2363,10 @@ mod tests {
 
         let gz_meta = meta_of(&gz);
         let as_html = site.header_template_as(&gz, &html, &gz_meta);
-        assert_eq!(as_html.content_type, "text/html");
+        assert_eq!(&*as_html.content_type, "text/html");
         assert_eq!(as_html.length, gz_meta.len.to_string());
         // 校验符来自 sidecar:发出去的就是这些字节
-        let resp = response_header(
+        let resp = header_for(
             &html,
             &gz_meta,
             &request("/page.html", &none),
@@ -2334,8 +2380,8 @@ mod tests {
 
         // 直接下载 `/page.html.gz`:同一个键的另一半换了,类型也就不能是上一份的
         let as_self = site.header_template_as(&gz, &gz, &gz_meta);
-        assert_eq!(as_self.content_type, "application/gzip");
-        assert_ne!(as_html.content_type, as_self.content_type);
+        assert_eq!(&*as_self.content_type, "application/gzip");
+        assert_ne!(&*as_html.content_type, &*as_self.content_type);
     }
 
     /// 排好的版对不上文件就必须重排:校验符不能来自上一次排版。
@@ -2348,14 +2394,14 @@ mod tests {
         let path = sandbox.write("page.html", "one");
         let first = meta_of(&path);
         let stale = site.header_template_as(&path, &path, &first);
-        let resp = response_header(&path, &first, &request("/page.html", &none), Some(&stale));
+        let resp = header_for(&path, &first, &request("/page.html", &none), Some(&stale));
         assert_eq!(header_of(&resp, "ETag"), Some(etag(&first).as_str()));
         assert_eq!(header_of(&resp, "Content-Length"), Some("3"));
 
         sandbox.write("page.html", "much longer body");
         let second = meta_of(&path);
         assert_ne!(second, first);
-        let resp = response_header(&path, &second, &request("/page.html", &none), Some(&stale));
+        let resp = header_for(&path, &second, &request("/page.html", &none), Some(&stale));
         assert_eq!(header_of(&resp, "ETag"), Some(etag(&second).as_str()));
         assert_eq!(header_of(&resp, "Content-Length"), Some("16"));
 

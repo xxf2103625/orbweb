@@ -16,6 +16,7 @@ mod live;
 mod logger;
 mod logging;
 mod metrics;
+mod mime;
 mod pool;
 mod proxy;
 mod reload;
@@ -172,6 +173,17 @@ fn cmd_check(path: &Path) -> ExitCode {
     if let Err(errors) = preflight(&cfg, false) {
         return fail(errors);
     }
+    // 类型表也是配置的一部分,而且它不在 YAML 里,是最容易「改了却没生效」的一片:`check` 直接说清
+    // 现在用的是哪个文件、里面有多少个扩展名,改文件的人不必猜。
+    println!(
+        "mime types  {}  ({} extension(s))",
+        match cfg.mime.origin.as_deref() {
+            Some(p) => p.display().to_string(),
+            None => "compiled into the binary".to_string(),
+        },
+        cfg.mime.count()
+    );
+
     println!(
         "{} site(s), {} upstream(s), {} listener(s): configuration is valid",
         cfg.sites.len(),

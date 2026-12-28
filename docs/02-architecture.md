@@ -116,6 +116,7 @@ flowchart LR
 | `access.rs` | `allow`/`deny` 网络匹配、htpasswd + Basic Auth | 站点解析 |
 | `limits.rs` | 令牌桶、并发槽位、`Permit` | 状态码选择(在 `proxy.rs`) |
 | `logging.rs` | 访问日志行(text/JSON)、文件表、缓冲与 flush | 请求上下文构造 |
+| `mime.rs` | 扩展名 → `Content-Type` 那张表的解析与查表(nginx `mime.types` 格式,随配置加载) | 读磁盘、拼响应头 |
 | `staticfile.rs` | `root`/`alias` 决策、条件请求、Range、autoindex | pingora session、写响应 |
 | `cache.rs` | 响应缓存:`Storage` 实现、字节预算与 LRU 淘汰、`Cache-Control` 准入判定、`X-Cache` 取值 | 请求阶段判断、写响应(都在 `proxy.rs`) |
 | `filecache.rs` | 静态路径的小文件字节缓存:整份字节连 metadata 存 1 秒、字节预算与整表重开 | 读写都在 `proxy.rs` 的静态路径上,它自己不认识 HTTP |

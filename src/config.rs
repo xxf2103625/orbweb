@@ -7,12 +7,18 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::mime::MimeTable;
+
 pub const DEFAULT_PID_FILE: &str = "/tmp/orbweb.pid";
 pub const DEFAULT_UPGRADE_SOCK: &str = "/tmp/orbweb.sock";
+/// 扩展名 → `Content-Type` 那张表的默认位置。发行版把 nginx 的放在 `/etc/nginx/mime.types`,
+/// 这里同一段路:改它不用碰配置,`orbweb reload` 就换表。
+pub const DEFAULT_MIME_TYPES: &str = "/etc/orbweb/mime.types";
 pub const DEFAULT_THREADS: usize = 4;
 
 /// What one YAML file may declare. Every key is optional so a `conf.d` fragment can hold
@@ -39,6 +45,13 @@ pub struct ServerConfig {
     pub daemon: bool,
     pub pid_file: Option<String>,
     pub upgrade_sock: Option<String>,
+    /// 扩展名 → `Content-Type` 的表在哪个文件里(nginx 的 `mime.types` 格式;仓库里那份是
+    /// `conf/mime.types`,部署时抄到 `/etc/orbweb/mime.types`)。那个文件不存在就用**编进二进制的同一份**,
+    /// 所以容器与开发机上什么都不用配;空串表示只用编进来的那份。相对路径按入口文件的目录算。
+    /// 解析失败是配置错误:整次启动或 reload 一起被拒,正在用的那张表不动 —— 一张半截的表意味着
+    /// 全站资源都变成下载,那比启动失败难查。**自己指的路径**不存在也是配置错误(写了路径却读了另一张
+    /// 表,就是「写了没生效」);只有默认那个路径不在才安静地用编进来的那份。
+    pub mime_types: Option<String>,
     pub error_log: Option<String>,
     pub user: Option<String>,
     pub group: Option<String>,
@@ -98,6 +111,7 @@ impl Default for ServerConfig {
             daemon: false,
             pid_file: None,
             upgrade_sock: None,
+            mime_types: Some(DEFAULT_MIME_TYPES.to_string()),
             error_log: None,
             user: None,
             group: None,
@@ -1265,6 +1279,10 @@ pub struct Config {
     /// read yet has no entry there to differ from -- so the watcher re-expands these against the
     /// disk on every poll.
     pub includes: Vec<PathBuf>,
+    /// 扩展名 → `Content-Type` 的表,配置加载时从 `server.mime_types` 那个文件读进内存(读不到就是
+    /// 编进二进制的那份)。静态响应靠它给每个文件定类型;它跟着站点表同一次原子替换,所以 reload
+    /// 之后新表立即生效,不存在「路由已换、类型还是旧的」那一格。
+    pub mime: Arc<MimeTable>,
 }
 
 /// Validation output.
@@ -1331,6 +1349,7 @@ impl Config {
             sites: Vec::new(),
             files: Vec::new(),
             includes: Vec::new(),
+            mime: MimeTable::builtin_arc(),
         };
 
         // FIFO so that files are merged in include order: `conf.d/10-a.yaml` before
@@ -1463,6 +1482,42 @@ impl Config {
         // mean "the files changed" rather than "the files were listed in another order".
         out.includes.sort();
         out.includes.dedup();
+
+        // 扩展名表。三种情况三种口径:
+        //   * 没写(或写成默认那个路径)而那个文件不在 —— 用编进二进制的同一份,一声不吭。容器与开发机
+        //     天天走这一条,每次启动都 warn 一次只会让人关掉整个警告。
+        //   * 自己指了一个路径而它不在 —— 这是配置错误,不是「退回默认」:写了路径却读了另一张表,
+        //     正是这个项目最讨厌的「写了没生效」。要只用编进来的那份,写空串。
+        //   * 读得到但解析不过 —— 行号进 errors,整次启动/reload 被拒。
+        let named = out
+            .server
+            .mime_types
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        out.mime = if named.is_empty() {
+            MimeTable::builtin_arc()
+        } else {
+            let p = absolutize(Path::new(named), Some(&entry_dir(path)));
+            let is_default = p == Path::new(DEFAULT_MIME_TYPES);
+            match MimeTable::load(&p) {
+                Ok(table) => Arc::new(table),
+                Err(e) => {
+                    if p.exists() {
+                        errors.extend(e);
+                    } else if !is_default {
+                        errors.push(format!(
+                            "server.mime_types: {} does not exist ({}); write an empty string to \
+                             use only the table compiled into the binary",
+                            p.display(),
+                            e.first().map(String::as_str).unwrap_or_default()
+                        ));
+                    }
+                    // 默认那个路径不在 = 容器与开发机的日常:用编进来的那份,不吭声。
+                    MimeTable::builtin_arc()
+                }
+            }
+        };
 
         // Merge problems (duplicate names) and semantic problems are reported together: one
         // `check` run should surface everything that is wrong.
@@ -2912,7 +2967,87 @@ mod tests {
             sites: Vec::new(),
             files: Vec::new(),
             includes: Vec::new(),
+            mime: MimeTable::builtin_arc(),
         }
+    }
+
+    /// 类型表最容易被改坏,而它不在 YAML 里:这一条把「指了哪张表、表写坏了、路径写错了、写了空串」
+    /// 四种情况各自会得到什么钉住。
+    #[test]
+    fn the_mime_table_a_config_names_is_the_one_the_sites_get() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("orbweb-mime-{nonce}"));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let entry = dir.join("orbweb.yaml");
+        let table = dir.join("mine.types");
+        let head = "\
+listen:
+  - id: web
+    addr: 127.0.0.1:18080
+sites:
+  - name: t
+    listen: [web]
+    server_names: [t.test]
+    locations:
+      - path: /
+        return:
+          status: 200
+";
+        let write = |entry_text: &str| {
+            fs::write(&entry, format!("{head}{entry_text}")).expect("write entry file");
+        };
+
+        // 指到自己那份:站点拿到的就是它,连它没写的扩展名也一并按 octet-stream 发。
+        fs::write(&table, "text/plain txt;\n").expect("write table");
+        write(&format!("server:\n  mime_types: {}\n", table.display()));
+        let cfg = Config::load(&entry).expect("the named table loads");
+        assert_eq!(cfg.mime.content_type(Path::new("a.txt")), "text/plain");
+        assert_eq!(
+            cfg.mime.content_type(Path::new("a.html")),
+            crate::mime::FALLBACK
+        );
+        assert_eq!(cfg.mime.origin.as_deref(), Some(table.as_path()));
+
+        // 空串 = 只用编进来的那份,一声不吭。
+        write("server:\n  mime_types: \"\"\n");
+        let cfg = Config::load(&entry).expect("an empty path means the built-in table");
+        assert!(cfg.mime.origin.is_none());
+
+        // 自己指的路径不存在 = 配置错误。「写了路径却读了另一张表」正是最不好查的那种没生效。
+        write("server:\n  mime_types: does-not-exist.types\n");
+        let errors = Config::load(&entry).expect_err("a named table that is not there fails");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("mime_types") && e.contains("does not exist")),
+            "{errors:?}"
+        );
+
+        // 表里有行写坏了 = 配置错误,并且报出行号。
+        fs::write(&table, "text/css css\n").expect("write broken table");
+        write(&format!("server:\n  mime_types: {}\n", table.display()));
+        let errors = Config::load(&entry).expect_err("a broken table fails the load");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("mine.types:1: missing `;`")),
+            "{errors:?}"
+        );
+
+        // 什么都没写:默认那个文件在就读它,不在就用编进来的那份 —— 两种都算通过,但绝不会是别的。
+        write("server:\n  threads: 2\n");
+        let cfg = Config::load(&entry).expect("an unwritten mime_types loads");
+        assert!(
+            cfg.mime.origin.is_none()
+                || cfg.mime.origin.as_deref() == Some(Path::new(DEFAULT_MIME_TYPES)),
+            "{:?}",
+            cfg.mime.origin
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -106,6 +106,25 @@ curl -s -X PUT -H "$H" -H 'Content-Type: application/json' \
 
 同一个 `apply` 也是 Admin API 的写入口(见下节),所以「改文件再 reload」与「从 API 推一份配置」接受同一套配置、拒绝同一套改动。被拒的写入也不留半个文件:校验没过根本没写;写进去之后才被后端池或站点证书拒下的,写入之前的那份原文会被写回去,文件还是那次写入之前的样子 —— 磁盘上不留一份这个进程拒绝运行的配置,否则下一次启动要么直接起不来、要么从 last-good 快照起来,两个都不是拒绝时告诉你的那件事。只有退回原样自己也失败时(目录写不下去),正文才会点名「这个文件现在留着被拒的文本」。
 
+### 改扩展名表(它不在 YAML 里)
+
+静态响应的类型来自一张扩展名表,默认 `/etc/orbweb/mime.types`(nginx 的 `mime.types` 格式,`server.mime_types` 可以指到别处)。部署时把仓库里那份抄过去:
+
+```bash
+install -m 0644 conf/mime.types /etc/orbweb/mime.types
+orbweb check -c /etc/orbweb/orbweb.yaml   # 末尾的 `mime types <路径> (N extension(s))` 就是当前用的那张
+```
+
+那个文件**不在**也一切正常:二进制里编着同一份,所以容器里什么都不装也不会全站变成下载(只有 `server.mime_types` 自己指了一个不存在的路径才算配置错误 —— 写了路径却读了另一张表)。改完 `orbweb reload` 就换表,它不在结构指纹里,不需要 `--upgrade`;写坏了(少一个分号也算)整次 reload 被拒、报错点名行号,正在用的那张表原样继续服务:
+
+```bash
+sed -i 's|^    text/css  .*|    text/plain  css;|' /etc/orbweb/mime.types
+orbweb reload -c /etc/orbweb/orbweb.yaml
+curl -sI https://one.test/app.css | grep -i '^content-type'   # text/plain
+```
+
+`ProtectSystem=strict` 只把 `ReadWritePaths` 那几个目录改成可写,`/etc` 仍然可读,所以这张表在 hardened unit 下照常读得到。类型口径见 [04-features.md](04-features.md) 的「扩展名 → `Content-Type`」。
+
 ### 让文件自己触发(可选)
 
 `server.watch_config: 5s` 会多起一个 watcher,按周期检查「当前配置来自哪些文件」有没有变(指纹之外,同一轮里还把 `include:` 的每一项重新展开一次 —— 新落进来的 fragment 不改任何已统计文件的 size 与 mtime,只有展开看得见它),变了就交给同一个 `apply`,不用发信号。Linux 上它还同时盯着这些文件所在的目录**与 `include:` 指的那些目录**(`inotify`),事件一到就立刻检查一次,所以周期是兜底而不是延迟 —— 配 `30s` 也是毫秒级生效;其它平台只有周期,延迟就是周期本身:

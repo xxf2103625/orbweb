@@ -248,6 +248,20 @@ sites:
 - 没有 index 且 `autoindex: true` → 目录列表(见下)。
 - 都没有 → 配了 `fallback` 就按写下的顺序试那条链(见下),否则 404。
 
+### 扩展名 → `Content-Type`
+
+类型不看文件内容,只看**扩展名**,而那张表是一个可以拿在手里改的文件:默认 `/etc/orbweb/mime.types`,格式与 nginx 的 `/etc/nginx/mime.types` 一致(一行一个类型,后面跟它的所有扩展名,分号结束;`types { }` 外壳、`#` 注释、`.css` 与 `css` 等价、大小写不敏感都认)。仓库里 `conf/mime.types` 就是编进二进制的那一份,部署时抄到默认路径;改完 `orbweb reload` 就换表,不必 `--upgrade`。三条口径是刻意的:
+
+- 表里没有的扩展名(以及没有扩展名的文件)一律 `application/octet-stream`,让浏览器下载而不是替你猜。nginx 的 `default_type` 默认 `text/plain`,那是个**会渲染**的猜测:一个改名成 `.html` 的上传文件会被当页面跑。
+- 类型串原样进响应头,所以 `text/plain; charset=utf-8 txt;` 直接可用;nginx 要靠另一个指令 `charset` 加 `charset_types` 才做到同一件事,这里没有那两个指令。
+- 同一个扩展名写两遍,后面那行赢。
+
+表随配置解析进内存,跟站点表同一次原子替换:一次 reload 里新路由与新表是同一瞬间生效的,不存在「路由已换、类型还是旧的」那一格。解析不过(少个分号也算)是配置错误 —— 整次启动或 reload 被拒、报错点名行号,正在用的那张表原样继续服务。`orbweb check` 打一行用的是哪个文件、多少个扩展名。键与校验见 [03-config-reference.md](03-config-reference.md) 的 `server.mime_types`。
+
+预压缩的替身(`index.html.gz`)按它**代表的那个名字**报类型 —— 客户端解开的是它要的那个文件;而直接下载 `.gz` 那个名字时,类型说的是它自己(`application/gzip`)。
+
+页面自己的资源(`/ui/`)不走这张表:那批文件编在二进制里,类型也编在二进制里,一张被改坏的表不该能让整个管理页面白屏。
+
 ### SPA 回退:`fallback`
 
 `fallback: /index.html` 就是 `try_files $uri $uri/ /index.html` 里 SPA 真正需要的那一格:静态 location 在运行期发现「这个路径没有落上任何文件」(文件不存在,或目录里没有 `index`),就改发根目录下的入口文件,答复是 **200** 加上入口文件自己的 `ETag`/`Content-Type`。

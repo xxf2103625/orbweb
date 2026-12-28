@@ -17,6 +17,7 @@ use crate::config::{
     AccessLog, Config, DEFAULT_BROTLI_LEVEL, DEFAULT_ZSTD_LEVEL, LimitsConfig, LocationConfig,
     MatchKind, ReturnRule, RewriteRule, SiteConfig, byte_size,
 };
+use crate::mime::MimeTable;
 use crate::staticfile::{ResolveCache, StaticSite};
 
 /// One `server_name` entry.
@@ -177,7 +178,13 @@ impl SiteTable {
             // switched-off site cannot conflict with the site that replaced it.
             s.enabled && s.listen.iter().any(|l| l == listen_id)
         }) {
-            match build_site(sc, &cfg.server.access_log, listen_id, real_ip.clone()) {
+            match build_site(
+                sc,
+                &cfg.server.access_log,
+                listen_id,
+                real_ip.clone(),
+                &cfg.mime,
+            ) {
                 Ok(site) => {
                     let site = Arc::new(site);
                     for p in &site.patterns {
@@ -293,6 +300,7 @@ fn build_site(
     defaults: &AccessLog,
     listen_id: &str,
     real_ip: Arc<RealIp>,
+    mime: &Arc<MimeTable>,
 ) -> Result<Site, String> {
     let mut patterns = Vec::with_capacity(sc.server_names.len());
     for name in &sc.server_names {
@@ -340,7 +348,7 @@ fn build_site(
     let mut entries: Vec<RouteEntry<'_>> = Vec::with_capacity(sc.locations.len());
     for lc in &sc.locations {
         let (location, regex) =
-            build_location(lc, &inherited).map_err(|e| format!("site `{}`: {e}", sc.name))?;
+            build_location(lc, &inherited, mime).map_err(|e| format!("site `{}`: {e}", sc.name))?;
         entries.push(RouteEntry {
             matching: lc.matching,
             path: &lc.path,
@@ -383,6 +391,7 @@ struct Inherited<'a> {
 fn build_location(
     lc: &LocationConfig,
     inherited: &Inherited<'_>,
+    mime: &Arc<MimeTable>,
 ) -> Result<(Location, Option<Regex>), String> {
     let regex = if lc.matching == MatchKind::Regex {
         Some(Regex::new(&lc.path).map_err(|e| format!("location `{}`: bad regex: {e}", lc.path))?)
@@ -466,7 +475,7 @@ fn build_location(
         clear_response_headers: header_names(&lc.clear_response_headers, "clear_response_headers")?,
         proxy_headers: lc.proxy_headers,
         host_rewrite: lc.host_rewrite.clone(),
-        static_site: build_static(lc),
+        static_site: build_static(lc, mime),
         rewrite: build_rewrite(lc)?,
         redirect_https: lc.redirect_https,
         max_body_size: lc
@@ -483,7 +492,7 @@ fn build_location(
     Ok((location, regex))
 }
 
-fn build_static(lc: &LocationConfig) -> Option<StaticSite> {
+fn build_static(lc: &LocationConfig, mime: &Arc<MimeTable>) -> Option<StaticSite> {
     if lc.root.is_none() && lc.alias.is_none() {
         return None;
     }
@@ -502,6 +511,7 @@ fn build_static(lc: &LocationConfig) -> Option<StaticSite> {
         base_canon: OnceLock::new(),
         resolve_cache: ResolveCache::default(),
         header_cache: Default::default(),
+        mime: Arc::clone(mime),
     })
 }
 
@@ -967,6 +977,7 @@ mod tests {
             &AccessLog::default(),
             "web",
             Arc::new(RealIp::default()),
+            &MimeTable::builtin_arc(),
         )
         .expect("the site builds");
         let NamePattern::Regex(pattern) = &site.patterns[0] else {
@@ -1004,6 +1015,7 @@ mod tests {
             &AccessLog::default(),
             "web",
             Arc::new(RealIp::default()),
+            &MimeTable::builtin_arc(),
         )
         .expect("the site builds")
     }
