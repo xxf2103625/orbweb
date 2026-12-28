@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
-import { App, Alert, Button, Card, Form, Input, Modal, Space, Switch, Table, Tag, Typography } from "antd";
+import { App, Alert, Button, Card, Form, Input, InputNumber, Modal, Space, Switch, Table, Tag, Typography } from "antd";
 import { PlusOutlined } from "@ant-design/icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { checkConfig, etagOf, getConfig, putConfig } from "../api/orbweb";
@@ -12,6 +12,8 @@ import {
   protocolOf,
   setListenAddr,
   setListenH2,
+  setListenThreads,
+  threadsLabel,
   type ListenerDef,
   type NewListener,
 } from "../listeners";
@@ -54,6 +56,13 @@ const stateOf = (row: Row): { tag: string; tone: "green" | "warning"; note: stri
       tone: "warning",
       note: `在听的是 ${row.live.addr},文件里写的是 ${row.file.addr}`,
     };
+  // 只有文件里点了名才比得出来:没写 `threads:` 时该摊到几个,是后端 `Config::worker_shares` 的事
+  if (row.file.threads !== undefined && row.file.threads !== row.live.threads)
+    return {
+      tag: "线程数没生效",
+      tone: "warning",
+      note: `这个口现在有 ${row.live.threads} 个线程,文件里写的是 ${row.file.threads},要 \`orbweb run --upgrade\``,
+    };
   return { tag: "在听", tone: "green", note: "文件与 socket 一致" };
 };
 
@@ -73,6 +82,7 @@ export default function Listeners() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Row | null>(null);
   const [protocol, setProtocol] = useState<Row | null>(null);
+  const [threads, setThreads] = useState<Row | null>(null);
 
   return (
     <QueryState query={status}>
@@ -168,6 +178,33 @@ export default function Listeners() {
                   },
                 },
                 {
+                  title: (
+                    <Hint title="这个口的 worker 线程数。`server.threads` 是**所有 listener 加起来**的预算:写了 `threads:` 的口先扣掉自己那份,剩下的按口数摊给没写的口(余数给前几个,每人最少 1)。各口的线程只服务自己那个口,不会跨口漂移。">
+                      <span>线程</span>
+                    </Hint>
+                  ),
+                  width: 90,
+                  render: (_, row) => {
+                    if (row.live === undefined) return <Typography.Text type="secondary">—</Typography.Text>;
+                    const running = row.live.threads;
+                    const written = row.file?.threads;
+                    const stale = written !== undefined && written !== running;
+                    return (
+                      <Hint
+                        title={
+                          stale
+                            ? `现在有 ${running} 个,文件里写的是 ${written} —— \`threads\` 与 \`addr\`、\`tls.h2\` 同一类结构性项,要 \`orbweb run --upgrade\``
+                            : written !== undefined
+                              ? `文件里 \`threads:\` 点的就是 ${running} 个;各口线程只服务自己那个口`
+                              : `没写 \`threads:\`,这 ${running} 个是 \`server.threads\` 摊到这一口的那份(点了名的口先从预算里扣掉自己那份)。要单独给它点名就点「改线程」`
+                        }
+                      >
+                        <Tag color={stale ? "warning" : undefined}>{running}</Tag>
+                      </Hint>
+                    );
+                  },
+                },
+                {
                   title: "挂着的站点",
                   width: 100,
                   render: (_, row) => (row.live ? row.live.sites : <Typography.Text type="secondary">—</Typography.Text>),
@@ -186,7 +223,7 @@ export default function Listeners() {
                 },
                 {
                   title: "",
-                  width: 168,
+                  width: 232,
                   render: (_, row) => (
                     <Space size={0}>
                       <Button size="small" type="text" disabled={!row.file} onClick={() => setEditing(row)}>
@@ -200,6 +237,9 @@ export default function Listeners() {
                         onClick={() => setProtocol(row)}
                       >
                         改协议
+                      </Button>
+                      <Button size="small" type="text" disabled={!row.file} onClick={() => setThreads(row)}>
+                        改线程
                       </Button>
                     </Space>
                   ),
@@ -233,8 +273,10 @@ export default function Listeners() {
               />
             ) : null}
             <Typography.Text type="secondary" style={{ display: "block", marginTop: 12, fontSize: 12.5 }}>
-              这一页新建、改地址、改协议(ALPN 给不给 <Typography.Text code>h2</Typography.Text>)。开关 TLS 要写{" "}
-              <Typography.Text code>tls:</Typography.Text> 块和证书路径,<Link to="/config">在配置页改那几行</Link>。
+              这一页新建、改地址、改协议(ALPN 给不给 <Typography.Text code>h2</Typography.Text>)、改线程数(
+              <Typography.Text code>threads:</Typography.Text>,不写就是摊 <Typography.Text code>server.threads</Typography.Text>)。
+              开关 TLS 要写 <Typography.Text code>tls:</Typography.Text> 块和证书路径,{" "}
+              <Link to="/config">在配置页改那几行</Link>。
             </Typography.Text>
             <NewListenerModal
               open={creating}
@@ -253,6 +295,12 @@ export default function Listeners() {
             <EditProtocolModal
               row={protocol}
               onClose={() => setProtocol(null)}
+              configPath={data.config}
+              version={data.version}
+            />
+            <EditThreadsModal
+              row={threads}
+              onClose={() => setThreads(null)}
               configPath={data.config}
               version={data.version}
             />
@@ -289,12 +337,20 @@ function NewListenerModal({
 }) {
   const { notification } = App.useApp();
   const client = useQueryClient();
-  const [form] = Form.useForm<{ id: string; addr: string; tls: boolean; h2?: boolean; cert?: string; key?: string }>();
+  const [form] = Form.useForm<{
+    id: string;
+    addr: string;
+    tls: boolean;
+    h2?: boolean;
+    threads?: number | null;
+    cert?: string;
+    key?: string;
+  }>();
   const [errors, setErrors] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
   const watched = Form.useWatch([], form) as
-    | { id?: string; addr?: string; tls?: boolean; h2?: boolean; cert?: string; key?: string }
+    | { id?: string; addr?: string; tls?: boolean; h2?: boolean; threads?: number | null; cert?: string; key?: string }
     | undefined;
 
   const preset = (listener: NewListener) => {
@@ -303,6 +359,7 @@ function NewListenerModal({
       addr: listener.addr,
       tls: listener.tls,
       h2: listener.h2 ?? true,
+      threads: listener.threads,
       cert: listener.tls ? (template?.cert ?? "") : "",
       key: listener.tls ? (template?.key ?? "") : "",
     });
@@ -318,6 +375,8 @@ function NewListenerModal({
       key: values.tls ? values.key?.trim() : undefined,
       // 只有显式关掉才写 `h2: false`(默认就是 true,写出来是给文件添噪音)
       h2: values.tls ? values.h2 !== false : undefined,
+      // 留空就一个字不写:这一口去摊 `server.threads` 剩下的那份
+      threads: values.threads ?? undefined,
     };
     setBusy(true);
     setErrors([]);
@@ -364,6 +423,7 @@ function NewListenerModal({
         tls: !!watched.tls,
         cert: watched.cert?.trim(),
         key: watched.key?.trim(),
+        threads: watched.threads ?? undefined,
       })
     : "";
 
@@ -427,6 +487,13 @@ function NewListenerModal({
           rules={[{ required: true, message: "地址不能空" }]}
         >
           <Input placeholder="0.0.0.0:80" />
+        </Form.Item>
+        <Form.Item
+          name="threads"
+          label="线程数"
+          extra="留空 = 不写这一行,这一口去摊 `server.threads` 剩下的那份(`server.threads` 是所有 listener 加起来的预算)。只做跳转的口点名给 1,别的口就多拿;改它要 `orbweb run --upgrade`"
+        >
+          <InputNumber min={1} precision={0} placeholder="摊 server.threads" style={{ width: 220 }} />
         </Form.Item>
         <Form.Item name="tls" label="终止 TLS" valuePropName="checked">
           <Switch />
@@ -711,6 +778,155 @@ function EditProtocolModal({
             {row.file.h2Line === undefined
               ? `在 \`tls:\` 块里加一行 h2: ${h2}`
               : `只替换文件第 ${row.file.h2Line + 1} 行的 \`h2:\``}
+          </Typography.Text>
+        ) : null}
+        {to !== from ? (
+          <Typography.Text code style={{ display: "block" }}>
+            {from} → {to}
+          </Typography.Text>
+        ) : null}
+      </Space>
+      <div style={{ marginBottom: 8, marginTop: 12, maxWidth: 360 }}>
+        <NoteInput value={note} onChange={setNote} onEnter={() => void submit()} />
+      </div>
+      {errors.length ? (
+        <div style={{ marginBottom: 8 }}>
+          <ErrorList errors={errors} title="没写进去" />
+        </div>
+      ) : null}
+    </Modal>
+  );
+}
+
+/**
+ * 改线程数:只换那一条的 `threads:` —— 这个口自己拿几个 worker 线程。
+ *
+ * 为什么要点名:线程是**所有 listener 加起来**的一份预算(`server.threads`),摊派却是按口数平均的,
+ * 而各口的活差得远 —— `:80` 只做 `redirect_https`,和 `:443` 平分预算等于让 443 少一半忙时。点了名的口
+ * 先从预算里扣掉自己那份,剩下的才摊给没写的口(余数给前几个,每人最少 1);摊法只有后端
+ * `Config::worker_shares` 说得准,所以页面不重算,只把 `/status` 报的那个数原样摆出来。为什么写完还是
+ * 要 `--upgrade`:`listen[]` 整段在 `reload.rs` 的结构性指纹里,而线程数是建服务时定下的,进程跑起来之后
+ * 没有改它的地方 —— 热加载会被整次拒绝,与 `addr`、`tls.h2` 同一类。
+ */
+function EditThreadsModal({
+  row,
+  onClose,
+  configPath,
+  version,
+}: {
+  row: Row | null;
+  onClose: () => void;
+  configPath: string;
+  version: number | null;
+}) {
+  const { notification } = App.useApp();
+  const client = useQueryClient();
+  const [named, setNamed] = useState(false);
+  const [count, setCount] = useState(1);
+  const [errors, setErrors] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  // 与改地址、改协议同一个道理:两次打开共用这一个组件,得显式拨回这一行自己的值
+  useEffect(() => {
+    setNamed(row?.file?.threads !== undefined);
+    setCount(row?.file?.threads ?? row?.live?.threads ?? 1);
+    setErrors([]);
+    setNote("");
+  }, [row?.id, row?.file?.threads, row?.live?.threads]);
+
+  // 写出去的是「这一行写不写」+「写几」;不写就是回到摊预算
+  const from = row?.file ? threadsLabel(row.file.threads) : "";
+  const to = named ? threadsLabel(count) : "摊 server.threads";
+
+  const submit = async () => {
+    if (row === null || row.file === undefined) return;
+    setBusy(true);
+    setErrors([]);
+    try {
+      const config = await getConfig();
+      const candidate = setListenThreads(config.text, row.file.id, named ? count : null);
+      await checkConfig(candidate);
+      await putConfig(candidate, config.etag ?? etagOf(version ?? 0), { stage: true, note });
+      await client.invalidateQueries({ queryKey: ["status"] });
+      await client.invalidateQueries({ queryKey: ["config"] });
+      setNote("");
+      onClose();
+      notification.success({
+        message: named
+          ? `已把监听口「${row.file.id}」的线程数写成 ${count} 个`
+          : `已让监听口「${row.file.id}」回到摊 server.threads`,
+        description: (
+          <Space direction="vertical" size={6}>
+            <div>
+              这个口的 runtime 现在还是{row.live ? ` ${row.live.threads} 个线程` : "没人听"} —— 线程数是建服务时定下的,
+              要新进程才改得过来。现在跑这条:
+            </div>
+            <Typography.Text copyable code>
+              {`orbweb run --upgrade -c ${configPath}`}
+            </Typography.Text>
+          </Space>
+        ),
+        duration: 0,
+        placement: "bottomRight",
+      });
+    } catch (error) {
+      setErrors(errorsOf(error) ?? [error instanceof Error ? error.message : String(error)]);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={row !== null}
+      title={row ? `改监听口「${row.id}」的线程数` : "改线程数"}
+      onCancel={onClose}
+      onOk={() => void submit()}
+      okText="校验并写入文件"
+      okButtonProps={{ disabled: version === null || to === from }}
+      confirmLoading={busy}
+      width={620}
+    >
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        title="线程是所有口加起来的一份预算,不是一口一份"
+        description="`server.threads` 是全部 listener 加起来的数:写了 `threads:` 的口先从这份预算里扣掉自己那份,剩下的才按口数摊给没写的口(余数给前几个,每人最少 1)。`:80` 只做 `redirect_https` 就给它 1,`:443` 拿剩下全部。各口的线程只服务自己那个口,不会跨口漂移。"
+      />
+      <Space direction="vertical" size={8}>
+        <Space size={8}>
+          <Switch checked={named} onChange={setNamed} />
+          <Typography.Text>这个口点名要几个线程(关掉 = 文件里不写 `threads:`,去摊 `server.threads`)</Typography.Text>
+        </Space>
+        <InputNumber
+          min={1}
+          precision={0}
+          disabled={!named}
+          value={count}
+          onChange={(value) => setCount(value ?? 1)}
+          style={{ width: 220 }}
+        />
+        <Typography.Text type="secondary" style={{ display: "block", maxWidth: 520, fontSize: 12.5 }}>
+          写多少看这个口的活:只做跳转的口 1 个就够,TLS 口要握手与加解密才需要多给。别超过进程能用到的 CPU 数
+          (容器里那是 CPU 配额,不是宿主机核数),超了不会更快,只会让 worker 在调度周期里干等。摊出来的那个数
+          页面算不出来(只有后端 <Typography.Text code>Config::worker_shares</Typography.Text> 知道),所以关掉开关时这里写的是
+          「摊 <Typography.Text code>server.threads</Typography.Text>」而不是一个数。
+        </Typography.Text>
+        {row?.live ? (
+          <Typography.Text code style={{ display: "block" }}>
+            {`此刻这个口的 runtime 有 ${row.live.threads} 个 worker 线程`}
+          </Typography.Text>
+        ) : null}
+        {row?.file ? (
+          <Typography.Text code style={{ display: "block" }}>
+            {row.file.threadsLine === undefined
+              ? named
+                ? `在 \`addr:\` 那一行之后加一行 threads: ${count}`
+                : "文件里没写 `threads:`,这一个字不用动"
+              : named
+                ? `只替换文件第 ${row.file.threadsLine + 1} 行的 \`threads:\``
+                : `删掉文件第 ${row.file.threadsLine + 1} 行的 \`threads:\`,这个口回到摊 \`server.threads\``}
           </Typography.Text>
         ) : null}
         {to !== from ? (

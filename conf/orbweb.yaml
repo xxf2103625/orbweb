@@ -4,6 +4,11 @@
 # against the file that names them, so the working directory does not matter.
 
 server:
+  # Worker threads for all listeners together -- they are split across the `listen` entries, not
+  # given to each of them. Match it to the CPUs this process may actually run on: inside a container
+  # that is the CPU quota, not the host's core count. Threads beyond the quota do not add
+  # throughput; they burn it before the period ends and the wait lands in p99. `check` warns when
+  # this exceeds what the process is allowed to use. Background services add one thread each.
   threads: 4
   daemon: false
   pid_file: /tmp/orbweb.pid
@@ -13,7 +18,16 @@ server:
   # Total attempts per request including the first one, so 1 means "no retries" and 0 is
   # rejected by `check`. An upstream's `retries` cannot exceed this.
   max_retries: 3
+  # Idle upstream connections kept for reuse. pingora stores them in one global LRU whose cap is
+  # this number times `threads`, so 128 with 4 threads is 512 connections in total, not 512 per
+  # worker. Too small and a busy proxy keeps opening new TCP (and TLS) sockets to the same backend;
+  # too large and it holds fds and backend connection quota -- read it next to `LimitNOFILE`.
   upstream_keepalive_pool_size: 128
+  # Hand the CPU-heavy half of a connection to its own thread pools, so a handshake backlog cannot
+  # stall request handling on the worker threads. Both halves are required; off unless written.
+  # `pools` are independent shards, `threads` is per shard, so the total is pools × threads.
+  # downstream_tls_offload:  {pools: 2, threads: 2}    # the TLS handshake a browser does
+  # upstream_connect_offload: {pools: 2, threads: 2}   # the connect (and TLS) to a backend
   # Opt-in: poll the files the running configuration came from and apply an edit nobody announced.
   # Off by default so a configuration manager that owns these files is not raced by a second
   # writer; `orbweb reload` stays the explicit channel either way.
@@ -97,7 +111,11 @@ server:
   access_log:
     format: text
     slow: 500ms
-    # file: /tmp/orbweb_access.log
+    # Without `file` every line goes to stderr: one unbuffered write, and one lock on the shared
+    # log stream, per request. A file is buffered (64 KiB, flushed on that much or once a second --
+    # nginx's `access_log … buffer=… flush=5s`), which is why this is on. Point it wherever the log
+    # collector reads, and give logrotate a `kill -USR1`-equivalent: `orbweb reload` reopens it.
+    file: /tmp/orbweb_access.log
 
 include:
   - conf.d
@@ -105,6 +123,10 @@ include:
 listen:
   - id: web
     addr: "127.0.0.1:8080"
+    # Worker threads for this endpoint alone; unset means a share of `server.threads` above. Name it
+    # when one port does much less work than another -- a `:80` that only answers `redirect_https`
+    # takes one, and the `:443` that carries the traffic keeps the rest of the budget.
+    # threads: 1
     # Who may name the client for us. Unset = the socket peer decides everything, and a
     # client-supplied X-Forwarded-For is worth nothing. Set this when the listener sits behind a
     # proxy: `access:`, `limits` keyed on client_ip, `ip_hash`, the XFF we forward and the access

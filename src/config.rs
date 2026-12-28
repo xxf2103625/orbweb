@@ -31,6 +31,10 @@ struct FileConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerConfig {
+    /// Total worker threads for *all* listeners together: pingora gives every listener service
+    /// `ServerConf.threads` of its own unless the service says otherwise, and orbweb splits this
+    /// number across the listeners instead (see `worker_share`). Background services add one thread
+    /// each on top.
     pub threads: usize,
     pub daemon: bool,
     pub pid_file: Option<String>,
@@ -42,6 +46,13 @@ pub struct ServerConfig {
     pub grace_period: Option<Duration>,
     pub max_retries: usize,
     pub upstream_keepalive_pool_size: usize,
+    /// Hand upstream connection establishment (the TCP connect and, with `upstreams.*.tls`, the TLS
+    /// handshake to the backend) to dedicated pools instead of the worker threads that serve
+    /// requests. Absent (the default) means the workers do it themselves.
+    pub upstream_connect_offload: Option<OffloadPools>,
+    /// The same for *downstream* TLS handshakes: the knob for a TLS edge whose handshakes crowd
+    /// request handling out of the worker threads. Absent means the workers do them.
+    pub downstream_tls_offload: Option<OffloadPools>,
     /// Close a downstream keepalive connection after this many requests on it, sending
     /// `Connection: close` on the last one -- the same count as nginx's `keepalive_requests`. The
     /// point is not the connection but what it holds: a downstream connection keeps its read buffer
@@ -93,6 +104,8 @@ impl Default for ServerConfig {
             grace_period: Some(Duration::from_secs(15)),
             max_retries: 3,
             upstream_keepalive_pool_size: 128,
+            upstream_connect_offload: None,
+            downstream_tls_offload: None,
             keepalive_requests: 1000,
             keepalive_time: Duration::from_secs(3600),
             watch_config: None,
@@ -102,6 +115,18 @@ impl Default for ServerConfig {
             auto_tls: None,
         }
     }
+}
+
+/// Dedicated thread pools for one of pingora's offload paths: it takes two numbers per path and
+/// disables the offload unless both are non-zero, so both are required here too.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OffloadPools {
+    /// How many pools. Each pool is independent, so one shard's backlog does not queue behind
+    /// another's.
+    pub pools: usize,
+    /// Threads in each pool; the total is `pools × threads`.
+    pub threads: usize,
 }
 
 /// Automatic certificate issuance and renewal (RFC 8555, HTTP-01).
@@ -505,6 +530,11 @@ pub struct ListenConfig {
     /// that is one TLS record and a smaller buffer splits every record across reads.
     /// `>= 1024` bytes.
     pub connection_read_buffer: Option<String>,
+    /// Worker threads for this endpoint alone. Unset means a share of `server.threads`
+    /// ([`Config::worker_shares`]); name it when one port does a different kind of work than
+    /// another -- a `:80` that only answers `redirect_https` and a `:443` that carries the traffic
+    /// want different numbers, and an even split of the budget gives neither what it asks for.
+    pub threads: Option<usize>,
 }
 
 /// TLS material for a listener. One certificate per listener in M1: several TLS sites on
@@ -1245,6 +1275,35 @@ pub struct Report {
 }
 
 impl Config {
+    /// Worker threads per listener, in `listen` order: `listen[].threads` where it is written, and
+    /// the rest of `server.threads` split evenly over the listeners that did not name a number
+    /// (remainder to the first of them).
+    ///
+    /// Explicit shares are subtracted from the budget first, so `server.threads` stays the number
+    /// the whole process is sized by. Nobody is starved to pay for them: a listener's floor is one
+    /// thread -- one with zero accepts nothing at all -- so a set that overshoots the budget pushes
+    /// the total past it, which is what `validate`'s CPU-budget warning then reports.
+    pub fn worker_shares(&self) -> Vec<usize> {
+        let taken: usize = self.listen.iter().filter_map(|l| l.threads).sum();
+        let open = self.listen.iter().filter(|l| l.threads.is_none()).count();
+        let rest = self.server.threads.max(1).saturating_sub(taken);
+        let (base, mut extra) = match rest.checked_div(open) {
+            Some(base) => (base, rest % open),
+            None => (0, 0),
+        };
+        self.listen
+            .iter()
+            .map(|l| match l.threads {
+                Some(n) => n,
+                None => {
+                    let share = base + usize::from(extra > 0);
+                    extra = extra.saturating_sub(1);
+                    share.max(1)
+                }
+            })
+            .collect()
+    }
+
     /// Read the entry file and every file it includes (transitively).
     pub fn load(path: &Path) -> Result<Config, Vec<String>> {
         Self::load_with(path, &|file| fs::read_to_string(file))
@@ -1449,6 +1508,57 @@ impl Config {
             // calls for files that change a few times a day.
             err("server.watch_config must be >= 250ms".into());
         }
+        for (field, offload) in [
+            (
+                "server.upstream_connect_offload",
+                self.server.upstream_connect_offload,
+            ),
+            (
+                "server.downstream_tls_offload",
+                self.server.downstream_tls_offload,
+            ),
+        ] {
+            let Some(pools) = offload else { continue };
+            // pingora reads the pair and disables the offload when either half is zero, so a
+            // section that parses but names no threads would silently do nothing.
+            if pools.pools == 0 || pools.threads == 0 {
+                err(format!(
+                    "{field}: `pools` and `threads` must both be >= 1 (0 disables the offload, so \
+                     write the section at all only to enable it)"
+                ));
+            }
+        }
+        // More worker threads than the process may run on buys no throughput. Inside a container the
+        // extra workers burn the cgroup quota before the scheduling period ends and then wait for
+        // the next one, and that wait is the latency tail: the same 2 vCPU pod measures p99 1.7 ms at
+        // 2 threads against 68 ms at 8, with throughput 21% *lower*. `available_parallelism` is the
+        // affinity mask *and* the cgroup quota -- the number a container is actually given, which the
+        // host's core count is not.
+        let budget = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0);
+        let workers: usize = self.worker_shares().iter().sum();
+        if budget > 0 && workers > budget {
+            let how = if self.server.threads == workers {
+                format!("server.threads {}", workers)
+            } else {
+                format!(
+                    "server.threads {} plus the explicit `listen[].threads` values",
+                    self.server.threads
+                )
+            };
+            warnings.push(format!(
+                "{} worker thread(s) across {} listener(s) but this process can run on {} CPU(s) \
+                 only: the extra worker(s) share the same quota, and under a CPU limit that shows up \
+                 as CFS throttling and a fat p99. Give the listeners {} thread(s) in total or fewer \
+                 ({}); background services add one thread each on top",
+                workers,
+                self.listen.len().max(1),
+                budget,
+                budget,
+                how
+            ));
+        }
         let mut listen_ids: HashSet<&str> = HashSet::new();
         let mut listen_addrs: HashSet<String> = HashSet::new();
         for l in &self.listen {
@@ -1456,6 +1566,13 @@ impl Config {
                 err("`listen` entry needs a non-empty `id`".into());
             } else if !listen_ids.insert(l.id.as_str()) {
                 err(format!("duplicate listen id `{}`", l.id));
+            }
+            if l.threads == Some(0) {
+                err(format!(
+                    "listen `{}`: `threads` must be >= 1 (a listener with no thread accepts nothing \
+                     on this address)",
+                    or_unknown(&l.id)
+                ));
             }
             if l.addr.parse::<SocketAddr>().is_err() {
                 err(format!(
@@ -2770,4 +2887,79 @@ fn valid_host_value(host: &str) -> bool {
         // Reject what the header layer would reject at request time (a non-ASCII byte from a
         // paste, for instance), so the failure is here and not a silently dropped rewrite.
         && http::HeaderValue::from_str(host).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(total: usize, listen: &[(&str, Option<usize>)]) -> Config {
+        Config {
+            path: PathBuf::from("/tmp/orbweb-test.yaml"),
+            server: ServerConfig {
+                threads: total,
+                ..ServerConfig::default()
+            },
+            listen: listen
+                .iter()
+                .map(|(id, threads)| ListenConfig {
+                    id: (*id).to_string(),
+                    threads: *threads,
+                    ..Default::default()
+                })
+                .collect(),
+            upstreams: BTreeMap::new(),
+            sites: Vec::new(),
+            files: Vec::new(),
+            includes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_unwritten_threads_key_splits_the_budget() {
+        assert_eq!(
+            cfg(4, &[("a", None), ("b", None)]).worker_shares(),
+            vec![2, 2]
+        );
+        // The remainder goes to the first listeners, and nobody is left with zero.
+        assert_eq!(
+            cfg(4, &[("a", None), ("b", None), ("c", None)]).worker_shares(),
+            vec![2, 1, 1]
+        );
+        assert_eq!(
+            cfg(1, &[("a", None), ("b", None)]).worker_shares(),
+            vec![1, 1]
+        );
+    }
+
+    /// The shape this exists for: a `:80` that only answers `redirect_https` takes one thread and
+    /// leaves the rest of the budget to the `:443` that carries the traffic.
+    #[test]
+    fn an_explicit_share_is_subtracted_before_the_rest_is_split() {
+        assert_eq!(
+            cfg(6, &[("plain", Some(1)), ("tls", None)]).worker_shares(),
+            vec![1, 5]
+        );
+        assert_eq!(
+            cfg(4, &[("a", Some(1)), ("b", None), ("c", None)]).worker_shares(),
+            vec![1, 2, 1]
+        );
+    }
+
+    #[test]
+    fn explicit_values_overshoot_the_budget_rather_than_starving_a_listener() {
+        assert_eq!(
+            cfg(2, &[("a", Some(8)), ("b", None)]).worker_shares(),
+            vec![8, 1]
+        );
+        assert_eq!(
+            cfg(2, &[("a", Some(1)), ("b", Some(1))]).worker_shares(),
+            vec![1, 1]
+        );
+    }
+
+    #[test]
+    fn no_listeners_needs_no_threads() {
+        assert!(cfg(4, &[]).worker_shares().is_empty());
+    }
 }

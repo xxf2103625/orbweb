@@ -1495,10 +1495,35 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 文档不用改:`docs/04:34` 说的是「location 匹配读归一化之后的路径」,这条一直成立,坏的是站点查找;实现约束写在 `rebuilt_uri` 的注释里。
 
 
+### 6.52 对着公开基准核查性能口径:线程预算、CPU 配额、日志默认、握手摘出(已执行)
 
+**结论:三处真坑 + 两处 pingora 0.9 语义没跟上,全改了。其中 `server.threads` 的语义从「每 listener 各一份」改成「所有 listener 的总预算」,是本轮唯一会改变现有部署行为的改动。**
+
+- 起因:外部公开基准(nginx vs pingora)里反复出现的三个坑 —— 线程数超过 CPU 配额被 CFS 限流、访问日志每请求无缓冲写 stderr、每请求新建对象。逐条对着仓库核。
+- **坑 1(真,已改)`server.threads` 一直是按 listener 乘的**。pingora 给每个服务建 runtime 取 `service.threads().unwrap_or(conf.threads)`(`pingora-core/src/server/mod.rs:727`),而 `http_proxy_service` 把 `threads` 留成 `None`(`pingora-proxy/src/lib.rs:1693` → `pingora-core/src/services/listening.rs:65`),放着不管就是**每 listener 各 `conf.threads` 个**。`docs/02` 早就写着「所有 listener 共享,不是每 listener 一份」,代码没兑现:`conf/orbweb.yaml` 的 `threads: 4` 配两个口 = 8 个 worker。改法:`main.rs:588` 建完服务就把份额写进 `service.threads`(`Config::worker_shares`);`background_service` 自带 1 线程,不占预算(`pingora-core/src/services/background.rs:76`)。实测两个口 + `threads: 4` → 两行日志各报 `2 worker thread(s)`,`ps -M` 数到 8 个 OS 线程(4 worker + 主线程 + 2×blocking + timer)。
+- **坑 2(真,已加告警)线程数没有配额闸**。`validate` 新增一条:拿 `std::thread::available_parallelism()`(亲和性掩码与 cgroup 配额里较小的那个,不是宿主机核数)与线程总数比,超了 warn。口径写进 `docs/05`:2 vCPU 的 pod 上 2 线程 p99 1.7ms / 120 周期 0 次限流,4 线程 p99 34.7ms / 119 次,8 线程吞吐还低 21%、p99 68ms。**这组是外部实测:我们自己的基准容器没有 CPU 上限,限流形状从没量过** —— `tmp/bench_linux.sh` 加了 `cpu_budget()`(cgroup v2 `cpu.max` → v1 `cpu.cfs_quota_us` → `nproc`)并在头部写了 `docker run --cpus 2` 那一档,本轮没在 Linux 上跑。
+- **坑 3(真,已改默认)访问日志没配 `file:` 时是每请求一次无缓冲 `write` + 一条共享流锁**。`conf/orbweb.yaml` 里 `access_log.file` 原本注释着,默认走 `src/proxy.rs:1241` 的 stderr 分支(`src/logger.rs` 的 `eprintln!`,`fn flush(&self) {}` 从不缓冲)。示例配置改成 `file: /tmp/orbweb_access.log`,轮转照 `docs/05` 的 `copytruncate` 口径。
+- **坑 4(半,已加闸)日志环形缓冲无条件填**。`src/live.rs` 的 ring 只有 admin 的 `/logs` 读得到,没配 `server.admin` 时纯属写开销:加 `ENABLED: AtomicBool`(`src/live.rs:68`),`main.rs:257` 按 `cfg.server.admin.is_some()` 打开,关着时 `push` 直接返回(只挡 `ACCESS`/`ERROR`,`/logs` 不存在时那两类就是纯垃圾;测试用的 kind 恒热)。单测 `lines_are_dropped_when_nothing_can_read_them`。
+- **语义没跟上之一(已改文档)`upstream_keepalive_pool_size` 在 0.9 是全局 LRU**。`pingora-core/src/connectors/mod.rs:144-145` 把容量算成 `这个值 × threads`,不再是每线程一个池;`docs/03`/`docs/05` 那两行原先写的「每线程」是 0.8 的口径,改成「全局一个、容量按线程数乘」,并点明它和线程数是一根绳上的两个刻度。
+- **语义没跟上之二(已开键)TLS 握手可以摘出 worker 线程**。pingora 0.9 有两对 offload 键(`server/configuration/mod.rs` 的 `upstream_connect_offload_threadpool*` / `downstream_tls_offload_threadpool*`,每对两半都要 >= 1 才启用)。暴露成 `server.upstream_connect_offload: {pools, threads}` 与 `server.downstream_tls_offload: {pools, threads}`(默认不开):回源侧 `pingora-proxy/src/lib.rs:222` 建 connector 时自己读 ServerConf,配了就生效;下行侧必须**每个 TLS 监听口**调一次 `settings.set_offload_threadpool_from_server_conf(&server.configuration)`(`listeners/tls/boringssl_openssl/mod.rs:136`),`main.rs:645` 补上 —— 少这一步就是配了不生效且不报错。
+- 核过但判定不动:`src/pool.rs:433` 用 `opts.load_full()`(一次 Arc 引用计数,`load()` 就够)、`LeastConn::iter` 每请求 clone 整个后端 Vec 再排序、`src/proxy.rs:1273` 每个压缩响应临时建一个 `RequestHeader`、`src/pool.rs:3` 那个全局 `PICK_COUNTER`。都是每请求常数次原子/克隆,量级在噪声里,没有测量支持就先不动。
+- 复验:`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features -- -D warnings` 干净(新踩到的 `derivable_impls`、`manual_checked_ops` 就地改掉)、`cargo test --bin orbweb` 270 过 0 败;`check` 在 10 CPU 机器上对 `threads: 4` 不响、对 `threads: 64` 报配额 warn、`upstream_connect_offload: {pools: 0, threads: 2}` 报 error 退 1;起真进程确认 `/tmp/orbweb_access.log` 里落下 combined 格式的 200 与 404 两行。
+
+### 6.53 一个口一个线程数:`listen[].threads`(已执行)
+
+**结论:`server.threads` 仍是整个进程的预算,但哪一口拿几个可以点名 —— 显式值先从预算里扣掉,剩下的才摊。**
+
+- 起因是 6.52 之后自然的一句:线程数对应端口吗?对应。每个 `listen` 条目一个 pingora 服务一个 runtime,accept、TLS 握手、请求处理都在自己那份线程上,不跨口漂移;而均分对「`:80` 只做 `redirect_https`、`:443` 干活」这种形状是错的 —— 各拿一半,干活的少一半。
+- `Config::worker_shares()`(`src/config.rs:1286`):写了 `threads:` 的口拿点名值并从 `server.threads` 里扣掉;剩下的摊给没写的口,余数给前几个;每人保底 1(0 线程的口根本不 accept)。所以显式值只会把总数顶到预算之上,不会饿死谁 —— 6.52 那条配额告警因此改成按 `worker_shares()` 的**真实总数**判,并在话里说清超出是预算本身还是显式值造成的。
+- `threads: 0` 是 error(`src/config.rs:1569`)而不是悄悄当 1:那等于这个口不 accept,静默改数值会把人送去查别处。
+- 结构指纹加了 `threads`(`src/reload.rs:147`):改它是 `--upgrade`,`reload` 与 Admin API 都点名拒(结构改动答 409)。
+- `main.rs` 里那个只按口数均分的 `worker_share` 与它的 3 个测试删掉,算法与测试合并进 `src/config.rs` 的 tests(4 个:均分 4/2→2,2、4/3→2,1,1;显式先扣 `threads:6 + plain:1` → 1,5;超额 `2 + a:8` → 8,1;空 listen → 空)。
+- 复验:fmt/clippy 干净、270 过 0 败;`threads: 6` + `hop: threads 1` 起真进程,日志 `listen hop: … 1 worker thread(s)` / `listen work: … 5 worker thread(s)`,`ps -M` 10 个 OS 线程;`threads: 0` 报 error 退 1;`threads: 2` 而某口点名 12,在 10 CPU 机器上 warn 出「12 worker thread(s) … (server.threads 2 plus the explicit `listen[].threads` values)」。
+- 文档:`docs/02` 线程模型那段、`docs/03` 的 `listen:` 新增一行并把 `server.threads` 那行改写、`docs/05` 默认值表补「按活点名」、`conf/orbweb.yaml` 的 `listen:` 加注释示例。
 
 
 ### 6.54 location 匹配编译成前缀树:每请求两趟扫描换成走一遍路径(已执行)
+
 **结论:「从配置生成高效内存对象」这一步早就做了 —— `SiteTable` 是编译产物,请求路径不解析字符串;缺的是**索引**。现在 `Site::routes` 是一棵字节前缀树,每请求走一遍路径就把四档判完,代价与 location 条数无关;顺带把「永远走不到的 location」做成 `check` 告警。**
 
 - 发现之一(匹配本身线性):`match_location` 每请求两趟遍历 `Vec<Location>` —— 第一趟找最长前缀并逐条比 `exact` 全等,第二趟按声明序跑 regex。`Location` 实测 816 字节(`StaticSite` 280、`CachePolicy` 96、4 个 `Vec<HeaderEdit>` 各 72),扫描只读其中 40 字节的 `matching`/`path`/`regex`。
@@ -1512,3 +1537,13 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 顺带(告警):`unreachable_locations` 挂进 `validate_features`,走 `Config::load` 已有的 warn 通道,`check` / 启动 / `reload` 一起生效。报两类:同一条 `path` 被两条前缀类 location 抢(后一条一条请求也接不到,它的 `prefix_stop` 于是也停不住)、某条 `prefix_stop` 是某条 regex 唯一可能命中的那些路径的最长前缀。原计划的「重复 `exact`」砍掉 —— `validate` 早把 `match`+`path` 相同的两条判成 error(`src/config.rs:1777`),再 warn 是重复报告。判不出来的一律不报:提不出字面前缀的、有更长的前缀能在这段里压过那条 stop 的、stop 自己刚输给同路径更早一条的。演示夹具三站点:该报的三条报、该静的两处静,`conf/orbweb.yaml`(3 站点)零新增噪声。
 - 复验(全套):`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features -- -D warnings` 无告警、`cargo test` 全绿(本改动 +9 项;工作副本里另有在途的 5 项,合起来 270 项)、`orbweb check -c conf/orbweb.yaml` 3 站点 valid。
 - 文档:`docs/01` 性能取向、`docs/02` 编译产物清单、`docs/03`(新增「`check` 也看 location **之间**的关系」)、`docs/04`(优先级那节补树与字面量门控)、`docs/05` 排障表加「某条 location 一条请求都接不到」、`docs/06` 加字段的第 3 步、`TODO.md` 的 location 那一格。**单测条数在 `docs/06`/`docs/11`/`docs/README` 三处仍写 255(本轮改前实测已是 256),没动 —— 在途那轮正在改这批数,本提交只含自己的 9 项,写 265 还是 270 都会与别人的口径撞。**
+### 6.54 每口的线程数要看得见也改得动:监听口页的「线程」列与「改线程」(已执行)
+
+**结论:数字的来源先定死再画界面 —— 页面一律读 `GET /status` 的 `threads`,不自己解析 YAML 重算;摊法只有 `Config::worker_shares` 一份,页面重算就等于在后端改动那天开始说谎。**
+
+- 后端先把契约补上:`ReloadableTable` 带上自己那份份额(`src/reload.rs:47`,与 `addr`/`tls`/`h2` 同一批「建服务时定下、之后不会再变」的字段),`main.rs:598` 写入,`Applier::listeners()` 多一位(`src/reload.rs:742`),`/status.listeners[].threads` 报出来(`src/admin.rs:1543`)。`docs/07` 的 `/status` 那格补字段口径:**报在跑的数,不报文件里写的数**,于是「改了 `threads:` 还没 `--upgrade`」与 `addr` 一样是看得见的差值。
+- 前端三处(`web/`):监听口页加「线程」列(文件点了名而数对不上 → Tag 转 warning,状态那一列多一个「线程数没生效」态,页底那条 pending 黄条自动带上它)、加「改线程」弹窗(开关 = 写不写这一行,`InputNumber` 只收 >=1 的整数,走既有 `GET /config → setListenThreads → POST /check → PUT /config` 带 `X-Orbweb-Stage` 的流程,写完把 `orbweb run --upgrade -c <入口文件>` 留在通知里);新建监听口表单加可选「线程数」,留空就是**不写这一行**。`web/src/listeners.ts` 新增 `setListenThreads`(与 `setListenAddr`/`setListenH2` 同一套行手术:已有就换值并留行尾注释,没有就插在 `addr:` 之后,`null` 删掉那一行,流式写法改那一段的字段,嵌套 `tls:{…}` 的逗号不当分隔符)与 `threadsLabel`(`undefined` → 「摊 server.threads」,绝不编一个数)。
+- 站点侧只加显示不加输入:新建/编辑站点的监听口选项文案变成 `443端口 · HTTPS · 5 线程`(`listenerOption`),extra 写明「只读,站点不能给自己要线程,要点名去监听口页」。
+- 浏览器实测(内嵌 dist 的 debug 二进制,`server.threads: 6` + `80端口 threads: 1` + `443端口` 未写):列里是 `1` 与 `5`;「改线程」弹窗显示「此刻这个口的 runtime 有 5 个 worker 线程」与「文件里没写 `threads:`,这一个字不用动」,开关关掉时确定按钮禁用;打开开关填 3 → 校验并写入 → 文件里只在 `443端口` 那一条的 `addr:` 之后多出 `threads: 3`,`80端口` 的 `threads: 1` 与其余各行一字未动;同一刻列里仍是 `5` 但转黄、状态变「线程数没生效」、页底黄条点名「这个口现在有 5 个线程,文件里写的是 3,要 `orbweb run --upgrade`」并给可复制的命令;新建站点弹窗的监听口下拉是 `80端口 · 1 线程` / `443端口 · 5 线程`。
+- 复验:`cd web && pnpm test` 226 过 0 败(原 214,新增的是 `threads` 那一节:块式/流式/没写三种读法、`threads:` 写在 `tls:` 块之后也认、`listenBlock` 只在显式时写、插入/替换/删除、行尾注释与邻居不动、流式换/补/摘、名字打错抛错、`threadsLabel(undefined)` 不编数,外加 `pendingListeners` 的两条新用例)、`pnpm lint` 干净、`pnpm build` 干净;`cargo fmt --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 干净、`cargo test --bin orbweb` 270 过 0 败;`curl -H "Authorization: Bearer …" /status` 里两个口分别是 `"threads": 1` 与 `"threads": 5`。
+- 文档:`docs/09` 的监听口那一行(线程列、第五种状态、「改线程」)与站点表单那一行(选项末尾的「N 线程」只读)、`docs/03` 的 `threads` 行(指回监听口页)、`docs/07` 的 `/status` 字段口径。

@@ -44,16 +44,30 @@ pub struct ReloadableTable {
     /// same way as `tls`: `listen[]` is in [`structural_parts`], so changing it is an `--upgrade`,
     /// which builds new tables in a new process.
     h2: bool,
+    /// Worker threads this listener's runtime was built with -- `Config::worker_shares`'s answer for
+    /// this one. Reported so the status view shows the number that is actually running rather than
+    /// recomputing it from the file, which is what a `listen[].threads` edit waiting for an
+    /// `--upgrade` looks like: the file and the runtime disagree, and only one of them answers
+    /// requests.
+    threads: usize,
 }
 
 impl ReloadableTable {
-    pub fn new(listen_id: String, addr: String, table: SiteTable, tls: bool, h2: bool) -> Self {
+    pub fn new(
+        listen_id: String,
+        addr: String,
+        table: SiteTable,
+        tls: bool,
+        h2: bool,
+        threads: usize,
+    ) -> Self {
         ReloadableTable {
             swap: ArcSwap::from_pointee(table),
             listen_id,
             addr,
             tls,
             h2,
+            threads,
         }
     }
 
@@ -84,6 +98,10 @@ impl ReloadableTable {
 
     pub fn h2(&self) -> bool {
         self.h2
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads
     }
 }
 
@@ -116,6 +134,8 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
                     s.upstream_keepalive_pool_size,
                     s.keepalive_requests,
                     s.keepalive_time,
+                    // Both offload pairs are read when the services and their listeners are built.
+                    (s.upstream_connect_offload, s.downstream_tls_offload,),
                 ),
                 // The watcher's interval is read when its service is built, so editing it is a
                 // restart, not a reload: refuse it by name instead of reporting a success that
@@ -138,8 +158,12 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
     for l in &cfg.listen {
         parts.push((
             format!("listen `{}`", l.id),
-            // The read buffer belongs to the listener's transport, which is built once.
-            format!("{:?}", (&l.addr, &l.tls, &l.connection_read_buffer)),
+            // The read buffer belongs to the listener's transport, and the thread count to its
+            // runtime, both built once.
+            format!(
+                "{:?}",
+                (&l.addr, &l.tls, &l.connection_read_buffer, l.threads)
+            ),
         ));
     }
     for (name, u) in &cfg.upstreams {
@@ -715,7 +739,7 @@ impl Applier {
     /// `https://` to work at all -- and it must not be guessed from the listener's name. The address
     /// is here because the file cannot answer it: the file says what *should* be listening, this
     /// says what is, and the gap between the two is an edit waiting for `--upgrade`.
-    pub fn listeners(&self) -> Vec<(String, String, usize, bool, bool)> {
+    pub fn listeners(&self) -> Vec<(String, String, usize, bool, bool, usize)> {
         self.tables
             .iter()
             .map(|t| {
@@ -725,6 +749,7 @@ impl Applier {
                     t.site_count(),
                     t.tls(),
                     t.h2(),
+                    t.threads(),
                 )
             })
             .collect()
@@ -1855,6 +1880,7 @@ sites:
                     table,
                     false,
                     false,
+                    1,
                 ))
             })
             .collect();

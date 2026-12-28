@@ -251,6 +251,11 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         },
     };
 
+    // The ring behind `GET /logs` and `GET /logs/stream` is the control API's only reader, so with no
+    // `server.admin` configured every line that goes into it is a lock and an allocation that nobody
+    // can ever read back. Decided once here, because the answer cannot change without a restart.
+    live::set_enabled(cfg.server.admin.is_some());
+
     // The new process fetches the listening sockets from the old one over the upgrade socket,
     // which pingora only implements on Linux. Without this the attempt dies inside bootstrap
     // with a bare `ECONNREFUSED` and nothing says why.
@@ -386,6 +391,18 @@ fn plan_launch(
         // a hand-built ServerConf from doing the same.
         max_retries: cfg.server.max_retries.max(1),
         upstream_keepalive_pool_size: cfg.server.upstream_keepalive_pool_size,
+        // pingora reads each pair and disables its offload when either half is missing, and `check`
+        // has already refused a section that names no threads.
+        upstream_connect_offload_threadpools: cfg.server.upstream_connect_offload.map(|o| o.pools),
+        upstream_connect_offload_thread_per_pool: cfg
+            .server
+            .upstream_connect_offload
+            .map(|o| o.threads),
+        downstream_tls_offload_threadpools: cfg.server.downstream_tls_offload.map(|o| o.pools),
+        downstream_tls_offload_thread_per_pool: cfg
+            .server
+            .downstream_tls_offload
+            .map(|o| o.threads),
         ..ServerConf::default()
     };
 
@@ -563,14 +580,22 @@ fn build_listeners(
                 .is_some_and(|(_, parent)| issuing.contains(&format!("*.{parent}")))
     };
     let mut reloadable: Vec<Arc<ReloadableTable>> = Vec::with_capacity(cfg.listen.len());
+    // Each service is told its own thread count: left alone, pingora would build `conf.threads`
+    // workers *per service* (server/mod.rs gives a service
+    // `service.threads().unwrap_or(conf.threads)`, and `http_proxy_service` leaves it `None`), which
+    // is threads × listeners of both CPU demand and resident memory. `Config::worker_shares` honours
+    // a per-listener `threads:` and splits whatever it leaves over the rest.
+    let shares = cfg.worker_shares();
 
-    for listen in &cfg.listen {
+    for (idx, listen) in cfg.listen.iter().enumerate() {
         let table = Arc::new(ReloadableTable::new(
             listen.id.clone(),
             listen.addr.clone(),
             SiteTable::build(cfg, &listen.id)?,
             listen.tls.is_some(),
             listen.tls.as_ref().is_some_and(|tls| tls.h2),
+            // Carried so `/status` can report the thread count this runtime actually has.
+            shares[idx],
         ));
         let app = Orbweb::new(
             listen.id.clone(),
@@ -584,6 +609,7 @@ fn build_listeners(
             cfg.server.keepalive_time,
         );
         let mut service = http_proxy_service(&server.configuration, app);
+        service.threads = Some(shares[idx]);
         // The request cap is per service, and pingora leaves it unset: without this a downstream
         // connection is only ever closed by the client, and the memory it holds between requests goes
         // with it. `0` in the configuration asks for pingora's own no-limit behaviour.
@@ -624,7 +650,12 @@ fn build_listeners(
                 Arc::clone(&shared.certs),
                 Arc::clone(&shared.alpn_answers),
             ) {
-                Ok(settings) => service.add_listener(endpoint.tls(settings)),
+                Ok(mut settings) => {
+                    // A no-op unless `server.downstream_tls_offload` is configured: pingora only
+                    // applies the pair when this is called, not when the settings are built.
+                    settings.set_offload_threadpool_from_server_conf(&server.configuration);
+                    service.add_listener(endpoint.tls(settings))
+                }
                 Err(e) => return Err(vec![e]),
             },
         }
@@ -654,11 +685,12 @@ fn build_listeners(
             }
         }
         log::info!(
-            "listen {}: {} site(s) on {} ({})",
+            "listen {}: {} site(s) on {} ({}), {} worker thread(s)",
             listen.id,
             table.site_count(),
             listen.addr,
-            if listen.tls.is_some() { "tls" } else { "plain" }
+            if listen.tls.is_some() { "tls" } else { "plain" },
+            shares[idx]
         );
         server.add_service(service);
         reloadable.push(table);

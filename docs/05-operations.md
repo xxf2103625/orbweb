@@ -370,8 +370,8 @@ docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
 
 | 字段 | 默认 | 影响什么 | 生效方式 |
 | --- | --- | --- | --- |
-| `server.threads` | `4`(`DEFAULT_THREADS`) | pingora 的工作线程数,**所有 listener 共享**,不是每 listener 一份。写 `0` 不报错,运行期按 `max(1)` 当 1 用。CPU 密集(大量 TLS)时按核数加。反代新建连接的量也按它加:2 线程 40.9k RPS、4 线程 46.0k、8 线程 42.0k(同机 nginx 2 worker 48.5k,但加到 4 worker 反而掉到 37.6k),所以按核数给,别照抄 nginx 的 `worker_processes`;每个线程约 1–2 MiB 常驻,见 [11-roadmap.md](11-roadmap.md) 的基准 | `--upgrade` |
-| `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | `--upgrade` |
+| `server.threads` | `4`(`DEFAULT_THREADS`) | **所有 listener 加起来**的工作线程数:写了 `listen[].threads` 的口先扣掉自己的份额,剩下的按口数摊(`Config::worker_shares`,余数给前几个,每人最少 1),后台服务另各占 1 个。各口的活不一样时在这儿点名 —— `:80` 只做 `redirect_https` 给 1,`:443` 拿剩下全部,比让两个口平分预算多出一倍的忙时。写 `0` 不报错,运行期按 `max(1)` 当 1 用。要按**这个进程能跑到的 CPU 数**给:容器里那是 CPU 配额,不是宿主机核数 —— 超配额不会更快,只会让 worker 在调度周期内把配额烧光然后干等(CFS 限流),等的那段落在延迟尾巴上(2 vCPU 的同类实测:2 线程 p99 1.7ms / 120 周期 0 次限流,4 线程 p99 34.7ms / 119 次,8 线程吞吐还低 21%、p99 68ms),`check` 会 warn。反代新建连接的量也按它加:2 线程 40.9k RPS、4 线程 46.0k、8 线程 42.0k(同机 nginx 2 worker 48.5k,但加到 4 worker 反而掉到 37.6k),所以别照抄 nginx 的 `worker_processes`;每个线程约 1–2 MiB 常驻,见 [11-roadmap.md](11-roadmap.md) 的基准 | `--upgrade` |
+| `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。pingora 0.9 起是**所有线程共用的一个全局 LRU**,容量按 `这个值 × server.threads` 算,所以它和线程数是一根绳上的两个刻度。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | `--upgrade` |
 | `server.max_retries` | `3` | **总尝试次数(含第一次)**,pingora 的循环是 `while retries < max_retries`;`0` 被 `check` 拒(会导致空回复)。upstream 的 `retries` 超过它时会被全局上限压住并告警。 | `--upgrade` |
 | `server.watch_config` | 未设 = 关 | 配置文件轮询周期。开了就不用记得发 `SIGHUP`,代价是每秒/每几秒 `stat` 一遍配置文件、外加每个 `include:` 目录一次 `read_dir` 的开销(可忽略)与「两个写入者」的风险。Linux 上目录事件会提前触发同一次检查,周期只兜底;其它平台的延迟等于周期本身。 | `--upgrade` |
 | `server.grace_period` | `15s` | 优雅停机排空存量请求的上限,也是 `TimeoutStopSec` 必须大于的数。WebSocket 等长连接多的场景要放大,同时放大 systemd 的 `TimeoutStopSec`。 | `--upgrade` |

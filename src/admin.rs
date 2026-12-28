@@ -1540,8 +1540,18 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
         .applier
         .listeners()
         .into_iter()
-        .map(|(listen, addr, sites, tls, h2)| {
-            json!({ "listen": listen, "addr": addr, "sites": sites, "tls": tls, "h2": h2 })
+        .map(|(listen, addr, sites, tls, h2, threads)| {
+            json!({
+                "listen": listen,
+                "addr": addr,
+                "sites": sites,
+                "tls": tls,
+                "h2": h2,
+                // Worker threads this listener's runtime actually has; the page shows it next to
+                // what the file asks for, so a `listen[].threads` edit waiting for `--upgrade` is
+                // visible instead of silent.
+                "threads": threads,
+            })
         })
         .collect::<Vec<_>>();
     let cache = crate::cache::handle().map(|store| {

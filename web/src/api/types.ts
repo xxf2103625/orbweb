@@ -53,6 +53,14 @@ export interface ListenerRow {
    * 可谈,h1 与 h2c(prior knowledge)两种客户端都收,而且没有开关
    */
   h2: boolean;
+  /**
+   * 这个口的 runtime **现在实际有**几个 worker 线程。文件里写了 `listen[].threads` 就是那个数,没写就是
+   * `server.threads` 摊出来的份额 —— 摊法是后端 `Config::worker_shares()` 的唯一真相(写了数的口先从预算
+   * 里扣掉自己那份,剩下的按口数摊给没写的口,余数给前几个,每人最少 1),页面不要自己再算一遍。
+   * `listen[].threads` 与 `addr`、`tls.h2` 同属结构性项,改了要 `orbweb run --upgrade`:文件里写的与这里
+   * 对不上,就是那一行还没生效。
+   */
+  threads: number;
 }
 
 export interface CacheStatus {

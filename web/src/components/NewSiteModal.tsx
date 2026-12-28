@@ -5,6 +5,7 @@ import { useNavigate } from "react-router";
 import { checkConfig, etagOf, getConfig, putConfig } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
 import { appendSite, hasTlsListener, siteBlock, type NewSite } from "../newSite";
+import { listenerOption } from "../listeners";
 import ErrorList from "./ErrorList";
 import NoteInput from "./NoteInput";
 import { useStatus } from "../hooks/useStatus";
@@ -194,6 +195,7 @@ export default function NewSiteModal({
         <Form.Item
           name="listen"
           label="监听口"
+          extra="选项末尾那个「N 线程」是这个口现在有几个 worker 线程,只读 —— 要给它单独点名去监听口页,那是结构性改动,写完要 `orbweb run --upgrade`"
           rules={[{ required: true, message: "要挂在哪个监听口上" }]}
         >
           <Select
@@ -201,8 +203,9 @@ export default function NewSiteModal({
             placeholder="web"
             options={listeners.map((listener) => ({
               value: listener.listen,
-              // 哪个口是 HTTPS 只能问 `/status`:名字里带不带 `tls` 是写配置的人的口味,不是事实
-              label: listener.tls ? `${listener.listen} · HTTPS` : listener.listen,
+              // 哪个口是 HTTPS、这个口有几个 worker 线程都只能问 `/status`:名字里带不带 `tls` 是写
+              // 配置的人的口味,不是事实;线程数页面自己算不出来(摊法是后端 `Config::worker_shares`)
+              label: listenerOption(listener),
             }))}
           />
         </Form.Item>

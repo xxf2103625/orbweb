@@ -3,13 +3,18 @@ import {
   appendListen,
   DEFAULT_LISTENERS,
   listenBlock,
+  listenerOption,
   parseListeners,
   pendingListeners,
   setListenAddr,
   setListenH2,
+  setListenThreads,
+  threadsLabel,
 } from "./listeners";
 
 const yaml = (lines: string[]): string => lines.join("\n");
+/** 单行流式写法的一条监听口,整份配置就它一条 */
+const flow = (inner: string): string => yaml(["listen:", `  - ${inner}`, "sites: []"]);
 
 const twoListeners = yaml([
   "listen:",
@@ -165,8 +170,8 @@ describe("setListenAddr", () => {
 
 describe("pendingListeners", () => {
   const live = [
-    { listen: "web", addr: "127.0.0.1:18080", sites: 3, tls: false, h2: false },
-    { listen: "web-tls", addr: "127.0.0.1:18443", sites: 3, tls: true, h2: true },
+    { listen: "web", addr: "127.0.0.1:18080", sites: 3, tls: false, h2: false, threads: 4 },
+    { listen: "web-tls", addr: "127.0.0.1:18443", sites: 3, tls: true, h2: true, threads: 4 },
   ];
 
   it("文件与在听的一样就没有待生效", () => {
@@ -189,6 +194,15 @@ describe("pendingListeners", () => {
     expect(pendingListeners([{ id: "web", addr: "127.0.0.1:18080", tls: false, line: 1 }], live)).toEqual([
       { id: "web-tls", kind: "removed", live: "127.0.0.1:18443" },
     ]);
+  });
+
+  it("文件里点了 threads 而 `/status` 报的不是那个数,就是「写了没生效」", () => {
+    const defs = parseListeners(twoListeners).map((l) => (l.id === "web" ? { ...l, threads: 6 } : l));
+    expect(pendingListeners(defs, live)).toEqual([{ id: "web", kind: "threads", fileThreads: 6, liveThreads: 4 }]);
+  });
+
+  it("没写 threads 就不比:摊到几个只有后端的 `worker_shares` 知道,页面不猜", () => {
+    expect(pendingListeners(parseListeners(twoListeners), live.map((l) => ({ ...l, threads: 1 })))).toEqual([]);
   });
 });
 
@@ -266,5 +280,137 @@ describe("setListenH2", () => {
   it("明文口没有 ALPN 可谈,调它就是错;名字打错了也是错", () => {
     expect(() => setListenH2(twoListeners, "web", false)).toThrow(/tls/);
     expect(() => setListenH2(twoListeners, "no-such", false)).toThrow(/no-such/);
+  });
+});
+
+/**
+ * `listen[].threads`:`server.threads` 是所有 listener 加起来的预算,写了这一行的口先扣掉自己那份。
+ * 页面既不能把它读成 0,也不能自己把摊出来的那个数编一个 —— 那两个都会让屏幕上说的话与 `/status` 不一致。
+ */
+describe("threads(每口的 worker 线程数)", () => {
+  const threeListeners = yaml([
+    "listen:",
+    "  - id: 80端口",
+    "    addr: 0.0.0.0:80",
+    "    threads: 1 # 只做 redirect_https",
+    "  - id: 443端口",
+    "    addr: 0.0.0.0:443",
+    "    threads: 3",
+    "    tls:",
+    "      cert: ../conf/certs/example.crt",
+    "      key: ../conf/certs/example.key",
+    "  - id: admin",
+    "    addr: 127.0.0.1:9090",
+    "",
+    "sites: []",
+    "",
+  ]);
+
+  it("块式读得出写了的数与行号,没写的那一条是 undefined 而不是 0", () => {
+    const [one, three, none] = parseListeners(threeListeners);
+    expect([one.threads, one.threadsLine]).toEqual([1, 3]);
+    expect([three.threads, three.threadsLine]).toEqual([3, 6]);
+    expect(none.threads).toBeUndefined();
+    expect(none.threadsLine).toBeUndefined();
+  });
+
+  it("`threads:` 写在 `tls:` 块之后也认,证书那几行不会被带坏", () => {
+    const config = yaml([
+      "listen:",
+      "  - id: web",
+      "    addr: :443",
+      "    tls:",
+      "      cert: a.crt",
+      "    threads: 2",
+      "sites: []",
+    ]);
+    const [item] = parseListeners(config);
+    expect([item.threads, item.cert, item.tls]).toEqual([2, "a.crt", true]);
+    expect(setListenThreads(config, "web", 5)).toBe(config.replace("    threads: 2", "    threads: 5"));
+  });
+
+  it("单行流式写法也读得出", () => {
+    const config = yaml(['listen:', '  - {id: web, addr: "127.0.0.1:80", threads: 2}', "sites: []"]);
+    expect(parseListeners(config)[0].threads).toBe(2);
+    expect(parseListeners(yaml(['listen:', '  - {id: web, addr: ":80"}', "sites: []"]))[0].threads).toBeUndefined();
+  });
+
+  it("listenBlock 只在显式给了数时写这一行(把摊出来的数写死是噪音)", () => {
+    expect(listenBlock({ id: "web", addr: "0.0.0.0:80", tls: false })).toBe(
+      yaml(["  - id: web", "    addr: 0.0.0.0:80", ""]),
+    );
+    expect(listenBlock({ id: "web", addr: "0.0.0.0:80", tls: false, threads: 1 })).toBe(
+      yaml(["  - id: web", "    addr: 0.0.0.0:80", "    threads: 1", ""]),
+    );
+    expect(listenBlock({ id: "t", addr: "0.0.0.0:443", tls: true, cert: "a.crt", key: "a.key", threads: 5 })).toBe(
+      yaml(
+        [
+          "  - id: t",
+          "    addr: 0.0.0.0:443",
+          "    threads: 5",
+          "    tls:",
+          "      cert: a.crt",
+          "      key: a.key",
+          "",
+        ],
+      ),
+    );
+  });
+
+  it("已有那一行就换掉它:行尾注释留着,邻居一个字不动", () => {
+    expect(setListenThreads(threeListeners, "80端口", 2)).toBe(
+      threeListeners.replace("    threads: 1 # 只做 redirect_https", "    threads: 2 # 只做 redirect_https"),
+    );
+  });
+
+  it("没写过就插在 `addr:` 之后,`tls:` 块与下一条不动", () => {
+    const out = setListenThreads(threeListeners, "admin", 2);
+    expect(out).toContain("  - id: admin\n    addr: 127.0.0.1:9090\n    threads: 2\n\nsites: []");
+    expect(out).toContain("    threads: 1 # 只做 redirect_https");
+    expect(out).toContain("      key: ../conf/certs/example.key");
+    expect(parseListeners(out).map((l) => [l.id, l.threads])).toEqual([
+      ["80端口", 1],
+      ["443端口", 3],
+      ["admin", 2],
+    ]);
+  });
+
+  it("传 null 删掉那一行回到摊预算;本来没写就一个字不动", () => {
+    const out = setListenThreads(threeListeners, "443端口", null);
+    expect(out).toBe(threeListeners.replace("    threads: 3\n", ""));
+    expect(parseListeners(out).find((l) => l.id === "443端口")?.threads).toBeUndefined();
+    expect(parseListeners(out).find((l) => l.id === "443端口")?.cert).toBe("../conf/certs/example.crt");
+    expect(setListenThreads(threeListeners, "admin", null)).toBe(threeListeners);
+  });
+
+  it("流式那一条改的是那一段里的字段:已有就换、没有就补在 `addr` 之后、null 就摘掉", () => {
+    expect(setListenThreads(flow('{id: web, addr: ":80", threads: 1}'), "web", 4)).toBe(
+      flow('{id: web, addr: ":80", threads: 4}'),
+    );
+    expect(setListenThreads(flow('{id: web, addr: ":80"}'), "web", 2)).toBe(flow('{id: web, addr: ":80", threads: 2}'));
+    expect(setListenThreads(flow('{id: web, addr: ":80", threads: 2}'), "web", null)).toBe(flow('{id: web, addr: ":80"}'));
+    expect(setListenThreads(flow('{threads: 2, id: web, addr: ":80"}'), "web", null)).toBe(
+      flow('{id: web, addr: ":80"}'),
+    );
+    // 嵌套的 `tls: {…}` 里那些逗号不是分隔符,不能跟着被重写
+    expect(setListenThreads(flow('{id: web, addr: ":443", threads: 1, tls: {cert: a, key: b}}'), "web", 3)).toBe(
+      flow('{id: web, addr: ":443", threads: 3, tls: {cert: a, key: b}}'),
+    );
+  });
+
+  it("明文口也能改线程数(它不是 `tls` 的键);名字打错了是错", () => {
+    expect(setListenThreads(twoListeners, "web", 1)).toContain("  - id: web\n    addr: 127.0.0.1:18080\n    threads: 1");
+    expect(() => setListenThreads(twoListeners, "no-such", 2)).toThrow(/no-such/);
+  });
+
+  it("没写数的时候说「摊 server.threads」而不是编一个数", () => {
+    expect(threadsLabel(undefined)).toBe("摊 server.threads");
+    expect(threadsLabel(0)).toBe("0 个线程");
+    expect(listenerOption({ listen: "443端口", addr: "0.0.0.0:443", sites: 2, tls: true, h2: true, threads: 5 })).toBe(
+      "443端口 · HTTPS · 5 线程",
+    );
+    expect(listenerOption({ listen: "80端口", addr: "0.0.0.0:80", sites: 2, tls: false, h2: false, threads: 1 })).toBe(
+      "80端口 · 1 线程",
+    );
   });
 });

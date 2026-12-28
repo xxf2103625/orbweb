@@ -31,6 +31,13 @@ export interface ListenerDef {
   h2?: boolean;
   /** `h2:` 那一行(0 起);文件里没写就没有 */
   h2Line?: number;
+  /**
+   * `listen[].threads`:这个口点名要几个 worker 线程。没写就是 `undefined` —— 那**不是** 0,而是「摊
+   * `server.threads` 剩下的那份」,摊法只有后端 `Config::worker_shares()` 说得准,所以这里不猜数。
+   */
+  threads?: number;
+  /** `threads:` 那一行(0 起);文件里没写就没有 */
+  threadsLine?: number;
 }
 
 /** 表单要写出去的一条 */
@@ -42,6 +49,8 @@ export interface NewListener {
   key?: string;
   /** 只在显式关掉时写 `h2: false`(默认就是 true,写出来是噪音) */
   h2?: boolean;
+  /** 只在显式给了数时写 `threads: N`(没写就是摊 `server.threads`,把摊出来的数写死才是噪音) */
+  threads?: number;
 }
 
 /**
@@ -91,6 +100,8 @@ const parseFlow = (body: string, line: number): ListenerDef => {
   const cert = field("cert") ?? tlsField("cert");
   const key = field("key") ?? tlsField("key");
   const h2 = field("h2") ?? tlsField("h2");
+  // `threads` 是条目自己的键,不会藏在 `tls:` 那一段里,所以只在外层找
+  const threads = field("threads");
   return {
     id: field("id") ?? "",
     addr: field("addr") ?? "",
@@ -98,6 +109,7 @@ const parseFlow = (body: string, line: number): ListenerDef => {
     cert,
     key,
     h2: h2 === undefined ? undefined : h2 === "true",
+    threads: threads !== undefined && /^\d+$/.test(threads) ? Number(threads) : undefined,
     line,
     addrLine: line,
   };
@@ -174,6 +186,12 @@ export function parseListeners(text: string): ListenerDef[] {
       continue;
     }
     if (body.startsWith("addr:")) current.addrLine = index;
+    // `threads:` 与 `addr:` 同级(`tls:` 块里的那些行在上面那个分支就被拦下了)
+    const threads = /^threads:\s*(\d+)/.exec(body);
+    if (threads) {
+      current.threads = Number(threads[1]);
+      current.threadsLine = index;
+    }
     inTls = readField(current, body);
     tlsIndent = indent;
   }
@@ -183,6 +201,8 @@ export function parseListeners(text: string): ListenerDef[] {
 /** 那一条要写出去的那几行(条目缩进 2、字段 4,和文件里既有的写法一致) */
 export function listenBlock(listener: NewListener): string {
   const lines = [`  - id: ${scalar(listener.id)}`, `    addr: ${scalar(listener.addr)}`];
+  // 与 `h2` 同一口径:只有显式给了数才写这一行,没写就是「摊 `server.threads`」
+  if (listener.threads !== undefined) lines.push(`    threads: ${listener.threads}`);
   if (listener.tls) {
     lines.push("    tls:");
     if (listener.cert) lines.push(`      cert: ${scalar(listener.cert)}`);
@@ -301,17 +321,89 @@ export function setListenH2(text: string, id: string, h2: boolean): string {
   return lines.join("\n");
 }
 
+/**
+ * 只改那一条的 `threads:`,与 [`setListenAddr`]、[`setListenH2`] 同一套规矩:注释、`tls:` 块、邻居一个
+ * 字不动。
+ *
+ * 块式已有那一行就换掉它(行尾注释留着),没有就插在 `addr:` 那一行之后 —— 那是这一条里唯一一定存在、
+ * 缩进又一定算得准的锚点,而 `threads` 是条目自己的键,永远写在 `addr:` 的缩进上(`tls:` 块里那些更深的
+ * 行不是这一条的)。流式写法改的是那一段里的字段:已有就换、没有就补在 `addr` 之后。传 `null` 是删掉
+ * 这一行,回到「摊 `server.threads`」;本来就没写就一个字不动。
+ */
+export function setListenThreads(text: string, id: string, threads: number | null): string {
+  const lines = text.split("\n");
+  const span = spanOf(lines, id);
+  if (span === null) throw new Error(`文件里没有 id 为 \`${id}\` 的监听口`);
+  const flowAt = lines.findIndex(
+    (raw, index) => index >= span.from && index < span.to && /^\s*-\s*\{/.test(raw),
+  );
+  if (flowAt >= 0) {
+    const raw = lines[flowAt];
+    // 键前面那段空白原样留着:文件里写的是 `, threads: 2` 就还是 `, threads: 3`,不该挤成 `,threads: 3`
+    const field = /([,{])(\s*)threads:\s*[^,}]*/.exec(raw);
+    if (field) {
+      lines[flowAt] =
+        threads === null
+          ? raw
+              .replace(/,\s*threads:\s*[^,}]*/, "") // `…, threads: 2}` → `…}`
+              .replace(/\{\s*threads:\s*[^,}]*,\s*/, "{") // `{threads: 2, …}` → `{…}`:段首那种要连后面那个逗号一起吃掉
+          : raw.replace(field[0], `${field[1]}${field[2]}threads: ${threads}`);
+      return lines.join("\n");
+    }
+    if (threads === null) return text; // 没写过这一行,已经是「摊预算」了
+    const addr = /\baddr:\s*"?[^",}]*"?/.exec(raw);
+    if (addr === null) throw new Error(`监听口 \`${id}\` 没有 \`addr:\` 那一行`);
+    lines[flowAt] = `${raw.slice(0, addr.index + addr[0].length)}, threads: ${threads}${raw.slice(addr.index + addr[0].length)}`;
+    return lines.join("\n");
+  }
+  const addrAt = lines.findIndex(
+    (raw, index) => index > span.from && index < span.to && /^\s*addr:/.test(raw),
+  );
+  if (addrAt < 0) throw new Error(`监听口 \`${id}\` 没有 \`addr:\` 那一行`);
+  const indent = lines[addrAt].length - lines[addrAt].trimStart().length;
+  for (let index = span.from + 1; index < span.to; index++) {
+    const raw = lines[index];
+    if (raw.length - raw.trimStart().length !== indent) continue; // `tls:` 块里的行比这更深
+    const existing = /^(\s*threads:\s*)(\S+)(\s*(?:#.*)?)$/.exec(raw);
+    if (existing === null) continue;
+    if (threads === null) lines.splice(index, 1);
+    else lines[index] = `${existing[1]}${threads}${existing[3]}`;
+    return lines.join("\n");
+  }
+  if (threads === null) return text;
+  lines.splice(addrAt + 1, 0, `${" ".repeat(indent)}threads: ${threads}`);
+  return lines.join("\n");
+}
+
 /** 那一条对外讲什么协议:明文口两种都收且不可配,TLS 口看 `tls.h2`(没写 = 默认开) */
 export const protocolOf = (source: { tls: boolean; h2?: boolean }): string =>
   !source.tls ? "h1 + h2c" : (source.h2 ?? true) ? "h2 + h1" : "只有 h1";
 
+/**
+ * 那一条的 worker 线程数该怎么念。摊出来的那个数只有后端知道(`Config::worker_shares`),所以这里
+ * 永远说「摊 `server.threads`」而不编一个数 —— 编出来的数会和 `/status` 报的对不上,页面就说谎了。
+ */
+export const threadsLabel = (threads?: number): string =>
+  threads === undefined ? "摊 server.threads" : `${threads} 个线程`;
+
+/** 选监听口的下拉里那一条:名字 + 是不是 HTTPS + 它现在有几个 worker 线程(只读,要改去监听口页) */
+export const listenerOption = (row: ListenerRow): string =>
+  `${row.listen}${row.tls ? " · HTTPS" : ""} · ${row.threads} 线程`;
+
 /** 文件里写的与此刻在听的对不上的一条 */
 export interface PendingListener {
   id: string;
-  /** 「只在文件里」= 新加的,还没人听它;「改了地址」= 在听的是旧地址 */
-  kind: "added" | "moved" | "removed";
+  /**
+   * 「只在文件里」= 新加的,还没人听它;「改了地址」= 在听的是旧地址;「改了线程数」= 文件里点了名而
+   * 这个口的 runtime 还不是那个数(`threads` 与 `addr` 同一类结构性项)。
+   */
+  kind: "added" | "moved" | "removed" | "threads";
   file?: string;
   live?: string;
+  /** `kind: "threads"`:文件里 `threads:` 写的数 */
+  fileThreads?: number;
+  /** `kind: "threads"`:`/status` 报的这个口实际有的数 */
+  liveThreads?: number;
 }
 
 /**
@@ -323,8 +415,14 @@ export function pendingListeners(defs: ListenerDef[], live: ListenerRow[]): Pend
   const out: PendingListener[] = [];
   for (const def of defs) {
     const row = live.find((l) => l.listen === def.id);
-    if (row === undefined) out.push({ id: def.id, kind: "added", file: def.addr });
-    else if (row.addr !== def.addr) out.push({ id: def.id, kind: "moved", file: def.addr, live: row.addr });
+    if (row === undefined) {
+      out.push({ id: def.id, kind: "added", file: def.addr });
+      continue;
+    }
+    if (row.addr !== def.addr) out.push({ id: def.id, kind: "moved", file: def.addr, live: row.addr });
+    // 只有文件里点了名才比得出来:没写 `threads:` 时该摊到几个,是后端 `worker_shares` 的事,这里不猜
+    if (def.threads !== undefined && def.threads !== row.threads)
+      out.push({ id: def.id, kind: "threads", fileThreads: def.threads, liveThreads: row.threads });
   }
   for (const row of live) {
     if (!defs.some((def) => def.id === row.listen)) out.push({ id: row.listen, kind: "removed", live: row.addr });

@@ -15,7 +15,20 @@
 # to the same upstream plain and through a response cache, and (orbweb only) serve that same file
 # again with `server.file_cache` on -- from the same nginx upstream process, so the difference being
 # measured is the layer and nothing else. Both get 2 threads/workers, which is what a small entry
-# box would run.
+# box would run. `server.threads` is the budget for every listener together and orbweb splits it
+# across them (floor one each), so the fixture's three listeners get 1/1/1 -- three threads against
+# nginx's two workers, which is the closest this fixture gets to equal footing.
+#
+# One cell this box cannot show is a CPU *quota* below the core count: the container above is
+# uncapped, so `nproc` and the quota agree and the scheduler never throttles. To measure that shape,
+# cap the container and give both servers the quota's worth of threads:
+#
+#   docker run -d --name owlinux2 --cpus 2 --platform linux/arm64 -v "$PWD":/src:ro \
+#     -e CARGO_TARGET_DIR=/target-linux rust:1-bookworm sleep infinity
+#
+# and edit the fixture's `threads: 2` / `worker_processes 2` down to the quota before the run. Threads
+# beyond the quota buy nothing and show up as a fat p99 (CFS throttling), which is the thing the
+# header line below labels: it prints the budget the process is actually given, not `nproc`.
 #
 # Two of the rows exist because the first two hide something. The plain cells run with
 # `access_log: false` on both servers, so a regression in the access-log path cannot be seen there;
@@ -389,7 +402,25 @@ threads() { # threads PID_PATTERN -> worker/thread count across matching process
   printf '%s' "$n"
 }
 
-printf 'box: %s, %s cores, %s\n' "$(uname -sr)" "$(nproc)" "$(sed -n 's/^model name[[:space:]]*:[[:space:]]*\(.*\)/\1/p' /proc/cpuinfo | head -1)"
+cpu_budget() { # effective CPUs: the smaller of the affinity mask and the cgroup CPU quota
+  local cores quota period v1
+  cores=$(nproc)
+  if [ -r /sys/fs/cgroup/cpu.max ] && read -r quota period < /sys/fs/cgroup/cpu.max && [ "$quota" != max ]; then
+    # ceil(quota / period), the number of CPUs the quota is worth
+    printf '%s' "$(( (quota + period - 1) / period ))"
+    return
+  fi
+  # cgroup v1: -1 means unlimited
+  v1=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || echo -1)
+  if [ "$v1" -gt 0 ] 2>/dev/null; then
+    period=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || echo 100000)
+    printf '%s' "$(( (v1 + period - 1) / period ))"
+    return
+  fi
+  printf '%s' "$cores"
+}
+
+printf 'box: %s, %s cores, CPU budget %s, %s\n' "$(uname -sr)" "$(nproc)" "$(cpu_budget)" "$(sed -n 's/^model name[[:space:]]*:[[:space:]]*\(.*\)/\1/p' /proc/cpuinfo | head -1)"
 printf 'load: ab -n %s -c %s, %s rounds per cell\n' "$N" "$C" "$ROUNDS"
 printf 'servers: nginx %s, orbweb %s\n' "$(nginx -v 2>&1 | sed 's|.*/||')" "$($BIN check -c "$RUN/orbweb.yaml" 2>&1 | tail -1 | cut -c1-40)"
 printf '\n| server | job | connections | RPS (median of %s) | mean ms/req | P99 ms | failed | hey P50/P95/P99 ms | RSS MiB | threads |\n' "$ROUNDS"

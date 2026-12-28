@@ -15,7 +15,7 @@
 //!   process's lines and says so with a gap (`docs/07-admin-api.md`).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use tokio::sync::broadcast;
@@ -59,6 +59,25 @@ struct Ring {
 /// One ring per kind, so a busy access log cannot push the error log out of the tail.
 static RINGS: LazyLock<Mutex<HashMap<&'static str, Ring>>> = LazyLock::new(Default::default);
 
+/// Whether the two production rings are filled. `set_enabled(false)` is for a process that cannot
+/// answer `GET /logs` at all -- no `server.admin`, so no control API and no log page -- where every
+/// line pushed in is a mutex, an allocation and a queue push that no reader can ever reach. The
+/// access line is one per request, so on a busy proxy that is a lock every request pays for nothing;
+/// the error ring is smaller but sits on the same global mutex.
+///
+/// Test kinds are deliberately not gated: they are how the tests here exercise the ring itself.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Fill the rings or drop the lines? Called once at start-up from `cmd_run`.
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Is a line of this kind worth buffering?
+fn gated(kind: &str) -> bool {
+    (kind == ACCESS || kind == ERROR) && !ENABLED.load(Ordering::Relaxed)
+}
+
 /// Hand a line to the ring and to whoever is watching. Never fails, never blocks: a log line that
 /// cannot be buffered is dropped from the stream, not from the log.
 pub fn publish(kind: &'static str, text: &str) {
@@ -70,6 +89,9 @@ pub fn publish(kind: &'static str, text: &str) {
 /// saves a copy of every logged line, which is the one allocation the ring would otherwise add to
 /// every request.
 pub fn publish_owned(kind: &'static str, text: String) {
+    if gated(kind) {
+        return;
+    }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let text = if text.len() > LINE_LIMIT {
         // Cut on a character boundary: a log line is UTF-8 and the stream is text.
@@ -288,6 +310,25 @@ mod tests {
         assert_eq!(recv_kind(&mut rx, "test-bus").text, "arrives");
         publish("test-bus", "later");
         assert_eq!(recv_kind(&mut rx, "test-bus").text, "later");
+    }
+
+    /// A process with no control API has no reader for these rings, so the lines are dropped where
+    /// nobody can see the cost. Relative counts, because other tests publish access lines beside
+    /// this one: what is asserted is that one more line arrives with the ring on and none does with
+    /// it off.
+    #[test]
+    fn lines_are_dropped_when_nothing_can_read_them() {
+        let before = held(ACCESS);
+        publish(ACCESS, "with the ring on");
+        assert_eq!(held(ACCESS), before + 1);
+
+        set_enabled(false);
+        publish(ACCESS, "with the ring off");
+        assert_eq!(held(ACCESS), before + 1);
+
+        set_enabled(true);
+        publish(ACCESS, "on again");
+        assert_eq!(held(ACCESS), before + 2);
     }
 
     #[test]
