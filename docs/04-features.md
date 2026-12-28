@@ -235,11 +235,9 @@ sites:
 4. 包含性:先 `symlink_metadata` 证明路径存在,再 `canonicalize` 解析全部软链接,解析结果必须等于或位于**已规范化的基目录**之内。指向根外的链接、悬空链接、基目录本身不存在 → 404。
 5. 命中软链接时,大小与 mtime 取**目标文件**(链接自身的 size/mtime 不是要发送的字节)。
 
-已知窗口:包含性检查与 `open` 之间若有人把子目录换成指向根外的软链接,链接会被跟随 —— nginx 同样如此。
+实际打开时再次检查规范化后的目标属于根目录,并从文件系统根的描述符逐段使用不跟随软链接的 `openat`;中间组件若被替换为链接,打开失败而非继续跟随。目录枚举使用安全打开的描述符,通过 `fdopendir`、`readdir` 和不跟随链接的 `fstatat` 获取条目。
 
-第 4 步那趟逐段 `readlinkat`(一棵没有软链接的树里每一段都是 `ENOENT`)加上 `index` 候选的逐个试探,对同一个请求路径**一秒只做一次**:解析结果进 `staticfile::TtlTable`,键是解码后的请求路径。缓存的是**这一步的走法**,不是文件内容 —— 每个请求仍然自己 `open` 并从那个 fd 取 metadata,所以文件改了内容、被删掉、被换成另一个文件,下一个请求就跟着变,`ETag` 与 `Last-Modified` 也永远来自这一次请求;没落上的解析不进表,新建的文件立刻看得见。留窗口的只有软链接换向与改名:把 `current -> release-1` 换成 `release-2`,最多 1 秒里还有请求走旧目标(nginx `open_file_cache` 是同一笔交易,默认有效期 60s)。同一张表还存这个文件的 `ETag`/`Last-Modified`/`Content-Length`/`Content-Type` 排版,用之前先与这一次的 metadata 比对,对不上就重排。
-
-上面那段说的是**默认**。`server.file_cache` 写了字节预算,静态路径就再多一张表(`filecache::FileCache`):一次就读得完的小文件,整份字节连同它的 metadata 记住同样的 1 秒,窗口之内这个请求**一个文件系统调用都不做** —— `open`/`fstat`/`read`/`close` 全免,区间请求是从那一份字节里切出来的,比一个读块大的文件照旧流式发。省下的与代价都是实的:被就地改写的文件最多旧 1 秒,而 `ETag`/`Last-Modified` 与字节一起旧,不会出现「新的校验符配旧的字节」;软链接换向仍由上面那张表管。装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存的是描述符与 stat、默认 60 秒,同样是不写指令就完全没有。
+路径与响应头排版有一秒缓存,但每次请求仍需安全打开并检查文件。可选的 `server.file_cache` 在字节预算内缓存小文件及其 metadata;命中也先安全打开、核对当前文件,不会省去全部文件系统调用。旧版无打开检查的性能测量不代表当前实现的吞吐。
 
 目录:
 
@@ -309,7 +307,7 @@ locations:
 
 | 客户端发了 | 判定 |
 | --- | --- |
-| `If-Match`(非空) | **只看它**,强比较:值为 `*` 通过(走到这一步文件已经打开了);否则逗号列表里必须有一项与当前 `ETag` 逐字节相等**且不带 `W/`** —— 弱标签永不满足 `If-Match` |
+| `If-Match`(非空) | **只看它**,强比较:值为 `*` 时通过;静态文件当前只有弱标签,任何具体标签都不能通过 |
 | 只有 `If-Unmodified-Since` | 能解析成 HTTP 日期且 `< mtime`(秒)→ 失败;解析不了当作没发 |
 | 都没有,或通过 | 进下面的新鲜度判定 |
 
@@ -319,26 +317,26 @@ locations:
 
 | 客户端发了 | 判定 |
 | --- | --- |
-| `If-None-Match`(非空) | **只看它**:值为 `*`,或逗号列表里有与当前 `ETag` 等价的项(比较前剥掉 `W/` 前缀)→ 304;否则 200/206 |
+| `If-None-Match`(非空) | **只看它**:列表包含 `*` 才返回 304;元数据无法保证字节身份,具体标签当前保守地返回 200/206 |
 | 只有 `If-Modified-Since` | 能解析成 HTTP 日期且 `>= mtime`(秒)→ 304;解析不了当作没发 |
 | 都没有 | 200 |
 
 即:过期的 `ETag` 不会被一个新鲜的 `If-Modified-Since` 说成 304。304 响应只带 `ETag` 与 `Last-Modified`(加该 location 的 `response_headers`),无 body。
 
-校验码:`ETag` 是强标签 `"<大小>-<mtime 秒数>"`;`Last-Modified` 是 IMF-fixdate(秒级),同一秒内改动文件不会产生新校验码。`Content-Type` 按扩展名猜(`mime_guess`),猜不出用 `application/octet-stream`。200 响应带 `Accept-Ranges: bytes`。**静态响应不带 `Cache-Control`**,要加就用 `response_headers`。
+校验码:`ETag` 是弱标签 `W/"<大小>-<mtime 秒数>"`;`Last-Modified` 是 IMF-fixdate(秒级),同一秒内改动文件可能不会产生新校验码,不能拿此标签做强比较。`Content-Type` 按配置的 MIME 表映射扩展名,猜不出用 `application/octet-stream`。200 响应带 `Accept-Ranges: bytes`。**静态响应不带 `Cache-Control`**,要加就用 `response_headers`。
 
 `Range`:
 
-- 先看 `If-Range`:存在且**不匹配**当前文件 → 忽略 `Range`,回整包 200。匹配规则是强比较:以 `"` 开头必须与当前 `ETag` 完全相等(弱标签 `W/"…"` 因此永不匹配);否则按 HTTP 日期解析且必须与 mtime **秒级相等**;解析不了算不匹配。发整包永远安全,把新文件的字节接到旧文件后面不安全。
+- 先看 `If-Range`:静态文件的弱 ETag 和秒级日期都不能可靠证明字节身份,因此带此条件时忽略 `Range` 并回整包 200,避免把不同版本拼接起来。
 - 认的写法:`bytes=a-b`(`b` 越界钳到最后一个字节)、`bytes=a-`(到文件末尾)、`bytes=-n`(最后 n 个字节)。
 - **416**:`a >= 文件大小`,或 `bytes=-0`。响应带 `Content-Range: bytes */<大小>` 与 `Content-Length: 0`。
 - **206** 带 `Content-Range: bytes <起>-<止>/<大小>` 与正确的 `Content-Length`。
 - **多个区间**(`bytes=0-1,4-5`)也是 **206**,body 换成 `multipart/byteranges`:每段自带 `Content-Type`(文件那一份,不是信封的)与自己的 `Content-Range`,**按客户端列出的顺序**出,重叠不合并 —— 拼接是客户端的事。顶层 `Content-Length` 是整个信封的大小。列表里越界的项丢掉,全都越界才是 416;任何一项语法就不对,整个头按无效忽略,回 200 整包。**区间个数封顶 512**:再多就整个头不理,回 200 整包(RFC 9110 14.2 点名「一堆小区间」是坏客户端或故意刁难的迹象,允许服务端不理;每段信封都要自己那 ~80 字节开销与一次读,不设上限就是几 KiB 请求头换几 MiB 响应。512 是 nginx `max_ranges` 的常用值,超了也是同样地整个忽略)。boundary 是固定串(`orbweb6b6a416f42c`,nginx 同样发固定串:文件里正好含这一串是两种服务器共有的边角)。段是一段一段流出去的,不在内存里攒整个信封。
 - 忽略(回 200 整包):单位不是 `bytes`、`b < a`、语法解析不了。
 
-发送:不超过一块(64 KiB)的文件在 worker 上一次读完再写响应 —— `open`、从描述符取 `metadata`、`read` 三个系统调用,不进 tokio 的阻塞线程池;更大的文件仍然 64 KiB 一块从阻塞池流出去,慢设备不会为了一个下载把 worker 按住。这条界线是量出来的:小文件走阻塞池的往返比它调度的活更贵,数字见 [11-roadmap.md](11-roadmap.md) 的基准。`Range` 落在小文件里就是切内存里那一份,落在大文件里就 `seek` 过去读 —— 多区间的每一段各自如此。空文件只写头;发送途中文件被截断(读到的比预期少)就立刻结束响应,不等不会来的字节。`HEAD` 只写头,状态码与 `GET` 一致(200/206/304/412/416),多区间的 `HEAD` 也给出整个信封的 `Content-Length`。
+发送:静态路径解析、安全打开、元数据、小文件读取与目录枚举进入共用的 64 槽阻塞任务门禁,槽满直接返回 503。大文件及多区间后续读写使用 Tokio 文件接口,由其阻塞池处理,不占用这 64 槽;连接数和 Tokio 线程池仍需另行限制。`Range` 对小文件切内存字节,大文件按段读取。空文件只写头;发送中被截断则结束响应。`HEAD` 只写头,状态码与 `GET` 一致,多区间 `HEAD` 给出整个信封的 `Content-Length`。目录条目和生成的 HTML 目前没有独立内存上限。
 
-基目录的 canonical 形式在第一个需要它的请求上解析一次就留下 —— 包含性检查每次都要拿它比,而 `canonicalize` 是逐段 `readlinkat`,一棵没有软链接的树每请求要为此吃七八次空转的系统调用。被它拒掉的查找会拿**重新解析**的结果再试一次才判 404,所以 `current -> release-2` 这类部署软链接换向不需要 reload。
+每次请求重新解析基目录,并用安全打开的目标更新所用文件身份,因此 `current -> release-2` 这类部署软链接换向不需要 reload。
 
 `autoindex`:200 + `text/html`,`<pre>` 里每行一条,按名字排序,目录在链接文字与目标后都加 `/`,非根目录多一行 `../`;显示名做 HTML 转义,链接目标按字节 percent-encode(第一个 `/` **之前**的 `:` 也转义掉 —— 一个叫 `http:bugreport.txt` 的文件否则会被浏览器当成绝对 URL,列表里这一条就指到站外去了;`/` 之后的 `:` 是普通字节,照原样),点开也就落在同一个文件上(名字不是合法 UTF-8 也一样,见上面第 1 步);时间 UTC `%Y-%m-%d %H:%M:%S`,大小右对齐 14 位,目录大小列是 `-`。目录读不了 → 403,目录消失 → 404。
 
@@ -443,12 +441,12 @@ h2 上没有 `Transfer-Encoding: chunked` 这个头,「没声明长度」就是�
 
 ## 抗流量攻击:默认值、实测边界与方案
 
-四类攻击的判定,数字都是本地预览实例上实测的(nginx 侧的对照值取自官方 `CHANGES` 与模块文档):
+下表中具体数字是旧版本的本地预览测量,不代表下游超时补丁后的性能或重新验证结果:
 
 | 攻击 | 实测 | 判定 |
 | --- | --- | --- |
-| 慢请求头(slowloris) | 每 2 秒挤一个**合法**字节、60 秒不写完请求头:连接一直开着,服务端零反应 | **缺**,没有请求头读超时 |
-| 空闲连接不放手 | 一个完整请求之后空闲 100 秒,服务端不关 | **缺**(见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」) |
+| 慢请求头(slowloris) | 旧版本每 2 秒发一个字节时连接持续打开 | 现有限期覆盖 HTTP/1 头及 h2 前言;活跃 h2 兄弟流的部分头帧仍有缺口 |
+| 空闲连接不放手 | 旧版本完整请求后空闲 100 秒仍不关 | 现有可配置下游空闲期限 |
 | 超大请求头(h1) | 700 KiB 单头通过;2 MiB 连接被断;头数量 253 个通过、**254 个 → `400` + `Connection: close`** | **有**,但是别人的常量 |
 | 超大请求头(h2) | 40 KiB 单头 → 200;3000 个小头(78 KiB)→ **`431`**;100 KiB 单头 → **整条连接 GOAWAY** | **有**(解码后 64 KiB,HPACK 放大被挡住) |
 | 超大请求体 | `max_body_size: 1m` 时 2 MiB 带 `Content-Length` → **`413`**;同一份走 chunked → 改之前是 200,现在也是 **`413`**(在流式路径上量到) | **有** |
@@ -480,17 +478,7 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 | 后端 `connect/read/write_timeout` | 3s / 30s / 30s | 是 | `proxy_*_timeout` |
 | 主动健康检查 | 未配 = 没有(warn) | 是 | `health_check` |
 
-**客户端侧一个超时都没有**:`src/config.rs` 里的 `connect_timeout`/`read_timeout`/`write_timeout` 全是后端侧的键,请求头读、请求体读、下游写、空闲 keepalive 四类都没有对应项。
-
-### 方案,按「谁改得动」分三档
-
-**能在 orbweb 这层做,性能代价近乎零:**
-
-1. **按年龄收掉挂着的连接 —— 已落地,`server.keepalive_time`(默认 1h)**。判的是连接年龄不是空闲时长,年龄直接取自 L4 digest 的 `established_ts`(`accept()` 那一刻写下,复用连接时带进每一个请求),所以**不需要记账也不需要定时器**;超龄就 `set_keepalive(None)`,`Connection: close` 由 pingora 自己插。旁边的 `keepalive_requests`(默认 1000)是同一思路的另一半:nginx 的 `keepalive_timeout 75s` 是靠每条连接一个定时器事件换来的,我们用「下一个请求上收尾」换掉了它。剩下真正做不到的只有「空闲 N 秒自己断开并把缓冲交出去」—— 那要往 pingora 提一个 h1 空闲超时(见 [11-roadmap.md](11-roadmap.md))。
-2. **流式字节累计上限 —— 已落地**,`max_body_size` 现在也管 chunked(见「请求体上限」)。同一处还能加「距上次进展的时间」看门狗(每块一次 `Instant::now()`,同一量级),把慢速 body 一起覆盖 —— 但**请求头阶段够不到**,那段读发生在 pingora 里,任何 `ProxyHttp` 回调都还没被调用。
-3. **把 h2 的限额接出来**。`HttpServerOptions.h2_options` 是公开字段,现在传 `None`。加一个 `listen[].h2_settings`(并发流、解码后头上限、RST 限额)只在握手期写一次 SETTINGS,请求路径零成本。h1 那两个常量(1 MiB、256)是 `pub(super)`,orbweb 改不动。
-
-**要等 pingora(或给它提改动):** 请求头读超时、下游写超时、h1 的空闲超时、h1 的头大小与头数量。这不是「我们懒得写」:请求头那段读发生在任何 `ProxyHttp` 回调之前,h1 的 `set_keepalive` 是私有函数,`MAX_HEADER_SIZE`/`MAX_HEADERS` 是 `pub(super)` —— 四处都在 `pingora-core` 里且没留钩子。
+下游 header/body/write/idle 期限分别默认 30s、60s、60s、60s,是启动期配置。HTTP/1 支持空闲连接与持续进展式体读写期限;HTTP/2 活跃兄弟流期间不完整头帧及共享 socket 写入仍有缺口,应保留可信前置代理的超时与连接限额。
 
 **已定:默认不限速。** `limits` 未配就是没有 per-IP 速率与并发限制,不给它塞一个默认值。三条理由:①它是行为变化而不是补漏 —— 默认值会误伤合法的重客户端(打包机、健康检查打点、爬虫白名单),而误伤的表现是 503,比被攻击更难查;②nginx 的 `limit_req`/`limit_conn` 默认也是关,写配置的人预期如此;③实现早就在(`src/limits.rs`,64 分片、一次短锁),要限按站点或 location 显式配一句就够,不需要一个全局默认。所以「默认配置下没有任何 per-IP 防御」是**选择**,不是漏 —— 上线对外站点时按站点配。
 
@@ -635,13 +623,11 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 ## 响应压缩
 
-`locations[].gzip` / `brotli` / `zstd` 打开后,响应在发给客户端之前被压 —— 回源的响应与静态文件都算。压缩发生在**写缓存之前**,所以存进去的就是第一个读者拿到的那份字节:第二个同档客户端拿到已经压好的 body,不会再压一遍,也不会把压缩体塞给没要它的客户端 -- 缓存键里多了一个 `accept-encoding` 维度,这一维写的是**这个客户端能解哪些编码**:`Accept-Encoding` 点名的那串,小写、去掉 `q=`、排序去重(`gzip, br` 与 `br, gzip` 是同一条,`gzip` 与 `br, gzip` 是两条),没提编码、空头、带 `*` 的都算 `any`,字节读不出来的算 `unknown`,谁也不与谁共用。
+`locations[].gzip` / `brotli` / `zstd` 打开后,回源和静态响应可流式压缩。客户端的 `Accept-Encoding` 质量值、`q=0`、通配符与 `identity` 一起参与协商;只有质量相同的可用编码才按 `br`、`zstd`、`gzip` 顺序选择。缺少该请求头时不主动压缩,非法质量值保守视为不可用。客户端显式排除所有可用表示时返回 406。
 
-分档按客户端**能解的集合**,不按「orbweb 会给它压成哪一档」:命中根本不过压缩器,回来的就是条目里存着的那份体,而那份体的编码未必是 orbweb 挑的 —— 后端自己协商编码时,`Accept-Encoding: br, gzip` 可能拿回后端挑的 gzip,存进「orbweb 会压成 br」那一档;只写 `br` 的客户端命中同一条,就收到一身解不开的 gzip,而它 MISS 的时候是好的。按能解的集合分档,同一条上所有人都解得开(前提是后端不发送没人点名的编码,RFC 9110 §12.5.3 禁止)。orbweb 自己压的那一份仍按下一段的偏好挑,与键无关。
+压缩发生在写缓存之前。缓存键保存完整的原始 `Accept-Encoding` 字段,包括多行、质量值与缺失状态,避免后端自行选择编码时把不同客户端错误合并;原字段仍原样发往后端。同一语义但拼写不同的请求可以各占一个条目,不以提高命中率牺牲表示隔离。
 
-**给某个客户端用哪一档由 orbweb 定**,不是客户端写下的顺序:`br` > `zstd` > `gzip`,取客户端也认的第一档。这条不是审美 —— 压缩器(pingora 的)拿的是 `Accept-Encoding` 里它认识的**第一个**编码,而浏览器一律写 `gzip, deflate, br, zstd`:照客户端顺序,`brotli: true` 永远轮不到。所以 orbweb 在把请求头交给压缩器之前把这一档挪到最前(只挪给它看的那份,发给后端的 `Accept-Encoding` 原样不动,后端该看见什么还是什么)。客户端只写了 `gzip` 就拿 gzip;开了 `brotli:` 而客户端只认 `br` 之外的东西,也拿 gzip 而不是「压不出来索性不压」。
-
-- 压不压由压缩器自己的规则定:Content-Type 得是文本类(`text/*`、`application/*`、`font/*`、`image/svg+xml`、`binary/octet-stream`,名字里带 `zip` 的不压)、body 至少 20 字节、并且这一档的级别不是 0。`q` 值不被理会(压缩器不看,orbweb 算键与挑编码时也不看),`br;q=0` 与 `br` 在 orbweb 眼里一样。`deflate`、`identity` 是压缩器不认识的名字,会被跳过,`deflate, gzip` 就是要 gzip。
+- 压不压还受压缩器规则约束:内容类型需可压、body 至少 20 字节且所选编码已启用。客户端拒绝的编码不会发送。
 - 压过的响应去掉 `Content-Length` 与 `Accept-Ranges`、加 `Transfer-Encoding: chunked`,强 `ETag` 削弱成 `W/"..."`(RFC 9110 §8.8.1,nginx 同样做法),`Vary: Accept-Encoding` 由压缩器加上。
 - 因此开了 `gzip` 的 location 认得 `Accept-Encoding` 这个 `Vary` 字段:键里本来就有这一维。否则压缩器给每份可压响应都加上这个 `Vary`,会让压缩 location 一份响应都存不下。
 - 后端已经压过的响应原样透传(客户端要的就是那层编码时不再动它)。回源的 `HEAD` 不压:那份响应头是后端自己写的,它说的是什么体就是什么体。`204`/`304` 没有 body,压缩器自己就不接(它的门槛要看 `Content-Length` 与 `Content-Type`,两者都没有)。
@@ -658,7 +644,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 - `Accept-Encoding: gzip` 拿到 `Content-Encoding: gzip`、`Vary: Accept-Encoding`、`Transfer-Encoding: chunked`,没有 `Content-Length`;`curl --compressed` 解出来就是后端写的 JSON(页脚没写完的 gzip 流 curl 会直接报错)。
 - 同一 URL 第二次带 gzip 请求 → `X-Cache: HIT`,后端计数不动,解出来还是那份 body。
 - `Accept-Encoding: br` → 没有 `Content-Encoding`,而且 `X-Cache: MISS`(它有自己的条目)。
-- 后端自己压成 gzip 的那一份被 `Accept-Encoding: br, gzip` 存下之后,只写 `br` 的客户端仍 `MISS`(键的这一维是能解的集合,不是 orbweb 会产的那一档);而 `gzip, br` 与 `br, gzip` 共用一条。
+- 后端自己压成 gzip 的那一份被 `Accept-Encoding: br, gzip` 存下之后,只写 `br` 的客户端不会命中它;`gzip, br` 与 `br, gzip` 的原始字段不同,各有缓存条目。
 - `deflate, gzip;q=1.0` → `Content-Encoding: gzip`。
 - 上游给强 `ETag` → 压缩响应里是 `etag: W/"..."`。
 - `gzip: {level: 0}` → `check` error;`return` location 上写 `gzip: true` → warn。

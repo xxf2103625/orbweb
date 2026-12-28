@@ -9,6 +9,12 @@
 - 每次应用留下版本、时间、操作者;入口文件旁边只留**一份**上一次能正常启动的配置,入口文件坏到来不及启动时,进程拿它顶着继续服务,而不是躺着不动。
 - 两个人同时改配置时,后写的人不能静默覆盖先写的人。
 
+### 多实例边界
+
+Admin API 管理的是当前进程,不是集群控制面:配置版本与会话属于进程,限流器和内存缓存也不在实例间同步。向一个实例写配置或发 purge,不等于其他实例已应用或清理;多副本部署必须由外部配置管理器分发配置、逐实例检查生效状态并协调缓存失效。磁盘缓存的 purge 屏障和发布锁也只在进程内生效,升级重叠或多个进程共用目录时,另一进程可能重新发布已 purge 的条目;需要外部协调,不能当作全局强一致缓存。限流数值是每进程预算,需要全局配额时应在统一前置层实施。进程重启或升级后,进程内会话失效,页面需要重新登录。
+
+同一进程内配置正文与 ETag 从同一快照读取,写入前检测带外修改;不参与进程锁的外部写入者仍可能与最终文件替换竞争,因此多写者应由外部协调。成功 reload 的路由、上游池和证书目前不是单一全局原子代,在途请求和多 listener 可能短暂看到跨代组合;需要严格一致切换时应使用受控进程替换。
+
 ## 开关与鉴权
 
 `server.admin` 不存在就没有这个端口 —— 它能改配置、能写文件,默认不开:
@@ -16,17 +22,19 @@
 ```yaml
 server:
   admin:
-    listen: 0.0.0.0:18080         # 数字 IP:port(与 listen.addr 同形),默认就是它;或 unix:/var/run/orbweb-admin.sock
+    listen: 127.0.0.1:18080       # 默认回环地址;也可使用 unix:/var/run/orbweb-admin.sock
     account: orbweb               # 账号名,不写就是 orbweb;它是标签不是凭据,登录只输密码
     # password 省略 = 启动时随机生成一个 24 位密码,打到 console,只活到这个进程重启:orbweb 不写任何
     # 凭据文件,下次启动就是另一个。但 listen 不是回环地址时省略它是 error:公网口不能拿一个没人写过的
     # 密码去挡。
     password: "s3cret-enough"
-    allow: ["10.0.0.0/8"]         # 来源白名单;省略 = 任何来源(与默认的公网绑定是一对)。注意加引号:裸 `::1/128` 在 YAML 里是隐式键
-    audit_log: /var/log/orbweb/audit.jsonl   # 省略则不记审计
+    allow: ["127.0.0.1/32"]      # 来源白名单;省略时不限来源,默认监听仍只在本机
+    metrics_token: "distinct-metrics-token" # 可选,只读 GET/HEAD /metrics
+    ready_upstreams: [app]         # 可选:整实例必须依赖的上游
+    audit_log: /var/log/orbweb/audit.jsonl   # 省略不记并告警;写失败告警但不阻止变更
 ```
 
-只有一个账号,名字来自 `server.admin.account`(不写就是 **`orbweb`**),只有一样东西要记:它的密码。没有角色、没有第二把能读的 key —— 鉴权两道,顺序固定:**来源地址 → 密码**。
+只有一个管理账号,名字来自 `server.admin.account`(默认 **`orbweb`**)。来源地址先于凭据检查;可选独立 `metrics_token` 仅可读取 `/metrics`,不具备管理权限。
 
 - **地址**:TCP 上每个连接先看来源在不在 `allow` 里(写法与 `access:` 同源:IP、CIDR 或 `all`)。不在就是 `403`,回答里点名那个地址。这一步排在比对密码之前,所以一台没被列出的机器既问不出这里有没有 API,也试不出密码。`/healthz` 不吃这道闸,监控不必被列进来。`allow: []` 就是「端口开着,但只有健康检查回答」。
 - **密码**:除 `/healthz` 外每个请求都要 `Authorization: Bearer <密码>`;比对不做提前退出,错的密码只泄露长度;没带或不对 → `401`。浏览器带不动这个头(它要的是「输一次口令,之后自动带上」),所以它先 `POST /login` 换一对 cookie,见下面「会话与 CSRF」。两种凭据同时在场时 header 说话:把密码粘进页面的人要的就是那个密码,它错了就该报错,不该悄悄退回一个还能用的 cookie。
@@ -47,9 +55,9 @@ server:
 
 `listen` 与某个 `listen.addr` 撞口、`allow` 里一项不像地址、`account` 不像账号(`server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`,空串同样)、`password` 写成空串(`server.admin: \`password\` is empty; drop the key to have a random one generated at start-up`),都在 `check` 阶段拒绝;`password` 短于 12 字符只警告(`server.admin: \`password\` is only 8 characters; a generated one is 24`)。监听失败只记 `error`,不把代理带下水。
 
-`unix:/path` 没有端口也没有来源地址:`allow` 用不上(`check` 会警告),访问控制是 socket 文件自己的权限 —— orbweb 建完就 `chmod 0600`。启动时如果那个名字上还有人在听,新进程**不抢**,记一行 error 走开:抢过来会让旧进程在一个已被 `unlink` 的 inode 上继续服务,而路径上换成了新进程,两台机器一台 API。文件在、没人应答(崩溃留下的)就删掉重建,下次启动不必有人登录来 `rm`。**但这条规则在零停机升级时会咬人**:旧进程要排空到 `grace_period + 5s` 才松手,而且退出时不 `unlink`,所以新进程启动时那个名字上必然有人在听 —— 它让开一次就再也不回来,新进程整个进程寿命没有管理 API。TCP 监听有 `admin::bind_waiting` 兜着(等 `grace_period + 5s`),`unix:` 没有。现网因此用 TCP;修法见 [WORKLOG.md](../WORKLOG.md) 6.59。
+`unix:/path` 没有 IP 对端:`allow` 用不上,访问由 `0600` socket 文件权限控制。Unix 连接不采信 `X-Forwarded-For` 或 `X-Forwarded-Proto`,登录失败共用 Unix 来源预算,不会据此给 cookie 加 `Secure`。需要可信 TLS 前置传递客户端身份和 Secure cookie 时,使用受 ACL 限制的 loopback TCP 管理口。
 
-操作者身份来自可选的 `X-Orbweb-Actor: alice` 头,只进审计,不参与鉴权(写请求另有一个可选的 `X-Orbweb-Note` 头带「为什么」,见「审计」一节);没带这个头时,审计记的是配置里那个账号名(`server.admin.account`,默认 `orbweb`)—— 一个 CI 舰队共用这一个密码时,想分清「哪次是谁」就得带这个头,这是唯一的办法。`SIGHUP` 记 `actor: "sighup"`,审计因此能区分「人从 API 改的」和「磁盘上冒出来的」。cookie 登录的审计记的也是 `orbweb`,不是「某个浏览器」—— session 只是密码的另一种携带方式,审计里不该出现两种身份。
+API 操作的审计主体始终是已认证的 `server.admin.account`(默认 `orbweb`)。客户端可提供 `X-Orbweb-Actor` 作为备注中的自报身份,但该值未经认证,不能用作审计主体或证明个人身份;多人共用一个密码时不能区分真正操作者。`SIGHUP` 等本地来源使用相应来源标识。
 
 ## 会话与 CSRF
 
@@ -73,7 +81,7 @@ server:
 `/login` 自己两件事先于比对:
 
 - 它在来源地址闸后面(`allow` 不含你 → `403`),所以一个锁住的 API 不能被拿来试密码。
-- 后面紧跟一层按来源地址的失败计数:一分钟内失败满 10 次,之后的**任何**登录先吃 `429`(带 `Retry-After` 头与 `retry_after` 字段),连对的密码也一样 —— 限速要省的是比对这件事本身,而一次成功清零,所以早上输对一次的人永远不会被要求等。unix socket 没有来源地址,那里所有登录共用一个计数器(socket 自己的权限才是闸)。
+- 登录和直接 Bearer 鉴权共享每来源 10 次/60 秒的失败预算;耗尽时包括正确密码在内返回 `429` 并带 `Retry-After`。成功只释放自己的预留,不清除已有失败;有效 session 不受此限。最多追踪 4096 个来源,满时暂拒新来源。Unix socket 客户端共用来源预算。
 - 这个计数按**哪个地址**记,由 `server.admin.real_ip_from` 决定。页面挂在自己的站点后面(见 [09-web-ui.md](09-web-ui.md))时,每个浏览器对 API 来说长得都一样 —— 都是那个站点;不把站点地址写进 `real_ip_from`,十次输错就是所有人一起等一分钟。写了之后按 `X-Forwarded-For` 从右往左取第一个不属于本表的地址,`/whoami` 的 `address` 与登录日志都跟着它走,这两个字段就是拿来确认这个设置配对了的。`allow` 不看它:来源闸永远只对端地址,那是客户端唯一伪造不了的东西。
 - 这个进程手上没有密码可对时答 `503`(`this process has no admin password to check against: it could not generate one and \`server.admin.password\` is not set`):只有「系统随机数取不到」能走到这里,那时候端口答的是 `401` 而不是谁都放进来。
 
@@ -103,12 +111,12 @@ server:
 | PUT | `/log/level` | `{"level":"debug"}`,可选 `"target":"access"` | `200` 与 `GET` 同形状(改完立刻读到的就是这个),不需要 `If-Match`(不改配置),非法级别 `422` |
 | GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
 | GET | `/logs` | `?kind=access\|error\|both`(默认 `access`;页面上 `error` 那一档叫**系统日志** —— 键名不动,因为那条流装的是 `logger.rs` 收下的全部日志而不只是 error 级)、`?tail=N`(每种多少行,默认 100,1..500) | `200 {"kinds":[…],"capacity":500,"held":{"access":N,"error":N},"lines":[{"seq","kind","text"}]}`(按 `seq` 升序);`kind` 认不出来 `400` 并点名可写的三个值 |
-| GET | `/logs/stream` | 同上,再加 `?follow=0`(只要尾巴,读完就断);重连带 `Last-Event-ID: <seq>` | `200 text/event-stream`:`hello`(JSON:种类、容量、此刻各留多少、是否续传)→ 需要时一个 `gap`(`{"dropped":N,"since":seq}`)→ 每行一个事件,**事件名就是种类**(`access`/`error`),`id:` 是那行的 `seq`;空闲 15s 一个 `: ping` 注释 |
+| GET | `/logs/stream` | 同上,再加 `?follow=0`;重连带 `Last-Event-ID: <generation>:<seq>` | `hello` 包含进程代际;旧格式、无效或其他进程游标先发 `gap`(`reason=generation`)并从当前缓冲区重放;缓冲溢出发 `gap`(`reason=overflow`);日志事件名为 `access`/`error`,id 为代际和序号;空闲 15s 发 ping |
 | POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}`、`{"prefix":"https://one.test/img/"}`、`{"site":"one"}` 或 `{"all":true}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;四个键给多于一或都不给、URL 不像键、站点名没人应答、`all` 写的是 `false` → `422` |
 
 `GET /certs` 的两个时间量是同一个来源:`not_after` 是 unix 秒(不是 RFC3339 串),`seconds_left` 是它减现在;`planned[].renewing` 是「为什么要续期」那句话,没在续期就是 `null`。页面把 `renewing` 当布尔用会丢掉这台机器唯一说得出口的续期理由。
 
-表里 `POST`/`PUT` 那几行与读的那几行认的是同一个密码 —— 没有「读得到写不动」的凭据。`POST /cache/purge` 算写:它改的是运行状态,虽然不进审计也不推进版本。
+管理密码可读写管理接口;独立 `metrics_token` 仅能 GET/HEAD `/metrics`。`POST /cache/purge` 算写:它改的是运行状态,虽然不进审计也不推进版本。
 
 `GET /status` 的 `marked_down` 是被动摘除的即时状态(连接失败累计到 `passive.fall` 次),不是主动健康检查的历史。
 每个后端还带 `inflight`:此刻压在它身上的请求数。`algorithm: least_conn` 就是按它(除以权重)挑后端;别的算法下它只是旁证 —— 但「摘除该不该再等等」看它比看累计计数准。
@@ -268,7 +276,7 @@ $ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 
 ## 审计
 
-审计是一行一次的 JSONL(`server.admin.audit_log`),只在应用成功后追加。键按**字母序**落盘(serde_json 的 Map 是 `BTreeMap`,不是 `json!` 里的书写顺序),下面是实测原文:
+审计是一行一次的 JSONL(`server.admin.audit_log`),只在应用成功后追加。未配置时告警;配置了但追加失败时记录警告、操作仍成功(fail-open),应监控并外部归档。API 的 `actor` 是认证账户,自报的 `X-Orbweb-Actor` 仅进入备注,不构成身份认证。格式例如:
 
 ```json
 {"actor":"orbweb","from_file":false,"ts":"2026-12-26T10:21:02Z","version":42}
@@ -299,26 +307,16 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 
 ## 上一次能用的配置
 
-没有版本列表,也没有「回到第 N 版」:盘上只留**一份**上一次能正常启动的配置,放在入口文件旁边的目录里 —— 入口文件是 `/etc/orbweb/orbweb.yaml` 时,缓存就是 `/etc/orbweb/orbweb.yaml.last-good/`,里面是入口文件那份副本加上它 include 的每个 fragment(按相对路径摆好,所以那份副本在自己的目录里也能被完整读出来)。副本的权限抄入口文件(配置里可能写着管理密码,新建的副本不能是 0644)。
+成功启动或应用配置后,入口文件旁的 `<入口文件>.last-good/` 保存可恢复的代际快照。代际包含入口文件、include 片段和外置 MIME 表;快照目录与文件使用受限权限,完整写入并校验后才原子切换当前代。旧代保留以免并发读者读到被删除的文件,它们不是管理 API 的回滚历史,应由运维在确认没有进程读取后安全清理。
 
-什么时候刷新:**每一次成功的启动**(入口文件读得出来时才刷;正在靠缓存顶着的进程不会拿坏文件去覆盖救命的缓存)与**每一次应用成功之后**(换表之后才写 —— 一次没应用成功的配置不该变成下次回退的目标)。`orbweb check` 不写它,校验配置不该在盘上多留东西。缓存写不出去只 warn 一句(`上一次能用的配置没写全(…)`),不撤销已经生效的配置。
-
-起不来时怎么办:`Config::load` 读入口文件失败(读不出、解析错、校验不过),而缓存里有,就用缓存启动 —— 走 `Config::load_with` 的读取替换:**读的是缓存的字节,解析路径的仍是真正的入口文件所在目录**,所以配置里写相对路径的证书、静态目录照样指对地方。此时:
-
-- console 打两行中文(`入口配置 … 起不来:…` / `改用上一次能正常启动的配置(缓存 …),先把 … 修好再 orbweb reload`),日志里一条 `error`;
-- `GET /status` 的 `fallback` 指向那个缓存目录,页面据此在概览与配置页挂警告条;
-- `GET /config` 返回的仍是**盘上那份坏文件** —— 要修的是它,不是缓存;`PUT` 写的也是它;
-- 修好之后 `orbweb reload`(或页面上的「应用磁盘上的改动」)一过,`fallback` 回到 `null`,缓存刷成新那份。
-- 缓存也没有(从没成功启动过,或目录被删了)就照旧:报错退出,退出码非 0,失败原因里多一行「没有可用的上一次配置」。
-
-取舍说明:只留一份、不做版本列表,是因为「回滚到第 N 版」这件事在文件仍是唯一真源的模型里本来就是改文件重放一遍(见上面第 5 步),而多版历史要在盘上养一份配置的 N 份副本、还要回答「回滚算不算一次新改动」;真正需要的是「别让一个错字把站点全关掉」。想留多版历史交给配置管理工具(git/salt 里那份入口文件就是历史)。
+入口文件无法加载时可用当前快照恢复:配置、MIME、站点与监听证书及上游 CA 来自同一快照;静态目录等未复制的资源仍按原配置路径解析。成功恢复后 `/status` 的 `fallback` 指出回退状态;修好磁盘配置并 reload 后恢复正常。`orbweb check` 不写快照;没有可用快照时启动失败。快照写失败会告警,不撤销已生效的配置。
 
 ## 还没实现的部分
 
 | 能力 | 状态 | 缺什么 |
 | --- | --- | --- |
 | 新增 upstream | 未实现 | 改**已有** upstream 的后端集合是 `PUT /upstreams/{name}/servers`,已实现;加一个新 upstream 是结构性变更(`Backends` 池与健康检查服务在建表时创建),`reload` 会 409,要 `orbweb run --upgrade`。TODO.md 第 3 节写的「`Backends` + `Notification`」在 pingora 0.9.1 里对应 `LoadBalancer::update()` 回调 |
-| 多个账号 | 未实现 | 登录、cookie、CSRF、限速都已就位,但只有一个账号(`server.admin.account`,默认 `orbweb`)—— 能登录的人 == 能改配置的人,审计里分不清「谁」(要分清就带 `X-Orbweb-Actor`)。要变成每人一个账号,得先回答口令存哪(bcrypt 散列 + 一个不能跟明文一起丢的账号文件)、怎么改口令、谁来建号;`src/account.rs` 现在只管一个名字与一个密码,不是一个用户表 |
+| 多个账号 | 未实现 | 只有一个管理账号;共用密码时审计不能证明具体个人身份,`X-Orbweb-Actor` 仅是自报备注。 |
 | unix socket 的对端身份 | 未实现 | 现在靠文件权限(`0600`)。要区分「哪个用户」得读 `LOCAL_PEERCRED`(macOS)/ `SO_PEERCRED`(Linux)再决定放行,并回答「同一个 uid 里的哪个进程」这种没人问的问题 |
 | 文件事件驱动的 watcher | Linux 已实现 | `server.watch_config` 还是那套 size+mtime 轮询(见 [05-operations.md](05-operations.md)),Linux 上另外用 `inotify` 盯着配置所在的目录,事件一到立刻去比一次 —— 周期只兜底,所以 `watch_config: 30s` 也是毫秒级生效,行为不变。其它平台仍是纯轮询:那些平台上 tokio 的驱动本身就是 kqueue,把 kqueue 描述符注册进去返回 `EINVAL`(实测),要接得再加一根管道与一个阻塞线程,而省下的只是开发机的延迟 |
 | diff 预览 | 前端已实现 | `POST /check` 只回错误;「改了哪几行」由页面自己按原文算(`web/src/components/diff.ts`,行级 LCS + 上下文折叠),后端不需要知道。要后端给 diff 的话得在这里加,目前没有调用方 |
@@ -346,13 +344,13 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 - 入口文件是符号链接时写入穿过链接落到目标,链接没被甩断;目标原本的 `0600` 没被洗成 `0644`。
 - 定义在 fragment 里的站点:`GET/PUT /sites/{name}` 点名那个 fragment(`X-Orbweb-File`)、入口文件一个字节不动、被拒的编辑把原文放回(不留被拒文本、站点继续服务),六轮「fragment 写入与 `SIGHUP` 同时打」之后文件仍然解析、只有一份定义 —— 这条覆盖的是 fragment 写与 reload 共用一把锁(`apply_inner`)那件事。
 - `POST /cache/purge` 的 `url`/`prefix` 语义与没开缓存时的 `409`(断言在 `tmp/cache_check.sh`,173 项里含 `url` 精确、`prefix` 前缀、没开缓存 409 三种)。
-- 一个密码读写通吃:`GET /status`、`/metrics`、`PUT /config` 用的是同一个 `Authorization` 头;不带与不对都是 `401`(`403` 只留给来源地址与 CSRF 两件事)。
+- 管理密码可读写管理接口;可选 `metrics_token` 仅能 GET/HEAD `/metrics`,不能用于配置或其他管理操作。登录与直接 Bearer 失败共享有界的来源限速预算。
 - `allow: []` 的那个实例:API 回 `403` 并点名这条设置,`/healthz` 仍 `200`,启动日志写明「没有来源地址被允许」。
 - `unix:` 那个实例:socket 是 `0600`,对的密码在上面读得到 `/metrics`、错的密码一样 `401`,第二个进程遇到有人在听的名字不抢、崩溃留下的文件下次启动清掉。
 - `check`:`unix:/path` 通过;`unix:` 后面没路径、`allow` 项不像地址、`password` 写成空串都被拒绝;`password` 短于 12 字符只警告。旧的 `token:`/`tokens:` 现在是 `unknown field \`token\`, expected one of \`listen\`, \`account\`, \`password\`, \`allow\`, \`real_ip_from\`, \`audit_log\`, \`ui\``。
-- 审计的 `actor`:带了 `X-Orbweb-Actor` 取那个值,没带就是配置里那个账号名(默认 `orbweb`;cookie 登录也是它,不是「某个浏览器」)。
+- 审计的 `actor` 是配置的认证账号;`X-Orbweb-Actor` 是未经验证的备注,不是主体。
 - 审计的 `note` 与日志行尾的 ` note="…"`(`tmp/m3_check.sh` 逐条断言):中文备注按原样进审计行;备注里的 `%0A` 变成空格,所以一次变更仍只多一行(断言审计行数);不带这个头时那一行里没有 `note` 键;250 字的备注截到 200 字;被拒的写带着备注回 `422`,日志行尾照样有 ` note="…"`,但不多审计行。
-- 日志的两种读法(`tmp/logs_check.sh`,39 项):只进 stderr 的访问行与进文件的访问行出现在同一条流里;`slow` 行归 `error`;`kind=both` 按 `seq` 有序;认不出的 `kind` 是 `400`;密码读得到、错密码与不带都是 `401`;`follow=0` 读完即断;订阅之后写的行自己到达并带数字 id;按 id 续传不重不漏;环形缓冲写满后续传得到 `gap` 并报出丢了几行;超过 8 KiB 的行在流里截断、在文件里完整。
+- 日志的两种读法见 `tmp/logs_check.sh`:跨种类按序排列,事件 ID 带进程代际;重启或旧格式游标重置,缓冲区溢出报告 gap。
 - 后端集合运行期增删:`GET /status` 里池子跟着 `PUT` 变,新池子立刻接流量。
 - `GET /sites`:文件里定义的每一行都在(`name`/`server_names`/`listen`/`enabled`/`live`/`locations`/`upstreams`/`file`),定义在 fragment 里的那一行点名那个 fragment;有人改了 fragment 还没应用 → 那几行 `live: false`,`POST /reload` 之后回到 `true`。
 - `PUT /sites/{name}/enabled`:不带 `If-Match` → 412,错密码 → 401,未知站点 → 404,正文缺 `enabled` → 422;关掉站点 → 版本 +1、文件里多出 `enabled: false` 那一行(邻居的注释不动)、那个名字得到 orbweb 自己的 404;再关一次 → `200` 但 `unchanged: true` 且版本不动;关一个单行 flow 写法的站点 → 422 并说明「没有那一行可改」,文件保持原样。

@@ -77,6 +77,10 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `upstream_keepalive_pool_size` | 整数 | `128` | 无校验。pingora 0.9 起所有线程共用**一个全局 LRU**,容量是 `这个值 × server.threads`(`pingora-core/src/connectors/mod.rs` 里 `saturating_mul(threads)`),所以 128 配 4 线程是**总共 512 条**,不是每线程 512 条 | `--upgrade` |
 | `upstream_connect_offload` | 映射 `{pools, threads}` | 未配 = 关 | 两个都得 `>= 1`,否则 error —— pingora 任一半为 0 就整段不启用。把**回源建连**(TCP,以及 `upstreams.*.tls` 那半的 TLS 握手)从 worker 线程摘到专用线程池,总线程数 `pools × threads` | `--upgrade` |
 | `downstream_tls_offload` | 映射 `{pools, threads}` | 未配 = 关 | 同上。摘的是**下行 TLS 握手**:pingora 只在调用 `set_offload_threadpool_from_server_conf` 时才认这对值,orbweb 建 TLS listener 时逐口调用它 | `--upgrade` |
+| `downstream_header_timeout` | 时长 | `30s` | 非零;HTTP/1 请求头的绝对期限,也用于 HTTP/2 连接前言。HTTP/2 活跃兄弟流期间未完成的 HEADERS/CONTINUATION 暂不受逐流期限保护 | `--upgrade` |
+| `downstream_body_timeout` | 时长 | `60s` | 非零;请求体读取无进展期限,应用背压暂停读取期间不计时 | `--upgrade` |
+| `downstream_write_timeout` | 时长 | `60s` | 非零;下游写无进展期限。HTTP/2 共享连接的底层 socket 写入尚不受独立期限保证 | `--upgrade` |
+| `downstream_idle_timeout` | 时长 | `60s` | 非零;下游空闲连接期限,与请求头期限分开 | `--upgrade` |
 | `keepalive_requests` | 整数 | `1000` | 无校验;`0` = 不限(pingora 自己的默认)。数的是**下游**一条连接总共服务多少个请求,与 nginx 的 `keepalive_requests` 同义:第 N 个响应带 `Connection: close`。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
 | `keepalive_time` | 时长 | `1h` | 无校验;`0` = 不限。一条**下游**连接的总寿命,从 `accept()` 算起:跨过这条线的请求正常答完,响应带 `Connection: close`,连接随后收尾 —— 与 nginx 的 `keepalive_time` 同义,也是它的默认值。判的是年龄而不是空闲:一条连接安静坐了一小时再来一个请求,那个请求就是最后一个。只有 HTTP/1 生效(HTTP/2 那边 pingora 没有 GOAWAY 的入口,`set_keepalive` 是空操作)。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | `--upgrade` |
 | `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | `--upgrade` |
@@ -157,10 +161,10 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls.key` | 路径 | 未配 = error | 同上 | `--upgrade` |
 | `tls.h2` | bool | `true` | 这个 TLS 口在 ALPN 里给不给 `h2`。给了而客户端不接,自己退回 `http/1.1`;关掉就是只报 `http/1.1`。ALPN 在 ClientHello 里就定了,早于按 SNI 找站点,所以它只能是口上的属性:同一个口上所有站点共用一次协商结果,想让某个站点只走 h1 就给它一个自己的 `tls.h2: false` 的口。明文口没有这个键(没有 ALPN 可谈,h1 与 h2c 都收)。监听口页的「协议」列与「改协议」按钮写的就是它 | `--upgrade` |
 | `threads` | 整数 | 未配 = 摊 `server.threads` | `>= 1`,`0` → error。这个口自己的 worker 线程数:显式值**先从 `server.threads` 的预算里扣掉**,剩下的才摊给没写这个键的口(每人最少 1,所以显式值能把总数顶到预算之上,`check` 会按真实总数比 CPU 配额)。每个口的线程只服务自己那个口的 accept、握手与请求处理,不跨口漂移,所以按活分就对了:`:80` 只做 `redirect_https` 给 1,`:443` 拿剩下全部。监听口页的「线程」列显示的就是它(取 `GET /status`,报在跑的数),「改线程」按钮写的也是它,见 [09-web-ui.md](09-web-ui.md) | `--upgrade` |
-| `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。列在这里的对端可以用 `X-Forwarded-For` 替客户端报名;`all` → warn。语义与它影响哪几处判定见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
+| `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | IP、CIDR 或 `all`;无效 → error。列出的对端可以提供 `X-Forwarded-For`;IPv4 前缀小于 /24、IPv6 小于 /64(含 `all`)→ warn。仅信任实际的代理地址,见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
 | `connection_read_buffer` | 字节数 | `16k` | 写法同 `parse_byte_size`(`16k`/`64k`/`1m`);`< 1024` 字节 → error;TLS 口上 `< 16k` → warn(一个 TLS 记录就是 16 KiB,比它小就把每条记录拆成几次读)。这是**每条连接**的读缓冲,连接一被 accept 就分配、空闲也占着:pingora 自己的默认 64 KiB 在这里量出来是每条空闲连接 91.3 KiB,16 KiB 是 43.2 KiB,而静态 keepalive 的吞吐在噪声里没动(见 [WORKLOG.md](../WORKLOG.md) 的 6.17)。请求头特别大(几 KiB 的 cookie)或者嫌大缓冲碍事的,都可以在这儿改 | `--upgrade` |
 
-`tls.cert/key` 回答两类连接:不带 SNI 的(IP 直连、老客户端、扫描器),以及 SNI 正好落在它自己 SAN 里的。除此之外**没有兜底** —— 同一 `addr` 上一个没被仓库覆盖的名字直接握手失败,而不是拿这张证去冒充(它属于另一个站点,浏览器只会报「证书来自别处」)。站点级**没有** TLS 字段;按名字换证由 `CertStore` 完成,里面的条目来自 ACME(`server.auto_tls` + `sites[].auto_tls`)与按目录形态预置的证书,机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
+`tls.cert/key` 用于不带 SNI 的连接和证书 SAN 覆盖的名称;未被证书仓库覆盖的名称不会用无关证书冒充。站点可通过 `sites[].tls` 配置证书,也可使用 `sites[].auto_tls` 自动签发;同端口按 SNI 选择证书,机制与限制见 [08-tls-acme.md](08-tls-acme.md)。
 
 ## `upstreams:`
 
@@ -171,8 +175,9 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `servers` | 条目列表 | `[]` | 空 → error `no servers`;见下 | **热加载** |
 | `algorithm` | `round_robin` \| `random` \| `ip_hash` \| `least_conn` | `round_robin` | 只有这四个值,没有 `weighted`;单后端配 `ip_hash` 只 warn | `--upgrade` |
 | `tls` | bool | `false` | 与后端讲 TLS | 热加载 |
-| `sni` | 字符串 | 未配 = 第一个后端的主机名(去端口) | `tls: true` 且无 `sni` → warn(RFC 6066 禁止 IP 字面量当 SNI);`tls: false` 时配了 → warn 忽略 | 热加载 |
-| `verify_cert` | bool | `false` | `tls: true` 且 `verify_cert: true` 而 `sni` 未显式给出 → error | 热加载 |
+| `sni` | 字符串 | 未配 | TLS 校验启用时须显式配置有效 DNS 名称;明文连接配置它会告警 | 热加载 |
+| `verify_cert` | bool | `true` | TLS 默认验证证书链与名称;校验启用时须显式配置 `sni`。显式关闭校验不安全,会产生警告 | 热加载 |
+| `ca_file` | 路径 | 未配 = 系统信任根 | 可选的上游 TLS 私有 CA PEM;路径相对声明它的配置文件解析,不可用或无效时拒绝配置 | 热加载 |
 | `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`)。ALPN 只在 TLS 上存在,所以 `tls: false` 时这个开关只是不改行为(`tmp/h2_check.sh` 两种都断言了);后端页的「协议」列会把这种组合标黄,「改协议」按钮写的就是它 | 热加载 |
 | `connect_timeout` | 时长 | `3s` | `0s` → error | 热加载 |
 | `read_timeout` | 时长 | `30s` | `0s` → error;`Upgrade` 隧道也受它管(空闲超过就断),WebSocket 站点必须设得大于客户端 ping 间隔,见 [04-features.md](04-features.md) 的隧道一节 | 热加载 |
@@ -386,12 +391,14 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
-| `listen` | `IP:port` 或 `unix:/path` | `0.0.0.0:18080` | 前者必须解析成 `SocketAddr`,与任一 `listen[].addr` 相同 → error;后者 `unix:` 后面必须有路径 → 否则 error。socket 建好就 `0600`;名字上还有人在听就不抢(记 error 走开),没人应答的残留文件删掉重建 | 启动 |
+| `listen` | `IP:port` 或 `unix:/path` | `127.0.0.1:18080` | TCP 必须为数字 `IP:port`,且不能与业务 listener 冲突;Unix socket 建为 `0600`。非回环 HTTP 监听产生安全警告,须配置明确密码并由可信 TLS 前置保护 | 启动 |
 | `account` | 字符串 | `orbweb` | 那个唯一账号的名字。`check` 查形状:1-64 个 `A-Za-z0-9._+-@`、不能有空格,不对 → error(`server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`),空串也一样(否则登录屏就在对一个空名字要密码)。它是**标签不是凭据**:登录只输密码,这个名字进启动行、`/whoami` 的 `name`、`POST /login` 的 `name`、审计行与页面顶栏。改名 = 改这一行再重启(结构性键),没有改名的接口 | 启动 |
 | `password` | 字符串 | 未配 = 启动时随机生成 24 位 | **`listen` 不是回环地址而这一项没写 → error**(`allow` 收窄了也一样要写:它只管谁拿得到答话,不管密码是谁定的):`server.admin: \`listen\` 0.0.0.0:18080 is not a loopback address and no \`password\` is written here, so this process would generate one; write \`password\`, or bind \`127.0.0.1:18080\` or a \`unix:\` socket` —— 公网口 + 没人写过的密码 + 谁都能试的 `allow`,三样凑齐就是拿生成的密码去赌;回环口与 unix socket 不受这条限制,照旧自动生成。空串(`""`)→ error(`drop the key to have a random one generated at start-up`);短于 12 字符 → warn(生成的那个是 24)。**生成的那一个只活到这个进程重启**:打到 console 就结束了,orbweb 不写任何凭据文件(`check` 也不生成),下次启动是另一个密码,所以 `--upgrade` 之前要么把它写在这一行,要么接受浏览器重新登录一次。换密码 = 改这一行再重启 | 启动 |
-| `allow` | 字符串列表 | 未配 = 任何来源(与默认的公网绑定是一对;只想给本机就用 `listen: 127.0.0.1:18080` 或把网段列进来) | 每项按 `access:` 的写法解析:IP、CIDR 或 `all`,解不出 → error。空列表 = 谁都拒,`/healthz` 除外(warn)。`listen` 是 unix 时 warn:socket 没有来源地址可查,访问控制是文件权限 | 启动 |
-| `real_ip_from` | 字符串列表 | 空 = 对端地址就是客户端 | 写法与 `allow` 相同(IP、CIDR、`all`),含义是「这些对端转来的 `X-Forwarded-For` 可以信」:从右往左第一个不属于本表的地址就是客户端,整条链都在本表里时取最左那个 —— 与 `listen[].real_ip_from` 是两份名单、同一份实现(`access::RealIp`),`::ffff:` 那种拼法两边一样算。只改三件事 —— `POST /login` 的失败计数按哪个地址记、登录日志写哪个地址、以及 `X-Forwarded-Proto` 的最后一位能不能给会话 cookie 挣到 `Secure`;`allow` 与凭据校验照旧看对端地址,那是客户端唯一伪造不了的东西。把页面与 API 挂在自己的站点后面(见 [09-web-ui.md](09-web-ui.md))时要把那个站点的地址写进来,否则全公司的浏览器共用一个失败额度,十次输错口令就一起被锁一分钟 | 启动 |
-| `audit_log` | 路径 | 未配 = 不记 | 不校验存在性;追加写,交给日志轮转归档 | 启动 |
+| `allow` | 字符串列表 | 未配 = 任何来源,默认监听仍仅限本机 | 按 socket 对端检查 IP、CIDR 或 `all`,无效 → error。空列表拒绝受保护接口;Unix socket 依靠文件权限 | 启动 |
+| `metrics_token` | 字符串 | 未配 | 可选的指标只读 Bearer 凭据,仅 GET/HEAD `/metrics`;不能为空或等于显式管理密码,少于 12 字符告警 | 启动 |
+| `ready_upstreams` | 字符串列表 | `[]` | 整实例关键上游,名称不存在 → error;列表中任一池无可用后端时 `/readyz` 为 503 | 启动 |
+| `real_ip_from` | 字符串列表 | 空 = 使用对端地址 | 只信任列出的 TCP 代理提供的 `X-Forwarded-For` 和 `X-Forwarded-Proto`;影响登录及 Bearer 失败预算、日志与 Secure cookie。过宽 CIDR 告警;`allow` 始终检查 socket 对端。Unix socket 不采信代理头,共享 Unix 来源预算 | 启动 |
+| `audit_log` | 路径 | 未配 = 不记并告警 | 追加写;写失败时记录警告但不阻止变更(fail-open)。监控写入错误并归档审计 | 启动 |
 | `ui` | bool | `true` | 在同一个监听口的 `/ui/` 挂内嵌管理页面,见 [09-web-ui.md](09-web-ui.md)。`false` 时那几条路由根本不注册(`/ui/` 与 `/ui/` 下任何路径都是 404),这台机器只有 API。它不是访问控制:页面本身不含配置,摸得到这个端口的人都能读它,拦事的是每个 API 调用都要密码 —— 没有效会话时页面只有登录屏。`ui: true` 而这个二进制是 `cargo build --no-default-features` 编的(没把资源编进去)→ warn | 启动 |
 
 YAML 里 IPv6 记得加引号:裸 `::1/128` 会被解析成隐式键(`mapping values are not allowed in this context`),`allow: ["127.0.0.1/32", "::1/128"]` 才是两个地址。

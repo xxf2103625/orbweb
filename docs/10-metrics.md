@@ -1,10 +1,10 @@
 # 指标与健康端点(M5)
 
-本文范围:`/metrics` 暴露什么、Prometheus 文本格式约定、`/healthz` 与 `/readyz`、运行时改日志级别。全部已实现;端到端断言在 `tmp/metrics_check.sh`(57 项,含计数自洽、缓存命中、限速拒绝、后端全挂时的 readiness、日志级别热调)。抓取器用的就是账号 `orbweb` 的那一个密码:没有只读凭据那一档,`/metrics` 与写接口认的是同一个密码。
+本文范围:`/metrics` 暴露什么、Prometheus 文本格式约定、`/healthz` 与 `/readyz`、运行时改日志级别。端到端检查见 `tmp/metrics_check.sh`。抓取器可使用管理密码,也可配置仅允许读取指标的 `server.admin.metrics_token`。
 
 ## 暴露位置
 
-与 Admin API 同端口同进程,即 `server.admin.listen`(默认 `127.0.0.1:8088`,也可以是 `unix:/path`),同样吃 `server.admin` 的凭据 -- 抓取器要带 `Authorization: Bearer <token>`(见 [07-admin-api.md](07-admin-api.md))。`/metrics` 不挂到业务 listener 上:抓取流量混进访问日志会污染每站 QPS,而且指标本来就不该对公网开放。渲染是拉取时现算 —— gauge 读原子量,histogram 读预置桶,不缓存整篇文本。管理页面 `/ui/metrics` 的曲线读的也是这一份文本(`web/src/api/metrics.ts` 做差分与分位插值,与 Prometheus 的 `rate()` / `histogram_quantile()` 同算法),orbweb 自己不存时间序列 —— 长期历史与告警的抓取器该是 Prometheus,不是这个页面。
+与 Admin API 同端口同进程,即 `server.admin.listen`(默认 `127.0.0.1:18080`,也可以是 `unix:/path`)。抓取器带 `Authorization: Bearer <token>`:管理密码可以访问,单独配置的 `metrics_token` 仅能 GET/HEAD `/metrics`,不能调用管理写接口(见 [07-admin-api.md](07-admin-api.md))。`/metrics` 不挂到业务 listener 上。渲染是拉取时现算,orbweb 不存时间序列;长期历史与告警交给 Prometheus。
 
 ## 指标集
 
@@ -21,9 +21,12 @@
 | `orbweb_backend_healthy` | gauge 0/1 | `upstream,backend` | 主动健康检查结论 且 未被 `passive:` 标记 |
 | `orbweb_cache_bytes_held` | gauge | — | `MemoryCache::bytes_held()` |
 | `orbweb_cache_budget_bytes` | gauge | — | `MemoryCache::budget()` |
+| `orbweb_cache_fill_bytes` / `orbweb_cache_fills_active` | gauge | — | 当前缓存填充及受预算控制的磁盘 304 重验证副本占用的字节和槽位 |
+| `orbweb_cache_fill_rejected_total` / `orbweb_cache_fill_discarded_total` | counter | — | 槽位或字节预算申请失败次数;已取槽后因对象上限、预算、分配失败或 purge 屏障而丢弃的填充次数 |
 | `orbweb_cache_responses_total` | counter | `listener`、`site`、`verdict` | `cache::verdict()` 的返回值(`HIT`/`MISS`/`STALE`/`REVALIDATED`/`BYPASS`),与 `X-Cache` 头同一个函数;记在**服务出这份响应的那个站点**上 |
 | `orbweb_limit_rejected_total` | counter | `listener,site,kind` | 选限速状态码处,`kind=rate\|concurrent` |
 | `orbweb_rate_limit_keys` | gauge | — | `RateTable::len()` |
+| `orbweb_static_io_rejected_total` | counter | — | 静态文件阻塞任务槽已满而被拒绝的次数 |
 | `orbweb_cert_expiry_days` | gauge | `domain` | 证书仓库里每张证书的 `seconds_left/86400`,可为负 |
 | `orbweb_config_version` | gauge | — | 正在服务的配置版本号(= Admin API 的 `ETag`) |
 | `orbweb_config_last_apply_success` | gauge 0/1 | — | 上一次应用配置是否成功 |
@@ -42,22 +45,23 @@
 ## 格式与基数约定
 
 - 文本格式 v0.0.4:每个指标一组 `# HELP` + `# TYPE`,随后是样本;`# EOF` 不写。直方图的样本落在 `<name>_bucket{le="…"}` / `_sum` / `_count` 上,`# TYPE` 只打在 `<name>` 上 —— 解析器按 `_bucket` 后缀找桶,少了这个后缀样本会被当成一个带陌生标签的普通指标。
-- 标签集合固定,启动时定下,不在运行期新增取值。基数按最坏情况核:每站点一组 histogram(13 桶 + `_sum` + `_count`),站点数 × 15 条时间序列;每后端一条 `orbweb_backend_healthy`。状态用 `status_class`(`2xx`/`3xx`/`4xx`/`5xx`/`upgrade`/`err`)而不是 `status`,否则一个爱回 4xx 的站点能凭空造出几十条序列。`upgrade` 只收 `101`:协议切换的会话没有响应体,把它记成 `err` 会让一个健康的 WebSocket 站点在图上看像坏了(见 [04-features.md](04-features.md) 的隧道一节)。
+- 标签名固定,标签值跟随配置中的站点和上游变化。基数按最坏情况核:每站点一组 histogram(13 桶 + `_sum` + `_count`),站点数 × 15 条时间序列;每后端一条 `orbweb_backend_healthy`。状态用 `status_class`(`2xx`/`3xx`/`4xx`/`5xx`/`upgrade`/`err`)而不是 `status`;`upgrade` 只收 `101`。
 - 不放的标签:客户端 IP(基数无上限)、完整 path、user agent。这些留在访问日志里,指标只回答量级问题。
 - 计数器只增不减,进程重启归零,`rate()` 自己处理 counter reset。
 - histogram 桶:`2ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s, +Inf`。P99 是验收项(与 nginx 的对比目标),桶要能区分「亚毫秒」和「几毫秒」,否则本地回环上的数据全挤在第一个桶里。
 - 采集开销:请求路径上只做原子自增加一次桶定位,不排序、不加锁、不分配。渲染侧遍历指标注册表 × 桶,抓取时才走。
 
-站点指标从**指标注册表**渲染,不从路由表:注册表按 `listener+site` 存计数器,reload 重建路由表时条目留在注册表里,所以 `rate()` 不会在两次抓取之间看到断崖;被删掉的站点停止增长但历史可读。未匹配任何站点的请求记在 `site="-"` 下(与访问日志同一个名字),它属于 listener 而不属于任何站点,因此也不在任何路由表里 —— 按表渲染会把它整个漏掉。
+站点和上游指标从**指标注册表**渲染。活跃路由或请求持有的计数器不会被淘汰,reload 复用相同名称时继续计数;失去全部活动引用后,注册表在抓取或周期性插入新标签时开始五分钟保留期。每次清理至多保留 1024 个这类历史标签,超限先淘汰较早项;清理之间可能暂时超限。淘汰后同名条目重新出现会从零开始。未匹配请求记在属于 listener 的 `site="-"` 下。
 
 ## `/healthz` 与 `/readyz`
 
 | 端点 | 语义 | 判据 |
 | --- | --- | --- |
 | `GET /healthz` | 进程活着,事件循环没死 | 恒定 200 `ok`,不查任何依赖,不要 token |
-| `GET /readyz` | 能正确服务流量 | 有站点在服务,且这些站点的 location 引用的每个 upstream 都还有可用后端(主动检查通过且未被 `passive:` 标记);否则 503,正文列出空掉的 upstream 名 |
+| `GET /readyz` | 实例是否应接流量 | 必须有站点;仅当 `server.admin.ready_upstreams` 列出关键上游时,还要求这些上游有可用后端,否则 503 并点名故障上游 |
+| `GET /readyz/details` | 按站点诊断 | 要求管理凭据;JSON 包含站点及其上游健康状态和关键上游列表 |
 
-两者必须分开:滚动发布时 LB 该摘掉的是「全 502」的实例,不是「进程还在」的实例。`/readyz` 因此要看后端健康,而 `/healthz` 恰恰不能看 —— 后端全挂时重启进程不会让情况变好,让编排系统此时杀掉进程只会雪上加霜。`/readyz` 只查「正在被引用的」upstream:一个没人用的池子空了不该让这个实例摘出去。
+两者必须分开:`/healthz` 不查依赖,避免后端故障触发无意义的进程重启;默认 `/readyz` 也不让某个非关键上游摘掉整个实例。确实影响整个实例的依赖写入 `ready_upstreams`,按站点排障使用需要认证的 `/readyz/details`。
 
 ## 运行时改日志级别
 
@@ -71,7 +75,7 @@
 
 ## 验收标准
 
-`tmp/metrics_check.sh` 逐条覆盖(55 项,全部通过):
+`tmp/metrics_check.sh` 覆盖以下行为;上游故障影响 readiness 的场景显式配置 `ready_upstreams`:
 
 :::steps
 - ✓ `/metrics` 是 `text/plain; version=0.0.4`,没有 token 时 401

@@ -2,6 +2,20 @@
 
 本文覆盖:命令行与退出码、前台/daemon、日志与轮转、热加载、零停机升级、systemd 与 Docker、排障、调优。字段全表见 [03-config-reference.md](03-config-reference.md),请求语义见 [04-features.md](04-features.md),进度见 [TODO.md](../TODO.md),逐轮验证记录见 [WORKLOG.md](../WORKLOG.md)。
 
+## 升级迁移
+
+- 管理口默认从公网绑定改为 `127.0.0.1:18080`。需要远程管理时显式配置监听地址和密码,限制来源,并通过不可绕过的可信 TLS 前置访问;Unix socket 是本机另一选择。
+- TLS 上游默认校验证书链和主机名:为每个 TLS 上游显式填写证书上的 DNS `sni`;私有 CA 用 `ca_file`。`verify_cert: false` 仅用于明确接受中间人风险的环境。
+- `/readyz` 默认只要求存在站点,不再因任一业务上游故障摘掉整实例;需要全局依赖时在 `server.admin.ready_upstreams` 列出关键池。抓取器可使用只读 `metrics_token`。
+- 登录和直接 Bearer 鉴权失败共享每来源 10 次/60 秒预算。代理后应精确设置 `server.admin.real_ip_from`,否则同一代理后的用户共享预算;管理 `allow` 始终检查 socket 对端。
+- 审计未配置时告警;已配置但写入失败时也只告警、不会阻止管理操作。监控该告警并把审计文件送往外部归档。
+- 新增下游 header/body/write/idle 超时,默认分别为 30s、60s、60s、60s,修改后须重启或 `--upgrade`。HTTP/2 活跃多路流的部分头帧和共享 socket 写入仍有覆盖缺口,公网部署应继续依赖不可绕过的可信前置代理及连接限额。
+- Linux fd 交接尚无完整双向对端认证;默认 `/tmp/orbweb.sock` 不适合不受信的多用户主机。把 `server.upgrade_sock` 和锁放在仅服务账号可访问的专用目录中,并限制同账号进程;目录权限不等于对端身份认证。
+- 热 reload 在拒绝新配置时保留旧运行状态;成功时各 listener 路由、上游选择器和证书仍分开发布,并发请求可能短暂跨代。需要严格切换时采用受控进程替换,同时遵守 fd 交接的信任边界。
+- UI feature 构建前必须生成 `web/dist`;仅 API 可使用 `--no-default-features`。容器默认只开放业务监听,不启用管理 API。
+- last-good 改用私有的代际快照与当前代指针,旧格式不会被当成新快照读取。升级后先用有效配置正常启动并确认新快照写入成功,再依赖回退。
+
+
 ## 命令与退出码
 
 三个子命令,开关只有这些(`src/main.rs::Command`):
@@ -207,7 +221,7 @@ curl -s -H "$H" $A/certs | jq                                        # 每个 SN
 curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
      -d '{"site":"acme"}' $A/certs/issue                            # 首次签发要人下单,见 08-tls-acme.md
 curl -s -H "$H" $A/metrics                                           # Prometheus 文本,见 10-metrics.md;
-                                                                    # 抓取器也用这一个密码,没有只读那档
+                                                                    # 可改用只读 metrics_token
 curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
      http://admin/status                                             # listen: unix:/var/run/... 时没有端口
 ```
@@ -220,8 +234,8 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 - 写请求先验后写:校验或结构指纹过不去时**文件保持原样**,运行中的配置也不动,所以 409/422 之后不需要任何补救动作。
 - 版本是进程内计数,重启回到 1,内存里的历史也只剩启动时那一版。`server.admin.audit_log` 记的 JSONL 是磁盘上唯一的变更线索,想留历史就把它交给日志轮转以外的归档。
 - 日志级别可以运行中调(`PUT /log/level`),证书首次签发要人下单(`POST /certs/issue`),这两个都不改配置文件。
-- `server.admin.allow` 不写就是**任何来源**,与默认的 `0.0.0.0:18080` 是一对:端口在每个接口上开着,并且真的答话。它是应用层的门,不是防火墙 —— TCP 连接先完成,不在名单里的地址拿 `403`(那句是 `<ip> is not in \`server.admin.allow\``),而且有没有配密码回的一样,所以扫端口的人既不知道后面有 API、也不知道哪个密码对。于是公网那条路上真正拦事的是密码:生成的是 24 位,短于 12 位 `check` 会 warn。只想给本机就写 `listen: 127.0.0.1:18080`,或者把自己的网段列进 `allow`。还有一条硬的:`listen` 不是回环地址而 `password` 没写 → `check` 直接 error(`is not a loopback address and no \`password\` is written here`),因为那种组合用的是启动时生成的密码,而它没人看过一眼;回环口和 unix socket 不受这条限制。
-- 只有一个账号,所以没有「读得到写不动」的凭据:抓取器用的也是这一个密码,`401` 就是密码不对(没有 `403` 那一档,`403` 只留给来源地址与 CSRF)。
+- `server.admin.allow` 不写就是任何来源,但默认监听只在回环地址。非回环绑定必须显式配置密码且会产生明文监听警告;限制来源并使用可信 TLS 前置。
+- 除管理密码外,可配置独立 `metrics_token` 供抓取器只读 GET/HEAD `/metrics`;它不能访问管理配置。
 - `/cache/purge` 清的是响应缓存,不是配置:不要求 `If-Match`、不产生新版本、不进审计日志,只回 `{"purged":N,"bytes_freed":B,…}`。正文里的 URL 必须和当初存它时那次请求的 `scheme://host/path?query` 完全一致,`?v=1` 清不掉 `?v=2` 的条目;`server.cache.max_bytes: 0` 时没有存储,返回 409。
 
 ### 密码与账号名从哪来,怎么换
@@ -233,7 +247,7 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 - **改账号名 = 改 `server.admin.account` 再重启**(不写就是 `orbweb`)。名字要 1-64 个 `A-Za-z0-9._+-@`(`deploy-bot`、`ops.admin`、`bot@example.com` 都行),不像 `check` 直接拒(`server.admin: \`account\` \`two words\` is not an account name; …`)。改对之后启动行、`/whoami`、`POST /login` 的 `name`、登录日志与审计都叫那个名;登录本身只输密码,页面上没有账号框。没有改名的接口:从前那个 `PUT /account` 与它写的 `admin-account.txt` 一起删了,不留「运行时改了、重启又回去」的第三种状态。
 - `orbweb check` 不生成密码也不留文件,所以 unit 里的 `ExecStartPre=… check` 不会在配置目录写东西。
 
-- 共用这一个密码的脚本要在审计里分清自己:带 `X-Orbweb-Actor: ci-deploy`,否则审计里全是 `orbweb`。
+- 共用密码的脚本不能在审计中证明各自身份;`X-Orbweb-Actor` 只是未经验证的自报备注,认证主体始终是管理账号。
 
 ## 零停机升级
 
@@ -347,22 +361,16 @@ TimeoutStopSec=45s
 
 ## Docker
 
-`deploy/Dockerfile` 是三阶段构建(node:24-alpine 出前端产物 → rust:1-slim 编译 → debian:trixie-slim 运行,非 root 用户 uid 65500):
+`deploy/Dockerfile` 用 Node 构建 UI、Rust 编译,最终以非 root 用户运行。默认的 `deploy/orbweb.yaml` 监听 `0.0.0.0:8080`,不启用管理 API:
 
 ```sh
 docker build -f deploy/Dockerfile -t orbweb .
-docker run --rm -p 8080:8080 -v $PWD/conf:/etc/orbweb:ro orbweb
+docker run --rm -p 8080:8080 orbweb
 ```
 
-- `ENTRYPOINT ["orbweb"]` + `CMD ["run", "-c", "/etc/orbweb/orbweb.yaml"]`:镜像参数直接接子命令,例如 `docker run --rm orbweb check -c /etc/orbweb/orbweb.yaml`。
-- 管理页面是**内嵌在二进制里**的(`src/ui.rs` 的 `include_dir!` 吃 `web/dist`),而检出里根本没有 `web/dist`(`web/.gitignore`),`build.rs` 只把它建成空目录 —— 少了 `web` 那一阶段,镜像照样编译通过、跑得好好的,只有 `/ui/` 回一句「这个二进制里没有管理页面」。所以那一阶段先 `pnpm install --frozen-lockfile` 再 `pnpm build`,后面跟一句 `test -s dist/index.html`:空目录不是编译失败,是一个没页面的二进制。运行阶段不需要 node。
-- `.dockerignore` 把 `target/`、`web/node_modules/`、`web/dist/` 挡在构建上下文之外:前两者是白传给 daemon 的一大堆,`web/dist/` 更要挡 —— 宿主机上那份会顶替镜像里刚建出来的那一份。
-- 编译阶段装的是 `cmake g++ make perl pkg-config`:`pingora-openssl` 把 OpenSSL **vendored** 进来自己编(要 perl 与 make),`libz-ng-sys` 用 cmake + C++ 编 zlib-ng。原先装的 `libssl-dev` 在这里没用到 —— 链的是 vendored 那份,不是发行版的。
-- 依赖预热那一层是先拿一个 `fn main() {}` 把依赖编好,再拷真源码重编。`COPY` 保留文件自己的 mtime,而检出的源码比刚编出来的那个桩还**旧**,cargo 于是认为 crate 是新鲜的:重编那一步 0.1 秒就"完成",镜像里装的是那个 457 KB 的桩 —— 它跑得起来、退出码 0、什么都不打印、也没有页面。所以最后一步先 `find src build.rs web/dist -exec touch {} +` 再 `cargo build`。
-- 实建验证过:`docker build -f deploy/Dockerfile -t orbweb .` 出来的二进制 25.8 MB(`orbweb 0.1.0`),容器里 `GET /ui/` 回 200 `text/html`,`/ui/assets/index-<hash>.js` 与宿主机 `web/dist` 那份 **md5 相同**。
-- 镜像里的 `/etc/orbweb` 只是仓库的 `conf/` 当默认值,真实配置挂到 `/etc/orbweb`,状态(证书、日志)挂到 `/var/lib/orbweb`。
-- `HEALTHCHECK` 只判断「8080 上有人接受连接」,配置正确性由启动时的 `check` 保证;如果你的 listener 不叫 8080,得改这条 HEALTHCHECK。
-- 容器里 `--upgrade` 走的是 Linux 路径,但 `upgrade_sock` 默认在 `/tmp`,不在挂载卷里的话新旧两个容器看不见同一个 socket 路径。常规做法是起新容器换掉旧容器,接受端口交接瞬间的少量重连;要真零停机,得把 socket 放到共享卷并让两个进程同时存活。
+镜像健康检查请求业务 `/healthz`,同时检查 HTTP 状态与响应体;它只证明该业务路由存活,不代表后端 readiness。挂载自定义配置时,将 `ORBWEB_HEALTH_URL` 与 `ORBWEB_HEALTH_BODY` 设成实际的专用存活响应,或覆盖容器健康检查。生产配置及持久状态应分别挂载,不要直接暴露明文管理口。
+
+UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责生成它们,缺少资源时编译失败,API-only 构建则用 `--no-default-features`。容器部署通常以新容器替换旧容器;Linux fd 交接有额外信任边界,不应将交接 socket 放在不受信用户可写的目录。
 
 ## pid 文件与 `orbweb reload` 怎么找进程
 
