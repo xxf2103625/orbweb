@@ -31,7 +31,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 
 | 层 | 要验什么 | 现状 |
 | --- | --- | --- |
-| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、`acmeIdentifier` 扩展的 DER、并发下的读-改-写(「这张证是我们签的」名单与两张验证答题表) | **已过**:`cargo test` 255 项(Linux 上多一项 `inotify` 唤醒测试,256) |
+| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、`acmeIdentifier` 扩展的 DER、并发下的读-改-写(「这张证是我们签的」名单与两张验证答题表) | **已过**:`cargo test` 270 项(Linux 上多一项 `inotify` 唤醒测试,271) |
 | 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态、日志流的帧解析与续传 | **已过**:`cd web && pnpm test` 214 项(见 [09-web-ui.md](09-web-ui.md)) |
 | 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应、两张站点证书按 SNI 各归各 | **已过**:`tmp/m2_check.sh` 325 项断言 |
 | 集成 | WebSocket:101 之后字节还能来回、日志在隧道结束时写一条、`limits.concurrent` 什么时候放手 | **已过**:`tmp/ws_check.sh` 44 项断言(裸 socket 自己写帧的编解码)。原先这条记在上一行下面,实际 0 断言 |
