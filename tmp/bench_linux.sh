@@ -6,7 +6,8 @@
 #
 #   docker run -d --name orbweb-linux --platform linux/arm64 -v "$PWD":/src:ro \
 #     -e CARGO_TARGET_DIR=/target-linux rust:1-bookworm sleep infinity
-#   docker exec orbweb-linux bash -c 'apt-get update -qq && apt-get install -y -qq nginx apache2-utils python3'
+#   # `cmake` is for the build, not the run: `libz-ng-sys` (behind the gzip path) builds zlib-ng with it.
+#   docker exec orbweb-linux bash -c 'apt-get update -qq && apt-get install -y -qq nginx apache2-utils python3 cmake'
 #   docker exec orbweb-linux bash -c 'cd /src && cargo build --locked --release'
 #   docker exec orbweb-linux bash -c 'mkdir -p /work/tmp && cp /src/tmp/bench_linux.sh /work/tmp/ && \
 #     cd /work && BIN=/target-linux/release/orbweb RUN=/work/bench ./tmp/bench_linux.sh'
@@ -14,10 +15,14 @@
 # Both servers get the same jobs -- serve a 4 KiB file, the same file with the access log on, proxy
 # to the same upstream plain and through a response cache, and (orbweb only) serve that same file
 # again with `server.file_cache` on -- from the same nginx upstream process, so the difference being
-# measured is the layer and nothing else. Both get 2 threads/workers, which is what a small entry
-# box would run. `server.threads` is the budget for every listener together and orbweb splits it
-# across them (floor one each), so the fixture's three listeners get 1/1/1 -- three threads against
-# nginx's two workers, which is the closest this fixture gets to equal footing.
+# measured is the layer and nothing else. Both get 2 threads/workers per port, which is what a small
+# entry box would run -- and "per port" is the part that has to be said out loud, because a cell
+# loads one port at a time: nginx's 2 workers are shared by its five server blocks, so the port under
+# load is served by 2 of them, and orbweb's `server.threads` is the budget for *all* its listeners
+# (`Config::worker_shares` splits it across them, floor one each). The main fixture therefore asks
+# for 6 across its three listeners: 2 each, so in the cell being measured the port answering has the
+# same 2 threads nginx's answering port has. Left at 2 it would be 1/1/1 -- half a port's worth of
+# capacity against nginx, and a regression that is only the fixture.
 #
 # One cell this box cannot show is a CPU *quota* below the core count: the container above is
 # uncapped, so `nproc` and the quota agree and the scheduler never throttles. To measure that shape,
@@ -26,9 +31,13 @@
 #   docker run -d --name owlinux2 --cpus 2 --platform linux/arm64 -v "$PWD":/src:ro \
 #     -e CARGO_TARGET_DIR=/target-linux rust:1-bookworm sleep infinity
 #
-# and edit the fixture's `threads: 2` / `worker_processes 2` down to the quota before the run. Threads
-# beyond the quota buy nothing and show up as a fat p99 (CFS throttling), which is the thing the
-# header line below labels: it prints the budget the process is actually given, not `nproc`.
+# and edit the fixture's `threads:` / `worker_processes` down to the quota before the run. The number
+# in orbweb's fixture is the total across its three listeners, so a 2-CPU quota means `threads: 2`
+# there and 1/1/1 on the floor -- `check` warns about exactly that (`2 worker thread(s) ... but this
+# process can run on 2 CPU(s)` reads fine, but the floor pushes a third thread in, so name them:
+# `listen[].threads: 1` on two of the three and the third takes the rest). Threads beyond the quota
+# buy nothing and show up as a fat p99 (CFS throttling), which is the thing the header line below
+# labels: it prints the budget the process is actually given, not `nproc`.
 #
 # Two of the rows exist because the first two hide something. The plain cells run with
 # `access_log: false` on both servers, so a regression in the access-log path cannot be seen there;
@@ -183,7 +192,9 @@ CONF
 
 cat > "$RUN/orbweb.yaml" <<YAML
 server:
-  threads: 2
+  # Total across the three listeners below: 2 each, so the port a cell actually loads has the same
+  # 2 threads nginx's 2 workers give its port. See the header: this is the whole comparison.
+  threads: 6
   pid_file: $RUN/orbweb.pid
   upgrade_sock: $RUN/orbweb.sock
   access_log:
@@ -422,7 +433,9 @@ cpu_budget() { # effective CPUs: the smaller of the affinity mask and the cgroup
 
 printf 'box: %s, %s cores, CPU budget %s, %s\n' "$(uname -sr)" "$(nproc)" "$(cpu_budget)" "$(sed -n 's/^model name[[:space:]]*:[[:space:]]*\(.*\)/\1/p' /proc/cpuinfo | head -1)"
 printf 'load: ab -n %s -c %s, %s rounds per cell\n' "$N" "$C" "$ROUNDS"
-printf 'servers: nginx %s, orbweb %s\n' "$(nginx -v 2>&1 | sed 's|.*/||')" "$($BIN check -c "$RUN/orbweb.yaml" 2>&1 | tail -1 | cut -c1-40)"
+# stderr stays out of this: a `check` warning (an over-quota thread count is one) would otherwise
+# land in the header line where the "configuration is valid" tail was meant to be.
+printf 'servers: nginx %s, orbweb %s\n' "$(nginx -v 2>&1 | sed 's|.*/||')" "$($BIN check -c "$RUN/orbweb.yaml" 2>/dev/null | tail -1 | cut -c1-40)"
 printf '\n| server | job | connections | RPS (median of %s) | mean ms/req | P99 ms | failed | hey P50/P95/P99 ms | RSS MiB | threads |\n' "$ROUNDS"
 printf '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n'
 

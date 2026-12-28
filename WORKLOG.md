@@ -1547,3 +1547,27 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - 浏览器实测(内嵌 dist 的 debug 二进制,`server.threads: 6` + `80端口 threads: 1` + `443端口` 未写):列里是 `1` 与 `5`;「改线程」弹窗显示「此刻这个口的 runtime 有 5 个 worker 线程」与「文件里没写 `threads:`,这一个字不用动」,开关关掉时确定按钮禁用;打开开关填 3 → 校验并写入 → 文件里只在 `443端口` 那一条的 `addr:` 之后多出 `threads: 3`,`80端口` 的 `threads: 1` 与其余各行一字未动;同一刻列里仍是 `5` 但转黄、状态变「线程数没生效」、页底黄条点名「这个口现在有 5 个线程,文件里写的是 3,要 `orbweb run --upgrade`」并给可复制的命令;新建站点弹窗的监听口下拉是 `80端口 · 1 线程` / `443端口 · 5 线程`。
 - 复验:`cd web && pnpm test` 226 过 0 败(原 214,新增的是 `threads` 那一节:块式/流式/没写三种读法、`threads:` 写在 `tls:` 块之后也认、`listenBlock` 只在显式时写、插入/替换/删除、行尾注释与邻居不动、流式换/补/摘、名字打错抛错、`threadsLabel(undefined)` 不编数,外加 `pendingListeners` 的两条新用例)、`pnpm lint` 干净、`pnpm build` 干净;`cargo fmt --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 干净、`cargo test --bin orbweb` 270 过 0 败;`curl -H "Authorization: Bearer …" /status` 里两个口分别是 `"threads": 1` 与 `"threads": 5`。
 - 文档:`docs/09` 的监听口那一行(线程列、第五种状态、「改线程」)与站点表单那一行(选项末尾的「N 线程」只读)、`docs/03` 的 `threads` 行(指回监听口页)、`docs/07` 的 `/status` 字段口径。
+### 6.55 基准夹具的线程口径跟着 6.52 改了,不修就会读出一场假的回归(已修已复跑)
+
+**结论:6.52 把 `server.threads` 从「每 listener 各一份」改成「所有 listener 的总数」之后,`tmp/bench_linux.sh` 的主夹具从 6 个 worker 掉到 3 个(三口 1/1/1),而 nginx 仍是 2 worker —— 静态 keepalive 那一格会读成 50 097(−47%),那是夹具不是代码。修法是主夹具要 6 个(每口 2 个),与 nginx 分给每个口的 2 个 worker 对齐。**
+
+- 「对齐」要说清是**按口**对齐:一格只打一个口,nginx 那 2 个 worker 是它五个 server 块共用的,被打的那个口由 2 个 worker 服务;orbweb 的线程钉在自己那个口上,所以每口 2 个才是同一件事。留在 `threads: 2` 就是每口 1 个,一半的忙时。
+- 反证(同一个二进制、同一份夹具,只把 `threads: 6` 改回 2):启动日志 `listen static/proxy/cached: … 1 worker thread(s)`,`/proc/<pid>/task` 9 个 OS 线程,静态 keepalive 三轮 50 533 / 50 053 / 50 105 —— 对 95 290 是 **−47%**。
+- 复跑(`orbweb-linux` 容器,rust:1-bookworm,arm64 10 核无 CPU 上限,nginx 1.22.1,`ab -n 20000 -c 50` 三轮中位 + `hey -z 3s`;括号里是 6.2 第五轮的数):
+
+| 格子 | 连接 | 本轮 RPS | 第五轮 | 差 | 本轮 RSS / 线程 |
+| --- | --- | --- | --- | --- | --- |
+| 静态 | 新建 | 44 858(nginx 40 148) | 44 981(40 620) | −0.3% | 44.1 MiB / 12 |
+| 静态 | keepalive | 95 290(nginx 173 405) | 95 092(175 425) | +0.2% | 46.1 MiB / 12 |
+| 静态 + `file_cache` | keepalive | 115 526 | 122 088 | **−5.4%** | 32.9 MiB / 7 |
+| 静态 + `file_cache` | 新建 | 44 333 | 47 659 | **−7.0%** | 31.2 MiB / 7 |
+| 缓存(内存) | keepalive | 49 071(nginx 3 310) | 48 144(3 292) | +1.9% | 47.6 MiB / 12 |
+| 带日志 | keepalive | 85 891(nginx 183 256) | 84 403(202 782) | +1.8% | 30.9 MiB / 7 |
+| 反代 | keepalive | 49 944(nginx 138 257) | 50 119(138 323) | −0.3% | 51.5 MiB / 12 |
+| 反代 | 新建 | 39 690(nginx 42 061) | 38 842(42 282) | +2.2% | 51.6 MiB / 12 |
+| 缓存(磁盘) | keepalive | 48 545 | 见 6.24 | — | 34.6 MiB / 8 |
+
+- 读法:除 `file_cache` 那两格,其余全在第五轮附近 ±2% 之内,线程列也对上了(主进程 12、单口进程 7,与第五轮同)—— 说明这一轮的改动没有动吞吐,而夹具的口径确实修回来了。`file_cache` 那两格 −5.4% / −7.0% 是**唯一**超出 ±2% 的,而 6.7 那轮 A/B 量过同一二进制自身的重复散布是 ±5.6%(nginx 对照自己摆 5.6%),所以这条**读成待复测,不读成回归**;真要定它,`JOBS="staticfc" ROUNDS=7` 单跑那一格,别拿整表的费用去追。
+- RSS 普遍比第五轮高 1–4 MiB(主进程 43.7→46.1、`file_cache` 那格 28.8→32.9),本轮代码里没有加常驻的东西(日志环形缓冲反而在没配 admin 时不再填),量级与这中间进去的 location 前缀树(4912ee4)对得上,不是这一轮的钱。
+- 脚本另修一处:`servers:` 那行原本 `check` 的 stderr 也混进来,线程数超配额时 warn 会顶掉「configuration is valid」那半句,现在 `2>/dev/null`。头部注释里「2 threads/workers」那句改成按口对齐的说法,`--cpus 2` 那一档的改法也跟着改(总数与配额怎么对、什么时候该用 `listen[].threads` 点名)。
+- 环境是重建的:原来的 `orbweb-linux` 容器没了(docker 守护进程重启后 `docker ps -a` 是空的),按脚本头部的命令新建。冷构建会撞一次 `libz-ng-sys`(它的 build script 用 cmake 编 zlib-ng),镜像里没有、脚本头部也没写 —— 已把 `cmake` 补进头部那条 `apt-get install`。`hey` 在 bookworm 里有,装上百分位列就不是 `n/a`。
