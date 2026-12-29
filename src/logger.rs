@@ -155,14 +155,16 @@ impl log::Log for Logger {
         // redirected to when daemonised), so this is the one place its lines can be counted and
         // streamed from. An access line with no `file` arrives here too, and stays an access line:
         // the stream follows the log a line belongs to, not the stream it was printed on.
-        crate::live::publish(
-            if record.target() == "access" {
-                crate::live::ACCESS
-            } else {
-                crate::live::ERROR
-            },
-            &line,
-        );
+        if ring_worthy(record.level(), record.target()) {
+            crate::live::publish(
+                if record.target() == "access" {
+                    crate::live::ACCESS
+                } else {
+                    crate::live::ERROR
+                },
+                &line,
+            );
+        }
         // The line is the writer's to hand to the OS from here; before `attach` -- and in
         // every test -- there is no writer, and stderr directly is what there always was.
         match SINK.get() {
@@ -172,6 +174,27 @@ impl log::Log for Logger {
     }
 
     fn flush(&self) {}
+}
+
+/// Whether a line belongs in the ring the log page reads.
+///
+/// Third-party `debug` and `trace` is per body chunk: the h1 client logs `Response body: N bytes`
+/// for every read, `pingora_proxy::proxy_h1` logs the chunk's bytes at whichever of its two
+/// `rx.recv()` sites took it, and h2 logs one line per frame written. Serving the ring is what
+/// produces those chunks, so at a global `debug` the log page streams its own logging: every
+/// served event logs a chunk, that line is served as the next event, and the text of the previous
+/// line rides inside the next one. Measured on the deploy machine with one `tail=1` stream open
+/// for two seconds: 10.4 MB moved, 5 554 `Response body` lines, 4 373 h2 `send frame=Data` lines
+/// on one stream, and journald suppressed 167 631 lines of it.
+///
+/// Those lines still go to stderr -- per-chunk tracing belongs there, next to the bytes -- but the
+/// ring is the few screens an operator reads, and it keeps the debug this binary writes.
+fn ring_worthy(level: Level, target: &str) -> bool {
+    !matches!(level, Level::Debug | Level::Trace)
+        || target == "access"
+        || target == "slow"
+        || target == "orbweb"
+        || target.starts_with("orbweb::")
 }
 
 /// `RUST_LOG`'s shape: `info`, `warn,access=info`, `orbweb::pool=trace`. A part that names no
@@ -416,4 +439,8 @@ mod tests {
         assert!(levels.allows("orbweb::pool::health", LevelFilter::Trace));
         assert!(!levels.allows("something::else", LevelFilter::Info));
     }
+        assert!(ring_worthy(
+            Level::Warn,
+            "pingora_core::services::listening"
+        ));
 }

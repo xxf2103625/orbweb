@@ -1984,3 +1984,18 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **七天分布**(每天条数,限流之后):12 / 239 / 229 / 292 / 4 434 / 899 —— 平时每天两三百条散在几十分钟里,突发日整段抬起来。突发时刻:12-26 13:21(104)、12-28 14:11(88)、12-28 17:32–17:44(约 3 900)、12-29 13:55(841)。
 - **端到端补了一条**:`tmp/logs_check.sh` 原来只钉 `Downstream handshake error` 这个前缀,现在钉住行里的 `error:0A000126:SSL routines::unexpected eof while reading`,把「裸关探针 = 线上刷屏那一句」钉死。
 - **口径落进 `docs/05`**:新增「`unexpected eof while reading` 是 CDN 在讲话」一节(怎么对源地址、这句话不区分什么、看到它先问源地址而不是查证书),排障表那一行的成因从「公网扫描器与半开连接」改成「公网扫描器、CDN 回源连接与半开连接」,并指到新节。
+
+### 6.84 客户端撤流降到 debug、握手失败分相位,顺带查出日志页在全局 debug 下自己播自己(已实现,前者已部署)
+
+**结论:两条口径一起落地 —— 客户端撤流那一路从 `warn` 降到 `debug`(默认不打),监听阶段的握手失败按「证书回调前/后」分开措辞。换进程之后在部署机上验:默认级别下公网 h2 撤流留不下任何一条 `Fail to proxy`,两个相位在真流量上各落到一侧。验的过程中撞出一个真问题:全局 `debug` 之下管理页的日志流会播它自己的日志,两秒 10.4 MB、journald 抑制 167 631 行,收口在 ring 的入口。**
+
+- **降到 `debug` 的依据不是「少打点」**:同一件事在访问行的 `err=` 那一格里本来就有,状态码也在;`stream no longer needed` 是 h2 的 CANCEL 读回来(`h2-0.4.14/src/frame/reason.rs:73`),是「请求已经完了,对端松手」的事实,不是失败。捞回来的办法写在 `docs/05`:`RUST_LOG='info,orbweb::proxy=debug'` 或 `PUT /log/level`。
+- **分相位的依据是一个等价式**:空 acceptor 下 `start_accept()` 返回 `Ok(false)` 恰好等价于「ClientHello 已解析」(证书回调只在解析之后跑),所以 `start_accept` 与 `resume_accept` 两处失败的措辞就是「证书发没发出去」。只改带回调那条路(orbweb 走的那条),无回调的 `handshake()` 不动。换进程后真流量两条各落一侧:`before … tls_parse_ctos_psk:bad extension`(hello 内容被拒)、`after … tls_choose_sigalg:no suitable signature algorithm`(回调跑过、那个 SNI 名没证)。
+- **`send frame=Data { stream_id: StreamId(35) }` 刷屏的机制**(用户报的,查法:把洪峰那 15 秒的 journald 按 target 分组,再按原始顺序取 18 行看套娃):
+  - **不是同一块 body 打两遍**:transport 层 `Response body: N bytes` 5 554 行,代理层 `proxy_h1` 两种措辞合计 5 538 行(`upstream event:` 1 401 + `upstream event now:` 4 137)—— 这两个是同一个 channel 的两个 `rx.recv()` 站点(`proxy_h1.rs:645` 的 select 与 `:389` 的批量抽干),每块只走其中一个,数目与 transport 的读次数对得上。
+  - **是一块在三层各记一行**:transport 记字节数、代理层把整块内容再打一遍、h2 每写一帧记一行(`h2::codec::framed_write`)。`StreamId(35)` 占 4 373 条里的 3 736 条,就是那条永不结束的日志流。
+  - **放大来自 ring**:ring 收所有级别的行,`/logs/stream` 播 ring,而播出去的每一块又产生上面那几行,新行里套着上一行的文本(样例里事件 502737→502738→502739→502740 逐层套)。两秒 10.4 MB,`Suppressed 167631 messages from orbweb.service`。同一句 `?kind=both&tail=1` 在只提 `orbweb::proxy` 一个 target 时只送出 804 字节 —— 差别就是哪些行进了 ring。
+  - **不是本轮加的日志**:那次提交新增的 `log::` 调用只有一个(`suppress_error_log` 里的 `log::debug!`,每个失败请求一次),洪峰里的 target 全是 pingora 与 h2 自己的。
+- **收口在 ring 的入口**(`src/logger.rs::ring_worthy`):`debug`/`trace` 只有 `orbweb*`、`access`、`slow` 进 ring,第三方 target 的 debug 只写 stderr/journal —— 分块追踪本来就该跟字节一起看(`journalctl`),ring 是运维要读的那几屏。这样日志页不再自喂,ring 的 500 条容量也不会被每块一行的噪音清空。
+- **复验**:本地 `fmt --check` 与 `clippy --all-targets --all-features -D warnings` 干净,单测 350 → 351(新增 ring 入口那条,正反两向都钉),`tmp/logs_check.sh` 95 → 97(新增:ring 里没有 `h2::codec::framed_write`、没有 `upstream event`)。部署机换进程两轮交接(手工 3370648 → systemd 3370811),探针 `SAMPLES=300`:p80host 299/300(1 个 `000`)、p80ip 300/300、p443 300/300、pui 300/300、p18080 300/300;新二进制 `aacec6eb…`,旧那份备份成 `orbweb.prev-20261229-0830`(`b54684b1…`)。
+- **没跑完的**:两类握手各占多少要跑够时间才有数,服务在验完降级之后按要求停掉了(systemd `inactive`,80/443/18080 空着),等它再起来统计;`proxy_h1` 那两个站点的重复措辞是 pingora 自己的,没动。

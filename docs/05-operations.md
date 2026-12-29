@@ -71,6 +71,20 @@ RUST_LOG='info,orbweb::proxy=debug' orbweb run -c ...   # 把客户端撤流那�
 换成 `RUST_LOG='info,pingora_core::server=off'` 之后那一路 0 行,其它 21 行一字不少。`PUT /log/level`
 吃同样的 target(`{"level":"off","target":"pingora_core::server"}`),`GET /log/level` 能看回当前阈值。
 
+**别把全局级别提到 `debug` 还开着日志页:它会播它自己的日志。** `/logs/stream` 播的就是运行日志那个
+ring,而全局 `debug` 之下 pingora 与 h2 是**每块 body 一行**的:transport 层 `Response body: N bytes`
+(`pingora_core::protocols::http::v1::client`)、代理层把整块内容再打一遍(`pingora_proxy::proxy_h1`
+的两个 `rx.recv()` 站点 `upstream event:` / `upstream event now:`,每块只走其中一个)、h2 每写一帧一行
+(`h2::codec::framed_write` 的 `send frame=Data`)。播出去的一块又产生新的一行,新的一行接着被播 ——
+套娃式放大。部署机实测(开着 `?kind=both&tail=1` 两秒):送出 **10.4 MB**、`Response body` **5 554** 行、
+同一条流 `send frame=Data` **4 373** 行,`proxy_h1` 两种措辞合计 5 538 行(与 transport 的读次数对得上,
+所以不是同一块打两遍),journald 抑制了 **167 631** 行。收口的地方是 ring 的入口
+(`src/logger.rs::ring_worthy`):**`debug`/`trace` 只有 `orbweb*`、`access`、`slow` 这几个自己人写的进
+ring**,第三方 target 的 debug 只写 stderr/journal —— 分块追踪本来就该跟字节一起看。要看传输层就
+`journalctl -u orbweb | grep 'Response body'`,或者只提那一个 target:
+`PUT /log/level {"level":"debug","target":"h2::codec::framed_write"}`(同理,查客户端撤流用
+`{"level":"debug","target":"orbweb::proxy"}`,别动全局)。
+
 **客户端造成的失败不打 ERROR。** 判断口径与 nginx 一致:nginx 把「对端没把 TLS 讲完」「客户端中途放弃」整类打成
 `info`(实测 1.31.6:`client closed connection while SSL handshaking`、`client prematurely closed connection
 while sending response to client`、`client terminated stream 1 with status 5 …` 全是 `[info]`),默认阈值
