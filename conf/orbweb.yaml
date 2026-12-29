@@ -23,7 +23,15 @@ server:
   # `orbweb check` prints which table is in use.
   mime_types: /etc/orbweb/mime.types
   error_log: /tmp/orbweb_error.log
+  # Upper bound on waiting for requests that are already being served -- a cap, not a fixed sleep:
+  # the wait ends as soon as nothing is in flight. A `101` tunnel and a `text/event-stream` body are
+  # not counted, because waiting for them would mean waiting for the client to hang up. So an idle
+  # stop costs milliseconds, and a request with 3 s left on it still gets its 3 s.
   grace_period: 15s
+  # The process's own exit work gets its own budget: flushing the access-log queue to the kernel and
+  # tearing the tokio runtimes down. Keeping it separate is what lets you shrink `grace_period`
+  # without shrinking the log flush along with it.
+  shutdown_drain: 2s
   # Total attempts per request including the first one, so 1 means "no retries" and 0 is
   # rejected by `check`. An upstream's `retries` cannot exceed this.
   max_retries: 3
