@@ -351,14 +351,27 @@ impl<A: ServerApp + Send + Sync + 'static> ServiceTrait for Service<A> {
         listeners_per_fd: usize,
     ) {
         let runtime = current_handle();
-        let endpoints = self
+        let endpoints = match self
             .listeners
             .build(
                 #[cfg(unix)]
                 fds,
             )
             .await
-            .expect("Failed to build listeners");
+        {
+            Ok(endpoints) => endpoints,
+            // `start_service` returns `()`, so there is nothing to hand the error back to, and
+            // panicking here is not a way out: the panic lands in this service's thread while the
+            // other services -- and the pid file -- stay in place, so the supervisor sees a live
+            // process that serves nothing on the address it could not bind, and `Restart=` has
+            // nothing to restart. The bind loop above already retried 30 times, one second apart
+            // (`listeners/l4.rs`), so by here the port is not coming free: name it and leave
+            // non-zero, the way a failed `load_fds` does in `bootstrap_services`.
+            Err(e) => {
+                error!("Failed to build listeners, exiting: {e}");
+                std::process::exit(1);
+            }
+        };
 
         let app_logic = self
             .app_logic

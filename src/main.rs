@@ -512,29 +512,41 @@ fn plan_launch(
     // Pingora's own `--test` exits inside bootstrap before any socket is created, so the
     // preflight that actually catches an unparseable key or a busy port is ours.
     //
-    // Who gets the port probe: `--test` alone, because that is what it is for; and `--upgrade` that
-    // found nothing to take over, because that one is about to bind fresh itself. `--upgrade` with a
-    // predecessor must not probe -- the predecessor is *supposed* to be holding those listeners and
-    // will hand the descriptors over. But once the handover is off the table, probing is the only
-    // way to learn the port is taken before pingora's bind-retry loop finds out: that loop retries
-    // once a second for 30 seconds and then panics (`Failed to build listeners`,
-    // services/listening.rs), and waiting cannot help here -- the process holding the port is alive
-    // and nobody is going to stop it. That is exactly what starting a renamed copy does: a binary
-    // called `orbweb.prev-*` is not "the same program" as the running one (`reload::same_program`
-    // compares file names), so it declines the handover and then collides with it.
-    // Sockets the supervisor already holds for us are not ours to probe -- with socket activation
-    // the listener does not bind those addresses either (see the matching of inherited fds below).
+    // Probe the ports whenever *this* process is the one that will bind them. Finding out later
+    // costs 30 seconds and ends badly: pingora's bind loop retries `EADDRINUSE` once a second for
+    // 30 tries (`listeners/l4.rs`), then `start_service` -- which returns `()`, so it has nothing to
+    // return the error to -- gives up in a service thread while the rest of the process goes on
+    // holding the pid file and serving nothing. Waiting cannot help: the holder is alive and nobody
+    // is going to stop it, and the case where waiting *does* help (a predecessor that is on its way
+    // out) is the handover, which is the one case we must not probe -- those ports are supposed to
+    // be held, by the process about to hand the descriptors over. So: no probe when `--upgrade`
+    // found a predecessor, none for `--test --upgrade`, and none under socket activation, where the
+    // supervisor holds the addresses and the listener does not bind them (see the inherited-fd
+    // matching below). The probe is a plain bind, which mirrors the real one: orbweb never sets
+    // `so_reuseport`, so a port another orbweb is listening on is refused here exactly as it would
+    // be refused 30 seconds later. A renamed copy of this binary (`orbweb.prev-*`) is not "the same
+    // program" as the running one (`reload::same_program` compares file names), so it declines the
+    // handover and lands here instead.
     let activating = !socket_activation::collect().is_empty();
-    let probe_ports =
-        !activating && ((test && !upgrade) || (upgrade && !test && previous.is_none()));
+    let probe_ports = !activating && previous.is_none() && !(test && upgrade);
     if let Err(mut errors) = preflight(cfg, probe_ports) {
-        if upgrade && !test && probe_ports {
-            errors.push(format!(
-                "--upgrade: nothing was taken over from {}, and binding fresh is not possible while \
-                 another process holds the listener. Stop that process first, or run this binary \
-                 under the same file name as the running one so the listeners can be handed over.",
-                pid_file
-            ));
+        // Only for a port that is actually held: `preflight` reports a bind failure as
+        // `listen <id>: bind <addr>: …`, and the rest of what it can find (a certificate that will
+        // not parse) needs a different piece of advice.
+        if probe_ports && !test && errors.iter().any(|e| e.contains(": bind ")) {
+            errors.push(if upgrade {
+                format!(
+                    "--upgrade: nothing was taken over from {}, and binding fresh is not possible \
+                     while another process holds the listener. Stop that process first, or run this \
+                     binary under the same file name as the running one so the listeners can be \
+                     handed over.",
+                    pid_file
+                )
+            } else {
+                "another process is already serving these ports: stop it (or move this one's \
+                 `listen[].addr`) before starting."
+                    .to_string()
+            });
         }
         return Err(errors);
     }
