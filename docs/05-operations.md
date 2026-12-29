@@ -139,8 +139,9 @@ TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malfo
 
 - **配置警告每进程一次**(`config.rs::first_saying`):同一份配置每次 apply/reload 都要重判一遍,但重复的那
   一遍不写日志 —— 部署机 48 小时里 `audit logging is fail-open` 报了 210 次,期间审计日志什么都没变。去重的粒度
-  是**进程**:pingora 会 fork 工作进程,所以启动时主进程与工作进程各说一条(这台机器 2 条),之后 reload 一条
-  不加。代价是某条警告修好之后又变坏不会重报,所以**第一条就是要处理的那条**;`check` 每次都是新进程,照旧全说。
+  是**进程**:systemd 下不 fork,一次启动就是守护进程那一条(`daemon: true` 时 pingora 会 fork 工作进程,每个
+  进程各说一条),之后 reload 一条不加。代价是某条警告修好之后又变坏不会重报,所以**第一条就是要处理的那条**;
+  `check` 每次都是新进程,照旧全说。
   **但 `check` 与 `reload` 把它说在 stdout,不写日志**(`config.rs::say_warnings_on_stdout`):unit 里
   `ExecStartPre=orbweb check`、`ExecReload=orbweb reload`,它们的 stderr 也进 journal,于是一次 restart 同一句
   话落两条 —— 部署机实测一次 `systemctl restart` 写 **2** 条 `audit logging is fail-open`,一天的重启攒出

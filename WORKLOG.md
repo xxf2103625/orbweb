@@ -2149,4 +2149,13 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **验证**:`cargo fmt --check`、`cargo clippy --locked --all-targets --all-features -- -D warnings` 干净;
   `cargo test --locked --all-features` **366/366**(新增 `journal_lines_carry_the_syslog_priority`);
   `tmp/logs_check.sh` **105/105**(窗口算术与 `30 发只写 1 条` 都没被分键改动破坏)、`tmp/metrics_check.sh` **61/61**、
-  `tmp/shutdown_check.sh` **13/13**。部署机上的验证见本节末尾。
+  `tmp/shutdown_check.sh` **13/13**。
+- **部署与机上复验**:二进制 `df4e3a458939f392` → **`261a0057b3a838cf`**(旧镜像备份 `orbweb.prev-20261230-0025`),
+  `service=active`、`socket=active`、单进程,`www 200` / `ws80 301`。① 新进程写的 warn 在 journald 里是
+  **`PRIORITY=4`**(`journalctl -u orbweb -p warning` 从此能捞到 orbweb 自己的行;同一时间窗里旧进程 00:22 那两条
+  仍是 `6`,是换二进制之前写的);② 一次 `systemctl restart` 的配置警告从 **2 条降到 1 条**;③ `orbweb check` 的警告
+  **stdout 1 条 / stderr 0 条 / journal 0 条**;④ 分键后同一分钟内两种原因各出一条 ——
+  `Fail to proxy: Downstream ReadError … unexpected eof` 与 `Fail to proxy: Downstream ReadTimedout … reading
+  request header timed out` 不再互顶。
+- **顺带订正**:上一轮说「慢客户端被掐一行都不留」是错的(见本节的 30.0 s 与窗口行);`first_saying` 那条旧口径
+  里「主进程与工作进程各说一条」在 systemd 之路上不成立(不 fork),docs/05 已按实测改成「`daemon: true` 才各说一条」。
