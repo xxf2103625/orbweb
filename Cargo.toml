@@ -72,7 +72,11 @@ openssl-sys = "0.9"
 # it instead of erroring (see `docs/05-operations.md`, 日志). And it names the phase a downstream
 # handshake died in -- before or after the certificate callback -- because openssl's
 # `unexpected eof while reading` covers both the peer that never sent a byte and the CDN that read
-# our certificate and walked away, which are different populations to read off a log.
+# our certificate and walked away, which are different populations to read off a log. And on the
+# proxy side it demotes `Upstream body is already finished. Nothing to write`: an h1 upstream
+# session answers `None` to a chunk that arrives after its request body was written, which is one
+# line per request with a body -- every such request answered by the backend -- so it belongs beside
+# the `debug` line for the chunks that did land (`docs/05-operations.md`, 日志).
 [patch.crates-io]
 pingora-core = { path = "vendor/pingora-core" }
 pingora-proxy = { path = "vendor/pingora-proxy" }

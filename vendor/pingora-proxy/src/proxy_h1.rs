@@ -1090,7 +1090,15 @@ pub(crate) async fn send_body_to1(
                                 debug!("Write {} bytes body to upstream", n);
                             }
                             None => {
-                                warn!("Upstream body is already finished. Nothing to write");
+                                // orbweb: not a warning. An h1 upstream session whose request body
+                                // is already written answers `None` to every further chunk, and a
+                                // request that carries a body reaches that state before its last
+                                // chunk is handed over -- measured on a live box: one line per
+                                // request with a body proxied to an h1 upstream, over HTTP/2 or
+                                // HTTP/1.1 alike, every one of them answered by the backend. The
+                                // `Some(n)` arm above is `debug`, so this is too. A body write that
+                                // really fails comes back as `Err` below and is still reported.
+                                debug!("Upstream body is already finished. Nothing to write");
                             }
                         },
                         Err(e) => {
@@ -1112,7 +1120,9 @@ pub(crate) async fn send_body_to1(
                                     debug!("Write {} bytes upgraded body to upstream", n);
                                 }
                                 None => {
-                                    warn!("Upstream upgraded body is already finished. Nothing to write");
+                                    // orbweb: same as the arm above -- the writer is done and the
+                                    // bytes are already at the backend.
+                                    debug!("Upstream upgraded body is already finished. Nothing to write");
                                 }
                             }
                         }
