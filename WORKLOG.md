@@ -2169,6 +2169,13 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   `Err`,`load_fds` 的调用方写 `Bootstrap failed on error: …, exiting.` 并 `exit(1)`(`bootstrap_services.rs:224-235`);
   非 `EAGAIN` 的 socket 错仍 `error!`。
 - **验证(本地)**:`cargo fmt --check` 与 `cargo clippy --locked --all-targets --all-features -- -D warnings` 干净;
-  `cargo test --locked --all-features` **366/366**。部署机上的复验计划:拿一个没有前手的 `--upgrade` 单独跑,等满
-  5 秒退非零,默认阈值下 `No incoming socket transfer` 该 0 行、`RUST_LOG=debug` 下该 5 行,终态
-  `Bootstrap failed on error:` 仍是 ERROR —— 实跑数字见下条。
+  `cargo test --locked --all-features` **366/366**。
+- **上线**:二进制 `261a0057b3a838cf` → **`a6a3fb5ba425855d`**(备份 `orbweb.prev-20261230-0045`),
+  `service=active`、`socket=active`、单进程,`www 200` / `ws80 301`。
+- **机上「等 fd 那几秒不再写 ERROR」没验成,顺带撞出另一件事。** 先试「没有前手的 `--upgrade`」—— 走不到那个
+  分支,orbweb 自己的预检先退了(`… holds no running orbweb, so there is nothing to take over`)。改成「真 orbweb
+  当夹具前手,起来之后 `SIGSTOP` 冻住它」:新进程**根本没走到 accept**,它卡在等前手应答 notify,25 s 的
+  `timeout` 到点被杀(退出码 **124**),`No incoming socket transfer` 与 `Bootstrap failed` 都是 **0 行** ——
+  旧二进制(`orbweb.prev-20261230-0045`)同样 0 行,所以与这次降级无关。结论:`MAX_RETRY=5` 那道闸在这个场景里
+  轮不到;真会走 `EAGAIN` 的是「前手活着、应答了 notify、但递 fd 慢过 1 s」的升级,那要一次真交接才攒得出来,
+  本轮没有制造它。撞出来的那条记进 TODO 的未修小问题:**前手被冻住时 `--upgrade` 是挂住而不是超时失败**。
