@@ -330,6 +330,26 @@
 | 交接审查查出的三处 | 都改 / 只修 unix 管理口 / 只写进文档 | **改了 ①②,③ 仍未做**(2026-12-28;方案见 [WORKLOG.md](WORKLOG.md) 6.59,落地与实测见 6.60)。① `unix:` 管理口与 TCP 走同一套「等名字空出来」的逻辑(`admin::bind_waiting_unix`,顺带把 EADDRINUSE 的两种成因分开:留下的空文件删掉重绑、有人在听才等),TCP 侧的轮询也从 500ms 压到 100ms;② 发 `SIGQUIT` 之前预检三条(父目录存在且可写、路径 ≤107 字节、同名不能是普通文件),那一枪还改成等「自己的接收端真的绑上」—— 判据是那个名字的 inode 换了,`connect()` 探不得(接收端只 accept 一次,探一下就把交接那条连接吃掉)。另加两件:交接互斥锁 `<upgrade_sock>.lock`(第二个 `--upgrade` 在开枪之前就被拒)、`/status` 的 `handover` 阶段耗时。**③ 未做**:日志收尾 `DRAIN_WINDOW` 15s 与 pingora 每 runtime 的 `graceful_shutdown_timeout_seconds`(默认 5s)不匹配,超了 abort —— 要么降到 5s 以内,要么在 `ServerConf` 里显式设它 |
 | OCSP stapling | 做 / 不做 | **已定:不做**。Let's Encrypt 2025-08-06 关掉了 OCSP 服务,2025-05-07 起签发的证书里连 OCSP URL 都不写了 —— 本机那张 `backrun.cn` 的 AIA 只剩 `CA Issuers - URI:http://ye2.i.lencr.org/`,没有 OCSP URL,叶子也没有 CRL DP。没有可取的答案,也就没有可 stapling 的东西;Web PKI 的撤销信息现在由客户端取 CRL,不是服务端握手层的事 |
 
+## 当前未收口的问题(2026-12-29 记)
+
+### 已定方向、待做
+
+| # | 问题 | 口径与下一步 |
+| --- | --- | --- |
+| 1 | 站点 `rust-doc` 的 `server_names` 里还留着 apex `rust-doc.com`,而它没有证书也没有 A 记录:每次启动/reload 一条 `no certificate for rust-doc.com`,模拟 `SNI=rust-doc.com` 是 `alert 40` | **已定:从 `server_names` 去掉**(2026-12-29)。配置只在部署机 `/etc/orbweb/conf.d/*.yaml`,仓库不持有:备份该文件 → 删那一项 → `orbweb check` → `orbweb reload`。验收:警告不再出现、`SNI=rust-doc.com` 变成「无匹配站点」而不是 `alert 40`、`www` 仍 200。配置里那段注释(「名字仍留在 443 站点上」)要一起改 |
+| 2 | `slow` 阈值把 `/logs/stream` 这类长连接记成慢请求(24 小时 38 条 `slow` 里含 SSE) | **待做**。记录点还没定位:`src/proxy.rs:1406` 是代理侧 `target: "slow"` 的写出点,而 `/logs/stream` 是管理口的 SSE(`src/admin.rs`),所以要先查清那条 slow 由谁写出(管理口访问行?`logging.rs` 的重复行折叠?),再决定「按端点排除」还是「流式响应不记 slow」。与下面 D 项同源(长连接被当成普通请求),见 [docs/16](docs/16-restart-semantics.md) |
+| 3 | `systemctl restart` 实测 15.24 秒停机:pingora 的 `GracefulTerminate` 是**无条件睡满 `server.grace_period`**(默认 15 s),而 systemd 的 restart 是 stop 再 start,等待全变成停机 | **方案已写,待拍板**:见 [docs/16](docs/16-restart-semantics.md)。A 让 `run` 自己判定「有活着的旧进程就交接」,`systemctl restart` 变 0 停机;B `systemctl stop` 保留优雅排空;C 紧急立即停给正式写法(`grace_period: 0` 实测 `check` 就收);D 长连接不拖满 grace;E 跨进程会话。实现前四点要先定(docs/16 §5) |
+| 4 | 日志收尾 `DRAIN_WINDOW` 15 s 与 pingora 每 runtime 的 `graceful_shutdown_timeout_seconds`(默认 5 s)不匹配,超了 abort —— 就是上面 3 的 C/D 项要一起算的账 | **未做**(上面「待决策 · 交接审查查出的三处」的 ③)。要么把窗口降到 5 s 以内,要么在 `ServerConf` 里显式设 `graceful_shutdown_timeout_seconds` |
+
+### 已知未修的小问题
+
+- `orbweb run --test` 会去读/写 last-good 快照:在全新目录上多打一行 `<config>.last-good: no complete snapshot: No such file or directory`(实测)。`--test` 的口径是「解析 TLS 材料、bind 每个监听口,然后退出」,不该碰配置目录。
+- `vendor/pingora-core/src/protocols/tls/rustls/server.rs:104` 那句同名 `TLS shutdown failed` 没开日志窗:当前只编 `openssl` feature,该路径不编译,所以先不动。
+- 管理口那几条**需要凭据才会到**的 `refused`(写配置被拒)没开窗:刷不出来,优先级低。
+- 管理口不参与 fd 交接:旧进程排空到一半才放手,交接期间有 3–6 秒登录本身就失败(`src/main.rs:814` 等的是 `grace_period + 5 s`)。
+- 管理会话在进程内存里,任何新进程都要重登一次。跨进程会话(共享介质)是独立议题,未排期。
+- 已推历史里有几行 `WORKLOG.md` 带本地私有信息(主机别名、公网 IP、`/home/…` 路径)。清它要改写提交并 force push,而且 GitHub 上旧 SHA 在自身 GC 之前仍能按 URL 直接访问,别人的 clone 更清不掉 —— 所以按 AGENTS.md 规则 10 只守新行,旧行未处理。`src/access.rs:543` 的 `192.168.1.1` 是 RFC1918 测试地址,扫描命中属误报。
+
 ## 里程碑
 
 | 里程碑 | 内容 | 退出标准 | 状态 |
