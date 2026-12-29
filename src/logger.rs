@@ -154,7 +154,7 @@ fn journal_priority(level: Level) -> &'static str {
 /// for a service whose stdio it collects; nowhere else does anything strip the prefix -- a
 /// terminal, a pipe into a file, `daemon: true`, every test -- so the line keeps starting where
 /// the log files and the greps in the end-to-end scripts expect to find it.
-fn under_journal() -> bool {
+pub(crate) fn under_journal() -> bool {
     static JOURNAL: OnceLock<bool> = OnceLock::new();
     *JOURNAL.get_or_init(|| std::env::var_os("JOURNAL_STREAM").is_some())
 }
@@ -163,7 +163,7 @@ fn under_journal() -> bool {
 /// everywhere else. Apart from [`Logger::log`] so the mapping is testable without a journal -- and
 /// apart from the ring, which keeps the plain line too: the log page shows operators the text, not
 /// the transport.
-fn stderr_line(level: Level, line: &str, journal: bool) -> String {
+pub(crate) fn stderr_line(level: Level, line: &str, journal: bool) -> String {
     if journal {
         format!("<{}>{line}", journal_priority(level))
     } else {

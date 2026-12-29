@@ -96,11 +96,17 @@ fn peer_may_send(peer: PeerId) -> bool {
 
 /// Would we hand our own listeners *to* this peer?
 ///
-/// The extra `euid == 0` arm is for one legitimate shape and one only: an operator running
-/// `sudo orbweb run --upgrade` while the service runs as its own account. The file mode cannot
-/// express that handover either way (the successor's `0600` socket would refuse the service user's
-/// `connect()`), and root is already privileged over every descriptor that account holds, so
-/// vouching for it on the sending side costs nothing the mode does not already allow.
+/// The extra `euid == 0` arm is for one legitimate shape and one only: a service running as root
+/// handing its listeners to a successor that runs as its own account. This function runs on the
+/// sending side, so `geteuid()` is *our* (the predecessor's) euid and `peer` is the successor:
+/// root is already privileged over every descriptor that account holds, and root reaches the
+/// successor's `0600` socket regardless of its mode, so vouching costs nothing the mode does not
+/// already allow.
+///
+/// The reverse -- a root successor, a service-account predecessor -- is *not* this arm. It is
+/// refused by `peer_may_send`'s `peer.uid == 0` test, and it never reaches here at all: that
+/// successor's `0600` socket refuses the service user's `connect()`, which the retry loop reports
+/// as "server is not ready" rather than as a refused handover.
 #[cfg(target_os = "linux")]
 fn peer_may_receive(peer: PeerId) -> bool {
     // SAFETY: geteuid(2) takes nothing and always succeeds.

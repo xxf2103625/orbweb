@@ -946,7 +946,9 @@ fn prune_snapshot_generations(dir: &Path, published: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    // `None` is a directory whose mtime cannot be read: it sorts as the newest of the lot, so an
+    // unreadable timestamp can never be the reason a generation gets deleted.
+    let mut others: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
     for item in entries.flatten() {
         let path = item.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -961,16 +963,41 @@ fn prune_snapshot_generations(dir: &Path, published: &str) {
         if !meta.is_dir() || meta.file_type().is_symlink() {
             continue;
         }
-        others.push((
-            meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-            path,
-        ));
+        others.push((meta.modified().ok(), path));
     }
+    // A generation whose writer died before it wrote `manifest.json` can never be read back: the
+    // manifest is the last thing `fill_snapshot_generation` writes, after every payload file. Clear
+    // those out *before* the budget below, or a half-written directory -- always newer than the
+    // last complete one, since it was created after it -- takes the reserved slot from the very
+    // generation a reader that just read the old `current` still needs, and then sits in the tree
+    // forever, walked and chmod'ed by every write that follows.
+    others.retain(|(_, path)| {
+        if path.join("manifest.json").is_file()
+            || path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(generation_writer_alive)
+        {
+            return true;
+        }
+        if let Err(why) = std::fs::remove_dir_all(path) {
+            log::warn!("last-good snapshot: keeping {}: {why}", path.display());
+        }
+        false
+    });
     // `published` is already out of the list, so the remaining budget is one less.
     if others.len() < SNAPSHOT_GENERATIONS {
         return;
     }
-    others.sort_by_key(|(when, _)| std::cmp::Reverse(*when));
+    // Newest first. Ties break on the name: two applies inside the same second on a filesystem
+    // with whole-second mtimes would otherwise be pruned in `read_dir` order, which decides --
+    // arbitrarily -- which of the two keeps the reserved slot.
+    others.sort_by(|(a, a_path), (b, b_path)| {
+        a.is_some()
+            .cmp(&b.is_some())
+            .then(b.cmp(a))
+            .then_with(|| a_path.cmp(b_path))
+    });
     for (_, path) in others.iter().skip(SNAPSHOT_GENERATIONS - 1) {
         if path
             .file_name()
@@ -3189,6 +3216,47 @@ sites:
             left,
             "nothing was published, nothing was left"
         );
+    }
+
+    #[test]
+    fn a_half_written_generation_never_evicts_the_complete_one() {
+        let dir = Dir::new("snapshot-half-written");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).unwrap();
+        let snapshot = last_good_dir(&path);
+        let generations = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&snapshot)
+                .expect("snapshot dir")
+                .flatten()
+                .filter_map(|item| {
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    name.starts_with("generation-").then_some(name)
+                })
+                .collect();
+            names.sort();
+            names
+        };
+
+        write_last_good(&path, std::slice::from_ref(&path)).expect("first snapshot");
+        write_last_good(&path, std::slice::from_ref(&path)).expect("second snapshot");
+        let previous = std::fs::read_to_string(snapshot.join("current")).expect("pointer");
+
+        // What a SIGKILL between `create_dir` and `manifest.json` leaves behind: a directory newer
+        // than the last complete one, with no manifest and a pid that cannot be running.
+        std::fs::create_dir(snapshot.join("generation-2147483646-1")).expect("half-written");
+
+        write_last_good(&path, std::slice::from_ref(&path)).expect("third snapshot");
+
+        let published = std::fs::read_to_string(snapshot.join("current")).expect("pointer");
+        let mut wanted = vec![previous.clone(), published.clone()];
+        wanted.sort();
+        assert_eq!(
+            generations(),
+            wanted,
+            "the half-written directory is cleared out instead of taking the reserved slot, so \
+             the generation a reader of the old pointer still needs survives"
+        );
+        assert!(load_last_good(&path).is_ok(), "the pointer still resolves");
     }
 
     #[test]

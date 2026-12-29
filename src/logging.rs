@@ -386,6 +386,7 @@ pub struct LogFiles {
     worker: Mutex<Option<JoinHandle<()>>>,
     /// Spacing state for the queue-full warning, which the *producer* side has to own.
     last_drop_warn: Mutex<Option<Instant>>,
+    last_reopen_warn: Mutex<Option<Instant>>,
 }
 
 struct Failure {
@@ -429,11 +430,15 @@ impl LogFiles {
     }
 
     fn send(&self, sink: Sink, text: String) {
+        // Counted *before* the hand-off. The writer's `fetch_sub` is the first thing `apply`
+        // does, so an increment after `try_send` can land after that decrement -- and
+        // `fetch_sub` on an `AtomicUsize` wraps, which would put 18446744073709551615 into
+        // `orbweb_log_queue_depth` for a moment.
+        self.stats.queued.fetch_add(1, Ordering::Relaxed);
         match self.tx.try_send(Msg::Line { sink, text }) {
-            Ok(()) => {
-                self.stats.queued.fetch_add(1, Ordering::Relaxed);
-            }
+            Ok(()) => {}
             Err(TrySendError::Full(msg)) => {
+                self.stats.queued.fetch_sub(1, Ordering::Relaxed);
                 // Full means the disk is slower than the traffic. Dropping the newest line is
                 // the nginx contract — a log never delays a request — and the counter is what
                 // an operator finds on `GET /metrics` when the files come up short.
@@ -444,6 +449,7 @@ impl LogFiles {
             Err(TrySendError::Disconnected(msg)) => {
                 // Only reachable after `Bye`, while the process is on its way out: a line a
                 // finishing proxy still produces is written where it stands rather than lost.
+                self.stats.queued.fetch_sub(1, Ordering::Relaxed);
                 if let Msg::Line { sink, text } = msg {
                     match sink {
                         Sink::File(path) => {
@@ -473,7 +479,13 @@ impl LogFiles {
             "orbweb: log queue full ({} lines dropped so far): the disk cannot keep up with the traffic",
             self.stats.dropped_queue.load(Ordering::Relaxed)
         );
-        eprintln!("{line}");
+        // Prefixed like every other line on fd 2: under journald this is the one warning that
+        // says the disk cannot keep up, and an unprefixed line is invisible to a monitor
+        // built on `journalctl -p warning`.
+        eprintln!(
+            "{}",
+            crate::logger::stderr_line(log::Level::Warn, &line, crate::logger::under_journal())
+        );
         crate::live::publish(crate::live::ERROR, &line);
     }
 
@@ -489,7 +501,7 @@ impl LogFiles {
     /// thread's own timer's job (`server.log_flush`), so this is a test seam.
     #[cfg(test)]
     pub fn flush(&self) {
-        self.control(Msg::Flush);
+        let _ = self.control(Msg::Flush);
     }
 
     /// Flush and forget every handle so the next write reopens each path — what logrotate
@@ -497,14 +509,37 @@ impl LogFiles {
     /// old inode's bytes are the OS's by the time this returns; a rotation racing that window
     /// loses nothing append mode would not have lost anyway.
     pub fn reopen(&self) {
-        self.control(Msg::Reopen);
+        if self.control(Msg::Reopen) {
+            return;
+        }
+        // The queue was full or the writer never acked, and a saturated queue is exactly the
+        // moment a rotation is likely to be running. Silent failure here means appending to the
+        // moved-away inode forever, so this is said where the writer's own warnings are said.
+        let mut last = self
+            .last_reopen_warn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        if last.is_some_and(|at| now.duration_since(at) < WARN_GAP) {
+            return;
+        }
+        *last = Some(now);
+        let line = "orbweb: a log reopen did not reach the writer thread within 5s: log files may \
+                    still be appended to descriptors logrotate has moved away";
+        eprintln!(
+            "{}",
+            crate::logger::stderr_line(log::Level::Warn, line, crate::logger::under_journal())
+        );
+        crate::live::publish(crate::live::ERROR, line);
     }
 
-    fn control(&self, make: impl FnOnce(mpsc::Sender<()>) -> Msg) {
+    /// Hand a control message to the writer and wait for its ack; whether that completed.
+    fn control(&self, make: impl FnOnce(mpsc::Sender<()>) -> Msg) -> bool {
         let (ack, done) = mpsc::channel();
-        if self.send_with_deadline(make(ack)) {
-            let _ = done.recv_timeout(ACK_TIMEOUT);
+        if !self.send_with_deadline(make(ack)) {
+            return false;
         }
+        done.recv_timeout(ACK_TIMEOUT).is_ok()
     }
 
     /// `SyncSender::send_timeout` is not a stable method; this is one with a `try_send`
@@ -514,12 +549,12 @@ impl LogFiles {
         let deadline = Instant::now() + ACK_TIMEOUT;
         let mut msg = msg;
         loop {
+            // Counted before the hand-off, for the reason spelled out in [`LogWriterHandle::send`].
+            self.stats.queued.fetch_add(1, Ordering::Relaxed);
             match self.tx.try_send(msg) {
-                Ok(()) => {
-                    self.stats.queued.fetch_add(1, Ordering::Relaxed);
-                    return true;
-                }
+                Ok(()) => return true,
                 Err(TrySendError::Full(m)) => {
+                    self.stats.queued.fetch_sub(1, Ordering::Relaxed);
                     if Instant::now() >= deadline {
                         return false;
                     }
@@ -528,6 +563,7 @@ impl LogFiles {
                 }
                 Err(TrySendError::Disconnected(m)) => {
                     // The writer is gone; dropping the ack releases the waiter at once.
+                    self.stats.queued.fetch_sub(1, Ordering::Relaxed);
                     drop(m);
                     return false;
                 }
@@ -629,6 +665,7 @@ fn spawn_with(every: Duration, capacity: usize) -> Arc<LogFiles> {
         stats,
         worker: Mutex::new(Some(worker)),
         last_drop_warn: Mutex::new(None),
+        last_reopen_warn: Mutex::new(None),
     })
 }
 
@@ -849,7 +886,10 @@ impl Writer {
             failure.last_warn = Some(now);
         }
         let line = format!("{}: log write failed: {message}", path.display());
-        eprintln!("{line}");
+        eprintln!(
+            "{}",
+            crate::logger::stderr_line(log::Level::Warn, &line, crate::logger::under_journal())
+        );
         crate::live::publish(crate::live::ERROR, &line);
     }
 }

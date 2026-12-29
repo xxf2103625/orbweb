@@ -10,7 +10,7 @@
 - 登录和直接 Bearer 鉴权失败共享每来源 10 次/60 秒预算。代理后应精确设置 `server.admin.real_ip_from`,否则同一代理后的用户共享预算;管理 `allow` 始终检查 socket 对端。
 - 审计未配置时告警;已配置但写入失败时也只告警、不会阻止管理操作。监控该告警并把审计文件送往外部归档。
 - 新增下游 header/body/write/idle 超时,默认分别为 30s、60s、60s、60s,修改后须换新进程,可正常重启或在 Linux 使用 `--upgrade`。TLS 握手、HTTP/2 头帧及共享 socket 写入也受相应期限限制;公网部署仍应配置不可绕过的可信前置代理和连接限额。
-- Linux fd 交接双向校验对端:接收口 `0600`,两端都读 `SO_PEERCRED`,账号不同且都不是 root 的连接被拒,接收端拒绝后继续等合法对端。它证明的是「同一个账号或 root」,不区分同账号下的两个进程,所以仍要把 `server.upgrade_sock` 和锁放在仅服务账号可访问的专用目录 —— 名字被别人抢先 bind 时,交接会失败而不是被人接走。现行禁用版首次迁移须正常重启一次。
+- Linux fd 交接双向校验对端:接收口 `0600`,两端都读 `SO_PEERCRED`,账号不同且都不是 root 的连接被拒,接收端拒绝后继续等合法对端。它证明的是「同一个账号或 root」,**但两个方向不对称**:root 前手 → 非 root 后继放行(前手替后继作保,而 root 本来就能碰那个账号的每个描述符,也进得去后继那个 `0600` 口);**非 root 前手 → root 后继走不通** —— 后继的 `0600` 口在服务账号 `connect()` 时就 EACCES,被重试循环归成「server is not ready, will try again」,那句点名 pid/uid 的拒绝行根本不会出现,后继等满 6 s 退非零。所以别指望 `sudo orbweb run --upgrade` 去接一个服务账号起的前手,要用同一个账号。它不区分同账号下的两个进程,所以仍要把 `server.upgrade_sock` 和锁放在仅服务账号可访问的专用目录 —— 名字被别人抢先 bind 时,交接会失败而不是被人接走。现行禁用版首次迁移须正常重启一次。
 - 热 reload 拒绝新配置时保留旧运行状态;成功时各 listener 路由、上游选择器与证书作为一个运行代发布,每个请求固定自己的代。TLS 握手单独固定证书快照,已有 keepalive/HTTP/2 连接上的新请求可以使用较新的运行代,不保证握手与请求严格同代。
 - UI feature 构建前必须生成 `web/dist`;仅 API 可使用 `--no-default-features`。容器默认只开放业务监听,不启用管理 API。
 - last-good 改用私有的代际快照与当前代指针,旧格式不会被当成新快照读取。升级后先用有效配置正常启动并确认新快照写入成功,再依赖回退。
@@ -146,7 +146,10 @@ TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malfo
   **但 `check` 与 `reload` 把它说在 stdout,不写日志**(`config.rs::say_warnings_on_stdout`):unit 里
   `ExecStartPre=orbweb check`、`ExecReload=orbweb reload`,它们的 stderr 也进 journal,于是一次 restart 同一句
   话落两条 —— 部署机实测一次 `systemctl restart` 写 **2** 条 `audit logging is fail-open`,一天的重启攒出
-  **475** 条。这两个命令本来就是给人看的那一个:stdout 归它们,journal 只留守护进程写的那一份。
+  **475** 条。  这两个命令本来就是给人看的那一个。**订正一处口径**:改的是**优先级**不是条数 —— systemd 下 stdout 也进
+  journal,journal 里一次 restart 照旧是两条,只是 `check` 那条现在是 `PRIORITY=6`(info)、守护进程那条是
+  `PRIORITY=4`(warning),于是 `journalctl -p warning` 只剩一条。真要只剩一条,得去掉
+  `ExecStartPre=orbweb check`(让 `run` 自己校验)或给 `check` 的 stdout 加 `StandardOutput=null` 的 drop-in。
 - **`--upgrade` 等 fd 的那几秒不写 ERROR**(`transfer_fd::accept_with_retry_timeout`):`EAGAIN` 就是「老进程还没
   递过来」,是等待本身的形状,而它**每重试一次写一条** —— 一次**成功**的升级也要写满 5 条 error(部署机 24 小时
   16 条,而那些升级全都成功了)。现在每重试一条是 `debug`;要看的终态失败一条没少:放弃时返回 `Err`,`load_fds`
@@ -212,7 +215,7 @@ curl -s -X PUT -H "$H" -H 'Content-Type: application/json' \
 - 配了 `file` → 直接追加到该文件,**不经过 `RUST_LOG`**。每个站点可以写自己的文件;站点只写 `file` 时 `format`/`slow` 等字段继承 `server.access_log`。
 - `slow` 阈值命中时,同一行还会以 target `slow` 再记一次 warn,所以慢请求总能从 error log 里看到,即使访问日志写进了文件。
 
-写入是异步的:每行进一条有界队列,由专用写线程落盘;队列瞬时排空就 flush(`tail -f` 空闲时几乎不滞后),持续高压下最多滞留 `server.log_flush`(默认 1 s)。优雅停机前,`onexit` 注册表会把队列排空、最终 flush 再退出(grace 耗尽为止),所以优雅停机期间的最后几个请求不会掉。写日志失败**不会让请求失败**:该路径在一秒内不再重试并丢弃期间的行,同一文件的告警至少间隔 10 秒,磁盘满不会淹掉 error log;丢弃计数在 `GET /metrics` 的 `orbweb_log_dropped_total` 上。设计见 [12-async-log-writer.md](12-async-log-writer.md)。
+写入是异步的:每行进一条有界队列,由专用写线程落盘;队列排空就 flush,而且是**无条件**的(`tail -f` 空闲与高压下都几乎不滞后)。`server.log_flush`(默认 1 s)不是缓冲滞留上限,它只是写线程空闲时的唤醒节拍,见 [12-async-log-writer.md](12-async-log-writer.md) 第 3 条。优雅停机前,`onexit` 注册表会把队列排空、最终 flush 再退出(**`server.shutdown_drain` 耗尽为止**,默认 2 s,不是 `grace_period`),所以优雅停机期间的最后几个请求不会掉。写日志失败**不会让请求失败**:该路径在一秒内不再重试并丢弃期间的行,同一文件的告警至少间隔 10 秒,磁盘满不会淹掉 error log;丢弃计数在 `GET /metrics` 的 `orbweb_log_dropped_total` 上。设计见 [12-async-log-writer.md](12-async-log-writer.md)。
 
 ### 轮转
 
@@ -549,7 +552,7 @@ INFO orbweb] socket activation: listening on 2 socket(s) held by the supervisor:
 
 **这张表的采样太粗,残留也被它写小了。** 每 20 ms 一条串行探测,一轮在 443 上只采到 4 次,所以「每口 1 次」其实只是「至少 1 次」。换成每 3 ms 一条、再加 8 条「连上 → 做完 TLS → 停 150 ms 才发第一个请求」的并行连接,同一个二进制每次 restart 有 **9 条**已接手的连接被切。
 
-这一条现在**已经消掉**(2026-12-29,`ad1dd24` + `65686ff`,机制与实测见 [docs/16](16-restart-semantics.md) §9):部署机密探测 10 轮 restart **0 条被切**、访问日志 0 条 5xx;「SIGTERM 之后 30 ms 才发出的第一个请求」8 次全是 200。留一条给排障用口径:**已经服务过一次、此刻正闲着的 keepalive 连接,在收到停机信号那一瞬就被关掉**(不这样空闲连接池会把 `grace_period` 占满)—— 客户端看到的是「连接关了而没收到任何答复」,幂等请求重试即可,`curl` 与浏览器都会自己重试。
+这一条现在**已经消掉**(2026-12-29,`ad1dd24` + `65686ff`,机制与实测见 [docs/16](16-restart-semantics.md) §9):部署机密探测 10 轮 restart **0 条被切**、访问日志 0 条 5xx;「SIGTERM 之后 30 ms 才发出的第一个请求」8 次全是 200。排障口径:**已经服务过一次、此刻正闲着的 keepalive 连接,在收到停机信号那一瞬就被关掉**(不这样空闲连接池会把 `grace_period` 占满)—— 客户端看到的是「连接关了而没收到任何答复」,幂等请求重试即可,`curl` 与浏览器都会自己重试。这条是量过的:Linux 容器里同二进制 `grace_period: 6s`、`shutdown_drain: 1s`,挂着一条已服务过一次的空闲 keepalive 停机 **0.02 s**(夹具 `tmp/shutdown_check.sh` 那一格)。有一处与文档措辞不符已查明并记在 `TODO.md`:`first_request` 这个判定在 orbweb 里恒为 `true`(没实现 `persist_connection_context`),所以广播那一刻**正在出请求**的连接一律走 250 ms 沉降,不再区分「第一条」还是「第 N 条」—— 方向是宽容的(实测 0.24 s、请求照旧 200),不影响上面那条退役语义。
 
 ## Docker
 

@@ -39,8 +39,8 @@ struct FileConfig {
 pub struct ServerConfig {
     /// Total worker threads for *all* listeners together: pingora gives every listener service
     /// `ServerConf.threads` of its own unless the service says otherwise, and orbweb splits this
-    /// number across the listeners instead (see `worker_share`). Background services add one thread
-    /// each on top.
+    /// number across the listeners instead (see [`Config::worker_shares`]). Background services add
+    /// one thread each on top.
     pub threads: usize,
     pub daemon: bool,
     pub pid_file: Option<String>,
@@ -1721,22 +1721,44 @@ impl Config {
             .unwrap_or(0);
         let workers: usize = self.worker_shares().iter().sum();
         if budget > 0 && workers > budget {
-            let how = if self.server.threads == workers {
-                format!("server.threads {}", workers)
-            } else {
+            // Three causes, and the advice has to name the right one. Written `listen[].threads`
+            // values are one; the budget itself is another; and the third is `worker_shares`' floor
+            // of one thread per listener, which over-subscribes a quota smaller than the listener
+            // count with nothing written anywhere (`threads: 0` and a three-port fixture under a
+            // 2-CPU cgroup are both this shape).
+            let explicit: usize = self.listen.iter().filter_map(|l| l.threads).sum();
+            let floor = self.listen.len();
+            let how = if explicit > 0 {
                 format!(
                     "server.threads {} plus the explicit `listen[].threads` values",
                     self.server.threads
                 )
+            } else if workers <= self.server.threads.max(1) {
+                format!("server.threads {}", self.server.threads)
+            } else {
+                format!(
+                    "server.threads {} split over {} listener(s), each of which keeps a floor of 1",
+                    self.server.threads, floor
+                )
+            };
+            // Telling somebody to "give the listeners 2 in total" is not advice when there are three
+            // listeners and each keeps one thread come what may.
+            let advice = if floor > budget {
+                format!(
+                    "{} listener(s) at one thread each already need {} thread(s), more than this \
+                     process can run on: only fewer listeners bring that down",
+                    floor, floor
+                )
+            } else {
+                format!("give the listeners {budget} thread(s) in total or fewer")
             };
             warnings.push(format!(
                 "{} worker thread(s) across {} listener(s) but this process can run on {} CPU(s) \
                  only: the extra worker(s) share the same quota, and under a CPU limit that shows up \
-                 as CFS throttling and a fat p99. Give the listeners {} thread(s) in total or fewer \
-                 ({}); background services add one thread each on top",
+                 as CFS throttling and a fat p99. {advice} ({}); background services add one thread \
+                 each on top",
                 workers,
                 self.listen.len().max(1),
-                budget,
                 budget,
                 how
             ));

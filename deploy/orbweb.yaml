@@ -4,9 +4,11 @@ server:
   threads: 2
   daemon: false
   pid_file: /tmp/orbweb.pid
-  # /run is writable by root only, so nobody else can create this name and `check` has nothing to
-  # warn about; /tmp would warn on every start.
-  upgrade_sock: /run/orbweb.sock
+  # The handover socket needs a directory this process can create and unlink a name in, that no
+  # other account can create names in: /tmp is world-writable (anybody could pre-create the name,
+  # and `check` warns on every start), /run is root-owned and this image runs as `USER orbweb`, so
+  # `--upgrade` would die in `check_upgrade_sock` before it bound anything.
+  upgrade_sock: /var/lib/orbweb/orbweb.sock
   grace_period: 2s
 
 listen:

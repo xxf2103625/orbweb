@@ -66,7 +66,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 ## `server:`
 
-进程级设置,喂给 pingora 的 `ServerConf`。除 `access_log`/`cache`/`admin`/`mime_types` 外全在结构指纹里。
+进程级设置,喂给 pingora 的 `ServerConf`。除 `access_log`/`mime_types` 外全在结构指纹里 —— `cache`、`file_cache`、`auto_tls`、`admin` 都在(`src/reload.rs` 的 `structural_parts`),改它们 reload 会 `409` 并点名是哪一块,生效方式那一列写的「正常重启」就是这个意思。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
@@ -91,12 +91,12 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `keepalive_requests` | 整数 | `1000` | 无校验;`0` = 不限(pingora 自己的默认)。数的是**下游**一条连接总共服务多少个请求,与 nginx 的 `keepalive_requests` 同义:第 N 个响应带 `Connection: close`。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | 正常重启 |
 | `keepalive_time` | 时长 | `1h` | 无校验;`0` = 不限。一条**下游**连接的总寿命,从 `accept()` 算起:跨过这条线的请求正常答完,响应带 `Connection: close`,连接随后收尾 —— 与 nginx 的 `keepalive_time` 同义,也是它的默认值。判的是年龄而不是空闲:一条连接安静坐了一小时再来一个请求,那个请求就是最后一个。只有 HTTP/1 生效(HTTP/2 那边 pingora 没有 GOAWAY 的入口,`set_keepalive` 是空操作)。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | 正常重启 |
 | `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | 正常重启 |
-| `log_flush` | 时长 | 未配 = `1s` | 无上下限校验。高压下队列不排空时,缓冲日志行的最大滞留时间(nginx 的 `flush=…`);空闲时队列排空即落盘,`tail -f` 不等它。写线程随服务构建启动,改动要 正常重启 | 正常重启 |
+| `log_flush` | 时长 | 未配 = `1s` | 无上下限校验。写线程空闲时的唤醒节拍(`recv_timeout` 的时长)—— **不是**缓冲的最大滞留时间,也**不是** nginx `buffer=… flush=…` 那个语义:队列每排空一次就无条件落盘一次,`tail -f` 不等它。写线程随服务构建启动,改动要 正常重启 | 正常重启 |
 | `access_log` | 映射 | 见下 | 见下 | **热加载** |
 | `cache` | 映射 | `max_bytes: 256m` / `max_object_size: 4m` / `dir: ""` | 见 `server.cache` | 正常重启 |
 | `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [WORKLOG.md](../WORKLOG.md) 的 6.18) | 正常重启 |
-| `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 启动 |
-| `auto_tls` | 映射 | 未配 = 不自动签发 | 见 `server.auto_tls` | 启动 |
+| `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 正常重启 |
+| `auto_tls` | 映射 | 未配 = 不自动签发 | 见 `server.auto_tls` | 正常重启 |
 
 ### 扩展名 → `Content-Type`
 

@@ -26,7 +26,8 @@
 | `orbweb_cache_responses_total` | counter | `listener`、`site`、`verdict` | `cache::verdict()` 的返回值(`HIT`/`MISS`/`STALE`/`REVALIDATED`/`BYPASS`),与 `X-Cache` 头同一个函数;记在**服务出这份响应的那个站点**上 |
 | `orbweb_limit_rejected_total` | counter | `listener,site,kind` | 选限速状态码处,`kind=rate\|concurrent` |
 | `orbweb_rate_limit_keys` | gauge | — | `RateTable::len()` |
-| `orbweb_static_io_rejected_total` | counter | — | 静态文件阻塞任务槽已满而被拒绝的次数 |
+| `orbweb_static_io_rejected_total` | counter | — | 静态文件阻塞任务槽已满而被拒绝的次数(答复 503;这是「过载」) |
+| `orbweb_static_io_cancelled_total` | counter | — | 进程已在退出、阻塞任务被丢弃的次数(答复同样是 503;这是「正在停机」。两条分开数才能把过载与停机区分开,见 [16-restart-semantics.md](16-restart-semantics.md) §9) |
 | `orbweb_cert_expiry_days` | gauge | `domain` | 证书仓库里每张证书的 `seconds_left/86400`,可为负 |
 | `orbweb_config_version` | gauge | — | 正在服务的配置版本号(= Admin API 的 `ETag`) |
 | `orbweb_config_last_apply_success` | gauge 0/1 | — | 上一次应用配置是否成功 |

@@ -17,7 +17,7 @@
 
 `listen` 与 `http_proxy_service` 一一对应,站点靠 `listen: [id]` 绑到某个 listener;**每个 listener 有自己独立的路由表**(`SiteTable::build(&cfg, &listen.id)` 只收该 listener 的站点),所以 listener A 的站点不可能从 listener B 命中。
 
-`server.threads` 是**所有 listener 加起来**的工作线程预算,不是每 listener 一份 —— 但这句话需要一次主动干预才成立:pingora 给每个服务建的 runtime 取 `service.threads().unwrap_or(conf.threads)`(`pingora-core/src/server/mod.rs`),而 `http_proxy_service` 把 `threads` 留成 `None`,放着不管就是**每 listener 各 `conf.threads` 个**。所以 `main.rs::build_listeners` 建完服务就把份额写进 `service.threads`(`worker_share`:按 listener 数均分,余数从前几个起每人 +1,每人最少 1)。`background_service` 自带 1 个线程,不占这份预算。某个口想干更重的活就在 `listen[].threads` 上点名:显式值先从预算里扣掉,剩下的才摊给没写的口(`Config::worker_shares`)—— 典型的就是 `:80` 只做 `redirect_https` 拿 1 个、`:443` 拿剩下全部。启动日志逐 listener 打自己拿到几个。
+`server.threads` 是**所有 listener 加起来**的工作线程预算,不是每 listener 一份 —— 但这句话需要一次主动干预才成立:pingora 给每个服务建的 runtime 取 `service.threads().unwrap_or(conf.threads)`(`pingora-core/src/server/mod.rs`),而 `http_proxy_service` 把 `threads` 留成 `None`,放着不管就是**每 listener 各 `conf.threads` 个**。所以 `main.rs::build_listeners` 建完服务就把份额写进 `service.threads`(`Config::worker_shares`:按 listener 数均分,余数从前几个起每人 +1,每人最少 1)。`background_service` 自带 1 个线程,不占这份预算。某个口想干更重的活就在 `listen[].threads` 上点名:显式值先从预算里扣掉,剩下的才摊给没写的口(`Config::worker_shares`)—— 典型的就是 `:80` 只做 `redirect_https` 拿 1 个、`:443` 拿剩下全部。启动日志逐 listener 打自己拿到几个。
 
 ## 请求流水线
 

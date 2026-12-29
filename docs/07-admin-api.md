@@ -328,7 +328,7 @@ admin PUT /sites/one refused: site `one`: needs `server_names`, or `default_site
 
 ## 验收标准
 
-已验的(`tmp/m3_check.sh`,350 项断言):
+已验的(`tmp/m3_check.sh`,353 项断言):
 
 - 没有 `server.admin` 就没有端口;配了它就一定有密码可查(写的或生成的),没有「不配凭据就匿名可读」这一档。
 - 没写 `password` 时:启动打印一个生成的 24 位并说明它只活到这个进程;重启就是另一个(新的能进、旧的 `401`);配置目录里不出现任何凭据文件,`check` 也不留东西;写了 `account: deploy-bot` 时启动行、`/whoami`、`POST /login`、登录日志都跟着叫那个名;`account` 带空格或写成空串 → `check` error;`PUT /account` 随那个文件一起没了 → `404`。`tmp/m3_check.sh` 逐条断言。

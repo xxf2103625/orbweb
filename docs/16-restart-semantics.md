@@ -1,6 +1,6 @@
 # 重启语义:`check` / `run --test` / `reload` / `restart` / `--upgrade`
 
-> 状态:**方案**(未实现)。代码引用是当前实现的事实与实测数字;§4 之后是待批的改法。
+> 状态:§1–§3 是现状与实测;**§4 里的 C1/C2/A 已落地并部署**(C2 = grace 条件等 + `server.shutdown_drain`,A = socket activation),D 只写文档不改 unit,E 跨进程会话另议 —— §6/§8/§9 就是这些改动的实现与实测记录。
 > 起因:实测 `systemctl restart` 要 **15.24 秒**,443 从 19:19:59.5 断到 19:20:15.3(15.7 秒),管理会话全清 —— 既没有不停机,又慢。
 
 ## 1. 五个动词现在各做什么
@@ -243,7 +243,7 @@ sequenceDiagram
 | `ad1dd24` S1 | vendored `services/listening.rs` + `src/onexit.rs` | accept 处记一个原子毫秒戳,暴露 `millis_since_last_accept()`;门从 `busy()` 变成 `drain_busy() = busy() \|\| 距最后一次 accept < 250ms`。策略留在 orbweb 侧,vendored 侧只交时间戳,边界能单测 |
 | `ad1dd24` S2 | 同上 accept loop 的 select | 加 `biased;` 且 **shutdown 分支写在前面**:公平轮询时两个分支同时 ready 是随机挑的,进程会在「已决定不再服务」那一刻还再接一条。`watch::changed()` 没有版本发布时是 Pending,放第一个不花钱,监听侧也饿不死广播 |
 | `ad1dd24` S3′ | `src/proxy.rs`、`src/metrics.rs` | `static_io` 的两种 `None` 分开计数(新增 `orbweb_static_io_cancelled_total`),答复仍是 503。**不做**「`Cancelled` 时在当前任务线程内联读文件」—— §9.4 原来「要定 2」的那件事定下来是不做:静态根在网络盘上时,停机窗口里在 worker 线程同步读文件的上限是 `grace_period`,拿它救一条连接不划算 |
-| `65686ff` | vendored `pingora-proxy/src/lib.rs` | `handle_new_request` 分清两种连接:**已经服务过一次**的连接广播时照旧当场丢;**一条请求都还没发出来**的连接再撑 `FIRST_REQUEST_SETTLE = 250ms`,请求到了就照原样服务。`first_request` 取自 `prev_user_ctx.is_none()`(这条连接上还没跑完过任何请求) |
+| `65686ff` | vendored `pingora-proxy/src/lib.rs` | `handle_new_request` 分清两种连接:**已经服务过一次**的连接广播时照旧当场丢;**一条请求都还没发出来**的连接再撑 `FIRST_REQUEST_SETTLE = 250ms`,请求到了就照原样服务。`first_request` 取自 `prev_user_ctx.is_none()`(这条连接上还没跑完过任何请求)。**订正(2026-12-30 review + 实测)**:orbweb 没实现 `persist_connection_context`(默认 `None`;h2 会话没有该字段),所以 `first_request` 恒为 `true` —— 这一对分支实际只剩沉降那一条,「已经服务过一次就当场丢」这一支是死的。差别只在广播那一刻**正在出请求**的连接:它不分第几条都撑 250 ms(实测 0.24 s、请求 200)。停在 keepalive 上没在出请求的连接走的是另一条路(在 `read_request` 里被广播直接丢),实测停机 **0.02 s**,所以 §9.4 那条退役语义仍然成立。见 §9.4 与 WORKLOG 6.105 |
 
 **S1+S2 单独不够,这是本轮最贵的一个结论。** 提完 `ad1dd24` 之后部署机密探测仍是 **9 次/restart**(10 轮:9、9、9、9、9、9、9、9、9、7),与基线一字不差。原因见 §9.1 末尾那张时间表:门多留 250 ms 只是让进程活得久一点,连接在广播那一瞬就已经被自己的 select 丢了。
 
@@ -268,7 +268,8 @@ S1 本身按设计生效了,单独量过(部署机,`systemctl stop`;连接建好
 
 ### 9.4 剩下的口径(是设计,不是 bug)
 
-- **已经服务过一次、正闲着的 keepalive 连接,广播时当场就丢。** 这是 pingora 的原有语义,也是 C2 的门能提前离开的前提:留着它们等,等于让空闲连接池把 `grace_period` 睡满。客户端在这一刻会看到连接被关 —— 幂等请求本就该重试(`docs/05`)。`tmp/shutdown_check.sh` 里「闲着的 keepalive 当场退役」那条钉住它(连接还开着,停机 0.03 s),防的是哪天有人为了第一条请求把等待放宽到所有连接。
+- **已经服务过一次、正闲着的 keepalive 连接,广播时当场就丢。** 这是 pingora 的原有语义,也是 C2 的门能提前离开的前提:留着它们等,等于让空闲连接池把 `grace_period` 睡满。客户端在这一刻会看到连接被关 —— 幂等请求本就该重试(`docs/05`)。`tmp/shutdown_check.sh` 里「闲着的 keepalive 当场退役」那条钉住它:2026-12-30 在 Linux 容器重跑,`grace_period: 6s` 下停机 **0.02 s**(连接还开着),13 条断言全过。
+  **但 `65686ff` 想分的那一对分支只剩一条**(review 查出,`vendor/pingora-proxy/src/lib.rs:1662`):`first_request` 取自 `prev_user_ctx.is_none()`,而 `user_context` 只有 `HttpPersistentSettings::apply_to_session` 会填,前提是 `ProxyHandler::persist_connection_context` 返回 `Some` —— orbweb 没实现它(默认 `None`,h2 会话连字段都没有),于是它恒为 `true`,沉降那一支对**所有走到 `await_drop` 的连接**生效。影响面比听起来小得多:停在 keepalive 上、此刻没在出请求的连接根本不经过 `await_drop`(在 `read_request` 里被广播直接丢),所以退役照旧是 0.02 s;差别只在广播那一刻**正在出请求**的连接不分第几条都撑 250 ms(实测 0.24 s、请求照旧 200),方向是宽容的。单测 `only_a_first_request_outlives_the_shutdown_broadcast` 直接调 `await_drop(false)`,绕开判定本身,所以这条差异测不出来。要恢复原判据:在 `src/proxy.rs` 实现 `persist_connection_context`(h1 有效、h2 仍漏),或把标志从 `HttpServerApp` 的新流/复用流两条入口传进来 —— 记在 `TODO.md`。
 - **本地那一档还剩 0.40 次/轮**(`ConnectionResetError`):没装 socket unit 时,老进程一停接受就关掉自己那份监听口,accept 队列里还没被收走的连接被内核 RST。装了 socket unit 之后 socket 由 systemd 持有、队列活到新进程,这一档在部署机上归零 —— 所以本地数字不能当验收口径。
 - **`static_io` 的 `Cancelled` 仍回 503**,只是单独计成 `orbweb_static_io_cancelled_total`。S1 与沉降都生效之后,部署机的重启测试里这条计数没有再涨过;它留着是为了把「过载拒收」与「正在停机」分开看。
 

@@ -30,14 +30,14 @@ cd web && pnpm lint              # oxlint
 ./tmp/dns01_check.sh             # ACME DNS-01 与通配符(hook 写 TXT),要 pebble + challtestsrv:32 项断言,约 30 秒
 
 # Linux 基准需要 nginx + ab。容器口径:
-#   docker run -d --name orbweb-linux --platform linux/arm64 -v "$PWD":/src:ro \
+#   docker run -d --name orbweb-dev --platform linux/arm64 -v "$PWD":/src:ro \
 #     -e CARGO_TARGET_DIR=/target-linux rust:1-bookworm sleep infinity
-#   docker exec orbweb-linux bash -c 'apt-get update -qq && apt-get install -y -qq \
+#   docker exec orbweb-dev bash -c 'apt-get update -qq && apt-get install -y -qq \
 #     libssl-dev pkg-config cmake clang nginx apache2-utils wrk strace python3'
-#   docker exec orbweb-linux bash -c 'cd /src && cargo build --locked'          # 基准用 --release
+#   docker exec orbweb-dev bash -c 'cd /src && cargo build --locked'          # 基准用 --release
 #   每个 tmp/*_check.sh 都认 BIN=(默认 target/debug/orbweb),所以整套端到端都能在容器里对着
 #   Linux 的二进制跑(容器的端口与宿主隔离,可以和宿主上的回归同时跑):
-#   docker exec orbweb-linux bash -c 'tar -C /src -cf - tmp | tar -C /work -xf - ; cd /work && \
+#   docker exec orbweb-dev bash -c 'tar -C /src -cf - tmp | tar -C /work -xf - ; cd /work && \
 #     BIN=/target-linux/release/orbweb bash tmp/cache_check.sh'
 # tmp/upgrade_check.sh 的 fd 交接用例仅适用于 Linux;历史结果不代表本次已验证。
 ./tmp/bench_linux.sh             # 与 nginx 同容器对比吞吐/内存:静态、开着 `file_cache` 的静态、开着 `cache.dir` 的缓存命中、开着访问日志的静态、命中缓存的反代、反代,六格 × 两种连接方式,约 3 分钟;`JOBS="cache cachedisk"` 只跑其中几格(要 Linux + nginx + ab)

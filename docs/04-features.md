@@ -323,7 +323,7 @@ locations:
 
 即:过期的 `ETag` 不会被一个新鲜的 `If-Modified-Since` 说成 304。304 响应只带 `ETag` 与 `Last-Modified`(加该 location 的 `response_headers`),无 body。
 
-校验码:`ETag` 是弱标签 `W/"<大小>-<mtime 秒数>"`;`Last-Modified` 是 IMF-fixdate(秒级),同一秒内改动文件可能不会产生新校验码,不能拿此标签做强比较。只发送 `If-Modified-Since` 的客户端在同秒修改后仍可能错误收到 304;具体 `If-None-Match` 暂不按弱比较复用 304。`Content-Type` 按配置的 MIME 表映射扩展名,猜不出用 `application/octet-stream`。200 响应带 `Accept-Ranges: bytes`。**静态响应不带 `Cache-Control`**,要加就用 `response_headers`。
+校验码:`ETag` 是弱标签 `W/"<大小>-<mtime 秒数>"`;`Last-Modified` 是 IMF-fixdate(秒级),同一秒内改动文件可能不会产生新校验码,不能拿此标签做强比较。只发送 `If-Modified-Since` 的客户端在同秒修改后仍可能错误收到 304;具体 `If-None-Match` 暂不按弱比较复用 304。`Content-Type` 按配置的 MIME 表映射扩展名,猜不出用 `text/plain`(与 nginx `default_type` 的默认值一致,见下面「扩展名 → `Content-Type`」一节,那里也写了要自己加 `X-Content-Type-Options: nosniff`)。200 响应带 `Accept-Ranges: bytes`。**静态响应不带 `Cache-Control`**,要加就用 `response_headers`。
 
 `Range`:
 
@@ -552,7 +552,7 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 **HTTP/2 上没有这件事**:`Connection` 与 `Upgrade` 是连接专用头,h2 里不允许出现,所以 h2 连接上一个写着 `Upgrade: websocket` 的请求就是普通 GET(后端看到什么就回什么,orbweb 不报错也不隧道)。浏览器为 `wss://` 在 ALPN 里给的是 `http/1.1`,orbweb 的 ALPN 是 `h2, http/1.1`,所以 wss 落在 HTTP/1.1 上正常工作;在 h2 上跑 WebSocket 的 RFC 8441(extended CONNECT)未实现,列在 [11-roadmap.md](11-roadmap.md)。
 
-端到端断言在 `tmp/ws_check.sh`(44 项):握手与转发头、101 之后双向字节(含 66000 字节这种一帧装不下的、分片的、ping/pong)、`concurrent` 的归还、ACL 拒绝、reload 前后、`read_timeout` 掐断、TLS 上 h1 隧道与 h2 不隧道。
+端到端断言在 `tmp/ws_check.sh`(45 项):握手与转发头、101 之后双向字节(含 66000 字节这种一帧装不下的、分片的、ping/pong)、`concurrent` 的归还、ACL 拒绝、reload 前后、`read_timeout` 掐断、TLS 上 h1 隧道与 h2 不隧道。
 
 ## 响应缓存
 
@@ -777,7 +777,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | 配置 | 行为 |
 | --- | --- |
 | `access_log.file` 未配 | 每行以 `log::info!(target: "access")` 进错误日志 |
-| `access_log.file` 配了 | 专用写线程代劳:每路径缓冲 64 KiB 后交给 OS,队列瞬时排空即 flush,`server.log_flush`(默认 1 s)只在持续高压下兜底;停机/升级前由 `onexit` 排空队列再退出(见 [12-async-log-writer.md](12-async-log-writer.md)) |
+| `access_log.file` 配了 | 专用写线程代劳:每路径缓冲 64 KiB 后交给 OS,队列每排空一次就无条件 flush 一次(所以下面那行「滞后的上界」实际是 0);`server.log_flush`(默认 1 s)只是写线程空闲时的唤醒节拍,不是滞留上限;停机/升级前由 `onexit` 排空队列再退出(见 [12-async-log-writer.md](12-async-log-writer.md)) |
 | `access_log.slow` | 某请求 `total_ms >= slow` 时,**同一行**额外用 `log::warn!(target: "slow")` 再打一次到错误日志;`101` 与 `text/event-stream` 除外 —— 这两种情况下 `total_ms` 是连接/流的寿命,不是延迟 |
 
 `101` 为什么除外:WebSocket 握手成功就是 101,`rt` 量的是这条连接活了多久,不是这一笔请求有多慢(`ut=0.000`、`attempts=1` 的后端瞬间应答,配上 `rt=1.025` 是「客户端 1 秒后断了」)。阈值抓的是慢请求,不除外就成了「每个开得比阈值久的房间都告警一次」—— 一台真跑 WebSocket 的机器上实测 3 条 `slow` 全是 101、0 条是真慢请求,信噪比为零。指标那边早就把它单独归类了(`status_class="upgrade"`),这里跟上。`text/event-stream` 现在也除外,理由与 `101` 同一个:它的 `rt` 是这条流活了多久,不是哪一步慢。信号就是响应头里的这个 content type(`proxy.rs::is_event_stream`,带 `; charset=` 参数与大小写都认),代价是一行 header 读取。为什么值得做:同一台机器 48 小时里 50 条 `slow` 有 **44 条是管理页自己的日志流**,剩下 6 条才是真慢的传输 —— 阈值的全部价值在少数那边。**没有长度(`Transfer-Encoding: chunked`)的普通响应不除外**:一个 20 MB 的 chunked 下载花 25 秒就是慢请求,`rt` 在那儿说的是真话;除外的标准是「这个 content type 自己声明了说不完」,目前只有这一个。

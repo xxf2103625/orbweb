@@ -35,9 +35,12 @@
    `std::sync::mpsc::sync_channel`,`recv_timeout(N)` 一个 API 同时收数据与计时。
 2. **生产者**只做:格式化(留在原地,µs 级)→ `try_send` 把 `String` move 进通道。
    请求路径上两把锁与全部 syscall 归零。
-3. **落盘三触发点**:字节阈值 64 KiB 保留(`kill -9` 的兜底,不可去);**队列瞬时排空即
-   flush**(空闲时延迟≈0,`tail -f` 不受 N 影响);定时器 `server.log_flush`(默认 1 s)
-   只在持续高压、队列不排空时兜底——nginx `buffer=64k flush=…` 的语义。
+3. **落盘两个触发点**:字节阈值 64 KiB 保留(`kill -9` 的兜底,不可去,在一个 batch 内部撞到
+   就落);**队列排空即 flush**,而且这一句是**无条件**的 —— 写线程每轮把队列取干之后一定
+   `flush_all()` 一次,所以空闲时延迟≈0,`tail -f` 不受 N 影响,持续高压下也不会攒着不落。
+   由此 `server.log_flush`(默认 1 s)**不是**「缓冲最大滞留时间」,它是写线程空闲时的**唤醒
+   节拍**(`recv_timeout` 的时长):没有行可写时它决定这个线程多久醒一次。想压盘写次数没有
+   这个旋钮,nginx 的 `buffer=… flush=…` 语义这里没有实现。
 
    排空后写线程**先在 `SPIN_WINDOW`(200 µs)上自旋再睡**:睡下去的代价是下一行的生产者
    替全员付一次 `futex_wake` 加线程唤醒,而高压下行间隔只有十几 µs,唤醒成本摊到每一行
@@ -45,8 +48,10 @@
    这一窗。这一条是实测出来的:没有它,`logged` keepalive 从旧同步写器的 78.8k 掉到
    60.4k,加上后 82.4k(WORKLOG 6.68)。
 4. **控制消息进同一通道**:`Flush(ack)`、`Reopen(ack)`、`Bye`。logrotate 的 `Reopen` 排在
-   已缓冲行之后,天然保序:旧行落旧 inode,新行落新文件。Flush/Reopen 带 ack 同步等待
-   (≤5 s),调用方(`Maintenance`、reload、测试)拿到确定性。
+   已缓冲行之后,天然保序:旧行落旧 inode,新行落新文件。Reopen 带 ack 同步等待(≤5 s),
+   调用方只有 reload;`Flush` 自 d8fb793 起是 `#[cfg(test)]` 的测试接缝(`Maintenance` 不再
+   调它)。进不去或 ack 没回来(队列被慢盘塞满时就会这样)不再静默:`reopen()` 会按 `WARN_GAP`
+   限频打一条 warn 并进内存 ring,因为此时很可能正继续往被搬走的 inode 上追加。
 5. **错误日志同通道同线程**:bootstrap 后 `Logger::log` 改投通道(stderr 是单一目标,单线程
    保序),每行一次 syscall 变批量;bootstrap 前(含 daemonize 之前的终端输出)仍 `eprintln!`
    直写——写线程在 `Shared::build` 里 spawn,晚于 `bootstrap()` 的 daemonize fork,线程不会丢。

@@ -19,7 +19,8 @@
 | [13-architecture-remediation.md](13-architecture-remediation.md) | 架构评审问题、整改方案、兼容性与验收标准 |
 | [14-ai-api-proxy.md](14-ai-api-proxy.md) | OpenAI 兼容 AI API 代理的配置草案、边界和验收标准(规划中) |
 | [15-http-gateway-roadmap.md](15-http-gateway-roadmap.md) | HTTP 网关定位、差异化功能建议和优先级(规划中) |
-| [16-restart-semantics.md](16-restart-semantics.md) | 重启语义(方案):`check`/`run --test`/`reload`/`restart`/`--upgrade` 各做什么、`systemctl restart` 那 15 秒从哪来、要不要改成交接式 |
+| [16-restart-semantics.md](16-restart-semantics.md) | 重启语义:`check`/`run --test`/`reload`/`restart`/`--upgrade` 各做什么、`systemctl restart` 那 15 秒从哪来、改成交接式之后的实测(§4 的 C1/C2/A 已落地) |
+| [17-config-guide.md](17-config-guide.md) | 配置指南:文件在哪、怎么改、改了要不要重启、值的写法(管理页「配置说明」的指南那一半) |
 
 进度与待决策在仓库根的 [TODO.md](../TODO.md),逐轮验证记录在 [WORKLOG.md](../WORKLOG.md);这里是「怎么用与为什么这样设计」,那两个文件是「做到哪一步、验过什么」与「当时是怎么验的」。
 

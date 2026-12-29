@@ -217,7 +217,7 @@
 - [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`)。(`POST /config/rollback` 与 `GET /config/history` 后来都删了,两个路径现在 404;「改坏了还能起来」改由 last-good 那份缓存承担)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
-语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);350 项端到端断言在 `tmp/m3_check.sh`。
+语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);353 项端到端断言在 `tmp/m3_check.sh`。
 
 ### 3.1 后端池运行时更新验证(已执行)
 
@@ -345,7 +345,13 @@
 | 4 | 日志收尾窗口与 pingora 每 runtime 的 `graceful_shutdown_timeout_seconds`(默认 5 s)不匹配,超了 abort —— 就是上面 3 的 C/D 项要一起算的账 | **已做**(2026-12-29,见 [WORKLOG.md](WORKLOG.md) 6.89)。新增 `server.shutdown_drain`(默认 `2s`)**同时**喂 `onexit::ExitService` 与 `ServerConf.graceful_shutdown_timeout_seconds`,两个定时器是同一个数,不再一个 15s 一个 5s;它也不再与 `grace_period` 共用,缩 grace 不会把日志排空一起缩掉 |
 | 5 | **静态热路径每请求一次 `spawn_blocking`,容器里吞吐掉到 1/4**(P1,`src/proxy.rs::static_io`,`ef5631e` 12-28 引入) | 4 KiB 热文件 keepalive 那一格,同一台 10 核容器、同一份夹具、同一个二进制:**走阻塞池 25 759 / 26 016 RPS、133 线程、RSS 99.8 MiB;把那一跳放回 worker 107 687 RPS、32 线程、RSS 60.5 MiB**(同轮 nginx 117 640)。线程直方图说清是谁:负载下 103 个线程名 `Pingora HTTP Pr`(那个 runtime 的 tokio 阻塞池),空闲时总共才 7 个。64 槽闸门 + tokio 默认 512 的阻塞池上限意味着**线程数随 I/O 延迟长,不随 CPU 长**,慢文件系统(NFS/网络盘)上更难看。两条出路要选一条并配测量:①小文件(如 ≤1 MiB)整条路径留在 worker,大文件才进池 —— 与 nginx 同口径,代价是慢盘上会占住 worker;②保留这一跳,但把 `max_blocking_threads` 收到与 CPU 相称,并让"排队中"可见(指标里现在只有 `static_io_rejected`/`static_io_cancelled`)。定这条之前先补一个 A/B:同一份夹具在**慢盘**上跑一遍,否则「①会不会在 NFS 上把 worker 全占住」只是推测。过程见 [WORKLOG.md](WORKLOG.md) 6.104 |
 
+| 6 | **`first_request` 恒为 `true`:`65686ff` 那一对分支只剩一条**(P3,`vendor/pingora-proxy/src/lib.rs:1662`) | 判定用 `prev_user_ctx.is_none()`,而 `user_context` 只有 `HttpPersistentSettings::apply_to_session` 会填,前提是 `ProxyHandler::persist_connection_context` 返回 `Some` —— orbweb 没实现它(默认 `None`,h2 会话连该字段都没有),于是走到 `await_drop` 的连接一律走 `FIRST_REQUEST_SETTLE = 250ms`。**评审最初推断「闲着的 keepalive 不再当场退役、每次停机多付 250ms」,实测推翻了**:停在 keepalive 上没在出请求的连接根本不经过 `await_drop`(在 `read_request` 里被广播直接丢),容器实测 `grace_period: 6s` 下挂着一条空闲 keepalive 停机 **0.02 s**,夹具 `tmp/shutdown_check.sh` **13 条全过**;广播那一刻正在出请求的连接照旧 200(0.24 s)。剩下的只是「第 N 条也享受 250 ms 宽容」,方向对客户端有利。要恢复原判据:在 `src/proxy.rs` 实现 `persist_connection_context`(h1 有效、h2 仍漏),或把标志从 `HttpServerApp` 的新流/复用流两条入口传进来。另:单测 `only_a_first_request_outlives_the_shutdown_broadcast` 直接调 `await_drop(false)`,绕开判定本身,判据坏了也测不出 —— 顺手该补一条走真实连接的 |
+| 7 | **`ReloadableTable::swap` 在原子发布之后仍钉着第 0 代站点表**(P3,`src/reload.rs:43/79/93/1170`,`b8d50fb` 留下的旧字段) | `swap` 只在 `ReloadableTable::new` 里 `from_pointee` 填一次,绑过 runtime 之后 `load()` 永远走 runtime 分支,全仓再无 `swap.store` —— 于是第一次 reload 之后第 0 代 `SiteTable`(编译好的 `RouteTree`、全部 `Regex`、每个 location 的 `StaticSite` 及其 `resolve_cache`/`header_cache`)被 `swap` 的 `Arc` 永久持有,每个监听口一份,进程寿命内不释放。功能没坏(没有读者会读到旧表),但它是「同一份状态两个来源」的隐患:以后谁再加一个 `swap` 读者,读到的就是第 0 代。修法:绑定时换成 `ArcSwapOption` 并在 `runtime.set` 之后 `store(None)`(测试侧留一个直接构造带 runtime 的表的构造器),或者每次 `publish_runtime` 之后把新表同步写进 `swap`,让它不再是过期那份 |
+
 ### 已知未修的小问题
+
+- `orbweb_log_dropped_total{reason="disk"}` **按事件计数,实际一次最多丢一整块 ≤64 KiB 缓冲**(`src/logging.rs` 写失败时 `BufWriter` 连同缓冲一起 `remove`,`flush_all` 里 flush 失败同理,都只 `fetch_add(1)`;stderr 那一侧是按行数累加的)。`docs/10` 与 HELP 的措辞是「Log lines accepted and then dropped」,盘满恢复后拿它对账会看到个位数而实际丢了几百行。要么给每文件加行数计数,要么把口径改成「失败事件次数」(改口径最省事,已按后者写 `docs/10`?—— 未改,先记)。
+- `server.log_flush` 现在只是写线程空闲时的唤醒节拍,**没有 nginx `buffer=… flush=…` 那个「缓冲上限」语义**(写线程每轮排空后无条件 `flush_all()`)。文档已按事实订正(`docs/03`/`docs/04`/`docs/05`/`docs/12`)。真要那个语义,得让 flush 只在「本轮确实排空且不在饱和」时发生,并复测 `logged` 那一格(第九轮量过这一格的睡眠/唤醒成本:没有 200 µs 自旋窗口时从 78.8k 掉到 60.4k)。
 
 - ~~`orbweb run --test` 在入口配置解析失败时还去读 last-good 快照,多打一行 `<config>.last-good: no complete snapshot`~~ —— **已修**(2026-12-30,见 [WORKLOG.md](WORKLOG.md) 6.102):`cmd_run` 在 `test` 时直接用入口文件自己的报错退非零,不再碰快照目录。写侧本来就不发生:`write_last_good_checked` 在 `bootstrap()` 之后,而 pingora 对 `--test` 在 `bootstrap_services.rs:207-209` 直接 `exit(0)`(2026-12-30 核)。
 - `vendor/pingora-core/src/protocols/tls/rustls/server.rs:104` 那句同名 `TLS shutdown failed` 没开日志窗:当前只编 `openssl` feature,该路径不编译,所以先不动。
@@ -358,7 +364,7 @@
 - **gRPC 到明文后端不通**,而且不是配置能补的:`upstreams.*.h2` 只改 ALPN,回源协议按协商到的 ALPN 选(`vendor/pingora-proxy/src/lib.rs:512` 的 `is_none_or(min_http_version == 1)`),没有 TLS 就没有 h2。实测(`tmp/grpc_check.sh` 2026-12-30):h2-only 的明文后端收到的是 h1 请求行,回 `invalid HTTP version`,九项全 502。要支持得让 pingora 对明文对端做 h2 prior knowledge —— 动 vendor 的回源协议选择,不是加一个配置键。**当前口径**:gRPC 必须 `tls: true` + `h2: true`,已写进 `docs/01` 能力矩阵与 `docs/03` 的 `h2` 那格。
 - **明文监听口不收 h2c**:pingora 有 `HttpServerOptions.h2c`,orbweb 没开(`src/main.rs:760` 那份 options 从默认值填起),实测把 h2 连接前缀发到明文口得到 `HTTP/1.1 400 Bad Request`。`docs/03` 原来写「h1 与 h2c 都收」是错的,已订正。要不要开是个产品决定(开了以后明文口要能区分 h1 与 h2c,`tmp/grpc_check.sh` 那条断言就得翻向),先记着。
 - `h2: false` 配 gRPC 后端是**静默损坏**:h1 的 trailer pingora 不读(`proxy_cache.rs:757` 自己写着 "h1 trailer is not supported yet"),后端响应 200 与 body 都到,只有 `grpc-status` 没了,客户端分不清成功失败。`check` 层面判不出「这个后端是 gRPC」,所以只能在文档里写清(已写);真要拦得给后端加一个「期望 h2」的显式声明,再在 `check` 里对 `h2: false` + 该后端 warn。
-- 已推历史里那几行 `WORKLOG.md` 的本地私有信息(主机别名、公网 IP、`/home/…` 路径):**GitHub 侧已于 2026-12-29 清理,不再追**(2026-12-30 定的口径)。往后只守新行 —— 落笔之后按 AGENTS.md 规则 10 扫一遍。`src/access.rs:543` 里那个 RFC1918 文档段的测试地址会命中扫描正则,属误报。
+- 已推历史里那几行 `WORKLOG.md` 的本地私有信息(主机别名、公网 IP、账号目录路径):12-29 那次「GitHub 侧已清理」是**错判** —— 复查 tip 时部署机与两台操作机的公网地址仍在 `WORKLOG.md` 的 5 行里(已按 `203.0.113.x`/`192.0.2.x`/`198.51.100.x` 换成文档段)。已推的历史与别人的 clone 清不掉,这一条只能靠新行守住;tip 上现存的那几行已就地替换。*(2026-12-30 定的口径)。往后只守新行 —— 落笔之后按 AGENTS.md 规则 10 扫一遍。`src/access.rs:543` 里那个 RFC1918 文档段的测试地址会命中扫描正则,属误报。
 - ~~前手被冻住时 `--upgrade` 挂住~~ —— **订正**(2026-12-30 重跑探针):没挂。前手被 `SIGSTOP` 冻住时新进程等满 6 秒自己退非零(退出码 1,`Bootstrap failed on error: EAGAIN, exiting.`),`MAX_RETRY` 那道闸正常生效(收 fd 的监听 fd 带 `SOCK_NONBLOCK`)。真正的问题是那句报错没信息量,已修:等之前一条 `info!` 说在等什么、等多久,失败时一条 `error!` 说清前手活着但没递的三种可能(被冻住 → SIGQUIT 排在队列里 / 还在排空 / 用了 SIGQUIT 以外的信号)以及「前手继续服务、新进程不启动」,见 WORKLOG 6.95。
 - ~~last-good 旧代不回收~~ —— **已修**(2026-12-30,见 [WORKLOG.md](WORKLOG.md) 6.101):快照目录只留**当前代与前一代**,更早的在指针切换之后自动删;目录名里的 pid 还活着的代(别人正在填)不删;写失败那一支自己删掉半成品,不再留一个永远不会被 publish 的目录。`docs/13` C04 的剩下半段(旧格式不自动迁移)照旧 —— 升级后先用有效配置正常启动一次,确认新快照写成功再依赖回退。
 - fd 交接的对端认证 —— **已修**(2026-12-30,见 [WORKLOG.md](WORKLOG.md) 6.100):接收口 `0666` → `0600`;两端各读一次 `SO_PEERCRED`(接收端只收同账号或 root 送来的 fd,拒掉其余并继续等合法对端;发送端在 `sendmsg` 之前先看对面是谁,账号不对一个 fd 都不发);accept 到的连接改非阻塞带期限读 —— 连上来不发一个字节的进程从「永久占住这次交接」变成「消耗一次 2 秒尝试」。剩下的边界是同账号里的两个进程区分不了,已写进 `docs/11` 已知限制。`check` 与启动对任何账号可写的 socket 父目录各警告一次(`conf/orbweb.yaml` 用 `/tmp`,所以开发机上会看到这一条)。
@@ -413,11 +419,11 @@ orbweb/
 
 ```sh
 ./tmp/m2_check.sh # 327 项断言,约 90s
-./tmp/cache_check.sh                              # 响应缓存与压缩 145 项断言,约 30s
+./tmp/cache_check.sh                              # 响应缓存与压缩 173 项断言,约 30s
 ./tmp/h2_check.sh                                 # 后端 HTTP/2:回源这一跳 20 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 31 项断言,约 70s
-./tmp/m3_check.sh                                 # Admin API、浏览器登录、站点启停与「页面挂在自己的站点后面」350 项断言,约 3 分钟
-./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 55 项断言,约 10s
+./tmp/m3_check.sh                                 # Admin API、浏览器登录、站点启停与「页面挂在自己的站点后面」353 项断言,约 3 分钟
+./tmp/metrics_check.sh                            # /metrics、/readyz、日志级别 61 项断言,约 10s
 ./tmp/acme_check.sh                               # ACME 签发、续期与共用状态目录 66 项断言,约 130s(要 pebble + challtestsrv)
 ```
 
