@@ -8,6 +8,7 @@
 //! 管理口的 `GET /config`、`GET /sites/{name}` 回的是文件原文(`src/admin.rs`),所以只要值不进 YAML,
 //! 管理员会话里也就看不到它。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -26,6 +27,12 @@ pub struct AiProxyConfig {
     /// 校验客户端 `Authorization: Bearer <值>` 用哪个环境变量的值。
     #[serde(default)]
     pub client_api_key_env: Option<String>,
+    /// `base_url` 解析后的结果,由 `Config::synthesize_ai_upstreams` 在造上游组的那一刻填进来。
+    /// 编译 location 的时候要用它的路径前缀,而那里不该把同一段语法再解析一遍 —— 两处解析迟早会
+    /// 漂开,漂移的方向恰好是「配置检查放过、请求路径拒掉」这种最难查的。
+    /// 和 `UpstreamConfig::ca_pem` 一样:`#[serde(skip)]`,YAML 里写不出来。
+    #[serde(skip)]
+    pub endpoint: Option<AiEndpoint>,
 }
 
 impl AiProxyConfig {
@@ -204,6 +211,104 @@ pub(crate) fn synthesize_upstream(endpoint: &AiEndpoint) -> UpstreamConfig {
     }
 }
 
+/// 编译进 `SiteTable` 的 `ai_proxy`:回源前缀 + 两把密钥的**值**。
+///
+/// 值只活在这里,进程内存里;`Config` 里从头到尾只有变量名,所以管理口回配置文件原文时吐不出它。
+/// 这个类型故意不实现 `Debug`:哪天有人给 `Location` 加 `#[derive(Debug)]`,一行日志就能把密钥带进
+/// 错误日志 —— 与其指望他记得手写,不如让编译不去自动派生。
+pub(crate) struct AiLocation {
+    /// `base_url` 的路径前缀,已去尾斜杠。第 4 步的去前缀映射用它。
+    pub path_prefix: Box<str>,
+    /// 替换模式(两个密钥字段都写了)。为真而下面两把钥匙有一把是 `None`,说明环境变量在编译时
+    /// 没有值 —— 闸门一律拒,绝不退化成透传。
+    pub replace: bool,
+    pub client_key: Option<Arc<str>>,
+    pub upstream_key: Option<Arc<str>>,
+    /// 替换模式缺值时要点名的变量名。**只有名字**,诊断里永远不带货。
+    pub missing_env: Box<str>,
+}
+
+impl AiLocation {
+    /// 从配置编译。环境变量在这里读,一次,建表的时候 —— 轮换密钥因此必须重启进程,
+    /// 而 `src/main.rs` 已经按 `Config::ai_key_env_missing` 拒绝过缺值的启动。
+    pub(crate) fn compile(cfg: &AiProxyConfig) -> Option<Self> {
+        let endpoint = cfg.endpoint.as_ref()?;
+        let replace = cfg.key_mode() == KeyMode::Replace;
+        let read = |name: &Option<String>| {
+            name.as_ref()
+                .and_then(|n| std::env::var(n).ok())
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| Arc::from(v.as_str()) as Arc<str>)
+        };
+        let client_key = read(&cfg.client_api_key_env);
+        let upstream_key = read(&cfg.upstream_api_key_env);
+        let missing_env: Box<str> = if !replace {
+            "".into()
+        } else {
+            cfg.env_vars()
+                .into_iter()
+                .filter(|n| {
+                    std::env::var(n)
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .is_none()
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+                .into()
+        };
+        Some(AiLocation {
+            path_prefix: endpoint.path_prefix.clone().into_boxed_str(),
+            replace,
+            client_key,
+            upstream_key,
+            missing_env,
+        })
+    }
+
+    /// 这一请求能不能过闸门。`header` 是客户端的 `Authorization` 原文。
+    pub(crate) fn verdict(&self, header: Option<&str>) -> AiVerdict {
+        let want = match self.client_key.as_deref() {
+            // 替换模式却没有值:这不是「不认证」,这是配置坏了。启动路径本已拒绝,这里是最后一道。
+            None if self.replace => return AiVerdict::KeyUnavailable,
+            None => return AiVerdict::Pass,
+            Some(want) => want,
+        };
+        match bearer_token(header) {
+            Some(given) if crate::admin::secret_matches(given, want) => AiVerdict::Pass,
+            _ => AiVerdict::Unauthorized,
+        }
+    }
+}
+
+pub(crate) enum AiVerdict {
+    Pass,
+    /// 凭据缺失或不对。401,OpenAI 的 `error` 形状。
+    Unauthorized,
+    /// 替换模式但环境变量没有值。503 —— 退化成透传等于把「谁都能用」当成配置意图。
+    KeyUnavailable,
+}
+
+/// 从 `Authorization` 里取 Bearer 的凭据。scheme 大小写不敏感(`bearer` 合法),其余一律不认:
+/// 认成 Basic 就是把一段 base64 当密钥比,而它解出来通常是 `user:pass`。
+pub(crate) fn bearer_token(header: Option<&str>) -> Option<&str> {
+    let header = header?.trim();
+    let (scheme, token) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty() && !token.contains(char::is_whitespace)).then_some(token)
+}
+
+/// OpenAI 客户端按这个形状读错误(`error.message`/`type`/`code`);换成纯文本,SDK 只会抛一个
+/// 「期望 JSON 却拿到 text/plain」,把真正的原因(密钥不对)埋掉。
+pub(crate) fn error_json(message: &str, code: &str) -> String {
+    format!(
+        "{{\"error\":{{\"message\":\"{message}\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"{code}\"}}}}"
+    )
+}
+
 /// 环境变量名的语法。POSIX 那套:`[A-Za-z_][A-Za-z0-9_]*`。
 ///
 /// 为什么要查:名字写错(带 `-`、带 `$`、整串写成 `${FOO}`)的结果是运行时读不到值,而替换模式
@@ -345,26 +450,85 @@ mod tests {
 
     #[test]
     fn key_modes_are_exactly_three() {
-        let both = AiProxyConfig {
-            base_url: "https://x.example/v1".into(),
-            upstream_api_key_env: Some("UP".into()),
-            client_api_key_env: Some("CLIENT".into()),
-        };
+        let both = ai_config(Some("UP"), Some("CLIENT"));
         assert_eq!(both.key_mode(), KeyMode::Replace);
         assert_eq!(both.env_vars(), vec!["CLIENT", "UP"], "诊断里的顺序稳定");
-        let none = AiProxyConfig {
-            base_url: "https://x.example/v1".into(),
-            upstream_api_key_env: None,
-            client_api_key_env: None,
-        };
+        let none = ai_config(None, None);
         assert_eq!(none.key_mode(), KeyMode::Passthrough);
         assert!(none.env_vars().is_empty());
-        let half = AiProxyConfig {
+        assert_eq!(ai_config(Some("UP"), None).key_mode(), KeyMode::Half);
+        assert_eq!(ai_config(None, Some("CLIENT")).key_mode(), KeyMode::Half);
+    }
+
+    fn ai_config(upstream: Option<&str>, client: Option<&str>) -> AiProxyConfig {
+        AiProxyConfig {
             base_url: "https://x.example/v1".into(),
-            upstream_api_key_env: Some("UP".into()),
-            client_api_key_env: None,
-        };
-        assert_eq!(half.key_mode(), KeyMode::Half);
+            upstream_api_key_env: upstream.map(str::to_string),
+            client_api_key_env: client.map(str::to_string),
+            endpoint: None,
+        }
+    }
+
+    fn compiled(upstream: Option<&str>, client: Option<&str>) -> AiLocation {
+        let mut cfg = ai_config(upstream, client);
+        cfg.endpoint = Some(AiEndpoint {
+            tls: true,
+            host: "api.example.test".into(),
+            port: 443,
+            path_prefix: "/v1".into(),
+        });
+        AiLocation::compile(&cfg).expect("an endpoint is attached")
+    }
+
+    #[test]
+    fn a_bearer_token_is_read_how_a_client_actually_sends_it() {
+        assert_eq!(bearer_token(Some("Bearer sk-abc")), Some("sk-abc"));
+        // scheme 大小写不敏感;多打一个空格也是客户端会干的事。
+        assert_eq!(bearer_token(Some("bearer sk-abc")), Some("sk-abc"));
+        assert_eq!(bearer_token(Some("  Bearer   sk-abc ")), Some("sk-abc"));
+        // 认成 Basic 就是把一段 base64 当密钥比。
+        assert_eq!(bearer_token(Some("Basic c2t8OnBhc3M=")), None);
+        assert_eq!(bearer_token(Some("Bearer")), None);
+        assert_eq!(bearer_token(Some("Bearer ")), None);
+        assert_eq!(bearer_token(Some("Bearer sk abc")), None);
+        assert_eq!(bearer_token(None), None);
+    }
+
+    #[test]
+    fn a_wrong_or_missing_client_key_is_refused_and_never_degrades_to_passthrough() {
+        // 环境变量在编译时没有值:替换模式必须拒到底,不能悄悄变成「谁都能用」。
+        let no_env = compiled(
+            Some("ORBWEB_TEST_UNSET_UP_9F3D"),
+            Some("ORBWEB_TEST_UNSET_CLIENT_9F3D"),
+        );
+        assert!(matches!(
+            no_env.verdict(Some("Bearer anything")),
+            AiVerdict::KeyUnavailable
+        ));
+        assert!(
+            no_env.missing_env.contains("ORBWEB_TEST_UNSET_CLIENT_9F3D"),
+            "诊断要点名缺的是哪个变量: {}",
+            no_env.missing_env
+        );
+    }
+
+    #[test]
+    fn a_passthrough_location_forwards_without_checking_anything() {
+        let passthrough = compiled(None, None);
+        assert!(matches!(passthrough.verdict(None), AiVerdict::Pass));
+        assert!(matches!(
+            passthrough.verdict(Some("Bearer whatever")),
+            AiVerdict::Pass
+        ));
+        assert_eq!(&*passthrough.path_prefix, "/v1", "去前缀要用的前缀在这里");
+    }
+
+    #[test]
+    fn the_error_body_keeps_the_shape_clients_parse() {
+        let body = error_json("Invalid API key provided.", "invalid_api_key");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid JSON");
+        assert_eq!(parsed["error"]["code"], "invalid_api_key");
+        assert_eq!(parsed["error"]["message"], "Invalid API key provided.");
     }
 
     #[test]

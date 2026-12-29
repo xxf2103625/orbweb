@@ -3004,3 +3004,18 @@ localhost 回环、`.invalid` 失败有消息),`pool` 4 条(域名展开成数�
 - Linux 容器:`cargo test --offline --locked --bin orbweb` **414 passed / 0 failed**(基线 400 + 14)。
 - 新增测试覆盖:合成出的池指向 `api.example.test:443` 且 `retries == 0`、`verify_cert`、SNI 正确、无主动检查;半套密钥、`${FOO}`、`base_url` 带 query、`ai_proxy` 与 `upstream` 同时写、`cache`+`gzip` 同处 —— 逐个点名;`base_url` 写坏时不多报一条「这个 location 缺动作」;缺环境变量在 `validate()` 是告警且出现在启动拒绝名单里。
 - **没跑**:端到端夹具(第 5 步一起写;此刻请求已经会打到 `base_url`,但凭据替换与去前缀映射还没做);部署机真机。
+
+## 6.111 `ai_proxy` 的客户端闸门、凭据替换与去前缀映射(AI 代理第 3、4 步)
+
+**代码**(`src/aiproxy.rs`、`src/proxy.rs`、`src/router.rs`、`src/config.rs`、`src/admin.rs`、`src/main.rs`):
+- 闸门落在 `run_gates` 的 limits 之后、basic_auth 旁边(先限流再做密钥比较,不给人拿慢比较当放大面);比较复用 `admin::secret_matches`(常量时间,同一把尺子)。401 用 OpenAI 的 `error` 形状 + `application/json` —— 纯文本会让 SDK 抛「期望 JSON」,把「密钥不对」埋在解析失败底下。为此把 `respond_with` 拆成 `respond_typed`(内容类型说出口),`respond_json` 只是它的一个用法。
+- **凭据替换在 `upstream_request_filter`,去前缀映射不在那里**:回源的请求行是从交给上游的那份 `RequestHeader` 建的,在 filter 里改 `session` 的 URI 不影响发出去的请求行 —— 第一版就栽在这上面,上游收到的是 `/openai/chat/completions`。映射落在闸门之后、进入上游之前(和 `rewrite` 同一个位置),并把客户端原路径存进 `ctx.orig_target`,访问日志留客户端那一条而不是上游那一条。
+- `AiLocation`(编译进 `SiteTable`)带两把密钥的**值**;`Config` 里始终只有变量名,所以管理口回配置文件原文吐不出密钥。这个类型故意不实现 `Debug`,免得哪天 `Location` 加个 `#[derive(Debug)]` 就把密钥写进日志。
+- 替换模式但环境变量在编译时没有值 → 503 + error 日志点名变量名,绝不退化成透传(那等于把「谁都能用」当成配置意图)。`match: regex` 配 `ai_proxy` 是错误:没有可去掉的前缀。
+- `base_url` 的解析结果存进配置项(`#[serde(skip)] endpoint`),编译 location 时复用,不在两处各写一遍同一段语法。
+
+**验证**:
+- macOS:`fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 0 lint、`cargo test --offline --locked` **416 passed / 0 failed**;Linux 容器 `cargo test --offline --locked --bin orbweb` **419 passed / 0 failed**。
+- 容器端到端(数字都来自实际输出):无 `Authorization` 与错密钥都是 `401` + `application/json` + `code":"invalid_api_key"`;**上游侧记录文件不存在**,被拒的请求一个字节都没打出去;对密钥时上游收到 `Bearer sk-upstream-secret-1234`(网关的上游密钥,不是客户端的)与 `/v1/chat/completions?x=1`(去前缀 + query 保留);SSE `starttransfer=0.001 s` 而 `total=2.004 s`(第一个事件 1 ms 内到、第二个 2 s 后到 → 没有整包缓冲);透传模式上游收到 `Bearer sk-from-client`;`orbweb_upstream_attempts_total{upstream="ai#ai#0"} 2` 正好等于到达上游的两个请求,502 那条日志里 `retry: false, tries: 1`;对两个密钥值 `grep -c` 日志 = `0`。
+- 夹具踩到的真实行为:`localhost` 解析出两个地址、`::1` 排序在前,上游只绑 v4 就 `ConnectRefused` —— 域名后端的双栈就是这个语义(两个地址两个后端),夹具改成双栈监听。
+- **没跑**:静默到 `read_timeout`、途中断流、客户端取消三种失败路径(第 5 步);管理口/UI 对这个内部上游名的展示(第 6 步);部署机真机。

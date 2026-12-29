@@ -439,6 +439,51 @@ impl Orbweb {
                 }
             }
         }
+        // `ai_proxy` 的客户端密钥:限流之后、basic auth 旁边 —— 同一族相位,先限流再做密钥比较,
+        // 免得让人拿慢比较当放大面。这一关排在联系上游之前,所以被拒的请求一个字节都不会打到供应商,
+        // 也就不会产生计费。
+        if let Some(ai) = location.and_then(|l| l.ai.as_deref()) {
+            let given = session
+                .req_header()
+                .headers
+                .get(http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            match crate::aiproxy::AiLocation::verdict(ai, given) {
+                crate::aiproxy::AiVerdict::Pass => {}
+                crate::aiproxy::AiVerdict::Unauthorized => {
+                    ctx.status = 401;
+                    respond_json(
+                        session,
+                        401,
+                        &[("www-authenticate", "Bearer error=\"invalid_token\"".into())],
+                        &crate::aiproxy::error_json("Invalid API key provided.", "invalid_api_key"),
+                        location,
+                    )
+                    .await?;
+                    return Ok(GateOutcome::Answered);
+                }
+                // 替换模式却没有值:退化成透传等于把「谁都能用」当成配置意图,所以这里宁停不倒。
+                crate::aiproxy::AiVerdict::KeyUnavailable => {
+                    ctx.status = 503;
+                    log::error!(
+                        "ai_proxy: its key environment variables have no value ({}); refusing to forward",
+                        ai.missing_env
+                    );
+                    respond_json(
+                        session,
+                        503,
+                        &[],
+                        &crate::aiproxy::error_json(
+                            "The gateway has no API key configured.",
+                            "gateway_not_configured",
+                        ),
+                        location,
+                    )
+                    .await?;
+                    return Ok(GateOutcome::Answered);
+                }
+            }
+        }
         if let Some(auth) = auth {
             let header = session
                 .req_header()
@@ -688,6 +733,25 @@ impl ProxyHttp for Orbweb {
         };
 
         let location = route.location;
+        // `ai_proxy` 的去前缀映射:本地命中的前缀换成 `base_url` 的路径前缀,接缝处恰好一个 `/`,
+        // query 一个字节都不动。放在这里而不是 `upstream_request_filter`:回源的请求行是从交给
+        // 上游的那份 `RequestHeader` 建的,到那一步再改 `session` 的 URI 已经不影响发出去的请求行
+        // (`rewrite` 同样是在进入上游之前改的)。也放在闸门之后:被拒的请求不该动过任何东西。
+        // `rewrite` 的模板里没有「去掉本地前缀」这一档 —— 那张表是 nginx 口径,塞一个非 nginx 变量
+        // 会让文档更难解释,所以这一步由 `ai_proxy` 自己做。
+        if let Some(ai) = location.ai.as_deref() {
+            let path = routing_path(session).into_owned();
+            let mapped = ai_mapped_path(&location.path, &ai.path_prefix, &path);
+            if mapped != path {
+                // 访问日志要留客户端打的那一条路径,不是上游那一条 —— 和 `rewrite` 用的是同一个字段。
+                ctx.orig_target = Some(request_target(session).into_boxed_str());
+                if !replace_path(session, &mapped) {
+                    ctx.status = 400;
+                    respond_error(session, 400).await?;
+                    return Ok(true);
+                }
+            }
+        }
         if let Some((status, location_target)) = redirect {
             ctx.status = status;
             respond_with(
@@ -942,6 +1006,24 @@ impl ProxyHttp for Orbweb {
         }
         if let Some(host) = &location.host_rewrite {
             upstream_request.insert_header("Host", host.as_str()).ok();
+        }
+        // 替换模式:发给上游的是网关自己的凭据。客户端那一份已经在闸门里验过,但它不是上游的钥匙,
+        // 发上去既没用也不该 —— 上游日志里会留下网关客户的密钥。透传模式不动它。
+        if let Some(key) = location
+            .ai
+            .as_deref()
+            .and_then(|ai| ai.upstream_key.as_deref())
+        {
+            match HeaderValue::from_str(&format!("Bearer {key}")) {
+                Ok(value) => {
+                    upstream_request
+                        .insert_header(http::header::AUTHORIZATION, value)
+                        .ok();
+                }
+                Err(e) => log::warn!(
+                    "ai_proxy: the upstream key has bytes that are not a header value: {e}"
+                ),
+            }
         }
         Ok(())
     }
@@ -1875,6 +1957,38 @@ async fn respond_with(
     body: &str,
     location: Option<&Location>,
 ) -> Result<()> {
+    respond_typed(
+        session,
+        status,
+        headers,
+        body,
+        location,
+        "text/plain; charset=utf-8",
+    )
+    .await
+}
+
+/// The same with the content type said out loud. The AI gate answers in OpenAI's `error` JSON:
+/// an SDK that expected JSON and got `text/plain` reports "expected JSON body", burying the reason
+/// (a bad key) under the parse failure.
+async fn respond_json(
+    session: &mut Session,
+    status: u16,
+    headers: &[(&'static str, String)],
+    body: &str,
+    location: Option<&Location>,
+) -> Result<()> {
+    respond_typed(session, status, headers, body, location, "application/json").await
+}
+
+async fn respond_typed(
+    session: &mut Session,
+    status: u16,
+    headers: &[(&'static str, String)],
+    body: &str,
+    location: Option<&Location>,
+    content_type: &'static str,
+) -> Result<()> {
     let mut header = ResponseHeader::build(status, Some(3))?;
     for (name, value) in headers {
         let value = encode_header_value(value);
@@ -1885,7 +1999,6 @@ async fn respond_with(
         }
     }
     header
-        .append_header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .ok();
     header
         .append_header(header::CONTENT_LENGTH, body.len().to_string())
@@ -2013,6 +2126,27 @@ fn content_length(session: &Session) -> Option<u64> {
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// `ai_proxy` 的路径映射:把本地命中的 `location_path` 前缀换成上游的 `prefix`,剩下的一段接在它后面。
+///
+/// 接缝处恰好一个 `/`,两头都不许多出一个:客户端打 `/openai/chat/completions` 打到的是
+/// `base_url` 的 `/v1` 时,要的是 `/v1/chat/completions`,不是 `/v1/v1/…`,也不是 `/v1chat/…`。
+/// query 不在这里出现 —— `replace_path` 原样带着它。
+fn ai_mapped_path(location_path: &str, prefix: &str, request_path: &str) -> String {
+    let rest = request_path
+        .strip_prefix(location_path)
+        .unwrap_or(request_path);
+    let mut mapped = String::with_capacity(prefix.len() + rest.len() + 1);
+    mapped.push_str(prefix);
+    if !rest.is_empty() && !rest.starts_with('/') {
+        mapped.push('/');
+    }
+    mapped.push_str(rest);
+    if mapped.is_empty() {
+        mapped.push('/');
+    }
+    mapped
 }
 
 /// Replace the request path with a `rewrite` target. The client's query string comes along
@@ -3201,5 +3335,31 @@ mod tests {
             zstd::stream::decode_all(&zstd[..]).expect("a complete zstd frame"),
             body.as_bytes()
         );
+    }
+
+    #[test]
+    fn the_ai_prefix_swaps_once_and_never_twice() {
+        // 客户端把 Base URL 指在 `/openai/`,上游前缀是 `/v1`:接缝处恰好一个 `/`。
+        assert_eq!(
+            ai_mapped_path("/openai/", "/v1", "/openai/chat/completions"),
+            "/v1/chat/completions"
+        );
+        // 正好打在本地前缀上:剩下的那一段是空,不该多出一个 `/`,也不该把前缀本身吃掉。
+        assert_eq!(ai_mapped_path("/openai/", "/v1", "/openai/"), "/v1");
+        // 本地前缀没写尾斜杠,请求也没尾斜杠:同一个端点。
+        assert_eq!(ai_mapped_path("/openai", "/v1", "/openai"), "/v1");
+        // `base_url` 不带路径前缀时,本地前缀就是被去掉的那一段。
+        assert_eq!(ai_mapped_path("/openai/", "", "/openai/models"), "/models");
+        // 本地前缀与上游前缀同名(客户端直接打 `/v1/`):不能变成 `/v1/v1/…`。
+        assert_eq!(
+            ai_mapped_path("/v1", "/v1", "/v1/responses"),
+            "/v1/responses"
+        );
+        // 站点根上的 ai location。
+        assert_eq!(ai_mapped_path("/", "/v1", "/embeddings"), "/v1/embeddings");
+        // 接缝上本来没有 `/` 就补一个:宁可补也不要粘成一个新词。
+        assert_eq!(ai_mapped_path("/openai", "/v1", "/openaix"), "/v1/x");
+        // 两头都空(根 location、无前缀、根请求):空路径不是合法的请求行。
+        assert_eq!(ai_mapped_path("/", "", "/"), "/");
     }
 }

@@ -381,8 +381,21 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 有几条是这个字段自己保证的,不给操作者配错的机会:回源池 `retries: 0`(一次已经计费的请求不能被自动重放)、`verify_cert: true` 且 SNI 取 `base_url` 的主机、没有主动健康检查(供应商没有 `/healthz`,拿探测去打别人的 API 是在花别人的配额)、`read_timeout` 取 5 分钟(推理模型可以在第一个字节之前静默一分钟以上,location 上写 `read_timeout` 仍然覆盖它)。同处一地的 `cache` 与三种压缩是错误,不是「不建议」。
 
-:::warning 本轮的落地进度
-字段、校验、以及由 `base_url` 编译出的回源池已经生效(请求已经会打到 `base_url`);**客户端 `Bearer` 闸门与凭据替换还没落**(实现方案第 3 步),所以现在替换模式下的请求仍然带着客户端自己的 `Authorization` 出去。在此之前不要把这一版放到公网上。
+行为(已生效):
+
+- 闸门在**联系上游之前**。客户端的 `Authorization: Bearer …` 与 `client_api_key_env` 的值常量时间比较;
+  缺失或不符 → `401`,响应体是 OpenAI 的 `error` 形状(`application/json`,带 `code: invalid_api_key`),
+  上游一个字节都收不到,因此不产生计费。`match: regex` 的 location 不能用它(没有可去掉的前缀)。
+- 替换模式下发往上游的 `Authorization` 是 `upstream_api_key_env` 的值,客户端那一份不会替它带给上游。
+- 路径映射:去掉命中的本地前缀,接在 `base_url` 的路径前缀之后,接缝处恰好一个 `/`,query 原样
+  (`/openai/chat/completions?x=1` → `/v1/chat/completions?x=1`,不会变成 `/v1/v1/…`)。访问日志里留的是
+  **客户端打的那一条**路径,不是上游那一条。
+- 替换模式但环境变量在编译时没有值 → `503`(OpenAI `error` 形状)+ 一条 error 日志点名变量名。绝不
+  退化成透传:那等于把「谁都能用」当成配置意图。
+
+:::note 还没落的两块
+流式失败路径的端到端夹具(上游静默到 `read_timeout`、途中断流、客户端取消)与管理口/UI(第 5、6 步):
+`/status` 与站点表单现在把这个 location 显示成一个指向 `ai#<站点>#<下标>` 的上游,读起来别扭但功能正确。
 :::
 
 ### `locations[].cache`

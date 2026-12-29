@@ -1568,7 +1568,8 @@ fn matches_token(header_value: &str, token: &str) -> bool {
 }
 
 /// The constant-time comparison behind both the bearer token and the CSRF header.
-fn secret_matches(given: &str, want: &str) -> bool {
+/// 常量时间比较。`ai_proxy` 的客户端密钥走的是同一把尺子 —— 网关密钥是可以被在线试的。
+pub(crate) fn secret_matches(given: &str, want: &str) -> bool {
     let (given, want) = (given.as_bytes(), want.as_bytes());
     if given.len() != want.len() {
         return false;

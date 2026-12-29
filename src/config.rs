@@ -1660,7 +1660,9 @@ impl Config {
     fn synthesize_ai_upstreams(&mut self, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
         for site in &mut self.sites {
             for (li, loc) in site.locations.iter_mut().enumerate() {
-                let Some(ai) = &loc.ai_proxy else { continue };
+                let Some(ai) = &mut loc.ai_proxy else {
+                    continue;
+                };
                 let at = format!("site `{}` location #{li}", or_unknown(&site.name));
                 if loc.upstream.is_some() {
                     errors.push(format!(
@@ -1694,6 +1696,9 @@ impl Config {
                 self.upstreams
                     .insert(name.clone(), crate::aiproxy::synthesize_upstream(&endpoint));
                 loc.upstream = Some(name);
+                // 解析结果留一份在配置项上:编译 location 时要拿它的路径前缀,而那里不该把同一段
+                // 语法再解析一遍。
+                ai.endpoint = Some(endpoint);
             }
         }
     }
@@ -2359,6 +2364,12 @@ impl Config {
                         err(format!(
                             "{at}: `path` must start with `/` — it is the local prefix that gets \
                              replaced by `base_url`'s path"
+                        ));
+                    }
+                    if loc.matching == MatchKind::Regex {
+                        err(format!(
+                            "{at}: `match: regex` has no prefix to strip, so there is nothing to \
+                             put in front of the request path"
                         ));
                     }
                 }

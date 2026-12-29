@@ -79,6 +79,9 @@ pub struct Location {
     pub clear_response_headers: Vec<HeaderName>,
     pub proxy_headers: bool,
     pub host_rewrite: Option<String>,
+    /// 编译后的 `ai_proxy`:回源前缀与两把密钥的值。`None` 是普通 location。
+    /// 值只在这里,`Config` 里只有环境变量名。
+    pub ai: Option<std::sync::Arc<crate::aiproxy::AiLocation>>,
 }
 
 /// One configured header override.
@@ -477,6 +480,11 @@ fn build_location(
         });
     let location = Location {
         path: lc.path.clone(),
+        ai: lc
+            .ai_proxy
+            .as_ref()
+            .and_then(crate::aiproxy::AiLocation::compile)
+            .map(std::sync::Arc::new),
         acl,
         basic_auth,
         limits,
