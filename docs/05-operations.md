@@ -101,7 +101,8 @@ ring**,第三方 target 的 debug 只写 stderr/journal —— 分块追踪本�
 **客户端能随便刷的流量,不进系统日志的 warn。** 一条日志值不值得 warn,看的是**服务端有没有做错事**;而「客户端能不能按自己的意愿刷出来」决定的是另一件事:它会不会把真日志挤掉。`GET /logs` 那个 ring 只有 500 条,一次扫描能把真日志全挤出去 —— 所以这一类的口径是:**每事件 `debug`(默认阈值之下,连求值都不求值),每类每分钟一条 `warn` 带上被吞掉的条数**。开窗的键是「发生了什么」(`tls:before`、`tls:after`、`h2`、`header-read:<错误类型>`、`admin:login-refused`…),**不是谁干的**:按来源开窗时,分布式扫描仍然是每个来源一条(部署机 24 小时 958 条握手 warn 就是这么来的),按事件开窗时,一万个来源仍然是一分钟一条。机制在 `vendor/pingora-core/src/utils/log_window.rs`(`note(key) -> Option<后缀>`),行尾挂 `(+N more in the last 60s, not written)`。
 服务端/上游造成的(`Accept() failed`、后端被标记 down、缓存盘读写失败、最终代理错误)级别不动,但同样开窗:故障成立时是**每个请求**一条,而请求量是客户端定的。
 
-部署机实测「客户端刷 60 发,系统日志涨几行」(`tmp/flood.sh`,同一台机器同一个脚本,收口前后各跑一遍):
+部署机实测「客户端刷 60 发,系统日志涨几行」(同一台机器、同一个一次性脚本,收口前后各跑一遍;那个脚本属于
+`tmp/` 那套不入库的夹具,已经不在本机,所以这张表是**当时的记录**,不是一条现在还能照着跑的复现步骤):
 
 | 客户端动作(各 60 发) | 收口前 | 收口后(实测) |
 |---|---|---|
@@ -151,9 +152,8 @@ TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malfo
   16 条,而那些升级全都成功了)。现在每重试一条是 `debug`;要看的终态失败一条没少:放弃时返回 `Err`,`load_fds`
   的调用方写 `Bootstrap failed on error: …, exiting.` 再 `exit(1)`(`bootstrap_services.rs`)。等之前另有**一条**
   `info!` 说清在等什么、最多等多久(实测上限 6 s),让那几秒的沉默有个归属;真拿不到 fd 时再补一条 `error!`,
-  写明前手**活着但没递**的三种可能 —— 被 `SIGSTOP`/`SIGTSTP` 冻住(它把收到的 `SIGQUIT` 排在队列里而不是跑处理
-  函数)、还在排空、或被打发走用的不是 `SIGQUIT` —— 以及「前手继续服务、这个进程不会启动」。以前这里只有一个
-  裸的 `Bootstrap failed on error: EAGAIN`,不说是谁在等什么(实测:冻住前手,新进程等满 6 s 退 1)。
+  说清是谁在没递、后果是什么(三种可能与现场复现见「交接」一节)。以前这里只有一个裸的
+  `Bootstrap failed on error: EAGAIN`,不说是谁在等什么(实测:冻住前手,新进程等满 6 s 退 1)。
 - **客户端能刷的日志按事件开窗**(`vendor/pingora-core/src/utils/log_window.rs`):每个键每分钟第一条照写,
   其余只计数,下一条放行时带上 `(+N more in the last 60s, not written)`;每事件那条改 `debug`,默认阈值之下
   不产生任何写入。键是事件类别而不是来源地址 —— 按来源开窗挡不住分布式扫描(实测一次突发峰值 453 条/分、
@@ -596,7 +596,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |
 | 每次重启密码都不一样、`/ui/` 每次都重新要密码 | 没写 `server.admin.password` —— 生成的那一个本来就只活到这个进程 | 在配置里把 `password` 写死;不想写死就每次从 `journalctl -u orbweb -b | grep 管理员` 读当次那个 |
 | `curl` 打管理口全 `401`,而页面能登录 | 密码换了(没写 `password`,重启就是另一个),脚本里还是旧密码 | `journalctl -u orbweb -b | grep 管理员` 看现在这个;要脚本稳定就把 `server.admin.password` 写进配置 |
-| 改完配置 `orbweb reload` 退出 0 但没生效 | 退出 0 只代表信号送达 | 看 error log 是否 `reload failed`;或看有没有 `listener <id>: reloaded, N site(s) -> M site(s)`。 |
+| 改完配置 `orbweb reload` 退出 0 但没生效 | 退出 0 只代表信号送达 | 看 error log 是否 `reload failed`;或看有没有 `listener <id>: configuration <版本> applied, N site(s)`(`reload.rs:1859`,每个 listener 一条)。 |
 
 ## 调优
 

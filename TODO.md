@@ -16,7 +16,7 @@
 | 头名大小写 | `insert_header(&HeaderName, …)` 上线是小写;要保留配置文件里的写法需传 `Bytes`/`String`(见 `router::HeaderEdit.wire`) |
 | `ServerConf.max_retries` 是**总尝试次数** | 循环是 `while retries < max_retries { retries += 1; proxy_to_upstream() }`;填 0 表示「一次都不碰上游」,响应头都不会写 → 客户端拿到空回复 |
 | `Opt.test` 不做真正预检 | `bootstrap()` 里 `if self.test { exit(0) }` 发生在建 socket 之前(`bootstrap_services.rs:207`),端口占用/证书解析错误都测不出来 → orbweb 自己实现 `preflight()` |
-| 端口重复 = 延迟 30 s 的 panic | `bind_tcp` 对 `AddrInUse` 重试 30×1 s(`listeners/l4.rs:62`),然后 `listeners.build(..).expect("Failed to build listeners")`(`services/listening.rs:293`)在服务内 panic,此时其它监听口已在收流量 |
+| 端口重复 = 延迟 30 s 的 panic | `bind_tcp` 对 `AddrInUse` 重试 30×1 s(`listeners/l4.rs:62`),然后 `listeners.build(..).expect("Failed to build listeners")`(`services/listening.rs:361`)在服务内 panic,此时其它监听口已在收流量;`--upgrade` 谈不成交接那一支已改成启动前探针、立刻退非零(WORKLOG 6.96),普通启动这一支仍是这样 |
 | `select_with` 自带去重 | 迭代器被 `UniqueIterator` 包住,每个后端只看一次;`Consistent::iter(key)` 每次都从 `ring.node_idx(key)` 重新开始 → **重试必须换 key**,否则会反复选中刚失败的那个后端 |
 | 重试不会重放非幂等请求 | 默认 `error_while_proxy`(`proxy_trait.rs:596`)在方法非幂等或重试缓冲区被截断时强制 `retry=false`;`fail_to_connect` 里 `set_retry(true)` 只影响连接建立前的失败 |
 | `PeerOptions::new()` 默认 `verify_cert: true` | 健康检查的 peer 模板也用它,不显式继承上游的 `verify_cert: false` 时,自签后端的探测永远失败并被钉成不健康 |
@@ -202,7 +202,7 @@
 - [x] 路由表原子替换:站点增/删/改,新请求立即生效(证书换绑等 M4)
 - [x] 配置 watcher:`server.watch_config`(默认关)起 `reload.rs::ConfigWatcher`,按周期对「当前配置来自哪些文件」取 size+mtime 指纹(入口文件 + 全部 include 到的 fragment),变了就交给同一个 `Applier::apply(Source::File)`。成功应用后立刻刷新指纹,所以 Admin API 自己写的那次不会被当成带外编辑再应用一遍;被拒绝的改动也只报一次,直到文件再动。手动 `reload`/`SIGHUP` 通道不变
 - [x] 应用路径统一:`SIGHUP` 与 Admin API 都走 `reload.rs::Applier::apply`,两条通道接受同一套配置、拒绝同一套改动、留同一种日志
-- [x] Admin API(`server.admin.listen`,默认 `127.0.0.1:8088`,`Authorization: Bearer`):
+- [x] Admin API(`server.admin.listen`,默认 `127.0.0.1:18080`,`Authorization: Bearer`):
   - [x] `GET /config` 原文 + `ETag`;`PUT /config` 全量写(先验后写,`If-Match` 必填)
   - [x] `POST /check` 只验不写、`POST /reload` 应用磁盘上的入口文件
   - [x] `GET /status`:版本、pid、uptime、每个 listener 的站点数、每个 upstream 的后端与 `marked_down`
@@ -210,8 +210,11 @@
   - [x] `PUT /upstreams/{name}/servers` 后端摘除/恢复:写定义该 upstream 的那个文件再走同一条 `apply`,被拒不留在盘上;空数组 `422`
   - [x] `POST /cache/purge`:按完整 URL 精确清,按前缀清一整棵子树,或按站点名清 —— 第三种把键里的 host 拿去问路由表「这个名字归谁」,所以 `server_names: [*.example.com]` 的站点与 listener 的 `default_site` 也能一次清干净(`prefix` 写不出这两种名单);存储里记下键的原文(`scheme://host/path?query`)才认得出「`/img/` 下面都清掉」,响应回 `purged`/`bytes_freed`;没开缓存 `409`,目标不像 URL、三个键给多于一、站点名没人应答都 `422` 并点名是哪一个
   - [x] `GET /certs`:SNI 表里每个名字用哪张证(issuer、序列号、`not_after`、剩余秒数),外加 `sni_unmatched`(握手要了这个名字但表里没有,于是回落到 listener 自带的证书);ACME 落地后又补了 `planned`(哪些站点在队列里、有没有证)、`pending`(上次失败原因与下次重试倒计时)与 `renew_before_secs`
-  - [x] 监听形态与访问控制:`listen` 除 `IP:port` 外还认 `unix:/path`(建好 `chmod 0600`;名字上有人在听就不抢、记 error,崩溃留下的文件下次启动清掉);`server.admin.allow` 是来源白名单(IP/CIDR/`all`,复用 `access.rs` 的解析),**省略即只允许本机回环**,`/healthz` 不受它管;`server.admin.tokens` 每项带 `role`(`admin` 默认 / `viewer` 只读,写请求得 403)与 `name`,审计在调用方不带 `X-Orbweb-Actor` 时记这个名字
-- [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`);`POST /config/rollback` 把历史版本当作一次新的应用(内存留最近 8 版,重启后只剩启动那一版)
+  - [x] 监听形态与访问控制:`listen` 除 `IP:port` 外还认 `unix:/path`(建好 `chmod 0600`;名字上有人在听就不抢、记 error,崩溃留下的文件下次启动清掉);`server.admin.allow` 是来源白名单(IP/CIDR/`all`,复用 `access.rs` 的解析),**省略 = 全放行**(`admin.rs:167` 的 `DEFAULT_ALLOW` 是 `0.0.0.0/0` + `::/0`,绑在非回环口上时改由「必须有口令」把关,`config.rs:2796` 起),`/healthz` 不受它管。
+  —— 订正:这一条早期写的是「省略即只允许本机回环」与 `server.admin.tokens`(每项带 `role`/`name`),**都不是现状**:
+  多 token 与只读角色后来被删成单 `account` + `password`(`AdminConfig` 里已无 `tokens`/`role` 字段,`deny_unknown_fields`
+  会直接拒掉),角色与 UI 收起写控件那套一起没了。
+- [x] 变更审计:每次应用记版本、时间、操作者(`X-Orbweb-Actor`,信号来的记 `sighup`)。(`POST /config/rollback` 与 `GET /config/history` 后来都删了,两个路径现在 404;「改坏了还能起来」改由 last-good 那份缓存承担)
 - [x] 并发写保护:`ETag`/`If-Match` 乐观锁,避免 Web UI 与文件编辑互相覆盖
 
 语义、错误码与验收见 [docs/07-admin-api.md](docs/07-admin-api.md);350 项端到端断言在 `tmp/m3_check.sh`。
@@ -266,15 +269,15 @@
 - [x] 证书页:已签发列表(到期与剩余)、`planned` 的首次签发按钮、`pending` 的失败原因与下次重试;强制续签走 `force`
 - [x] 日志页:access/error log 尾部实时流 —— `GET /logs`(一次性尾巴)与 `GET /logs/stream`(SSE,`Last-Event-ID` 续传、`gap` 事件说明丢了几行),读的是进程内的环形缓冲(`live.rs`),所以没配 `file` 的访问行与错误日志也在;页面用 `fetch` 读流而不是 `EventSource`(它带不了 `Authorization`)。见 [docs/07-admin-api.md](docs/07-admin-api.md)
 - [x] 指标页:QPS、P50/P99 延迟、错误率、缓存命中率的图 —— 数据只有 `GET /metrics` 一份文本,曲线是页面自己每 5 秒抓一次、拿相邻两次快照差分出来的(`web/src/api/metrics.ts` 解析 exposition 文本,`web/src/chart.ts` 只做坐标几何,都带单测),所以 orbweb 不存时间序列:刷新页面就重新开始,长期历史与告警交给 Prometheus 抓同一份文本。P99 落进 `+Inf` 桶时那条线断开而不是报一个假数字
-- [x] 认证:token + 只读/管理员两角色(UI 按 `/whoami` 收起写控件);浏览器另有 `POST /login` 换会话 cookie(`orbweb_session` HttpOnly + 两条都 `SameSite=Lax`,空闲 8h 滑动 / 绝对 24h,表上限 1024)、写请求双提交 `X-CSRF-Token`(值在可读的 `orbweb_csrf` 里)、按来源地址 10 次/分钟失败限速(`429` + `Retry-After`,成功清零)、`POST /logout` 撤销;`/whoami` 多一个 `via`(`token`/`session`/`anonymous`)让页面知道有没有「退出登录」可点。会话只在进程内存里,重启即全员登出。见 docs/07「会话与 CSRF」
-- [x] **UI 走 orbweb 自己的证书体系**:不做内置站点,做「把自己代理一遍」—— 一个 TLS 站点(证书走 `sites[].tls` 或 `auto_tls: true`)+ 一个指向 `127.0.0.1:8088` 的 upstream,页面与 API 就都在证书后面,orbweb 代理自己与代理别人是同一条代码路径。这条以前只是文档里一句话,现在 `tmp/m3_check.sh` 最后一段真跑起来逐项断言:页面本体、带 `immutable` 的资源、h2、`POST /login` 发的两个 cookie、会话 + CSRF 的写请求(少了 CSRF 头照样 403)、Bearer token 的调用、日志实时流首帧三秒内到(代理缓冲响应会让这条变红)。过口之后才暴露的那件事补上了:**`server.admin.real_ip_from`** —— 不配它,每个浏览器在 API 眼里都是那个站点,一分钟输错十次口令就全员锁一分钟。取法与站点级 `real_ip_from` 一致(从右往左第一个不属于本表的地址),但只动两件事:失败计数按哪个地址记、`/whoami` 与登录日志写哪个地址;`allow` 与凭据校验照旧只看对端地址(客户端唯一伪造不了的东西)。`check` 拒绝不像地址的项,写 `all` warn 一句(任何人都能自称任意地址)
+- [x] 认证:单 `account` + `password`(多 token 与只读/管理员两角色已删,UI 不再有按角色收起写控件那套);浏览器另有 `POST /login` 换会话 cookie(`orbweb_session` HttpOnly + 两条都 `SameSite=Lax`,空闲 8h 滑动 / 绝对 24h,表上限 1024)、写请求双提交 `X-CSRF-Token`(值在可读的 `orbweb_csrf` 里)、按来源地址 10 次/分钟失败限速(`429` + `Retry-After`,成功清零)、`POST /logout` 撤销;`/whoami` 多一个 `via`(`password`/`session`)让页面知道有没有「退出登录」可点。会话只在进程内存里,重启即全员登出。见 docs/07「会话与 CSRF」
+- [x] **UI 走 orbweb 自己的证书体系**:不做内置站点,做「把自己代理一遍」—— 一个 TLS 站点(证书走 `sites[].tls` 或 `auto_tls: true`)+ 一个指向管理口(默认 `127.0.0.1:18080`)的 upstream,页面与 API 就都在证书后面,orbweb 代理自己与代理别人是同一条代码路径。这条以前只是文档里一句话,现在 `tmp/m3_check.sh` 最后一段真跑起来逐项断言:页面本体、带 `immutable` 的资源、h2、`POST /login` 发的两个 cookie、会话 + CSRF 的写请求(少了 CSRF 头照样 403)、Bearer token 的调用、日志实时流首帧三秒内到(代理缓冲响应会让这条变红)。过口之后才暴露的那件事补上了:**`server.admin.real_ip_from`** —— 不配它,每个浏览器在 API 眼里都是那个站点,一分钟输错十次口令就全员锁一分钟。取法与站点级 `real_ip_from` 一致(从右往左第一个不属于本表的地址),但只动两件事:失败计数按哪个地址记、`/whoami` 与登录日志写哪个地址;`allow` 与凭据校验照旧只看对端地址(客户端唯一伪造不了的东西)。`check` 拒绝不像地址的项,写 `all` warn 一句(任何人都能自称任意地址)
 - [x] 首版范围收敛:监控只读 + 站点/upstream 编辑 + 证书管理;日志与指标可后置
 
 ### 5.1 M5 Web 页面验证(已执行)
 
 - 后端:`GET /sites`、`PUT /sites/{name}/enabled`、`POST /check/site`、`GET /whoami`、`sites[].enabled`、`server.admin.ui` 与 `ui` feature 已过 `tmp/m3_check.sh`(163 → 213 项),逐条见 [docs/07-admin-api.md](docs/07-admin-api.md) 的验收标准
-- 前端:`cd web && pnpm test` 76 项(diff 的切分与上下文折叠、新建站点的 YAML 骨架、主题的持久化与跟随系统、`QueryState` 的四种查询状态)、`pnpm lint`(oxlint)干净、`pnpm build` 产出 `web/dist` 并由 `build.rs` + `include_dir` 编进二进制
-- 浏览器走查(真二进制 + 一份临时配置,逐条对过 [docs/09-web-ui.md](docs/09-web-ui.md) 的验收标准):新建站点 → 看到要写进文件的几行 → 校验并创建 → 立刻出现在列表里,不发信号不重启;站点编辑器里加一行注释再保存,`git diff` 只有那一行,同一条目里别人写的注释与 `server_names: [docs.test]` 原样保留;两个标签页改同一站点,后保存者看到 412 与「重新拉取 / 明确覆盖」两条出路;启停开关只改 `enabled:` 那一行,重复关同一个站点回答「没有产生新版本」;`role: viewer` 的 token 收起全部写按钮、顶栏标出只读;后端摘掉一台在 `health_check.interval` 内变红并给出冷却剩余
+- 前端:`cd web && pnpm test` 214 项(diff 的切分与上下文折叠、新建站点的 YAML 骨架、主题的持久化与跟随系统、`QueryState` 的四种查询状态)、`pnpm lint`(oxlint)干净、`pnpm build` 产出 `web/dist` 并由 `build.rs` + `include_dir` 编进二进制
+- 浏览器走查(真二进制 + 一份临时配置,逐条对过 [docs/09-web-ui.md](docs/09-web-ui.md) 的验收标准):新建站点 → 看到要写进文件的几行 → 校验并创建 → 立刻出现在列表里,不发信号不重启;站点编辑器里加一行注释再保存,`git diff` 只有那一行,同一条目里别人写的注释与 `server_names: [docs.test]` 原样保留;两个标签页改同一站点,后保存者看到 412 与「重新拉取 / 明确覆盖」两条出路;启停开关只改 `enabled:` 那一行,重复关同一个站点回答「没有产生新版本」;(只读角色那一套后来删了,现在单账号 + 口令,页面不再有「收起写按钮」那一格);后端摘掉一台在 `health_check.interval` 内变红并给出冷却剩余
 - 复验时补的两处:
   - `PUT /sites/{name}` 的正文原先被解析后重新序列化,一次保存会抹掉操作员写在条目里的注释并把 flow 写法展开成块 → 改成原样写回,只按文件的缩进整体平移(`edit::site_text`);连带发现文件里那个 `&anchor` 只是被读出来、没人写回,裸 mapping 正文一存就把 `- &shared` 洗掉,文件里任何 `*shared` 从此解析不了 → 现在把锚点放回 dash 那一行(正文自带锚点时以正文为准),单测两条,其中一条断 `*shared` 真的解析回整个条目
   - `tmp/m3_check.sh` 连跑两遍会自己咬自己:符号链接那一节把入口文件留在链接状态,下一轮的 `cp` 写穿它、`mv` 又把链接挪到它自己的目标名上成了环,于是第二轮从第一条断言起全红 → 断言完把入口文件还原成普通文件,连跑两遍各 213 项全绿
@@ -291,14 +294,14 @@
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 226 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址、改每口的 `threads:`(插入/替换/删掉那一行,注释与邻居不动)与「文件里写的 vs 在听的」差值(地址与线程数两种)),`pnpm lint` 与 `pnpm build` 干净
-- [x] 单元:`cargo test` 283 项(本机 macOS,Linux 上多一条;备注的 percent-decode 与压平换行与按字符截断;管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)、请求路径归一化(重复斜杠、`%2f`、点段都落在被守卫的那条前缀上;已经归一化的请求原样不动;解码与重新转义互逆)、TLS 握手回调的先后(TLS 1.3 先 ALPN 后证书回调,TLS 1.2 相反 —— 证书选择按这个先后分两种做法)、新落一个 fragment 算一次待应用变更而 `include:` 不认的文件不算、校验探针以 0600 落盘、`If-Match` 在拿到 apply 锁之后再核一次(版本被别的变更推走、盘上有一次没应用的编辑、条目级写入根本没碰那个文件)、被后端池或站点证书拒掉的入口文件退回写入之前的原文、CA 连上却不回话时每一次请求都有期限(单发 60s、轮询 240s,超时点名卡在哪一步,CA 自己的回答原样带出)、没写完就被放弃的磁盘缓存写入当场删掉自己的临时文件、缓存键的编码维度是能解的集合(`gzip, br` 与 `br, gzip` 同档,只写 `br` 的与写 `br, gzip` 的不同档,空头与 `*` 都算 `any`,读不出来的字节谁也不与谁共用;限速桶表的条数上限(灌进超过上限的键不再涨,挤掉的是最久没被碰的那个);磁盘缓存的并发写(两次回源校验不共用临时文件,大小不符时不删别人刚发布的条目);静态文件的解码前缀剥离、目录列表链接按字节转义(第一个 `/` 之前的 `:`)、区间个数封顶、类型表的解析与查表(nginx 的 `types { }` 外壳与行尾注释、`.css` 与 `css` 等价、带参数的类型原样发、同一扩展名后写的赢、五种写坏的行各种都点名行号)、配置指了哪张表就用哪张(默认路径不在安静用编进来的那份、自己指的路径不在是配置错误、表里有行写坏是配置错误、空串表示只用编进来的那份)、换一张表连每个文件的响应头排版缓存也跟着换)
-- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 325 项 + `tmp/m3_check.sh` 353 项 + `tmp/cache_check.sh` 173 项 + `tmp/watch_check.sh` 31 项)
-- [x] WebSocket 往返:`tmp/ws_check.sh` 44 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
+- [x] 单元:`cargo test` **366 项**(2026-12-30 实测,本机 macOS,Linux 上多一条;备注的 percent-decode 与压平换行与按字符截断;管理口在旧进程松手前 bind 不上时要等到 deadline、没人松手就放弃、等待期间被 stop 就结束;会话表:签发与解析、空闲滑动与绝对上限、撤销、上限淘汰;登录失败计数:分钟窗口、成功清零、超限后连对的 token 也等;静态回退只试一次、真实文件不被顶替、落盘的文件不被回落答案盖住、location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、日志行与 `RUST_LOG` 指令解析、缓存准入与淘汰、Prometheus 渲染与直方图累积、条目级 YAML 编辑、日志环形缓冲的溢出与按 id 续传、静态路径解析与响应头排版的 1 秒缓存(软链接换向的窗口、文件改写后校验符立刻跟着变、新建文件立刻可见)、请求路径归一化(重复斜杠、`%2f`、点段都落在被守卫的那条前缀上;已经归一化的请求原样不动;解码与重新转义互逆)、TLS 握手回调的先后(TLS 1.3 先 ALPN 后证书回调,TLS 1.2 相反 —— 证书选择按这个先后分两种做法)、新落一个 fragment 算一次待应用变更而 `include:` 不认的文件不算、校验探针以 0600 落盘、`If-Match` 在拿到 apply 锁之后再核一次(版本被别的变更推走、盘上有一次没应用的编辑、条目级写入根本没碰那个文件)、被后端池或站点证书拒掉的入口文件退回写入之前的原文、CA 连上却不回话时每一次请求都有期限(单发 60s、轮询 240s,超时点名卡在哪一步,CA 自己的回答原样带出)、没写完就被放弃的磁盘缓存写入当场删掉自己的临时文件、缓存键的编码维度是能解的集合(`gzip, br` 与 `br, gzip` 同档,只写 `br` 的与写 `br, gzip` 的不同档,空头与 `*` 都算 `any`,读不出来的字节谁也不与谁共用;限速桶表的条数上限(灌进超过上限的键不再涨,挤掉的是最久没被碰的那个);磁盘缓存的并发写(两次回源校验不共用临时文件,大小不符时不删别人刚发布的条目);静态文件的解码前缀剥离、目录列表链接按字节转义(第一个 `/` 之前的 `:`)、区间个数封顶、类型表的解析与查表(nginx 的 `types { }` 外壳与行尾注释、`.css` 与 `css` 等价、带参数的类型原样发、同一扩展名后写的赢、五种写坏的行各种都点名行号)、配置指了哪张表就用哪张(默认路径不在安静用编进来的那份、自己指的路径不在是配置错误、表里有行写坏是配置错误、空串表示只用编进来的那份)、换一张表连每个文件的响应头排版缓存也跟着换)
+- [x] 集成:orbweb + 多个 HTTP 后端,断言 LB 分布与权重、健康摘除与恢复、热加载期间请求不失败、日志重开、`real_ip_from` 让同一个 socket 在可信/不可信两个 listener 上得到不同结果、比一个读块更大的静态文件整包与分段都对得上字节(`tmp/m2_check.sh` 327 项 + `tmp/m3_check.sh` 353 项 + `tmp/cache_check.sh` 173 项 + `tmp/watch_check.sh` 31 项)
+- [x] WebSocket 往返:`tmp/ws_check.sh` 45 项(裸 socket 自己写帧的编解码,`tmp/ws_echo.py` + `tmp/ws_client.py`)。101 与它转发的头、切换之后双向字节(小帧 / 66000 字节 / 分片 / ping-pong / close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 不缓存 101、热加载不断已有隧道、`read_timeout` 会掐空闲隧道、TLS 上 h1 隧道而 h2 不隧道
 - [x] 后端 HTTP/2:`tmp/h2_check.sh` 20 项。一个 orbweb 回源到自己(一个站点当前端、另一个当后端),前端只听明文,所以后端日志里的 `HTTP/2.0` 只可能来自回源那一跳;`h2: true` 与 `h2: false` 各断言一次,证明这个字段接在 ALPN 上,另外断言请求头、`Host`、80 KB 请求体(五个 h2 帧)原样到达与后端 500 原样回来
-- [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」与 `viewer` 只读,见 5.1
+- [x] 管理页面:浏览器里走通「新建站点 → 校验 → 写回 → 立刻生效」,见 5.1(只读角色那一套后来删了,现在单账号 + 口令)
 - [x] 浏览器登录:页面里填 token → `POST /login` → 顶栏出现身份与「退出登录」→ 写一次配置(带 `X-CSRF-Token`)→ 登出后同一 cookie 立刻 `401`;`document.cookie` 里只有 `orbweb_csrf`,凭据那条读不到
 - [x] ACME:本地 pebble CA 跑通「下单 → HTTP-01 验证 → 安装 → 续期 → 热替换」全链路,含首次签发不自动发生(`tmp/acme_check.sh`,66 项)
-- [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,57 项)
+- [x] 指标:一次抓取与真实流量自洽、`/readyz` 随后端全挂下去、日志级别热调(`tmp/metrics_check.sh`,61 项)
 - [x] 镜像:`docker build -f deploy/Dockerfile -t orbweb .` 实建通过 —— 镜像里的二进制 25.8 MB(`orbweb 0.1.0`),容器里 `GET /ui/` 回 200,`/ui/assets/index-<hash>.js` 与宿主机 `web/dist` 那份 md5 相同。页面是内嵌进二进制的,所以 `web` 那一阶段(node:24-alpine 里 `pnpm install --frozen-lockfile && pnpm build`)缺一不可;口径见 docs/05 的 Docker 一节
 - [x] 升级验证:二进制升级(fd 继承)期间持续打流,断言 0 连接错误(`tmp/upgrade_check.sh` 55 项,Linux 容器 + 部署机各一遍),见 [WORKLOG.md](WORKLOG.md) 6.2、6.3、6.7 与 6.8
 - [~] 基准:与 nginx 同机对比跑过七轮容器 + 一轮部署机(`tmp/bench_linux.sh` 静态+反代、`tmp/proxy_profile.sh` 反代专用,数字见 [WORKLOG.md](WORKLOG.md) 6.2)。静态第一轮慢 3–12 倍,查清是每请求三次阻塞池往返,修完新建连接那格已反超 nginx,keepalive 当时仍差 2.5 倍。反代第二轮的「低 12–25%」在第三轮查到底是分配器(on-cpu 早已齐平),换 mimalloc 之后 2 worker keepalive 54.7k 对 nginx 56.7k(−3.6%),新建连接仍低 15%,但 4 worker 起新建连接反超。延迟用 `wrk` 量了百分位:P99 1.66ms 对 nginx 1.26ms,**「P99 更低」与「内存显著更小」两条都没达成**(31.6 MiB 对 13.4 MiB),按实数记在 6.2。第四轮把静态 keepalive 从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒,`strace` 数出来的系统调用与 nginx 齐平),真机 Linux 上的数字待补。6.7 另有一轮**同容器 A/B**(改前 `ecebba5` 与改后各三遍、顺序交错):四格全在同一二进制自身的重复散布之内,nginx 对照自己摆 5.6% —— 吞吐读不出变化,能读出来的是每请求分配次数(访问日志开着时 102 → 66)。第五轮(6.2)在夹具里加了 `server.file_cache` 那一格(静态 keepalive 95 092 → 122 088,+28%)并把百分位改由 `hey` 量,`ab` 只留吞吐与均值。**线程口径那一改(6.52、6.53)把夹具一起修完并重跑了一轮(6.55)**:原先 `threads` 是按 listener 乘的(夹具 `threads: 2` × 3 个口 = 6 个 worker),改成总预算后同一份夹具会掉到 1/1/1 = 3 个 worker,静态 keepalive 会读成 50 097(−47%)—— 那是夹具不是回归;主夹具改成要 6 个(每口 2 个,与 nginx 分给每个口的 2 个 worker 按口对齐)之后重跑,除 `file_cache` 那两格 −5.4% / −7.0%(在 6.7 量过的自身散布 ±5.6% 之内,读成待复测)外全部与第五轮齐平,线程列也对回 12 / 7。另外 `tmp/bench_linux.sh` 加了 `cpu_budget()`(读 cgroup 配额,`nproc` 在 `--cpus 2` 的容器里仍报 10,头部那行打的是 `10 cores, CPU budget 2`)与「`--cpus 2` 那一档」的说法,**超配额被 CFS 限流这一形状也量过了(6.56)**:同一容器同一二进制,`threads` 2 → 8 让静态带日志 keepalive 68 124 → 53 306(−21.8%)、新建 −32%、hey P99 58.7 → 76.9 ms,容器 `nr_throttled` 0 → +164 次,而同轮 nginx 2 worker 两遍都是 18 万上下 —— 6.52 引用的外部那组「8 线程吞吐低 21%」对上了自己的数
@@ -337,16 +340,18 @@
 | # | 问题 | 口径与下一步 |
 | --- | --- | --- |
 | 1 | 站点 `rust-doc` 的 `server_names` 里还留着 apex `rust-doc.com`,而它没有证书也没有 A 记录:每次启动/reload 一条 `no certificate for rust-doc.com` | **已做**(2026-12-29 21:18)。部署机 `conf.d/` 下那份站点配置里删掉那一项(备份到 `conf.d` 之外的一个备份目录,后缀带时分)→ `check` 通过(9 站点/4 上游/2 监听口)→ `reload` 应用「configuration 2,7 site(s)」。实测:reload 之后那条警告 **0 条**(改前 24 小时 19 条);`www` 仍 `CN=www.rust-doc.com`、`200 9318B`;明文口 `Host: rust-doc.com` → **404**,与任意未知 Host 同路。**订正一个错判**:`SNI=rust-doc.com` 改前改后都是 `alert 40 handshake failure` —— 没有可发的证书就发不出证书,去掉名字消掉的是「站点表声称一个它终结不了的名字」和那条启动警告,不是握手失败本身 |
-| 2 | `slow` 阈值把 `/logs/stream` 这类长连接记成慢请求(24 小时 38 条 `slow` 里含 SSE) | **已做**(提交 `4e644c7`,12-29 05:32;本轮在真机坐实)。`src/proxy.rs:1377-1400`:`101` 与 `text/event-stream` 都不进慢请求的再打一份 —— `total_ms` 是这条流的寿命而不是哪一步慢;无长度的 chunked 下载仍然算慢。`tmp/logs_check.sh` 钉了两条(`has "the slow event-stream was served and logged"` / `hasnt "but it is not re-logged at WARN"`)。线上(阈值 `access_log.slow: 500ms`,二进制 `b61bd493…`):打开 `/logs/stream` 3.5 秒再关 → 访问行 `200 … rt=3.457`,**`slow` 行 0 条**;本进程 20:31 起来之后 `slow` 累计 **0 条** |
+| 2 | `slow` 阈值把 `/logs/stream` 这类长连接记成慢请求(24 小时 38 条 `slow` 里含 SSE) | **已做**(提交 `4e644c7`,12-29 05:32;本轮在真机坐实)。`src/proxy.rs:1412-1433`(`status != 101 && !streaming`):`101` 与 `text/event-stream` 都不进慢请求的再打一份 —— `total_ms` 是这条流的寿命而不是哪一步慢;无长度的 chunked 下载仍然算慢。`tmp/logs_check.sh` 钉了两条(`has "the slow event-stream was served and logged"` / `hasnt "but it is not re-logged at WARN"`)。线上(阈值 `access_log.slow: 500ms`,二进制 `b61bd493…`):打开 `/logs/stream` 3.5 秒再关 → 访问行 `200 … rt=3.457`,**`slow` 行 0 条**;本进程 20:31 起来之后 `slow` 累计 **0 条** |
 | 3 | `systemctl restart` 实测 15.24 秒停机:pingora 的 `GracefulTerminate` 是**无条件睡满 `server.grace_period`**(默认 15 s),而 systemd 的 restart 是 stop 再 start,等待全变成停机 | **C2 已做**(2026-12-29,见 [WORKLOG.md](WORKLOG.md) 6.89 与 [docs/16](docs/16-restart-semantics.md) §6):grace 改成条件等(在途计数归零就走,`101`/`text/event-stream` 不计入),本地实测空闲停机 6s→0.06s、还剩 3s 的在途请求收全、`grace_period: 2s` 配 6s 传输到点被切。**已部署**(2026-12-29 22:01,见 6.90):线上 `grace_period` 调到 `5s` 并显式写出 `shutdown_drain: 2s`,`systemctl restart` **15.24s → 0.23s**(stop 只 40 ms),两步交接 50s → 20.6s。**A 已做**(2026-12-29,换了形状,见 [WORKLOG.md](WORKLOG.md) 6.91 与 [docs/16](docs/16-restart-semantics.md) §8):原方案「`run` 自己判定有活着的旧进程就交接」对 `systemctl restart` 不成立(systemd 串行 stop→start,老进程没退净新进程不会被启动),改成 **socket activation** —— 监听 socket 由 `deploy/orbweb.socket` 持有,orbweb 拿继承的 fd 直接 accept,端口全程不关;部署机复测 `systemctl restart` 全程 0.21–0.27 s、443/80 各 **0 次 `ConnectionRefused`**(改前 7 次),空窗里那条连接改成排队最慢 0.54 s。**停机窗口里被切的连接也已清零**(2026-12-29,见 [WORKLOG.md](WORKLOG.md) 6.92 与 [docs/16](docs/16-restart-semantics.md) §9):原来记的「每口 1 次」是采样太粗,密探测之下每次 restart 有 9 条已接手的连接被切,现在 10 轮 restart 0 条、访问日志 0 条 5xx。剩下:紧急立即停 `SIGINT`(docs/16 §4-D)只写文档不改进 unit;E 跨进程会话另议;已经服务过一次、正闲着的 keepalive 连接在停机时仍当场关掉(设计如此,docs/16 §9.4)|
 | 4 | 日志收尾窗口与 pingora 每 runtime 的 `graceful_shutdown_timeout_seconds`(默认 5 s)不匹配,超了 abort —— 就是上面 3 的 C/D 项要一起算的账 | **已做**(2026-12-29,见 [WORKLOG.md](WORKLOG.md) 6.89)。新增 `server.shutdown_drain`(默认 `2s`)**同时**喂 `onexit::ExitService` 与 `ServerConf.graceful_shutdown_timeout_seconds`,两个定时器是同一个数,不再一个 15s 一个 5s;它也不再与 `grace_period` 共用,缩 grace 不会把日志排空一起缩掉 |
 
 ### 已知未修的小问题
 
-- `orbweb run --test` 会去读/写 last-good 快照:在全新目录上多打一行 `<config>.last-good: no complete snapshot: No such file or directory`(实测)。`--test` 的口径是「解析 TLS 材料、bind 每个监听口,然后退出」,不该碰配置目录。
+- `orbweb run --test` 在**入口配置解析失败**时仍会去读 last-good 快照并多打一行 `<config>.last-good: no complete snapshot: No such file or directory`(实测)。`--test` 的口径是「解析 TLS 材料、bind 每个监听口,然后退出」,不该碰配置目录。写侧已经不发生了:
+  `write_last_good_checked` 在 `bootstrap()` 之后,而 pingora 对 `--test` 在 `bootstrap_services.rs:207-209` 直接
+  `exit(0)`,所以配置有效时既不读也不写(2026-12-30 核)。
 - `vendor/pingora-core/src/protocols/tls/rustls/server.rs:104` 那句同名 `TLS shutdown failed` 没开日志窗:当前只编 `openssl` feature,该路径不编译,所以先不动。
 - 管理口那几条**需要凭据才会到**的 `refused`(写配置被拒)没开窗:刷不出来,优先级低。
-- 管理口不参与 fd 交接:旧进程排空到一半才放手,交接期间有 3–6 秒登录本身就失败(`src/main.rs:814` 等的是 `grace_period + 5 s`)。socket activation 也**没有**把管理口接进去(`deploy/orbweb.socket` 只管 80/443),普通 restart 之后仍要重登,只是空窗从 3–6 s 缩到 restart 本身那 0.2 s 量级。
+- 管理口不参与 fd 交接:旧进程排空到一半才放手,交接期间有 3–6 秒登录本身就失败(`src/main.rs:868-870` 等的是 `grace_period + shutdown_drain + 5s` —— 排空改成两段之后公式多了一项,`src/onexit.rs` 的注释同步订正)。socket activation 也**没有**把管理口接进去(`deploy/orbweb.socket` 只管 80/443),普通 restart 之后仍要重登,只是空窗从 3–6 s 缩到 restart 本身那 0.2 s 量级。
 - 管理会话在进程内存里,任何新进程都要重登一次。跨进程会话(共享介质)是独立议题,未排期。
 - **端口被占时,普通启动的 bind 失败是「panic 在服务工作线程里、进程不退出」**(2026-12-30 实测):不带 `--upgrade` 冷启动撞上别的进程占着监听口,pingora 重试 30×1s 后在 `services/listening.rs:361` 抛 `Failed to build listeners`,但主线程还在跑,进程留着继续占 pid 文件(实测 400 秒不退出,只能 kill)。`--upgrade` 那条已改成启动前探针、立刻报错退非零(WORKLOG 6.96);普通冷启动这条待改:bind 失败要么真把进程带下去(非零退出),要么把重试做成有界且失败即退 —— 现在这个形态对 systemd 来说是「进程还活着」,`Restart=` 不会介入。
 - 已推历史里那几行 `WORKLOG.md` 的本地私有信息(主机别名、公网 IP、`/home/…` 路径):**GitHub 侧已于 2026-12-29 清理,不再追**(2026-12-30 定的口径)。往后只守新行 —— 落笔之后按 AGENTS.md 规则 10 扫一遍。`src/access.rs:543` 里那个 RFC1918 文档段的测试地址会命中扫描正则,属误报。
@@ -367,7 +372,7 @@
 :::tree
 orbweb/
 ├── Cargo.toml            # pingora 0.9 [lb, openssl, time, cache];feature `ui`(默认开)= 内嵌页面
-├── build.rs              # 没有 web/dist 时先建一个空目录,让没跑过 pnpm 的检出也能编译
+├── build.rs              # 带 UI 的默认 feature 要求 web/dist 非空,缺了就编译失败(不是建空目录糊过去)
 ├── TODO.md
 ├── conf/
 │   ├── orbweb.yaml       # 入口配置:server + listen + 本地站点
@@ -401,7 +406,7 @@ orbweb/
 端到端检查(自带 fixture,跑完自清理):
 
 ```sh
-./tmp/m2_check.sh # 323 项断言,约 90s
+./tmp/m2_check.sh # 327 项断言,约 90s
 ./tmp/cache_check.sh                              # 响应缓存与压缩 145 项断言,约 30s
 ./tmp/h2_check.sh                                 # 后端 HTTP/2:回源这一跳 20 项断言,约 20s
 ./tmp/watch_check.sh                              # 配置 watcher 31 项断言,约 70s

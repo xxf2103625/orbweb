@@ -14,15 +14,18 @@ cd web && pnpm build             # 产出 web/dist,cargo 把它编进二进制
 cd web && pnpm test              # 前端单元(vitest,214 项)
 cd web && pnpm lint              # oxlint
 # 下面这些 ./tmp/*.sh 不随仓库分发:`.gitignore` 用 `/tmp/*` 忽略整个 tmp/,换机器要先把它拷过去
-./tmp/m2_check.sh                # 端到端:325 项 curl 断言,约 90 秒
+# 每行后面的条数是**某一次实测**的快照,功能一加就会漂;要对数字,以 WORKLOG.md 最近一条为准
+./tmp/m2_check.sh                # 端到端:327 项 curl 断言,约 90 秒
 ./tmp/cache_check.sh             # 响应缓存:173 项断言,约 70 秒
 ./tmp/watch_check.sh             # 配置 watcher:31 项断言(Linux 与 macOS 各 31),约 70 秒
 ./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点增删改与启停、页面挂在自己的站点后面:353 项断言,约 3 分钟
-./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:57 项断言,约 10 秒
-./tmp/ws_check.sh                # WebSocket 隧道:44 项断言,约 40 秒
+./tmp/metrics_check.sh           # /metrics、/readyz、日志级别热调:61 项断言,约 10 秒
+./tmp/ws_check.sh                # WebSocket 隧道:45 项断言,约 40 秒
 ./tmp/h2_check.sh                # 后端 HTTP/2:回源这一跳的 ALPN 与透传,20 项断言,约 20 秒
-./tmp/logs_check.sh              # 日志实时流(SSE):39 项断言,约 20 秒
+./tmp/logs_check.sh              # 日志实时流(SSE)、慢请求口径、journald 定级:105 项断言,约 20 秒
 ./tmp/fb_check.sh                # 「上一次能用的配置」那份缓存:19 项断言,约 50 秒
+./tmp/shutdown_check.sh          # 停机窗口里已接手的连接不被切:13 项断言,约 2 分钟(要 restart 十轮)
+./tmp/socket_activation_check.py # socket activation 的 fd 认领:10 项断言,**只能 Linux**,argv[1] 传二进制路径
 ./tmp/acme_check.sh              # ACME 首次签发、续期与两个实例共用状态目录,要 pebble + challtestsrv:66 项断言,约 130 秒
 ./tmp/dns01_check.sh             # ACME DNS-01 与通配符(hook 写 TXT),要 pebble + challtestsrv:32 项断言,约 30 秒
 
@@ -51,7 +54,9 @@ cd web && pnpm lint              # oxlint
 
 要恢复一套 CI,顺序照旧:`web` 那格 `pnpm install --frozen-lockfile` → `pnpm test` → `pnpm lint` → `pnpm build`,产物 `web/dist` 交给 `rust` 那格(它验的是「真页面嵌得进二进制」这条路径),然后 `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test --all-features`,最后把两条构建路径各编一遍(`--all-features` 与 `--no-default-features`)。`tmp/` 那十几套端到端脚本进不了任何 CI:整套夹具不入库(见上面),配置写着绝对路径(`tmp/m2.yaml` 里 19 处 `root:`),断言也按本机行为写。要搬进去,先把路径换成从 `$PWD` 派生的(脚本里已经大半是了),再在 Linux 上跑一遍确认断言不挑平台。
 
-没有 node 也能 `cargo build`:`build.rs` 先把空的 `web/dist` 建出来,`include_dir!` 展开时就看得到目录,`/ui/` 于是回答一句「这个二进制里没有管理页面」而不是编译失败。改过 `web/dist` 会自动重编二进制(`cargo::rerun-if-changed=web/dist`)。前端产物不入库(`web/.gitignore`),所以要带页面的构建必须先 `cd web && pnpm build`(`deploy/Dockerfile` 的 `web` 阶段就是替这一步做的,它跑完还会 `test -s dist/index.html`);`--no-default-features` 那条路不碰 node。
+**没有 node 就编不过带 UI 的默认 feature**:`build.rs` 检查 `web/dist/index.html` 与一个非空 JS 资产,缺了直接
+`assert` 编译失败(它**不**建空目录糊过去 —— 空目录会让 `/ui/` 变成一个「有页面但打不开」的二进制)。所以要么先
+`cd web && pnpm build`,要么 `cargo build --no-default-features`(纯 API,`/ui/` 回答一句「这个二进制里没有管理页面」)。改过 `web/dist` 会自动重编二进制(`cargo::rerun-if-changed=web/dist`)。前端产物不入库(`web/.gitignore`),所以要带页面的构建必须先 `cd web && pnpm build`(`deploy/Dockerfile` 的 `web` 阶段就是替这一步做的,它跑完还会 `test -s dist/index.html`);`--no-default-features` 那条路不碰 node。
 
 前端工具链的版本要求写死在 `web/package.json`:`engines.node >=22.22.0` 与 `packageManager: pnpm@<版本>`。Ubuntu 24.04 这类发行版的仓库里还是 node 18,连依赖都装不上,要先换源升 node(NodeSource 或 nvm)。pnpm 走 corepack(`corepack enable pnpm`),它按 `packageManager` 那一行下载指定版本 —— `corepack enable` 自己先下到的那个版本被回掉是正常的,不是装错。`web/` 下如果躺着 `package-lock.json`,那是 npm 的历史遗留:项目只用 pnpm,入库的锁文件是 `pnpm-lock.yaml`,`npm ci` 会装出另一棵树。
 
@@ -62,7 +67,7 @@ cd web && pnpm lint              # oxlint
 | 层 | 位置 | 覆盖什么 |
 | --- | --- | --- |
 | 前端 | `web/src/**/*.test.{ts,tsx}`(vitest,214 项) | diff 的切分与上下文折叠(编辑器里「改了哪几行」全靠它)、新建站点的 YAML 骨架(含静态目录 `root:`、路径前缀的规范化、TLS 监听口的判定)、新建后端的 `upstreams:` 块(带不带权重的两种写法)与它插进文件的位置、段里已有名字的识别、复制站点时那几行的改写(块式与单行流式、跨行写的 `server_names:`、`&anchor` 要摘、从 fragment 抄进入口文件时的缩进平移)、校验错误落到第几行(后端给的 `at line`、`while scanning` 那个数字优先、`location #K` 的序号是兜底、值要成词才命中、认不出来就什么都不指)、主题切换的持久化与跟随系统、`QueryState` 的四种查询状态、样式常量的成对性、日志流的 SSE 帧解析与断线续传、写请求的 `X-Orbweb-Note`(`noteHeader`:没填就整个头不发、中文必须 percent-encode 否则请求根本发不出去、粘进来的换行被编码而不是留在头里) |
-| 单元 | 各 `src/*.rs` 的 `mod tests`(270 项,Linux 上 271) | 纯函数语义:路径解码与包含性、条件请求(含 412 前置条件)与 Range(含多区间)、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断);并发下的读-改-写(「这张证是我们签的」名单与两张验证答题表,32 个线程各写一个键,一个都不许丢 —— 去掉锁这三条都会红);备注的清洗(`note_text`:percent-decode 之后中文原样、`%0A` 与 `\r\n` 换成空格、纯空白等于没带、按**字符**截到 200 而不是按字节切坏多字节、日志尾巴 ` note="…"` 的格式与「没备注就没有这一段」) |
+| 单元 | 各 `src/*.rs` 的 `mod tests`(366 项,2026-12-30 实测,Linux 上多一条) | 纯函数语义:路径解码与包含性、条件请求(含 412 前置条件)与 Range(含多区间)、限速桶、日志行格式、htpasswd 解析、`real_ip_from` 的 `X-Forwarded-For` 链判定、location/Host 匹配、缓存准入判定与存储淘汰、配置解析与校验、`RUST_LOG` 指令解析、Prometheus 文本与直方图累积、日志环形缓冲(溢出留最新、按 id 续传要说清丢了什么、超长行只为流截断);并发下的读-改-写(「这张证是我们签的」名单与两张验证答题表,32 个线程各写一个键,一个都不许丢 —— 去掉锁这三条都会红);备注的清洗(`note_text`:percent-decode 之后中文原样、`%0A` 与 `\r\n` 换成空格、纯空白等于没带、按**字符**截到 200 而不是按字节切坏多字节、日志尾巴 ` note="…"` 的格式与「没备注就没有这一段」) |
 | 端到端 | `tmp/m2_check.sh` | 起真进程 + 4 个 echo 后端 + 静态目录 + htpasswd + 自签证书,断言 HTTP 行为与落盘日志 |
 | 端到端 | `tmp/cache_check.sh` | 起真进程 + 1 个可计数后端,断言缓存准入、回源校验、键、单对象上限、淘汰与按 URL/前缀/站点清理;另起一个 `server.cache.dir` 的进程,断言 body 落成文件、重启读回(含 gzip 变体)、被读不懂的文件当场丢掉。缓存的语义几乎全在「第几次请求看到什么」,只能这么验 |
 | 端到端 | `tmp/watch_check.sh` | 起真进程 + `watch_config: 1s`(31 项,Linux 与 macOS 各 31:断言的是各自平台该发生的事),断言 fragment 改动无信号生效、坏文件被拒一次且不重复刷、修好后继续应用;再起一个 `watch_config: 20s` 的进程量一次编辑多久生效(Linux 断言它等不到周期就被目录事件叫醒,macOS 断言它确实只能等周期,并且日志里不声称自己在盯目录);另有五轮「被 API 拒掉的写入」,断言那笔写入的还原不会被 watcher 当成「没人做的一次改动」再应用一遍(版本与审计都不该为一次空改动花掉) |

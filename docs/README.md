@@ -33,13 +33,13 @@ RUST_LOG=info target/release/orbweb run -c conf/orbweb.yaml
 
 仓库自带的 `conf/orbweb.yaml` + `conf/conf.d/example.yaml` 是可跑的:HTTP 与 HTTPS 各一个 listener,静态站点、反代站点、维护页兜底,后端指向 `127.0.0.1:9001/9002`(自己起两个 echo 服务即可看到加权分配)。
 
-冒烟测试(自带 echo 后端、静态目录、htpasswd、自签证书,325 项断言,约 90 秒):
+冒烟测试(自带 echo 后端、静态目录、htpasswd、自签证书,327 项断言,约 90 秒):
 
 ```sh
 ./tmp/m2_check.sh
 ```
 
-另外几套端到端:响应缓存 `./tmp/cache_check.sh`(173 项)、Admin API 与浏览器登录 `./tmp/m3_check.sh`(353 项)、配置 watcher `./tmp/watch_check.sh`(31 项)、指标 `./tmp/metrics_check.sh`(57 项)、WebSocket 隧道 `./tmp/ws_check.sh`(44 项)、后端 HTTP/2 `./tmp/h2_check.sh`(20 项)、ACME `./tmp/acme_check.sh`(66 项)与 `./tmp/dns01_check.sh`(32 项)。管理页面本身在浏览器里走查,`cargo test`(270 项,Linux 上 271)之外还有 `cd web && pnpm test`(214 项),见 [09-web-ui.md](09-web-ui.md)。
+另外几套端到端:响应缓存 `./tmp/cache_check.sh`(173 项)、Admin API 与浏览器登录 `./tmp/m3_check.sh`(353 项)、配置 watcher `./tmp/watch_check.sh`(31 项)、指标 `./tmp/metrics_check.sh`(61 项)、WebSocket 隧道 `./tmp/ws_check.sh`(45 项)、停机窗口 `./tmp/shutdown_check.sh`(13 项)、socket activation `./tmp/socket_activation_check.py`(10 项,只能 Linux)、后端 HTTP/2 `./tmp/h2_check.sh`(20 项)、ACME `./tmp/acme_check.sh`(66 项)与 `./tmp/dns01_check.sh`(32 项)。管理页面本身在浏览器里走查,`cargo test`(366 项,2026-12-30 实测,Linux 上多一条)之外还有 `cd web && pnpm test`(214 项),见 [09-web-ui.md](09-web-ui.md)。
 
 ## 配置最短路径
 

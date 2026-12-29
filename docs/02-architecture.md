@@ -128,7 +128,8 @@ Linux 上 `orbweb run --upgrade` 的新进程先绑定 `server.upgrade_sock`,再
 | `admin.rs` | 控制 API 的路由、密码比对、`ETag`/`If-Match`、审计行 | 自己实现一遍校验或换表 |
 | `proxy.rs` | `ProxyHttp`:准入 → 路由 → rewrite → 静态/上游 → 日志、错误映射 | 配置解析 |
 
-`staticfile.rs` 刻意不碰 pingora:它只返回 `Decision`/`ResponseHeader`/`RangeOutcome`,写响应留在 `proxy.rs`。这样文件语义(路径、条件请求、Range)能脱离 HTTP 会话单测。
+`staticfile.rs` 刻意不碰 pingora 的收发:它只返回 `Decision`/`ResponseHeader`/`RangeOutcome`(`ResponseHeader` 是 pingora 的类型,
+但在这里只当数据结构用),把响应写出去留在 `proxy.rs`。这样文件语义(路径、条件请求、Range)能脱离 HTTP 会话单测。
 
 ## 已知取舍
 

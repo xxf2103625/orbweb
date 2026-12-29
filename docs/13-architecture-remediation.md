@@ -8,6 +8,15 @@
 
 - **C01:**各 listener 路由、上游池和证书作为一个运行代发布,请求固定该代。TLS 握手独立固定证书快照,已有长连接上的后续请求可能使用新代,不保证握手与请求严格同代。
 - **C04:**last-good 旧代尚无自动回收,旧格式不会自动迁移。
+- **R01 / R02 / R04 / R07 / O01 / O02 / S03 / D04 / D05:已按本文件的整改方案落地**(2026-12-30 逐条对代码核过):
+  rewrite 写回前过 `staticfile::normalize_path`(`src/proxy.rs:1941-1961`);缓存键带内部命名空间
+  (`cache::namespace_tag(listener, site, generation)`,`src/cache.rs:130`);`Vary` 的变体键用长度前缀 + 逐字节编码,
+  缺失/空值/重复值互不共用(`src/cache.rs:111-127`);`Accept-Encoding` 按质量值判定(`src/cache.rs:174-215`);
+  上游 TLS 默认校验证书(`src/config.rs:759`);`/readyz` 只看显式列进 `server.admin.ready_upstreams` 的关键池
+  (`src/admin.rs:641-649`);站点枚举含只有正则名的站点(`src/router.rs:296-305`);Vite 的默认代理口改成与管理口一致的
+  `127.0.0.1:18080`(`web/vite.config.ts:43`);概览里「SNI 未实现」「淘汰扫全表」两句也已随实现更新。
+  R02 只落了「缓存键带命名空间」这一半,跨进程共用磁盘目录时的 purge 强一致仍在上面的残留里。
+  下面各条正文仍按评审时的状态保留。
 - **R02:**purge 屏障与发布锁仅覆盖本进程,多个进程共用磁盘目录时没有跨进程 purge 强一致保证。
 - **S01:**下游 TLS 握手、HTTP/2 不完整头帧及共享 socket 写入已接入期限,仍需按实际部署负载验证。
 - 静态大文件后续读取由 Tokio 阻塞池处理,目录列表没有独立内存上限;系统信任根按缓存填充时的信任状态和 TTL 解释。

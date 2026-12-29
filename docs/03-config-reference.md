@@ -49,14 +49,16 @@
 
 ```text
 orbweb: conf/orbweb.yaml: unknown field `servr`, expected one of `server`, `include`, `listen`, `upstreams`, `sites`
-orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `mime_types`, `error_log`, `user`, `group`, `grace_period`, `shutdown_drain`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `keepalive_time`, `watch_config`, `log_flush`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
+orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `mime_types`, `error_log`, `user`, `group`, `grace_period`, `shutdown_drain`, `max_retries`, `upstream_keepalive_pool_size`, `upstream_connect_offload`, `downstream_tls_offload`, `downstream_header_timeout`, `downstream_body_timeout`, `downstream_write_timeout`, `downstream_idle_timeout`, `keepalive_requests`, `keepalive_time`, `watch_config`, `log_flush`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
 orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of `rate`, `burst`, `key`, `concurrent`, `status`, `retry_after` at line 4 column 7
 ```
 
 两个坑:
 
 - 六处 `untagged` enum 里的键错**不点名**拼错的键,只报「不匹配任何变体」:`servers` 的元素(`ServerEntry`)、`return` 的映射(`ReturnRule`)、`rewrite` 的映射(`RewriteRule`)、location 的 `cache` 映射(`LocationCache`)、location 的 `gzip` 映射(`LocationGzip`)、站点 `access_log` 的映射(`AccessLogSetting`)。例:`orbweb: …: sites[0].locations[0]: data did not match any variant of untagged enum LocationCache at line 9 column 9`。这是 `serde` 的限制:untagged 变体上 `deny_unknown_fields` 不生效,所以 `wieght: 5`、`{statuz: 418}`、`{max_tll: 1h}` 都落到这条。
-- 路径前缀偶尔指错节点(实测:同一文件里 `listen:` 块在前时,`sites[0].limits` 的错被报成 `listen[0]`)。按 `unknown field \`…\`` 里的键名找更可靠。
+- 路径前缀曾经会指错节点(旧实测:同一文件里 `listen:` 块在前时,`sites[0].limits` 的错被报成 `listen[0]`)。**这一条
+  现在不复现了**(2026-12-30 实测:同样的文件报的是 `sites[0].limits: unknown field \`rat\`, expected one of …`)。
+  留着它是因为这里曾经真的错过:按 `unknown field \`…\`` 里的键名找,比按路径前缀找可靠。
 
 ## `server:`
 
@@ -259,7 +261,7 @@ servers:
 | `limits` | 映射 | 未配 = 不限 | 见 `limits:` | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限;声明的长度超了先拒,chunked 在流式转发时逐块量(见 [04-features.md](04-features.md) 的「请求体上限」) | 热加载 |
 | `redirect_https` | bool | `false` | 明文连接进来先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`;跳转跑在 `basic_auth`/`access`/location 匹配之前,方法不挑。`listen` 里一个明文 listener 都没有 → warn。TLS 不在 443 时 `$host` 去端口会跳错目标,那种部署用带 `status` 的 `rewrite` 自己写 | 热加载 |
-| `redirect_https` | bool | `false` | 站点表里这一格是整站;location 上同名的一格只管**落进这条 location** 的请求:明文请求在网关(`basic_auth`/`access`)之前先答 `301 https://$host$request_uri`,TLS 请求照常服务。同一条 location 上写了带 `status` 的 `rewrite` 时以那条为准(它更具体)。站点级的那格先跑,两边都写就是站点说了算。`listen` 里一个明文 listener 都没有 → warn | 热加载 |
+| `redirect_https`(location 级) | bool | `false` | 与上面站点级那格同名,**只管落进这条 location 的请求**;两边都写时站点级先跑(见上表)。明文请求在网关(`basic_auth`/`access`)之前先答 `301 https://$host$request_uri`,TLS 请求照常服务。同一条 location 上写了带 `status` 的 `rewrite` 时以那条为准(它更具体)。`listen` 里一个明文 listener 都没有 → warn | 热加载 |
 | `auto_tls` | bool | `false` | 需要 `server.auto_tls`;`server_names` 里至少一个可签发名(`*.` 要 DNS-01、`~` 是集合不是名字,都不行),否则 error;`listen` 里至少一个明文 listener 供 CA 回访,全是 TLS listener → error;那个 listener 端口不是 80 → warn | 热加载(改完下一次扫描就进签发队列,不用重启) |
 | `tls` | `{cert, key}` | 未写 = 没有 | 别人签的证,按这个站点的 `server_names` 进 SNI 仓库(见 [08-tls-acme.md](08-tls-acme.md) 的「站点自己的证书」)。与 `auto_tls` 互斥;这个名字又被另一个 `auto_tls: true` 站点认领 → error;`server_names` 为空或含 regex 名 `~` → error(`*` 只 warn);文件读不到、key 与证不配对、证已过期 → error(`check` 就报,不等启动);站点写的名字不在 SAN 上 → warn | 热加载(换证与撤证都跟着 reload 走;要换的是 `listen[].tls` 才需要 正常重启) |
 
@@ -464,8 +466,11 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 
 输出形态:
 
-- **stdout** 是摘要,每个 listener 一行 `listen <id>  <addr>  plain|tls`,每个 upstream 一行 `upstream <name>  <N> server(s)  <RoundRobin|Random|IpHash>  health check <Http|Tcp>|passive only`,再每个 listener 一行 `listener <id> routes <N> site(s)`,最后一行 `<S> site(s), <U> upstream(s), <L> listener(s): configuration is valid`。
-- **stderr**:warning 走日志,形如 `[2026-12-23T21:52:49Z WARN  orbweb::config] upstream \`app\`: no active health check, …`;error 每行统一前缀 `orbweb: `。
+- **stdout** 是摘要(顺序固定),每个 listener 一行 `listen <id>  <addr>  plain|tls`,每个 upstream 一行 `upstream <name>  <N> server(s)  <RoundRobin|Random|IpHash>  health check <Http|Tcp>|passive only`,再每个 listener 一行 `listener <id> routes <N> site(s)`,再一行 `mime types  <路径>` 或 `mime types  compiled into the binary  (<N> extension(s))`(类型表不在 YAML 里,`check` 直接说清现在用的是哪份),最后一行 `<S> site(s), <U> upstream(s), <L> listener(s): configuration is valid`。
+- **stderr** 只有 error,每行统一前缀 `orbweb: `。**warning 走 stdout,不写日志**(2026-12-30 改,`config.rs::say_warnings_on_stdout`):
+  unit 里 `ExecStartPre=orbweb check`、`ExecReload=orbweb reload`,它们的输出也进 journal,以前一次 `systemctl restart`
+  同一句警告要落两条(部署机实测 2 条,一天重启攒出 475 条)。现在 `check`/`reload` 把警告原样打在 stdout,守护进程
+  那份带时间戳与级别的照旧只由服务进程写一条。
 - **退出码**:只有 `0`(有效)与 `1`(至少一条 error)。校验是收集式的,一次跑完列出**全部** error;warning 不影响退出码,`check` 通过但有 warning 照样退出 0。
 
 ### 解析与合并阶段
@@ -838,6 +843,7 @@ upstream app  2 server(s)  RoundRobin  health check Http
 upstream legacy  2 server(s)  IpHash  health check Tcp
 listener web routes 2 site(s)
 listener web-tls routes 2 site(s)
+mime types  compiled into the binary  (127 extension(s))
 2 site(s), 2 upstream(s), 2 listener(s): configuration is valid
 ```
 
