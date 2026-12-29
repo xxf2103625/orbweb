@@ -31,7 +31,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 
 | 节 | 内容 | 状态 | 设计文档 |
 | --- | --- | --- | --- |
-| 8 | OpenAI 兼容 AI API 代理:简洁配置上游 Base URL、凭据及流式转发 | 规划,未实现;新增的 `ai_proxy` 配置当前不可用 | [14-ai-api-proxy.md](14-ai-api-proxy.md) |
+| 8 | OpenAI 兼容 AI API 代理:简洁配置上游 Base URL、凭据及流式转发 | 规划,未实现;新增的 `ai_proxy` 配置当前不可用。**实现方案已定**(2026-12-31,见 [14-ai-api-proxy.md](14-ai-api-proxy.md) 的「实现方案」一节):真正要新写的只有域名后端、走环境变量的密钥、客户端 Bearer 闸门三件,其余复用现有回源与闸门机制 | [14-ai-api-proxy.md](14-ai-api-proxy.md) |
 | — | HTTP 网关的迁移、可观测性、流量治理与多实例方向 | 建议方向,未列入现有里程碑 | [15-http-gateway-roadmap.md](15-http-gateway-roadmap.md) |
 
 ## 验证方案(TODO.md 第 7 节)

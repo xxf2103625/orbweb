@@ -2855,3 +2855,64 @@ nginx 同机常驻,还夹一轮 TLS/h2。这一格没再往下追,单站夹具�
 **61 项全过**(加了两条 gauge 之后跑的;它自带 61 条断言,不数 `/metrics` 的行数,所以新指标不会打红它)。
 **没跑**:部署机真机;NFS / 慢 SSD / 冷页缓存上的定标(只有一对文件系统,阈值带是这一对上定的);
 基准的 h2 四格(夹具还缺可读的证书键)。
+### 6.107 AI API 代理:实现方案定稿(只出文档,未动代码)
+
+按「先方案后代码」推进 ⑥:`docs/14-ai-api-proxy.md` 原来只有功能设计(52 行),现在补上「实现方案」一节,
+`docs/README` 与 `docs/11` 的索引行同步。**本轮一行代码没写。**
+
+做法:自己核一遍回源与闸门这条链的挂点,同时派一路只读子代理(`ProxyHookMap`,9m38s,142 行)按十个问题
+给行号证据,两边的结论合起来才是下面这份清单 —— 目的就是不把「大概有」写进方案。
+
+#### 关键发现:大部分零件已经有了
+
+回源 HTTPS + SNI + 证书校验 + 自定义 CA + 回源 h2(`src/config.rs:729-735` → `src/pool.rs:245-297` →
+`src/pool.rs:490-501`)、location 级 `read_timeout`(`src/proxy.rs:862-872`)、`host_rewrite`
+(`src/proxy.rs:943-945`,且不会被 pingora 的 authority 回写冲掉)、`clear_request_headers` 与
+`request_headers`(`src/proxy.rs:932-938`)、请求体流式计数与超限 413(`src/proxy.rs:705-721`、`797-818`)、
+SSE 提前离开排空计数(`src/proxy.rs:1036-1043`)、带 `Authorization` 不进缓存(`src/proxy.rs:1790-1792`)、
+常量时间比较 `secret_matches`(`src/admin.rs:1571`)、按上游维度的指标(`src/metrics.rs:562-598`)。
+访问日志是固定字段白名单(`src/logging.rs:78-108`),`Authorization` 结构体里就没有,所以「密钥不进日志」
+是白名单的副产品,不是脱敏 —— 全仓没有脱敏层,这句要按实情写。
+
+#### 真正要新写的只有三件
+
+1. **域名后端**。`upstreams.*.servers` 只收数字 `IP:port`(`src/config.rs:1855-1867`)。地雷在
+   `vendor/pingora-core/src/upstreams/peer.rs:718-722`:`HttpPeer::new` 里是
+   `address.to_socket_addrs().unwrap()` —— 在 async worker 上做阻塞 getaddrinfo,解析失败**直接 panic**。
+   所以自己解析(放 `spawn_blocking`)、存带 TTL 的地址表、交给 pingora 的永远是数字地址
+   (`HttpPeer._address` 是公开字段,可改写)。这一件不只服务 AI 代理,任何「后端是域名」的部署都要。
+2. **走环境变量的密钥**(替换上游 `Bearer` + 校验客户端 `Bearer`)。`Config` 里只存变量名,值不进 YAML,
+   于是管理口 `GET /config`/`GET /sites/{name}` 回原文也看不到它 —— 这是「密钥只走环境变量」的真实机制。
+   闸门放 `run_gates` 的 limits 之后、basic_auth 旁边,401 用 OpenAI 的 `error` 形状,且在联系上游之前返回。
+3. **前缀映射**。`rewrite` 的模板只有 `$host`/`$scheme`/`$uri`/`$path`/`$query`/`$request_uri`
+   (`src/proxy.rs:2124-2164`),没有「去掉命中的 location 前缀」这一档,`/openai/` → `/v1/` 表达不出来。
+   决定给 `ai_proxy` 自己做,**不扩那张表**(它是 nginx 口径,塞非 nginx 变量会让文档更难解释)。
+
+#### 由构造保证而不是由配置保证
+
+`retries` 默认是 2(`src/config.rs:766`)而 `fail_to_connect` 的重试不看方法(`src/proxy.rs:1281`)——
+连接失败重试可能上游已经生成过一次计费;压缩侧 orbweb 只看 `Accept-Encoding`(`src/cache.rs:270-300`),
+`^text/` 白名单在 pingora 里,所以开了 `gzip:` 会连 `text/event-stream` 一起压。这两类在 `check` 阶段
+直接拒/改成安全值(`retries: 0`、拒 `cache`/`gzip`/`brotli`/`zstd`、拒 `next_upstream`、`base_url` 严格解析),
+不给「忘了配」留空间。
+
+#### 与设计草案的两处冲突(订正文档,不改行为)
+
+- 设计说「不记录完整 query」,但访问日志的 `path` 就是 `request_target`(路径 + `?query`,
+  `src/proxy.rs:2100-2106`)。**保留现状**:凭据在 `Authorization` 头里而头进不了日志,为 AI 单独关 query
+  会造出「同一站点两种日志形状」的难解释差异;真要收口单开 `log_query: false`,不在首批。
+- 设计说「需要新增可控的 DNS 解析」但没写为什么不能直接用 pingora 的名字构造 peer —— 就是上面那条
+  `unwrap()`,已写进实现约束。
+
+#### 落地顺序
+
+七步:域名后端 → `ai_proxy` 字段与校验(要过 `src/configdocs.rs:646` 那条「完整实例覆盖字段全表」的单测,
+即 `docs/03` 与 `conf/full-example.yaml` 同步)→ 客户端 Bearer 闸门 → 前缀映射与凭据替换 → 流式与失败路径
+(不重试按 `orbweb_upstream_attempts_total` 等于请求数来断言)→ 管理口与 UI(`readiness_details`
+`src/admin.rs:685-720`;`web/src/siteForm.ts` 的 `Serves` 扩第四个值要同改五处)→ 文档与 `tmp/ai_check.sh`
+(骨架抄 `tmp/logs_check.sh`,流式上游抄 `tmp/shutdown_check.sh:18-58` 自己写 chunk 帧的写法)。
+
+**实现第一步要先确认**:`runtime.pools` 现在由 `upstreams:` 编译而来,reload 后会不会跟着 `sites:` 重建 ——
+若只在正常重启时重建,`ai_proxy` 的生效方式就是「正常重启」,要按实情写进 `docs/03` 的生效方式列。
+
+**没跑**:本轮无代码改动,只有 `docs/14`、`docs/README`、`docs/11` 三处文档;未跑构建与测试。

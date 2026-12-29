@@ -17,7 +17,7 @@
 | [11-roadmap.md](11-roadmap.md) | 里程碑状态与未完成项 |
 | [12-async-log-writer.md](12-async-log-writer.md) | 异步日志写线程(设计):队列 + 专用线程、`log_flush` 落盘间隔、退出排空、故障语义 |
 | [13-architecture-remediation.md](13-architecture-remediation.md) | 架构评审问题、整改方案、兼容性与验收标准 |
-| [14-ai-api-proxy.md](14-ai-api-proxy.md) | OpenAI 兼容 AI API 代理的配置草案、边界和验收标准(规划中) |
+| [14-ai-api-proxy.md](14-ai-api-proxy.md) | OpenAI 兼容 AI API 代理的配置草案、边界和验收标准;实现方案已定(2026-12-31),仍未实现 |
 | [15-http-gateway-roadmap.md](15-http-gateway-roadmap.md) | HTTP 网关定位、差异化功能建议和优先级(规划中) |
 | [16-restart-semantics.md](16-restart-semantics.md) | 重启语义:`check`/`run --test`/`reload`/`restart`/`--upgrade` 各做什么、`systemctl restart` 那 15 秒从哪来、改成交接式之后的实测(§4 的 C1/C2/A 已落地) |
 | [17-config-guide.md](17-config-guide.md) | 配置指南:文件在哪、怎么改、改了要不要重启、值的写法(管理页「配置说明」的指南那一半) |

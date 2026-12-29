@@ -1,6 +1,6 @@
 # OpenAI 兼容 AI API 代理(规划)
 
-**状态:未实现。** 本文是功能设计,不是当前配置参考:下面的 `ai_proxy` 及其字段目前不能使用,现有 `orbweb check` 会拒绝它们。目标是在既有站点的一个 location 中,用少量配置把 OpenAI 兼容客户端的 HTTP 请求转发给指定服务商或自建服务,而不是实现模型服务。
+**状态:功能设计已定,实现方案已定(见文末「实现方案」一节,2026-12-31),仍未实现。** 本文是功能设计,不是当前配置参考:下面的 `ai_proxy` 及其字段目前不能使用,现有 `orbweb check` 会拒绝它们(`LocationConfig` 带 `deny_unknown_fields`,`src/config.rs:829`)。目标是在既有站点的一个 location 中,用少量配置把 OpenAI 兼容客户端的 HTTP 请求转发给指定服务商或自建服务,而不是实现模型服务。
 
 ## 最简配置草案
 
@@ -50,3 +50,78 @@ sites:
 3. 用真实的 OpenAI 兼容客户端和可控测试上游,验证上列四种端点的正常响应与上游 4xx/5xx;检查请求体和供应商自定义字段未被改写。
 4. SSE 上游分多次发送事件时,客户端在上游结束前就能收到数据;测试上游静默超时、途中断流和客户端取消,确认不整包缓冲、不重试、不伪造成功结尾。
 5. 验证 TLS 名称及证书错误、DNS 失败、上游重定向和密钥轮换;检查日志、指标、配置接口及错误信息不包含凭据、prompt、响应正文或完整 query。
+
+## 实现方案(2026-12-31)
+
+结论摆前面:**这个功能九成是既有零件的组合,真正的新代码只有三处 —— 域名后端、走环境变量的密钥、客户端 Bearer 闸门。** 而这三处之所以要包成一个 `ai_proxy:` 块,不是因为省事,是因为「不把客户端密钥发给上游」「不自动重试」这两条**不能靠调用方记得写配置来保证**,只能由构造本身保证。
+
+### 一、现成可用的部分(逐条核过,带行号)
+
+| 需要的能力 | 现在就有 | 位置 |
+| --- | --- | --- |
+| 回源 HTTPS、SNI、证书校验、自定义 CA、回源 h2 | `upstreams.*` 的 `tls`/`sni`/`verify_cert`/`ca_file`/`h2` | `src/config.rs:729-735`;编成 peer 选项 `src/pool.rs:245-297`,落到 peer `src/pool.rs:490-501` |
+| 「等下一个字节」的长超时(`5m`) | location 级 `read_timeout`(humantime) | `src/config.rs:876-890`;覆写 peer `src/proxy.rs:862-872` |
+| 换掉发往上游的 `Host` | `host_rewrite` | `src/proxy.rs:943-945`,且不会被 pingora 的 authority 回写冲掉(`proxy_h1.rs:87` → `proxy_common.rs:210-215`) |
+| 剥掉客户端 `Authorization` | `clear_request_headers` | `src/proxy.rs:932-934` |
+| 往上游塞固定头 | `request_headers`(set) | `src/proxy.rs:935-938` |
+| 请求体不整体进内存、超限 413、超限不重试 | `max_body_size` + 流式计数 | `src/proxy.rs:705-721`、`797-818` |
+| SSE 不参与退出排空、不算「慢请求复读」 | `is_event_stream` 两处判定 | `src/proxy.rs:1036-1043`(提前 `release`)、`1499-1516` |
+| 带 `Authorization` 的请求不进响应缓存 | 缓存准入直接排除 | `src/proxy.rs:1790-1792` |
+| 限流、IP/CIDR 准入、basic auth 三道闸 | `run_gates` | `src/proxy.rs:367-478`(相位:limits → basic_auth → acl) |
+| 常量时间比较密钥 | `secret_matches` | `src/admin.rs:1571` |
+| 按上游维度的耗时/尝试数/健康度指标 | `orbweb_upstream_*`、`orbweb_backend_healthy` | `src/metrics.rs:562-598` |
+| 访问日志不含请求头 | 日志是固定字段白名单,`Authorization` 不在其中 | `src/logging.rs:78-108`、`src/proxy.rs:1466-1496` |
+
+`orbweb_upstream_attempts_total` 还能当「默认不重试」的证据:AI location 上它应当恒等于请求数,夹具就按这个断言。
+
+### 二、必须新写的三件事
+
+**1. 域名后端。** `upstreams.*.servers` 现在只收数字 `IP:port`(`src/config.rs:1855-1867` 的 `parse::<SocketAddr>()`)。不能简单放开:pingora 的 `HttpPeer::new` 里是 `address.to_socket_addrs().unwrap()`(`vendor/pingora-core/src/upstreams/peer.rs:718-722`)—— 在 async worker 上做**阻塞 getaddrinfo**,并且**解析失败直接 panic**。所以:
+
+- 自己解析,解析放进 `spawn_blocking`(和 6.106 静态 I/O 同一个理由:未知延迟的 I/O 不占 worker),结果存成带 TTL 的地址表;
+- 交给 pingora 的永远是**数字地址**(`HttpPeer` 的 `_address` 是公开字段,必要时直接改写),绝不把主机名交给那条 `unwrap()`;
+- 地址表要有后台刷新与「旧地址最多用多久」的上限(设计里承诺过),刷新不在请求路径上;
+- 解析失败要让请求明确失败并计数,不能悄悄一直用无限旧的地址。
+
+这一处**不只服务 AI 代理**:任何「后端是域名」的部署都要它,所以做成 `upstreams.*.servers` 能收 `host:port`(配一个解析策略子字段),AI 代理只是它的一个使用者。注意 `upstreams:` 在结构指纹里(`src/reload.rs:205-230`),动这块属于「要正常重启」那一侧;`sites:` 不在指纹里(`src/reload.rs:141-231`),`ai_proxy` 这个 location 字段本身属于 reload 那一侧 —— 前提见文末那条注意。
+
+**2. 走环境变量的密钥。** 两个用途:替换发往上游的 `Bearer`,以及校验客户端带来的 `Bearer`。
+
+- 值只从环境变量读,`Config` 结构体里只存**变量名**。管理口的 `GET /config`、`GET /sites/{name}` 回的是文件原文(`src/admin.rs:399`、`403` → `2264`、`2300-2307`),所以只要值不进 YAML,管理员会话里也就看不到它 —— 这是「密钥只走环境变量」在现有代码里的真实理由,文档别写成「有脱敏」(全仓没有脱敏层,只有常量时间比较)。
+- 缺失、为空、两个字段只配一个,都在 `check` 阶段拒绝;诊断只打印变量名。轮换 = 用新环境重启进程(进程环境不会自己变)。
+- 闸门放在 `run_gates` 里 limits 之后、basic_auth 旁边(同一相位族:先限流再做密钥比较,免得拿慢比较当放大面);401 的响应体用 OpenAI 风格的 `error` 对象,并且**在联系上游之前**返回。
+
+**3. 前缀映射。** `rewrite` 的模板只有 `$host`/`$scheme`/`$uri`/`$path`/`$query`/`$request_uri`(`src/proxy.rs:2124-2164`),没有「去掉命中的 location 前缀」这一档,所以 `/openai/` → 上游 `/v1/` 表达不出来。方案是给 `ai_proxy` 自己做这一步(复用 `routing_path` 的归一化结果,拼接处恰好一个 `/`,query 原样保留),**不扩 `rewrite` 的变量表** —— 那张表是 nginx 口径,塞一个非 nginx 变量会让文档更难解释。
+
+### 三、由构造保证、而不是由配置保证的几条
+
+`ai_proxy` 在 `check` 阶段直接拒掉/改掉这些组合,不给「忘了配」留空间:
+
+- **`retries` 强制 0**:默认是 2(`src/config.rs:766`),而 `fail_to_connect` 的重试不看方法(`src/proxy.rs:1281`)—— 一次连接失败的重试可能上游已经生成过一次计费。`next_upstream` 在 AI location 上同样无意义,配了就拒。
+- **压缩与缓存直接拒**:`gzip`/`brotli`/`zstd` 会连 `text/event-stream` 一起压(orbweb 侧只看 `Accept-Encoding`,`src/cache.rs:270-300`;`^text/` 的白名单在 pingora 里),SSE 被压就要等缓冲;`cache:` 也不该出现在 AI location 上。
+- **`base_url` 严格解析**:绝对 HTTP(S)、可带路径前缀、不得有 userinfo/query/fragment;明文 http 给 warn;回源主机只来自 `base_url`,绝不由请求决定。
+- **不跟随重定向**:上游 3xx 原样透传(现在也没有跟随逻辑,这条是「别加」)。
+- 两个密钥字段要么都给要么都不给;都不给是「客户端自带上游密钥」的透传模式,此时网关不做客户端认证,文档要写明它不限制谁能用。
+
+### 四、与设计草案的两处冲突(按实情订正,不改行为)
+
+1. 设计说「不记录完整 query」,但访问日志的 `path` 字段就是 `request_target`(路径 + `?query`,`src/proxy.rs:2100-2106`;归一化改写过时还多存一份 `raw_target`)。**决定:保留现状。** 理由:OpenAI 兼容 API 的凭据在 `Authorization` 头里,而头从来进不了日志(白名单机制);为 AI 单独关掉 query 会造成「同一站点两种 location 两种日志形状」这种难解释的差异。真要收口就单开 `log_query: false`,不属于首批。
+2. 设计说「域名 Base URL 需要新增可控的 DNS 解析」,但没写清**为什么不能直接用 pingora 的名字构造 peer** —— 见上面第 1 点的 `unwrap()`。这条写进实现约束,免得实现时顺手 `HttpPeer::new("api.openai.com:443", …)` 把 panic 引进请求路径。
+
+### 五、落地顺序与每步的验收
+
+| 步 | 内容 | 验收 |
+| --- | --- | --- |
+| 1 | 域名后端 + 解析表(TTL、刷新、旧地址上限、失败计数) | 单测:数字地址不查 DNS、解析失败不 panic;夹具里上游用 `localhost:port` 跑通端到端 |
+| 2 | `ai_proxy` 字段、`check` 校验、编译成内部上游组(复用 `UpstreamView` 与 `runtime.pools`) | `configdocs` 那条「完整实例覆盖字段全表」的单测要过(`src/configdocs.rs:646`),即 `docs/03` 的 location 表与 `conf/full-example.yaml` 同步;`check` 对缺变量、半套密钥、带 query 的 `base_url` 逐个点名 |
+| 3 | 客户端 Bearer 闸门 + 401 的 OpenAI 错误形状 | 夹具断言:错密钥 401 且**上游一条请求都没收到**;对密钥时上游收到的 `Authorization` 是上游密钥而不是客户端密钥 |
+| 4 | 前缀映射与凭据替换 | 夹具断言 `/openai/chat/completions?x=1` → 上游 `/v1/chat/completions?x=1`,不出现 `/openai/v1`、不丢 `x=1` |
+| 5 | 流式与失败路径 | 上游分多次 flush 的 SSE:客户端在上游结束前就收到数据;静默到 `read_timeout`、途中断流、客户端取消三种都验,断言不重试(`orbweb_upstream_attempts_total` 等于请求数)、不伪造成功结尾 |
+| 6 | 管理口与 UI | `readiness_details`(`src/admin.rs:685-720`)按 `locations[].upstream` 汇总健康度,AI location 要算进「有上游」;`web/src/siteForm.ts` 的 `Serves` 是 `"upstream"｜"root"｜"none"`(第 15 行),扩第四个值要同改 `readSiteForm`/`renderServes`/`servesLines`/`applySiteForm`/`siteFormUnchanged` 五处,外加 `web/src/newSite.ts:41-57` 与 `SiteFormModal.tsx` 的单选 |
+| 7 | 文档与夹具收尾 | `docs/03`、`docs/04`、`docs/10`(若加了 DNS/闸门计数)、本文状态改「已实现」;新夹具 `tmp/ai_check.sh` 以 `tmp/logs_check.sh` 为骨架(多端口预留 + `has`/`hasnt`),流式上游照抄 `tmp/shutdown_check.sh:18-58` 那种自己写 chunk 帧的写法,再加一条「访问日志与错误日志里 grep 不到 `Bearer`」 |
+
+首批不做的仍然不做:模型名映射、多供应商切换、计费与配额、供应商专有认证、协议转换、跟随重定向、任何自动重试。
+
+:::note 实现第一步就要确认的一件事
+第 2 步把 `ai_proxy` 编译成「内部上游组」时,要确认 `runtime.pools` 在 reload 后会跟着 `sites:` 重建(它现在是由 `upstreams:` 编译来的)。如果 pools 只在正常重启时重建,那 `ai_proxy` 的生效方式就是「正常重启」而不是 reload —— 这是**文档口径**问题不是 bug,但必须按实情写进 `docs/03` 的生效方式列,不能沿用「reload 即可」。
+:::
