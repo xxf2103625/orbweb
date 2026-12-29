@@ -69,7 +69,7 @@ nginx 就是这个形状:老 worker 停止接受新连接、把手上的请求�
 
 | | 今天 | C1(`grace_period: 3s`) | C2 | C2 + A |
 | --- | --- | --- | --- | --- |
-| `systemctl restart` 停机 | 15.24 s | ≈3.7 s | 空闲约 0.1 s;有在途则等它跑完,上限 `grace_period` | **0**(端口不断) |
+| `systemctl restart` 停机 | 15.24 s | ≈3.7 s | 空闲 **0.06 s**(§6 实测);有在途则等它跑完,上限 `grace_period` | **0**(端口不断) |
 | 系统侧收尾 | 与 grace 共用 15 s | 共用 3 s | 独立 `shutdown_drain`,默认 2 s | 同左 |
 | 长连接 | 被硬切,还把停机拖满 | 同左 | **不计入等待**,主动关 | 同左 |
 | 手工两步 drop-in | 需要 | 需要 | 需要 | 不再需要 |
@@ -82,17 +82,51 @@ nginx 就是这个形状:老 worker 停止接受新连接、把手上的请求�
 
 ## 5. 实现前要先定的
 
-1. **gauge 的口径**:哪些连接算「在途」?已识别的 `101`/`text/event-stream` 摘掉之外,空闲的 keepalive 连接要不要在停机时主动 `RST`/`FIN`(不关它们也不影响归零,但客户端会看到连接被留活);h2 上一条连接多路复用多个流,gauge 要按流计还是按连接计。
-2. **地板多高**:`graceful_shutdown_timeout_seconds` 显式设成多少、`onexit` 的排空窗口跟着降到多少(TODO 的 ③)。两个都比 `grace_period` 小才有意义,否则条件等赢了定时器输了。
+1. **gauge 的口径**(C2 已定):**按请求计,不按连接计** —— 一格一个请求,所以 h2 一条连接上并发的多个流各占一格,空闲 keepalive 连接一格都不占。空闲连接要不要主动关:不用 orbweb 动手,pingora 在停机广播时已经 `set_keepalive(None)`(`vendor/pingora-proxy/src/lib.rs:1642`「stop downstream from reusing if this service is shutting down soon」),当前请求答完连接就关。
+2. **地板多高**(C2 已定):`server.shutdown_drain`(默认 2s)**同时**喂 `onexit::ExitService` 与 `ServerConf.graceful_shutdown_timeout_seconds`,两个定时器从此是同一个数,§5 开头说的「条件等赢了定时器输了」不再成立。
 3. 自动交接与 `Restart=on-failure` 的交互:崩溃重启时 pid 文件里是**死进程**,必须走正常启动 —— 今天 `--upgrade` 遇到「没有可交接对象」是**拒绝启动**并提示(`src/main.rs:457`),auto 语义要反过来:降级为正常启动并 warn 一条。
 4. 交接窗口里短暂双进程:systemd 只看它起的进程,但 `ss -ltnp` 会短暂出现两个进程持有同一组口(交接期 `admin ... still held` 那 14 条日志就是这件事),要确认监控与告警不会误判。
-5. 管理口不参与 fd 交接,旧进程排空到一半才放手(实测 3–6 s;`src/main.rs:814` 等的是 `grace_period + 5 s`)。
+5. 管理口不参与 fd 交接,旧进程排空到一半才放手(实测 3–6 s;等待上限已改成 `grace_period + shutdown_drain + 5 s`,它是上限不是固定等待,旧进程一松手就绑上)。空窗本身要等 A 或把管理口接进 fd 交接才能消掉。
 6. `systemctl kill --signal=SIGINT` 之后 `Restart=on-failure` 会不会把服务在 2 秒后拉起来 —— 规范说 restart 的抑制只覆盖「systemd 自己的 stop/restart 操作」,`kill` 不在里面,所以要看退出码。**未实测**,写进文档前必须先量。
-7. `reload-or-restart` 对本单元**永远只 reload**(有 `ExecReload` → `CanReload=yes`),换新二进制不生效 —— 这条坑要进 `docs/05`。
+7. ~~`reload-or-restart` 对本单元永远只 reload~~ —— 已写进 `docs/05` 的 systemd 一节。
 
-## 6. 验收(实现时跑)
+## 6. C2 的实现与实测(2026-12-29)
 
-- 测试机上对 443 每 100 ms 探测一次,`systemctl restart` 全程 **0 次**连接失败、0 次 5xx;`systemctl stop` 时一个 5 秒的在途请求要跑完。
-- `grace_period: 0`(或 §5.1 选定的写法):`systemctl stop` 在 1 秒内退出,日志文件末尾不丢已 flush 的字节。
-- 崩溃路径:杀掉进程后 `systemctl restart` 走正常启动(不试图交接),`journalctl` 里能看到降级原因。
-- 交接后管理页重登一次(现状),数字记进 `WORKLOG.md`。
+§3 的三类现在各有来源,不再共用一个 `grace_period`:
+
+| 类别 | 落在哪 |
+| --- | --- |
+| 有界在途 | `Ctx::drain` 每请求占一格(`new_ctx` 里 `DrainSlot::enter()`),请求状态 drop 时归还;总数由 `onexit::busy()` 回答 |
+| 长连接 | `response_filter` 里 `101` 与 `text/event-stream` 在**响应头写出的那一刻** `release()` —— 不能等访问行,SSE 的访问行要等流关闭才写,那样等于等整条流 |
+| 条件等 | vendored `pingora-core/src/server/mod.rs`:grace 从 `thread::sleep` 换成 100 ms 轮询 `set_drain_gate`,上限仍是 `grace_period` |
+| 系统侧收尾 | 新键 `server.shutdown_drain`(默认 `2s`),同时是 `onexit` 的排空窗口与 runtime 收尾等待 |
+
+实测(`tmp/shutdown_check.sh`,慢的时长由**上游**控制:python 每 0.5 s 挤一块 chunked;`grace_period: 6s`、`shutdown_drain: 1s`):
+
+| 场景 | 停机耗时 | 客户端看到 |
+| --- | --- | --- |
+| 空闲(先跑过一个普通请求) | **0.06 s** | 访问行不丢 |
+| 还剩约 3 s 的慢上游请求,1 s 时 SIGTERM | **3.10 s** | 收全:`curl` 退出码 0、8 块 + `DONE` |
+| 挂着 SSE 不停 | **0.06 s** | 流被断(它本来就不会自己结束) |
+| `grace_period: 2s` + 6 s 的传输 | **2.11 s** | **被切**:6 块、无 `DONE`、`curl` 退出码 18 |
+
+最后一行是 §3 缺的那条断言:**上限咬得住**,grace 是「最多等多久」而不是「一定等多久」。同一夹具在改之前空闲停机要睡满 6 s;部署机上改前的对照是 journald 的 15.001350 s(§2)。
+
+日志里能直接看见门开了:`Graceful shutdown: grace period 6s starts` → `Grace period ends early: the drain gate reports nothing outstanding` → `grace period ends`。
+
+没做的:§4 的 A(交接式 restart)与消掉管理口空窗;部署机上的 `systemctl restart` 新耗时要在下一次部署时量(A 之前它仍会走 stop)。
+
+## 7. 验收(实现时跑)
+
+C2 的部分,本地 `tmp/shutdown_check.sh` 已跑(数字见 §6):
+
+- ✓ 空闲停机不等满 grace(0.06s,grace 配 6s),已 flush 的访问行不丢 —— 这条把「`grace_period: 0` 要在 1 秒内退出」一并覆盖了,不用把 grace 调到 0;
+- ✓ SIGTERM 时一个还剩约 3s 的在途请求跑完,客户端收全;
+- ✓ 上限有效:`grace_period: 2s` 配 6s 的传输,到点被切;
+- ✓ 长流(SSE)不把停机拖长。
+
+A 的部分,要部署机:
+
+- ○ 对 443 每 100 ms 探测一次,`systemctl restart` 全程 0 次连接失败、0 次 5xx;
+- ○ 崩溃路径:杀掉进程后 `systemctl restart` 走正常启动(不试图交接),`journalctl` 里能看到降级原因;
+- ○ 交接后管理页重登一次(现状),数字记进 `WORKLOG.md`。

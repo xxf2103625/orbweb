@@ -152,7 +152,9 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
                 &s.error_log,
                 &s.user,
                 &s.group,
-                s.grace_period,
+                // The two shutdown budgets: both are read when the process is built, so moving
+                // either one needs the handover, not a reload.
+                (s.grace_period, s.shutdown_drain),
                 s.max_retries,
                 // All three are read when the proxy services are built. Nested in one element because
                 // this tuple is at the 12-element `Debug` arity limit already.

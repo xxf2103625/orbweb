@@ -67,6 +67,23 @@ const EXIT_TIMEOUT: u64 = 60 * 5;
 #[cfg(unix)]
 const CLOSE_TIMEOUT: u64 = 5;
 
+/// An application hook that answers "is anything still owed an ending?".
+///
+/// The grace period below used to be a fixed sleep: with nothing to do the process still waited
+/// the whole `grace_period_seconds`, and with a stream that never ends it waited the whole period
+/// and cut the stream anyway. A host application that can count the requests expected to finish
+/// ([`set_drain_gate`]) gets to leave as soon as that count reads zero; the configured period stays
+/// as the cap, so a stuck request cannot hold the process open forever.
+type DrainGate = Arc<dyn Fn() -> bool + Send + Sync + 'static>;
+
+static DRAIN_GATE: std::sync::OnceLock<DrainGate> = std::sync::OnceLock::new();
+
+/// Install the drain gate, before `run_forever`. Returns `false` if one was already installed, in
+/// which case the first one keeps answering.
+pub fn set_drain_gate(gate: DrainGate) -> bool {
+    DRAIN_GATE.set(gate).is_ok()
+}
+
 enum ShutdownType {
     Graceful,
     Quick,
@@ -818,7 +835,22 @@ impl Server {
                 .grace_period_seconds
                 .unwrap_or(EXIT_TIMEOUT);
             info!("Graceful shutdown: grace period {}s starts", exit_timeout);
-            thread::sleep(Duration::from_secs(exit_timeout));
+            // Poll the host's drain gate instead of sleeping the period blindly: leaving early is
+            // only allowed when the host says nothing is owed an ending, and the configured period
+            // remains the hard cap either way.
+            let gate = DRAIN_GATE.get();
+            let deadline = Instant::now() + Duration::from_secs(exit_timeout);
+            loop {
+                if gate.is_some_and(|gate| !gate()) {
+                    info!("Grace period ends early: the drain gate reports nothing outstanding");
+                    break;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                thread::sleep(left.min(Duration::from_millis(100)));
+            }
             info!("Graceful shutdown: grace period ends");
         }
 

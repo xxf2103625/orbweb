@@ -332,7 +332,7 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 
 ### 换进程之后为什么要重新登录
 
-管理页的会话只在进程内存里(`src/session.rs`),而管理口 `127.0.0.1:18080` **不参与 fd 交接**(pingora 只搬自己的监听口):旧进程排空到一半才放手,新进程每 100ms 重试一轮、最多等 `grace_period + 5` 秒。实测一次交接的时间线(一个每 0.3 秒读 `/status`、遇到 401 就自动重登的客户端):
+管理页的会话只在进程内存里(`src/session.rs`),而管理口 `127.0.0.1:18080` **不参与 fd 交接**(pingora 只搬自己的监听口):旧进程排空到一半才放手,新进程每 100ms 重试一轮、最多等 `grace_period + shutdown_drain + 5` 秒(上限而已,端口一空出来就绑上)。实测一次交接的时间线(一个每 0.3 秒读 `/status`、遇到 401 就自动重登的客户端):
 
 ```
 18:14:32 登录 200
@@ -434,7 +434,8 @@ TimeoutStopSec=45s
 - `Type=simple` + 配置里 `daemon: false`:systemd 保持 supervisor 身份。
 - `ExecReload=/bin/kill -HUP $MAINPID`:`systemctl reload orbweb` 直接给主进程发 `SIGHUP`,**不读 pid 文件**,因此不受 pid 文件路径影响。unit 的注释也说明:等价的 `orbweb reload -c ...` 会先校验文件再发信号,所以 `ExecStartPre` 不需要为 reload 兜底。
 - `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
-- `KillSignal=SIGTERM` 是优雅停机:停止接受新连接并等待存量请求排空。`TimeoutStopSec=45s` 必须明显大于 `server.grace_period`(默认 15s),否则 systemd 会在排空中途 `SIGKILL`。
+- `KillSignal=SIGTERM` 是优雅停机:停止接受新连接并等待存量请求排空。等待现在是**条件等** —— 在途计数归零就提前结束,所以空闲时 `systemctl stop` 是几十毫秒而不是睡满 grace;`TimeoutStopSec=45s` 仍要明显大于 `server.grace_period + server.shutdown_drain`,否则 systemd 会在排空中途 `SIGKILL`。
+- **`systemctl reload-or-restart` 对本 unit 永远只 reload**:unit 有 `ExecReload=`,systemd 认为它可 reload,于是 `reload-or-restart` 走 reload 那一支 —— 配置与站点改了,**换上的新二进制不会生效**。要换二进制就明确 `systemctl restart` 或走交接。另外 `systemctl kill` 不是 stop job,不在 `Restart=` 的抑制范围内,`Restart=on-failure` 下它可能很快被拉起(未实测)。
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
 - `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
@@ -510,7 +511,8 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | `server.upstream_keepalive_pool_size` | `128` | 上游保活连接池容量,决定同一后端能复用多少条空闲连接。pingora 0.9 起是**所有线程共用的一个全局 LRU**,容量按 `这个值 × server.threads` 算,所以它和线程数是一根绳上的两个刻度。偏小 → 高并发下不断新建 TCP/TLS,`connect_timeout` 更容易触发 504;偏大 → 多吃 fd 与后端连接额度,要和 unit 的 `LimitNOFILE` 一起看。 | 正常重启 |
 | `server.max_retries` | `3` | **总尝试次数(含第一次)**,pingora 的循环是 `while retries < max_retries`;`0` 被 `check` 拒(会导致空回复)。upstream 的 `retries` 超过它时会被全局上限压住并告警。 | 正常重启 |
 | `server.watch_config` | 未设 = 关 | 配置文件轮询周期。开了就不用记得发 `SIGHUP`,代价是每秒/每几秒 `stat` 一遍配置文件、外加每个 `include:` 目录一次 `read_dir` 的开销(可忽略)与「两个写入者」的风险。Linux 上目录事件会提前触发同一次检查,周期只兜底;其它平台的延迟等于周期本身。 | 正常重启 |
-| `server.grace_period` | `15s` | 优雅停机留给存量请求的窗口,**但它是下限不是上限**:pingora 到点之前一路睡满,所以它同时是「停机至少要这么久」的时长。超过它之后再给每个 runtime 5s(`graceful_shutdown_timeout_seconds`,pingora 常量,未暴露),还没跑完的请求与隧道就被 abort。`TimeoutStopSec` 要大于 `grace_period + 5s`。WebSocket 等长连接多的场景要放大,同时放大 `TimeoutStopSec`。 | 正常重启 |
+| `server.grace_period` | `15s` | 优雅停机留给**有界在途请求**的窗口,现在是上限不是固定时长:进程边等边问在途计数,归零就走。实测(grace 配 `6s`)空闲停机 0.06s、一个还剩 3s 的慢上游请求收全后 3.10s 退出、超过 grace 的在途请求到点被切。`101` 隧道与 `text/event-stream` **不计入**计数(它们不会自己结束),停机时随 runtime 收尾一起断,不参与等待。`TimeoutStopSec` 要大于 `grace_period + shutdown_drain`。 | 正常重启 |
+| `server.shutdown_drain` | `2s` | 停机时**系统侧收尾**的预算:退出排空(访问日志队列落盘、审计)的最长时间,pingora 拆每个 runtime 的等待也用它(pingora 原默认 5s,现在跟着这个键)。与在途请求无关,所以 grace 缩到 1s 也不会把日志排空一起缩掉。实测空闲停机整段 0.06s,即这段几乎不花钱。`0` 合法但可能丢缓冲里未落盘的访问行 | 正常重启 |
 | `server.cache.max_bytes` | `256m` | 响应缓存的总字节预算,满了按 LRU 淘汰。`0` 全局关掉响应缓存。条目数 ≈ 预算 / 平均对象大小,预算打满时淘汰扫描才成为热点。 | 正常重启 |
 | `server.cache.max_object_size` | `4m` | 超过它的响应照常流式转发,只是不存储。调大它前先确认对象分布,否则只是把预算喂给少数大对象。 | 正常重启 |
 | `limits.rate` / `limits.burst` | `rate` 无(不限);`burst` 默认取 `rate` | 每 key 的令牌桶。`burst` 决定能容忍多大的突发,`rate` 是稳态上限。 | 热加载 |

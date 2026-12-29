@@ -55,8 +55,17 @@ pub struct ServerConfig {
     pub error_log: Option<String>,
     pub user: Option<String>,
     pub group: Option<String>,
+    /// 停机时**等有界在途请求**的上限。pingora 到点就拆 runtime,超时的请求被切。
+    /// 注意形状:当前实现是**固定睡满**这个时长,不看有没有请求在跑(`docs/16-restart-semantics.md`);
+    /// 空闲停机真正需要的收尾时间由 `shutdown_drain` 管。
     #[serde(with = "humantime_serde")]
     pub grace_period: Option<Duration>,
+    /// 停机时**系统侧收尾**的预算:退出排空(`src/onexit.rs`:日志队列把字节交给内核、审计落盘)
+    /// 的最长时间,pingora 拆每个 runtime 的等待也用它。与 `grace_period` 是两件事 —— 那个等请求,
+    /// 这个等自己的活儿干完;实测空闲时这段只要约 57 ms,所以默认给 2 秒而不是跟着 grace_period 走。
+    /// `0` 是合法值:排空任务在第一次轮询就被判超时,缓冲里没落盘的访问行可能丢。
+    #[serde(with = "humantime_serde")]
+    pub shutdown_drain: Option<Duration>,
     pub max_retries: usize,
     pub upstream_keepalive_pool_size: usize,
     /// Hand upstream connection establishment (the TCP connect and, with `upstreams.*.tls`, the TLS
@@ -134,6 +143,7 @@ impl Default for ServerConfig {
             user: None,
             group: None,
             grace_period: Some(Duration::from_secs(15)),
+            shutdown_drain: Some(Duration::from_secs(2)),
             max_retries: 3,
             upstream_keepalive_pool_size: 128,
             upstream_connect_offload: None,

@@ -33,6 +33,7 @@ use crate::limits::{Limiters, Permit, limit_key};
 use crate::live;
 use crate::logging::{self, AccessFields};
 use crate::metrics::{self, ActiveGuard, RejectKind, StatusClass};
+use crate::onexit::DrainSlot;
 use crate::pool::{InflightGuard, UpstreamView};
 use crate::reload::{ReloadableTable, RuntimeGeneration};
 use crate::router::{Location, Site, normalize_host};
@@ -202,6 +203,11 @@ pub struct Ctx {
     /// The listener's in-flight slot. Never read: the guard's `Drop` is the whole point, and it
     /// runs when this request's state is dropped, wherever that happens.
     _active: Option<ActiveGuard>,
+    /// This request's slot against the shutdown grace period. Unlike `_active` it can be given
+    /// back early: a response that declares endlessness (a `101` tunnel, `text/event-stream`)
+    /// releases it when its header goes out, because waiting for that would mean waiting out the
+    /// whole grace period for a request that never ends. `docs/16-restart-semantics.md`.
+    drain: Option<DrainSlot>,
     /// The compression encoder for this response, present only when the location compresses and the
     /// request could still be answered with a compressed body. It is a phase machine (`request
     /// header` -> `response header` -> `body`), so it lives with the request rather than being
@@ -238,6 +244,7 @@ impl Default for Ctx {
             raw_target: None,
             stale_on_error: false,
             _active: None,
+            drain: None,
             compress: None,
             body_cap: 0,
             body_seen: 0,
@@ -379,6 +386,7 @@ impl ProxyHttp for Orbweb {
     fn new_ctx(&self) -> Self::CTX {
         Ctx {
             _active: Some(self.active.enter()),
+            drain: Some(DrainSlot::enter()),
             runtime: self.table.generation(),
             ..Ctx::default()
         }
@@ -920,8 +928,22 @@ impl ProxyHttp for Orbweb {
         if upstream_response.status.is_informational() {
             if upstream_response.status.as_u16() == 101 {
                 stamp_server_header(upstream_response);
+                // The tunnel *is* the response, and it ends when the client says so: holding its
+                // grace slot would make every stop wait the full `grace_period` for a session that
+                // is not going to finish on its own.
+                if let Some(slot) = ctx.drain.as_ref() {
+                    slot.release();
+                }
             }
             return Ok(());
+        }
+        // `text/event-stream` is the same endlessness wearing a 200 — the same judgement the slow
+        // request copy makes from the same header (`is_event_stream`), for the same reason: `rt` is
+        // the lifetime of the stream, not the time something took.
+        if is_event_stream(upstream_response.headers.get(http::header::CONTENT_TYPE)) {
+            if let Some(slot) = ctx.drain.as_ref() {
+                slot.release();
+            }
         }
         if let Some(group) = ctx.group.as_ref() {
             // `next_upstream.statuses`: discard this response and try another backend.

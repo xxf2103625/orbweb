@@ -295,6 +295,11 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         watch_handover_phases(&server);
         spawn_upgrade_signal(pid, &launch.upgrade_sock, sock_before);
     }
+    // The grace period used to be a fixed sleep, so an idle stop waited the whole `grace_period`
+    // and a stream that never ends was cut at the end of it anyway. pingora now asks this gate
+    // instead: leave as soon as no request is owed an ending, still capped by `grace_period`.
+    // `docs/16-restart-semantics.md`.
+    pingora::server::set_drain_gate(std::sync::Arc::new(crate::onexit::busy));
     // With `--test` pingora exits 0 right after bootstrap.
     server.bootstrap();
     if !daemon {
@@ -423,6 +428,15 @@ fn plan_launch(
         user: cfg.server.user.clone(),
         group: cfg.server.group.clone(),
         grace_period_seconds: cfg.server.grace_period.map(|d| d.as_secs()),
+        // The runtime teardown wait is the exit drain's budget, not the request drain's: pingora
+        // defaults it to 5 s, which would outlast `onexit` (or be outlasted by it, depending on the
+        // day) and abort the log flush mid-write. One number for both, from `shutdown_drain`.
+        graceful_shutdown_timeout_seconds: Some(
+            cfg.server
+                .shutdown_drain
+                .unwrap_or(Duration::from_secs(2))
+                .as_secs(),
+        ),
         // 0 would make pingora skip the upstream entirely; validate() rejects it, this keeps
         // a hand-built ServerConf from doing the same.
         max_retries: cfg.server.max_retries.max(1),
@@ -810,8 +824,12 @@ fn add_background_services(
         // The management port is not part of the fd handover -- pingora moves its own listener
         // sockets, and this one belongs to axum -- so the process being retired keeps it until its
         // drain ends. The API waits that long plus a margin instead of starting without one.
-        let bind_wait =
-            cfg.server.grace_period.unwrap_or(Duration::from_secs(15)) + Duration::from_secs(5);
+        // The retiring process can now live as long as its request drain plus its exit drain, so
+        // the cap on waiting for the port has to cover both (it is a cap: the bind retries every
+        // 100 ms and takes the port the moment it is free).
+        let bind_wait = cfg.server.grace_period.unwrap_or(Duration::from_secs(15))
+            + cfg.server.shutdown_drain.unwrap_or(Duration::from_secs(2))
+            + Duration::from_secs(5);
         server.add_service(background_service(
             "admin",
             AdminService::new(
@@ -836,7 +854,7 @@ fn add_background_services(
     // covers the flush-everything-before-we-exit duty for all three.
     server.add_service(background_service(
         "onexit",
-        onexit::ExitService::new(cfg.server.grace_period.unwrap_or(Duration::from_secs(15))),
+        onexit::ExitService::new(cfg.server.shutdown_drain.unwrap_or(Duration::from_secs(2))),
     ));
 }
 

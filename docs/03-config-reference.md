@@ -49,7 +49,7 @@
 
 ```text
 orbweb: conf/orbweb.yaml: unknown field `servr`, expected one of `server`, `include`, `listen`, `upstreams`, `sites`
-orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `mime_types`, `error_log`, `user`, `group`, `grace_period`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `keepalive_time`, `watch_config`, `log_flush`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
+orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `mime_types`, `error_log`, `user`, `group`, `grace_period`, `shutdown_drain`, `max_retries`, `upstream_keepalive_pool_size`, `keepalive_requests`, `keepalive_time`, `watch_config`, `log_flush`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
 orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of `rate`, `burst`, `key`, `concurrent`, `status`, `retry_after` at line 4 column 7
 ```
 
@@ -72,7 +72,8 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `error_log` | 路径 | 未配 = stderr | 无校验;只在 `daemon: true` 时被 pingora 读,前景模式会 warn | 正常重启 |
 | `user` | 字符串 | 未配 = 不换账号 | 无校验;只在 `daemon: true` 时生效 | 正常重启 |
 | `group` | 字符串 | 未配 = 不换组 | 同上 | 正常重启 |
-| `grace_period` | 时长 | `15s` | 无上下限校验;systemd 的 `TimeoutStopSec` 必须明显大于它 | 正常重启 |
+| `grace_period` | 时长 | `15s` | 无上下限校验。**等有界在途请求的上限**:在途计数归零就提前结束,不等满;`101` 隧道与 `text/event-stream` 不计入计数(它们不会自己结束)。`0` 合法 = 不等在途。systemd 的 `TimeoutStopSec` 必须明显大于它 | 正常重启 |
+| `shutdown_drain` | 时长 | `2s` | 停机时**系统侧收尾**的预算:退出排空(访问日志队列把字节交给内核、审计落盘)的最长时间,pingora 拆每个 runtime 的等待也是它(pingora 原默认 5s,现在跟着这个键走)。与在途请求无关 —— 实测空闲停机整段只要 0.06s。`0` 合法,但缓冲里没落盘的访问行可能丢 | 正常重启 |
 | `max_retries` | 整数 | `3` | **含第一次尝试**,`>= 1`;`0` → error。upstream 的 `retries + 1` 超过它会 warn | 正常重启 |
 | `upstream_keepalive_pool_size` | 整数 | `128` | 无校验。pingora 0.9 起所有线程共用**一个全局 LRU**,容量是 `这个值 × server.threads`(`pingora-core/src/connectors/mod.rs` 里 `saturating_mul(threads)`),所以 128 配 4 线程是**总共 512 条**,不是每线程 512 条 | 正常重启 |
 | `upstream_connect_offload` | 映射 `{pools, threads}` | 未配 = 关 | 两个都得 `>= 1`,否则 error —— pingora 任一半为 0 就整段不启用。把**回源建连**(TCP,以及 `upstreams.*.tls` 那半的 TLS 握手)从 worker 线程摘到专用线程池,总线程数 `pools × threads` | 正常重启 |
@@ -413,7 +414,7 @@ YAML 里 IPv6 记得加引号:裸 `::1/128` 会被解析成隐式键(`mapping va
 orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expected a duration at line 2 column 17
 ```
 
-带时长字段(全部):`server.grace_period`、`server.keepalive_time`、`server.watch_config`、`server.log_flush`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`/`stale_if_error`。
+带时长字段(全部):`server.grace_period`、`server.shutdown_drain`、`server.keepalive_time`、`server.watch_config`、`server.log_flush`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`/`stale_if_error`。
 
 ### 字节大小
 
@@ -667,6 +668,7 @@ server:
   upgrade_sock: /run/orbweb.sock
   error_log: /var/log/orbweb/error.log
   grace_period: 30s
+  shutdown_drain: 2s
   max_retries: 3
   upstream_keepalive_pool_size: 256
   watch_config: 5s

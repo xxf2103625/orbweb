@@ -2056,3 +2056,31 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **真机坐实**(阈值 `access_log.slow: 500ms`,二进制 `b61bd493…`):打开 `/logs/stream` 3.5 秒再关 → 访问行 `200 … rt=3.457`,`slow` 行 **0 条**;本进程 20:31:21 起来之后 `slow` 累计 **0 条**。中间踩了一次空:第一次探测把 URL 写成 `https://127.0.0.1/…` 而 `--resolve` 指向另一个名字,Host/SNI 成了 `127.0.0.1` → 兜底站点 `404 rt=0.000`,「0 条慢行」是假的,补测才成立 —— 断言之前先证明请求真的到了上游。
 - **顺带核实**:`conf.d/` 里那份 `.prev-<时分>` 命名的旧副本 一直躺着,而 `check` 一直是 9 站点 valid —— include 只吃 `*.yaml`,带后缀的备份不会被合并(所以刚才那份 `.bak-*` 是多余的谨慎,还是搬出去了)。
 - **没跑的**:本轮不改 Rust 代码,`cargo fmt/clippy/test` 与 `tmp/*_check.sh` 都没重跑(上一条 6.87 全绿过)。docs/16 的重启语义方案等拍板。
+
+### 6.89 C2 落地:grace 从固定睡改成条件等,系统侧收尾另开一个预算
+
+按 [docs/16](docs/16-restart-semantics.md) §4 的 C2 实现,并把「慢上游补测」一起做进去当验收。四件改动:
+
+- **在途计数**:`src/onexit.rs` 新增 `DrainSlot`(原子 I64 + release-once)与 `busy()`/`outstanding()`;`Ctx::drain` 在 `new_ctx()` 里占一格,请求状态 drop 时归还。**不复用 `metrics::ActiveGuard`**:那个是 /metrics 的 gauge,要显示「活着的东西」,一条跑了一小时的 WebSocket 理应计在里面;停机门要的是「会不会自己结束」,两者口径不同,所以另开一格并可提前释放。
+- **长连接摘出计数**:`src/proxy.rs` 的 `response_filter` 在响应头写出那一刻判 `101` 与 `is_event_stream(content-type)` → `release()`。落点必须在响应头而不是 `logging`:SSE 的访问行要等流关闭才写,在 `logging` 里归还等于等整条流。判据复用慢请求那份(`src/proxy.rs:1377-1400`),同一个 header 同一个判断。
+- **条件等**:vendored `pingora-core/src/server/mod.rs` 加 `set_drain_gate(Arc<dyn Fn() -> bool>)`,grace 的 `thread::sleep` 换成 100 ms 轮询(归零就走,上限仍是 `grace_period_seconds`);`src/main.rs` 在 `bootstrap()` 前装上门,闭包就是 `onexit::busy`。没装门的调用方保持原行为(纯睡)。
+- **`server.shutdown_drain`(默认 `2s`)**:同时喂 `onexit::ExitService` 与 `ServerConf.graceful_shutdown_timeout_seconds`(pingora 原默认 5s,orbweb 从没设过 → TODO 的「交接审查三处 ③」一并解);管理口等待上限改成 `grace_period + shutdown_drain + 5s`;两个停机预算都进了 `src/reload.rs` 的结构指纹(改它们要交接,`reload` 改不动)。
+
+**实测(`tmp/shutdown_check.sh`,新夹具,不入库)** —— 慢的时长由**上游**控制(python 每 0.5s 挤一块 chunked,`/slow?secs=N` 结尾 `DONE`、`/sse` 每 0.5s 一个事件不停),所以量的是服务端而不是 `curl --limit-rate` 的发送端。配置 `grace_period: 6s`、`shutdown_drain: 1s`:
+
+| 场景 | 停机 | 客户端 |
+| --- | --- | --- |
+| 空闲(先跑过一个普通请求) | **0.06 s** | 访问行不丢 |
+| 还剩约 3s 的慢上游请求,1s 时 SIGTERM | **3.10 s** | 收全:`curl` 退出码 0、8 块 + `DONE` |
+| 挂着 SSE 不停 | **0.06 s** | 流被断 |
+| `grace_period: 2s` + 6s 传输 | **2.11 s** | **被切**:6 块、无 `DONE`、`curl` 退出码 18 |
+
+最后一行是上一轮缺的那条断言:**grace 是上限不是固定时长**(改前同夹具空闲也要睡满 6s;部署机改前的对照是 journald 的 15.001350 s)。日志里门是看得见的:`grace period 6s starts` → `Grace period ends early: the drain gate reports nothing outstanding` → `grace period ends`。
+
+**设计依据的两条事实(查代码查出来的,省掉两件活)**:① 空闲 keepalive 不用 orbweb 主动关 —— `vendor/pingora-proxy/src/lib.rs:1642` 在停机广播时 `set_keepalive(None)`("stop downstream from reusing if this service is shutting down soon"),当前请求答完连接就关,接受循环 `listening.rs:208-227` 收到广播直接 `break`;② h1.1 下行长连接由 `server.downstream_idle_timeout`(60s,同时喂 `h2_idle_timeout`)、`server.keepalive_requests`(1000)、`server.keepalive_time`(3600s,只作用 h1,h2 忽略 `set_keepalive`)三根绳管,上行是 `server.upstream_keepalive_pool_size`。gauge 因此**按请求计不按连接计**:空闲连接一格不占,h2 一条连接上的多个流各占一格。
+
+**踩的坑**:第一版夹具的上游不写 chunked 帧也不写 `Content-Length`,响应没有结束 → 请求一直「在途」到 orbweb 的 `read_timeout: 60s` 才结束(访问行 `rt=60.524 err="Upstream ReadTimedout … reading body"`),于是「空闲停机 0.06s」旁边挂着一条假的「日志里没有提前离开的痕迹」。补上 chunked 帧与 `0\r\n\r\n` 之后四例全绿;另外进程消失与最后几行日志落盘之间有一瞬,读日志的断言前加了 0.3s,否则夹具偶发误报。
+
+**验证**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 干净;`cargo test --locked --all-features` **356 通过 0 失败**(基线 354 + 两条 `DrainSlot`:release-once 不把计数减成负、一条流归还不得别人的格);`tmp/shutdown_check.sh` 10 条全过;`tmp/logs_check.sh` **105/105**;`tmp/metrics_check.sh` **59/59**。
+
+**没跑的**:部署机(本轮改动要一次交接才生效,`systemctl restart` 的新耗时在那一趟量);docs/16 §7 里 A 的三条验收;`systemctl kill --signal=SIGINT` 之后 `Restart=on-failure` 会不会很快拉起(仍未实测,文档里标了未实测)。
