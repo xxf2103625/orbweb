@@ -353,6 +353,8 @@
 - 管理口那几条**需要凭据才会到**的 `refused`(写配置被拒)没开窗:刷不出来,优先级低。
 - 管理口不参与 fd 交接:旧进程排空到一半才放手,交接期间有 3–6 秒登录本身就失败(`src/main.rs:868-870` 等的是 `grace_period + shutdown_drain + 5s` —— 排空改成两段之后公式多了一项,`src/onexit.rs` 的注释同步订正)。socket activation 也**没有**把管理口接进去(`deploy/orbweb.socket` 只管 80/443),普通 restart 之后仍要重登,只是空窗从 3–6 s 缩到 restart 本身那 0.2 s 量级。
 - 管理会话在进程内存里,任何新进程都要重登一次。跨进程会话(共享介质)是独立议题,未排期。
+- 相对路径的基准不一致:`listen[].tls.cert`/`key` 与 `server.mime_types`、`root`/`alias`、`basic_auth.file`、`upstreams.*.ca_file` 一样按**所在文件**解析,但 `sites[].tls.cert`/`key` 按**进程当前目录**解析(2026-12-30 写 `conf/full-example.yaml` 时实测:同一份文件里 `certs/example.crt` 在监听口那条能读到,在站点那条报 `No such file`)。生产里站点证书都写绝对路径所以看不出来,但同一份配置里两种基准会让人写错。要么统一到所在文件,要么在 `check` 里对站点证书也按所在文件解析并给一条 warning。docs/17 与实例的注释目前按实测口径写。
+
 - 校验探针的报错与磁盘上的文件名不一致:`reload.rs:1372` 那句把探针说成 `<入口文件>.probe`,实际写出去的是 `<入口文件>.probe.<pid>.<序号>`(`reload.rs:1364`)。排障时照着报错去找那个文件会找不到。docs/05 忠实引用了这句报错,所以改代码时要连它一起改。
 - **端口被占时,普通启动的 bind 失败是「panic 在服务工作线程里、进程不退出」**(2026-12-30 实测):不带 `--upgrade` 冷启动撞上别的进程占着监听口,pingora 重试 30×1s 后在 `services/listening.rs:361` 抛 `Failed to build listeners`,但主线程还在跑,进程留着继续占 pid 文件(实测 400 秒不退出,只能 kill)。`--upgrade` 那条已改成启动前探针、立刻报错退非零(WORKLOG 6.96);普通冷启动这条待改:bind 失败要么真把进程带下去(非零退出),要么把重试做成有界且失败即退 —— 现在这个形态对 systemd 来说是「进程还活着」,`Restart=` 不会介入。
 - 已推历史里那几行 `WORKLOG.md` 的本地私有信息(主机别名、公网 IP、`/home/…` 路径):**GitHub 侧已于 2026-12-29 清理,不再追**(2026-12-30 定的口径)。往后只守新行 —— 落笔之后按 AGENTS.md 规则 10 扫一遍。`src/access.rs:543` 里那个 RFC1918 文档段的测试地址会命中扫描正则,属误报。

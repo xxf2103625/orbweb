@@ -1988,6 +1988,57 @@ async fn status(State(state): State<Arc<AdminState>>) -> Response {
     .into_response()
 }
 
+/// 配置说明页的数据:上面那篇指南的章节,加按小节归并好的字段表。解析一次缓在 `configdocs`
+/// 里,每次请求只是把同一棵树序列化一遍。
+async fn config_docs() -> Result<Json<serde_json::Value>, ApiError> {
+    let value = serde_json::to_value(configdocs::page())
+        .map_err(|e| ApiError::Io(format!("encode config docs: {e}")))?;
+    Ok(Json(value))
+}
+
+/// 字段全表的原文:页面上的「完整参考」链接,和想直接 `curl` 的人。
+async fn config_docs_raw() -> Response {
+    markdown(configdocs::MARKDOWN)
+}
+
+/// 指南的原文。
+async fn config_guide_raw() -> Response {
+    markdown(configdocs::GUIDE)
+}
+
+/// 完整实例的原文,给人直接下载回去改。
+async fn config_example_raw() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/yaml; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("inline; filename=\"full-example.yaml\""),
+            ),
+        ],
+        configdocs::EXAMPLE,
+    )
+        .into_response()
+}
+
+fn markdown(text: &'static str) -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/markdown; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        text,
+    )
+        .into_response()
+}
+
 /// `GET /config` — the entry file as it is on disk, with the version as its `ETag`.
 async fn get_config(State(state): State<Arc<AdminState>>) -> Result<Response, ApiError> {
     let applier = state.applier.clone();
