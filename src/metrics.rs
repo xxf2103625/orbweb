@@ -670,6 +670,19 @@ pub fn render(snapshot: &Snapshot) -> String {
 
     family(
         &mut out,
+        "orbweb_static_io_cancelled_total",
+        "counter",
+        "Static filesystem operations dropped because the process was already shutting down.",
+    );
+    sample(
+        &mut out,
+        "orbweb_static_io_cancelled_total",
+        "",
+        crate::proxy::static_io_cancelled() as f64,
+    );
+
+    family(
+        &mut out,
         "orbweb_rate_limit_keys",
         "gauge",
         "Distinct keys the rate-limit table is tracking.",

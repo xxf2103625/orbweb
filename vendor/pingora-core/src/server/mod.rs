@@ -44,6 +44,9 @@ use std::time::{Instant, SystemTime};
 #[cfg(unix)]
 use tokio::signal::unix;
 use tokio::sync::{broadcast, watch};
+// Re-exported so a host can fold "a connection arrived a moment ago" into its drain gate: see
+// [`crate::services::listening::millis_since_last_accept`] for why that belongs there.
+pub use crate::services::listening::millis_since_last_accept;
 #[cfg(unix)]
 use tokio::time::sleep;
 use tokio::time::Duration;

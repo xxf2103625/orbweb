@@ -308,7 +308,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     // and a stream that never ends was cut at the end of it anyway. pingora now asks this gate
     // instead: leave as soon as no request is owed an ending, still capped by `grace_period`.
     // `docs/16-restart-semantics.md`.
-    pingora::server::set_drain_gate(std::sync::Arc::new(crate::onexit::busy));
+    pingora::server::set_drain_gate(std::sync::Arc::new(crate::onexit::drain_busy));
     // With `--test` pingora exits 0 right after bootstrap.
     server.bootstrap();
     if !daemon {

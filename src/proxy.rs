@@ -82,6 +82,11 @@ const MAX_REWRITES: usize = 10;
 const READ_CHUNK: usize = 64 * 1024;
 
 static STATIC_IO_REJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The other way [`static_io`] can give up: the blocking pool refuses new work once the runtime is
+/// leaving, which is what happens to a connection this process accepted a moment before it was
+/// told to stop. Both answers are a `503` downstream, but they are different facts -- overloaded
+/// versus shutting down -- so they are counted apart (docs/16 §9).
+static STATIC_IO_CANCELLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static STATIC_IO_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(64)));
 
@@ -89,17 +94,27 @@ pub fn static_io_rejected() -> u64 {
     STATIC_IO_REJECTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub fn static_io_cancelled() -> u64 {
+    STATIC_IO_CANCELLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 async fn static_io<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let Ok(permit) = STATIC_IO_SLOTS.clone().try_acquire_owned() else {
         STATIC_IO_REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     };
-    tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         task()
     })
     .await
-    .ok()
+    {
+        Ok(value) => Some(value),
+        Err(_) => {
+            STATIC_IO_CANCELLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 /// One proxy service per listener; the routing table only holds the sites bound to it.

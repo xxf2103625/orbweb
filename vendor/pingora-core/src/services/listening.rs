@@ -190,6 +190,33 @@ impl<A> Service<A> {
     }
 }
 
+/// When the last connection was accepted, as whole milliseconds since [`ACCEPT_ORIGIN`], plus one
+/// (zero means "never accepted").
+static LAST_ACCEPT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACCEPT_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn accept_clock() -> std::time::Instant {
+    *ACCEPT_ORIGIN.get_or_init(std::time::Instant::now)
+}
+
+fn note_accept() {
+    LAST_ACCEPT_MS.store(
+        accept_clock().elapsed().as_millis() as u64 + 1,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Milliseconds since the last connection was accepted, or `None` if none ever was.
+///
+/// A host that gates its shutdown grace period needs this. A connection accepted just before the
+/// shutdown broadcast is already this process's to serve, but it only becomes visible to a
+/// *request* counter once its first request has been parsed -- so a gate asked at the moment of the
+/// broadcast answers "nothing outstanding" and the connection is cut while still being set up.
+pub fn millis_since_last_accept() -> Option<u64> {
+    let stamp = LAST_ACCEPT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    (stamp > 0).then(|| accept_clock().elapsed().as_millis() as u64 - (stamp - 1))
+}
+
 impl<A: ServerApp + Send + Sync + 'static> Service<A> {
     pub async fn handle_event(event: Stream, app_logic: Arc<A>, shutdown: ShutdownWatch) {
         debug!("new event!");
@@ -209,8 +236,14 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
     ) {
         // the accept loop, until the system is shutting down
         loop {
-            let new_io = tokio::select! { // TODO: consider biased for perf reason?
-                new_io = stack.accept() => new_io,
+            // `biased`, shutdown branch first. Polled fairly (the default), two ready branches are
+            // chosen at random, so the loop can take one more connection at the very moment it has
+            // decided to stop serving -- a connection it then throws away when its runtime leaves
+            // (docs/16 §9 of the downstream project). With the branches ordered the broadcast wins
+            // every time, and the listener cannot starve it either: `watch::changed()` is Pending
+            // until a version is actually published, so polling it first costs nothing.
+            let new_io = tokio::select! {
+                biased;
                 shutdown_signal = shutdown.changed() => {
                     match shutdown_signal {
                         Ok(()) => {
@@ -227,9 +260,11 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                         }
                     }
                 }
+                new_io = stack.accept() => new_io,
             };
             match new_io {
                 Ok(io) => {
+                    note_accept();
                     let app = app_logic.clone();
                     let shutdown = shutdown.clone();
                     current_handle().spawn(async move {

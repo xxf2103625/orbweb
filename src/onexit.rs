@@ -89,6 +89,60 @@ pub fn busy() -> bool {
     outstanding() > 0
 }
 
+/// How long after an accept the gate still refuses to leave early.
+///
+/// A connection accepted just before the shutdown broadcast is already ours to serve, but it only
+/// takes a slot in [`busy`] once its first request has been *parsed* -- so a gate asked at the
+/// moment of the broadcast says "nothing outstanding" and the connection dies mid-setup: either a
+/// `503` (the blocking pool stops taking tasks once the runtimes are leaving) or a connection
+/// closed without a single byte (`read_request()` loses to the shutdown broadcast). 250 ms covers a
+/// remote TLS round trip with room to spare; the accept loop stops at the broadcast, so this cannot
+/// drift with traffic, and a process that is idle when told to stop still leaves immediately.
+const ACCEPT_SETTLE_MS: u64 = 250;
+
+/// Does `since_accept` fall inside the settle window? Split out so the boundary is testable.
+fn accept_settling(since_accept: Option<u64>, settle_ms: u64) -> bool {
+    since_accept.is_some_and(|ms| ms < settle_ms)
+}
+
+/// The gate pingora asks during its grace period: a request still running, **or** a connection
+/// accepted so recently that it may not have registered as a request yet.
+pub fn drain_busy() -> bool {
+    busy()
+        || accept_settling(
+            pingora::server::millis_since_last_accept(),
+            ACCEPT_SETTLE_MS,
+        )
+}
+
+/// 边界:窗口内不许提前走,窗口外放行,「从来没接过连接」也不算事(空闲停机仍然立刻走)。
+#[test]
+fn the_settle_window_holds_only_fresh_accepts() {
+    assert!(accept_settling(Some(0), ACCEPT_SETTLE_MS));
+    assert!(accept_settling(
+        Some(ACCEPT_SETTLE_MS - 1),
+        ACCEPT_SETTLE_MS
+    ));
+    assert!(!accept_settling(Some(ACCEPT_SETTLE_MS), ACCEPT_SETTLE_MS));
+    assert!(!accept_settling(
+        Some(ACCEPT_SETTLE_MS + 1000),
+        ACCEPT_SETTLE_MS
+    ));
+    assert!(!accept_settling(None, ACCEPT_SETTLE_MS));
+}
+
+/// 门的两条腿各自成立:占着在途格就走不了;空着格但刚接过连接也走不了。
+#[test]
+fn the_gate_holds_for_a_slot_and_for_a_fresh_accept() {
+    let before = outstanding();
+    let slot = DrainSlot::enter();
+    assert!(busy(), "占着格子就是欠它一个结尾");
+    assert!(drain_busy());
+    slot.release();
+    assert_eq!(outstanding(), before, "格子要还得回去");
+    // 没有连接被接过时 `millis_since_last_accept()` 是 None,此时 drain_busy 只由请求数决定。
+    assert_eq!(drain_busy(), busy());
+}
 /// Add a task. Called during start-up, before `run_forever`; registration order is finish
 /// order, so a task the others' output flows through (the log writer) registers first.
 pub fn register(task: Arc<dyn DrainTask>) {
