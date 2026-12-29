@@ -2084,3 +2084,14 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 **验证**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 干净;`cargo test --locked --all-features` **356 通过 0 失败**(基线 354 + 两条 `DrainSlot`:release-once 不把计数减成负、一条流归还不得别人的格);`tmp/shutdown_check.sh` 10 条全过;`tmp/logs_check.sh` **105/105**;`tmp/metrics_check.sh` **59/59**。
 
 **没跑的**:部署机(本轮改动要一次交接才生效,`systemctl restart` 的新耗时在那一趟量);docs/16 §7 里 A 的三条验收;`systemctl kill --signal=SIGINT` 之后 `Restart=on-failure` 会不会很快拉起(仍未实测,文档里标了未实测)。
+
+### 6.90 部署轮:C2 上部署机,最大等待调到 5s,`systemctl restart` 15.24s → 0.23s
+
+- **装的东西**:源码树推到 `d192750` → 部署机 `cargo build --release --locked` 5m16s → 新二进制 `e58ab50dceb9f622`;旧二进制备份成 `orbweb.prev-20261229-2159`(那是 `b61bd493…`)。`check`(新二进制读新配置)→ 9 站点 / 4 上游 / 2 监听口 valid。
+- **最大等待改成 5s**(用户口径「能不能缩到 5s」):全局配置第 12 行 `grace_period: 15s` → `5s`,并在它下面显式写出 `shutdown_drain: 2s`(让两个预算都看得见),配置备份 `orbweb-conf-backup/orbweb.yaml.prev-20261229-2159`。C2 之后这个值是**上限**而不是固定睡,所以 5s 的代价只落在「SIGTERM 时还剩 >5s 的在途请求」上 —— 静态资源、WS 房间、管理页 SSE 都不在其中(后两类不计入计数)。`TimeoutStopSec=45s` 不用动(5 + 2 ≪ 45)。
+- **两步交接**(日志 `/var/log/orbweb/handover8.log`):总 **20.6 s**(第一跳等旧进程交完 fd 并退出,第二跳 `systemctl start` 0.3 s),对照上一轮同一台的 50 s。交完核对:进程数 1、`MainPID` = pid 文件、3 个监听口、`www.rust-doc.com` → `200 9318B`、`ws.rust-doc.com` :80 → 301。
+- **门在真机上的形迹**(journald `short-precise`):`SIGTERM received` `22:01:43.576989` → `grace period 5s starts` / `Grace period ends early: the drain gate reports nothing outstanding` / `grace period ends` 三条同一毫秒 → `All runtimes exited, exiting now` `22:01:43.617069`,**SIGTERM→退出 40 ms**(改前同一台是 15.001350 s)。
+- **`systemctl restart` 实测 0.23 s**(改前 15.24 s)。同时每 100 ms 探一次 443:成功 4 次、失败 7 次 `ConnectionRefused`,集中在 0.16–0.66 s —— 这 0.7 s 是**起进程**那一半(`ExecStartPre` 的 `check` + 启动 + 绑口),不是等待;docs/16 §7 那条「restart 全程 0 次连接失败」因此仍未达标,要等 A(交接式 restart)。
+- **交接脚本改成了轮询**(`tmp/handover8.sh`,不入库):旧进程一退出就走下一步,不再照 26s/22s 的固定 sleep 猜 —— C2 之后这一步本身变短了,固定 sleep 只会把总时长撑回去。
+- **ssh 的一个坑**:这轮多次看到连接刚建好就被对端关闭(`Connection closed by …`),但有一次报错的拷贝其实**已经落地**(远端 `md5sum` 与本机一致)。所以断连之后先核对状态再重跑,别贸然重发交接 —— 交接有 `<upgrade_sock>.lock` 挡并发,但 drop-in 与 `daemon-reload` 没有。
+- **没跑的**:`systemctl kill --signal=SIGINT` 之后 `Restart=on-failure` 会不会很快拉起(仍未实测);docs/16 §7 里 A 的另两条(崩溃路径降级、交接后重登耗时)。

@@ -69,7 +69,8 @@ nginx 就是这个形状:老 worker 停止接受新连接、把手上的请求�
 
 | | 今天 | C1(`grace_period: 3s`) | C2 | C2 + A |
 | --- | --- | --- | --- | --- |
-| `systemctl restart` 停机 | 15.24 s | ≈3.7 s | 空闲 **0.06 s**(§6 实测);有在途则等它跑完,上限 `grace_period` | **0**(端口不断) |
+| `systemctl stop` 的等待 | 睡满 15.24 s | 睡满 3 s | 空闲 **40 ms**(部署机 journald 精确时间戳);有在途则等它跑完,上限 `grace_period` | 同左 |
+| `systemctl restart` 全程 | 15.24 s | ≈3.7 s | **0.23 s**(部署机实测:stop 40 ms + 起进程 ≈0.7 s 的空窗,探测到 7 次 `ConnectionRefused`) | **0**(端口不断) |
 | 系统侧收尾 | 与 grace 共用 15 s | 共用 3 s | 独立 `shutdown_drain`,默认 2 s | 同左 |
 | 长连接 | 被硬切,还把停机拖满 | 同左 | **不计入等待**,主动关 | 同左 |
 | 手工两步 drop-in | 需要 | 需要 | 需要 | 不再需要 |
@@ -114,7 +115,19 @@ nginx 就是这个形状:老 worker 停止接受新连接、把手上的请求�
 
 日志里能直接看见门开了:`Graceful shutdown: grace period 6s starts` → `Grace period ends early: the drain gate reports nothing outstanding` → `grace period ends`。
 
-没做的:§4 的 A(交接式 restart)与消掉管理口空窗;部署机上的 `systemctl restart` 新耗时要在下一次部署时量(A 之前它仍会走 stop)。
+**部署机上的同一条形迹**(journald `short-precise`,grace 已调到 `5s`):
+
+```text
+22:01:43.576989 SIGTERM received, gracefully exiting
+22:01:43.594343 Graceful shutdown: grace period 5s starts
+22:01:43.594343 Grace period ends early: the drain gate reports nothing outstanding
+22:01:43.594343 Graceful shutdown: grace period ends
+22:01:43.617069 All runtimes exited, exiting now
+```
+
+SIGTERM → 进程退出 **40 ms**(改前同一台是 15.001350 s)。同一次 `systemctl restart` 全程 0.23 s,但每 100 ms 探测 443 仍看到 7 次 `ConnectionRefused`(0.16–0.66 s)—— 那是**起进程**那一半(`ExecStartPre` 的 `check` + 启动 + 绑口),不是等待;只有 A 能消掉。
+
+没做的:§4 的 A(交接式 restart)与消掉管理口空窗。
 
 ## 7. 验收(实现时跑)
 
@@ -127,6 +140,6 @@ C2 的部分,本地 `tmp/shutdown_check.sh` 已跑(数字见 §6):
 
 A 的部分,要部署机:
 
-- ○ 对 443 每 100 ms 探测一次,`systemctl restart` 全程 0 次连接失败、0 次 5xx;
+- ○ 对 443 每 100 ms 探测一次,`systemctl restart` 全程 0 次连接失败、0 次 5xx —— C2 之后仍失败 7 次(共约 0.7 s 的启动空窗,见 §6),这条要等 A;
 - ○ 崩溃路径:杀掉进程后 `systemctl restart` 走正常启动(不试图交接),`journalctl` 里能看到降级原因;
 - ○ 交接后管理页重登一次(现状),数字记进 `WORKLOG.md`。
