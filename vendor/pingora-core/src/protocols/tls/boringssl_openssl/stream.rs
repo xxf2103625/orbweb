@@ -17,7 +17,7 @@ use crate::protocols::tls::{SslDigest, ALPN};
 use crate::protocols::{Peek, Ssl, UniqueID, UniqueIDType};
 use crate::tls::{self, ssl, tokio_ssl::SslStream as InnerSsl};
 use crate::utils::tls::{get_organization, get_serial};
-use log::warn;
+use log::{debug, warn};
 use pingora_error::{ErrorType::*, OrErr, Result};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -86,7 +86,14 @@ where
     fn clear_error() {
         let errs = tls::error::ErrorStack::get();
         if !errs.errors().is_empty() {
-            warn!("Clearing dirty TLS error stack: {}", errs);
+            // orbweb: a client that aborts the handshake leaves the stack dirty, and it can do
+            // that on every connection it opens, so the per-event line is debug and one warning
+            // per window carries the count -- `crate::utils::log_window`.
+            let line = format!("Clearing dirty TLS error stack: {}", errs);
+            debug!("{line}");
+            if let Some(note) = crate::utils::log_window::note("tls:dirty-stack") {
+                warn!("{line}{note}");
+            }
         }
     }
 }

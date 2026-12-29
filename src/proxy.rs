@@ -523,10 +523,18 @@ impl ProxyHttp for Orbweb {
                                 // it cannot resolve.
                                 if hops >= MAX_REWRITES {
                                     ctx.status = 500;
-                                    log::warn!(
+                                    // 配置里的重写环,运维必须看见;但客户端反复刷同一个路径就能
+                                    // 每请求造一条,所以按站点开窗,一分钟一条(计数挂在下一条上)。
+                                    let line = format!(
                                         "site `{}`: rewrite chain did not settle after {MAX_REWRITES} hops",
                                         site.name
                                     );
+                                    if let Some(note) = pingora::utils::log_window::note(&format!(
+                                        "rewrite:{}",
+                                        site.name
+                                    )) {
+                                        log::warn!("{line}{note}");
+                                    }
                                     respond_error(session, 500).await?;
                                     return Ok(true);
                                 }
@@ -644,10 +652,16 @@ impl ProxyHttp for Orbweb {
             Some(group) => ctx.group = Some(group.clone()),
             None => {
                 // Only reachable if a pool failed to build, which is a start-up error anyway.
-                log::error!(
+                // 每个这种请求都会走到这里,所以按「监听口 + 上游」开窗:一分钟一条,不是每请求一条。
+                let line = format!(
                     "listener {}: upstream `{name}` is not available",
                     self.listen_id
                 );
+                if let Some(note) =
+                    pingora::utils::log_window::note(&format!("pool:{}:{}", self.listen_id, name))
+                {
+                    log::error!("{line}{note}");
+                }
                 ctx.status = 500;
                 respond_error(session, 500).await?;
                 return Ok(true);
@@ -1935,7 +1949,9 @@ fn replace_path(session: &mut Session, path: &str) -> bool {
             true
         }
         Err(e) => {
-            log::warn!("normalised path `{path}` is not a usable URI path: {e}");
+            // 路径是客户端给的:一个精心构造的 URI 就能每请求造一条,所以 `debug`;请求本身照常
+            // 处理(这一支只是放弃这次改写),真出问题时用 `RUST_LOG=info,orbweb::proxy=debug` 看得见。
+            log::debug!("normalised path `{path}` is not a usable URI path: {e}");
             false
         }
     }

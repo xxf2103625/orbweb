@@ -319,7 +319,12 @@ impl DiskCache {
             let meta = match CacheMeta::deserialize(&frame.meta.0, &frame.meta.1) {
                 Ok(meta) => meta,
                 Err(e) => {
-                    log::error!("cannot read stored cache meta: {e}");
+                    // 坏文件本来就要丢掉,而 scan 末尾已经汇总了「丢了多少个」;每文件一条 error 会
+                    // 把一个坏目录刷成洪流,所以按消息种类开窗,级别不动。
+                    let line = format!("cannot read stored cache meta: {e}");
+                    if let Some(note) = pingora::utils::log_window::note("cache:meta-read") {
+                        log::error!("{line}{note}");
+                    }
                     self.drop_file(&key);
                     unreadable += 1;
                     continue;
@@ -333,11 +338,15 @@ impl DiskCache {
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 && claimed != frame.body as u64
             {
-                log::warn!(
+                // 同上:一条坏文件一行,按消息种类开窗,级别不动。
+                let line = format!(
                     "dropping cached {}: `Content-Length` says {claimed} bytes, the file holds {}",
                     self.path_of(&key).display(),
                     frame.body
                 );
+                if let Some(note) = pingora::utils::log_window::note("cache:drop-frame") {
+                    log::warn!("{line}{note}");
+                }
                 self.drop_file(&key);
                 unreadable += 1;
                 continue;
@@ -390,7 +399,12 @@ impl DiskCache {
         if let Err(e) = fs::remove_file(&path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
-            log::warn!("cannot remove {}: {e}", path.display());
+            // 磁盘故障必须看见,级别不动;但每次驱逐/失效都会再撞同一个删不掉的文件一次,所以按
+            // 消息种类开窗:一分钟一条,计数挂在下一条上。
+            let line = format!("cannot remove {}: {e}", path.display());
+            if let Some(note) = pingora::utils::log_window::note("cache:file-remove") {
+                log::warn!("{line}{note}");
+            }
         }
     }
 
@@ -413,7 +427,12 @@ impl DiskCache {
             Ok(file) => file,
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!("cannot read {}: {e}", path.display());
+                    // 打开失败是磁盘状态坏了,级别不动;但每个命中该条目的请求都会再撞一次,所以
+                    // 按消息种类开窗,一分钟一条。
+                    let line = format!("cannot read {}: {e}", path.display());
+                    if let Some(note) = pingora::utils::log_window::note("cache:file-read") {
+                        log::warn!("{line}{note}");
+                    }
                 }
                 self.forget(key, entry, false);
                 return None;
@@ -422,7 +441,11 @@ impl DiskCache {
         let size = match file.metadata() {
             Ok(meta) => meta.len(),
             Err(e) => {
-                log::warn!("cannot stat {}: {e}", path.display());
+                // 同上:每请求一条的读路径故障,按消息种类开窗,级别不动。
+                let line = format!("cannot stat {}: {e}", path.display());
+                if let Some(note) = pingora::utils::log_window::note("cache:file-stat") {
+                    log::warn!("{line}{note}");
+                }
                 return None;
             }
         };
@@ -432,11 +455,16 @@ impl DiskCache {
         // short by a crash, replaced by something else, or the other half of a name collision.
         if size != entry.bytes as u64 || size < off {
             if self.forget(key, entry, false) {
-                log::warn!(
+                // 同一类「扔掉一个对不上的对象」的消息,与 scan/revalidate 里的 `dropping cached`
+                // 共用一个键:一分钟一条,不是每请求一条。
+                let line = format!(
                     "dropping cached {}: file holds {size} bytes, the index expected {}",
                     path.display(),
                     entry.bytes
                 );
+                if let Some(note) = pingora::utils::log_window::note("cache:drop-frame") {
+                    log::warn!("{line}{note}");
+                }
             }
             return None;
         }
@@ -565,7 +593,11 @@ impl Storage for DiskCache {
             // We wrote these bytes ourselves, so this can only be an orbweb bug. A miss is the
             // survivable answer: the origin answers and the next response overwrites the entry.
             Err(e) => {
-                log::error!("cannot read stored cache meta: {e}");
+                // 读请求路径上的每请求一条:级别不动,按消息种类开窗。
+                let line = format!("cannot read stored cache meta: {e}");
+                if let Some(note) = pingora::utils::log_window::note("cache:meta-read") {
+                    log::error!("{line}{note}");
+                }
                 self.index.remove(&key);
                 return Ok(None);
             }
@@ -725,16 +757,24 @@ impl Storage for DiskCache {
         }
         let mut data = vec![0u8; size];
         if let Err(e) = file.read_exact(&mut data).await {
-            log::warn!("cannot read {} for revalidation: {e}", path.display());
+            // 每次再验证都会再撞一次同一个坏文件,级别不动,按消息种类开窗。
+            let line = format!("cannot read {} for revalidation: {e}", path.display());
+            if let Some(note) = pingora::utils::log_window::note("cache:revalidate-read") {
+                log::warn!("{line}{note}");
+            }
             return Ok(false);
         }
         if data.len() < off {
             if self.forget(&key, &entry, true) {
-                log::warn!(
+                // 与另外两处 `dropping cached` 同一个键:一分钟一条。
+                let line = format!(
                     "dropping cached {}: {} bytes, the frame needs {off}",
                     path.display(),
                     data.len()
                 );
+                if let Some(note) = pingora::utils::log_window::note("cache:drop-frame") {
+                    log::warn!("{line}{note}");
+                }
                 let _ = tokio::fs::remove_file(&path).await;
             }
             return Ok(false);
@@ -774,7 +814,11 @@ impl Storage for DiskCache {
         }
         if fs::rename(&tmp, &path).is_err() {
             let _ = fs::remove_file(&tmp);
-            log::warn!("cannot rewrite {} for revalidation", path.display());
+            // 换 meta 的改名失败,级别不动;坏目录会让每次再验证都写一条,所以开窗。
+            let line = format!("cannot rewrite {} for revalidation", path.display());
+            if let Some(note) = pingora::utils::log_window::note("cache:revalidate-rewrite") {
+                log::warn!("{line}{note}");
+            }
             return Ok(false);
         }
         // The index entry is re-priced by the meta swap alone, which is why the file's body length
@@ -952,10 +996,14 @@ impl HandleMiss for DiskMiss {
             return Ok(MissFinishType::Created(0));
         }
         if let Err(e) = fs::rename(&self.tmp, &self.path) {
-            log::warn!(
+            // 缓存写不进去是磁盘故障,级别不动;但每个回填请求都会再撞一次,所以按消息种类开窗。
+            let line = format!(
                 "cannot move a stored response into {}: {e}",
                 self.path.display()
             );
+            if let Some(note) = pingora::utils::log_window::note("cache:miss-move") {
+                log::warn!("{line}{note}");
+            }
             return Ok(MissFinishType::Created(0));
         }
         let key = self.key.clone();

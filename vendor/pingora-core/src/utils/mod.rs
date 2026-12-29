@@ -17,6 +17,8 @@
 
 #[cfg(feature = "any_tls")]
 pub mod tls;
+pub mod log_window;
+
 
 #[cfg(not(feature = "any_tls"))]
 pub use crate::tls::utils as tls;

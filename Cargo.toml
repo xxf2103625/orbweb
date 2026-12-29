@@ -68,8 +68,10 @@ openssl-sys = "0.9"
 
 # The downstream transport hooks are not exposed by Pingora 0.9.1. The patch also logs what nginx
 # logs at `info`: a peer that never finished the TLS handshake, or chose h2 and closed before the
-# preface, is a scanner rather than a server fault, so `services::listening` and `apps` warn about
-# it instead of erroring (see `docs/05-operations.md`, 日志). And it names the phase a downstream
+# preface, is a scanner rather than a server fault, so `services::listening` and `apps` write it at
+# `debug` and let one line per window through at warning -- `utils::log_window`, which every other
+# client-reachable log site in the tree now goes through too (see `docs/05-operations.md`, 日志).
+# And it names the phase a downstream
 # handshake died in -- before or after the certificate callback -- because openssl's
 # `unexpected eof while reading` covers both the peer that never sent a byte and the CDN that read
 # our certificate and walked away, which are different populations to read off a log. And on the

@@ -23,7 +23,7 @@ use crate::tls::ssl;
 use crate::tls::ssl::SslAcceptor;
 
 use async_trait::async_trait;
-use log::warn;
+use log::{debug, warn};
 use pingora_error::{ErrorType::*, OrErr, Result};
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -104,7 +104,14 @@ where
         match <Self as AsyncWriteExt>::shutdown(self).await {
             Ok(()) => {}
             Err(e) => {
-                warn!("TLS shutdown failed, {e}");
+                // orbweb: a downstream that disappears before reading the close_notify makes this
+                // fire once per connection, which is one line per request a client is free to
+                // make; per event debug, one warning per window -- `crate::utils::log_window`.
+                let line = format!("TLS shutdown failed, {e}");
+                debug!("{line}");
+                if let Some(note) = crate::utils::log_window::note("tls:shutdown") {
+                    warn!("{line}{note}");
+                }
             }
         }
     }

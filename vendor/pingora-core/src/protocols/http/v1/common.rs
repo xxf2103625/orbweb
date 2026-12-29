@@ -228,7 +228,14 @@ pub(super) fn buf_to_content_length(header_value: Option<&[u8]>) -> Result<Optio
                         if cl_length >= 0 {
                             Ok(Some(cl_length as usize))
                         } else {
-                            warn!("negative content-length header value {cl_length}");
+                            // orbweb: a client can put a negative Content-Length on every request
+                            // it sends, so the per-event line is debug and one warning per window
+                            // carries the count -- `crate::utils::log_window`.
+                            let line = format!("negative content-length header value {cl_length}");
+                            debug!("{line}");
+                            if let Some(note) = crate::utils::log_window::note("cl:negative") {
+                                warn!("{line}{note}");
+                            }
                             Error::e_explain(
                                 InvalidHTTPHeader,
                                 format!("negative Content-Length header value: {cl_length}"),
@@ -236,7 +243,13 @@ pub(super) fn buf_to_content_length(header_value: Option<&[u8]>) -> Result<Optio
                         }
                     }
                     Err(_) => {
-                        warn!("invalid content-length header value {str_cl_value}");
+                        // orbweb: same as above -- any request body the client likes to send with
+                        // `Content-Length: banana` lands here, so one warning per window only.
+                        let line = format!("invalid content-length header value {str_cl_value}");
+                        debug!("{line}");
+                        if let Some(note) = crate::utils::log_window::note("cl:invalid") {
+                            warn!("{line}{note}");
+                        }
                         Error::e_explain(
                             InvalidHTTPHeader,
                             format!("invalid Content-Length header value: {str_cl_value}"),
@@ -244,7 +257,12 @@ pub(super) fn buf_to_content_length(header_value: Option<&[u8]>) -> Result<Optio
                     }
                 },
                 Err(_) => {
-                    warn!("invalid content-length header encoding");
+                    // orbweb: non-UTF-8 header bytes, again entirely client-chosen per request.
+                    let line = "invalid content-length header encoding";
+                    debug!("{line}");
+                    if let Some(note) = crate::utils::log_window::note("cl:encoding") {
+                        warn!("{line}{note}");
+                    }
                     Error::e_explain(InvalidHTTPHeader, "invalid Content-Length header encoding")
                 }
             }

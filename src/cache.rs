@@ -894,7 +894,12 @@ impl MemoryCache {
         let meta = match meta.serialize() {
             Ok(meta) => meta,
             Err(e) => {
-                log::error!("cannot store cache meta: {e}");
+                // 自家序列化失败必须看见,级别不动;但每个撞上它的请求都会写一条(坏 meta 会一直
+                // 坏下去),所以按消息种类开窗:一分钟一条,计数挂在下一条上。
+                let line = format!("cannot store cache meta: {e}");
+                if let Some(note) = pingora::utils::log_window::note("cache:meta-store") {
+                    log::error!("{line}{note}");
+                }
                 return false;
             }
         };
@@ -1170,7 +1175,11 @@ impl Storage for MemoryCache {
             // We wrote these bytes ourselves, so this can only be an orbweb bug. A miss is the
             // survivable answer: the origin answers and the next response overwrites the entry.
             Err(e) => {
-                log::error!("cannot read stored cache meta: {e}");
+                // 同上:每请求一条的 error 洪流,按消息种类开窗,级别不动。
+                let line = format!("cannot read stored cache meta: {e}");
+                if let Some(note) = pingora::utils::log_window::note("cache:meta-read") {
+                    log::error!("{line}{note}");
+                }
                 return Ok(None);
             }
         };

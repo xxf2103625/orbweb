@@ -370,13 +370,17 @@ fn invalid_request_authority(request: &RequestHeader) -> bool {
 fn account_malformed_stream(malformed_streams: &mut usize) -> Result<()> {
     *malformed_streams += 1;
     if *malformed_streams >= MAX_MALFORMED_STREAMS_PER_CONN {
-        // Rare, connection-level abuse signal (at most once per torn-down
-        // connection), so warn! is flood-safe here and useful for detecting
-        // abuse in production.
-        warn!(
+        // orbweb: once per torn-down connection is not rare when opening connections is
+        // free -- a client that repeats the trick writes one line per connection forever.
+        // Per event debug, one warning per window -- `crate::utils::log_window`.
+        let line = format!(
             "tearing down downstream h2 connection after \
              {malformed_streams} malformed requests"
         );
+        debug!("{line}");
+        if let Some(note) = crate::utils::log_window::note("h2:malformed-streams") {
+            warn!("{line}{note}");
+        }
         return Error::e_explain(
             ErrorType::H2Error,
             "too many malformed downstream requests on connection",

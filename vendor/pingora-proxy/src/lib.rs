@@ -348,6 +348,8 @@ where
             Err(mut e) => {
                 e.as_down();
                 if matches!(e.etype, InvalidHTTPHeader) {
+                    // A request line this side of parsing: the client is told 400 and the answer is
+                    // in that 400, so this stays `debug` -- 60 of them wrote 0 lines.
                     debug!(
                         "Fail to proxy: {e}, downstream session type: {}",
                         downstream_session.session_type()
@@ -356,23 +358,41 @@ where
                         .respond_error(400)
                         .await
                         .unwrap_or_else(|e| {
-                            error!("failed to send error response to downstream: {e}");
+                            // orbweb: the client is already gone -- that is why the write failed --
+                            // and a client that hangs up on its 400 can do it as often as it likes.
+                            // Per event `debug`; one warning per window says the class is happening.
+                            let line =
+                                format!("failed to send error response to downstream: {e}");
+                            debug!("{line}");
+                            if let Some(note) =
+                                pingora_core::utils::log_window::note("error-response")
+                            {
+                                warn!("{line}{note}");
+                            }
                         });
                 } else {
                     // otherwise the connection must be broken, no need to send anything
                     //
-                    // A warning, not an error: this is the request-header read, so by
-                    // construction the failure is on the client's side of that read -- a header
-                    // that timed out (`ReadTimedout`), a connection closed before one arrived
-                    // (`ConnectionClosed`), a stream reset before the headers. The server had
-                    // nothing to do with it and there is no request to attribute yet, so pingora's
-                    // own `suppress_error_log` hook -- which gets a session and an error to judge --
-                    // never sees this one. Measured on a production host: 62 of these in 48 hours,
-                    // every one of them a client that never sent a request, against 0 that were ours.
-                    warn!(
+                    // Not an error: this is the request-header read, so by construction the failure
+                    // is on the client's side of that read -- a header that timed out
+                    // (`ReadTimedout`), a connection closed before one arrived (`ConnectionClosed`),
+                    // a stream reset before the headers. The server had nothing to do with it and
+                    // there is no request to attribute yet, so pingora's own `suppress_error_log`
+                    // hook -- which gets a session and an error to judge -- never sees this one.
+                    //
+                    // And it is one line per connection a client can open and drop at will: measured
+                    // on a production host, 60 half-sent requests wrote 60 warnings, while the same
+                    // 60 of every other client-caused class wrote 0 or 1. So the per-event line is
+                    // `debug` and one warning per window carries the count -- see
+                    // `pingora_core::utils::log_window`.
+                    let line = format!(
                         "Fail to proxy: {e}, downstream session type: {}",
                         downstream_session.session_type()
                     );
+                    debug!("{line}");
+                    if let Some(note) = pingora_core::utils::log_window::note("header-read") {
+                        warn!("{line}{note}");
+                    }
                 }
                 downstream_session.shutdown().await;
                 return None;
@@ -398,7 +418,13 @@ where
                 .respond_error(405)
                 .await
                 .unwrap_or_else(|e| {
-                    error!("failed to send error response to downstream: {e}");
+                    // orbweb: same as the 400 path above -- a client-side write failure, one line
+                    // per window rather than one per abandoned connection.
+                    let line = format!("failed to send error response to downstream: {e}");
+                    debug!("{line}");
+                    if let Some(note) = pingora_core::utils::log_window::note("error-response") {
+                        warn!("{line}{note}");
+                    }
                 });
             downstream_session.shutdown().await;
             return None;
@@ -1304,13 +1330,20 @@ where
                             ProxyWarnLogContext::UpstreamRetry,
                         )
                     {
-                        warn!(
+                        // orbweb: a backend that is down turns this into one line per request per
+                        // client. The window keeps the class on the record at one line a minute;
+                        // the final error below still reports the request that gave up.
+                        let line = format!(
                             "Fail to proxy: {}, tries: {}, retry: {}, {}",
                             error,
                             retries,
                             retry,
                             self.inner.request_summary(&session, &ctx)
                         );
+                        debug!("{line}");
+                        if let Some(note) = pingora_core::utils::log_window::note("upstream-retry") {
+                            warn!("{line}{note}");
+                        }
                     }
                     proxy_error = Some(error);
                     if !retry {
@@ -1357,7 +1390,11 @@ where
 
             // final error will have > 0 status unless downstream connection is dead
             if !self.inner.suppress_error_log(&session, &ctx, e) {
-                error!(
+                // orbweb: `suppress_error_log` already removes what the client caused; what is left
+                // is a server-side fault whose *volume* is still set by traffic, so a backend down
+                // under load would write one error per request. One per window per status, with the
+                // count riding on the next line.
+                let line = format!(
                     "Fail to proxy: {}, status: {}, tries: {}, retry: {}, {}",
                     e,
                     res.error_code,
@@ -1365,6 +1402,12 @@ where
                     false, // we never retry here
                     self.inner.request_summary(&session, &ctx),
                 );
+                debug!("{line}");
+                if let Some(note) =
+                    pingora_core::utils::log_window::note(&format!("proxy-final:{}", res.error_code))
+                {
+                    error!("{line}{note}");
+                }
             }
         }
 
@@ -1386,12 +1429,20 @@ where
     {
         let res = self.inner.fail_to_proxy(&mut session, &e, ctx).await;
         if !self.inner.suppress_error_log(&session, ctx, &e) {
-            error!(
+            // orbweb: same windowing as the final proxy error: a missing pool or a bad location is
+            // a server-side fault, but every request under traffic repeats it.
+            let line = format!(
                 "{context} {}, status: {}, {}",
                 e,
                 res.error_code,
                 self.inner.request_summary(&session, ctx)
             );
+            debug!("{line}");
+            if let Some(note) =
+                pingora_core::utils::log_window::note(&format!("proxy-noupstream:{}", res.error_code))
+            {
+                error!("{line}{note}");
+            }
         }
         self.inner.logging(&mut session, Some(&e), ctx).await;
         self.cleanup_sub_req(&mut session);

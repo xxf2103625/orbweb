@@ -591,11 +591,23 @@ where
                                     &e,
                                     ProxyWarnLogContext::DownstreamCache,
                                 ) {
-                                    warn!(
+                                    // orbweb: the client pulled the plug while pingora was still
+                                    // filling the cache on its behalf -- a cancel the server did not
+                                    // cause and can be made to repeat once per request. Per event it
+                                    // is `debug`; one `warn` per window carries the count, so a scan
+                                    // cannot turn the cache-fill path into a flood. See
+                                    // `pingora_core::utils::log_window`.
+                                    let line = format!(
                                         "Downstream Error ignored during caching: {}, {}",
                                         e,
                                         self.inner.request_summary(session, ctx)
                                     );
+                                    debug!("{line}");
+                                    if let Some(note) = pingora_core::utils::log_window::note(
+                                        "cache-downstream-gone",
+                                    ) {
+                                        warn!("{line}{note}");
+                                    }
                                 }
                                 // This will not be treated as a final error, but we should signal to
                                 // downstream session regardless
@@ -630,11 +642,20 @@ where
                                 &e,
                                 ProxyWarnLogContext::DownstreamCache,
                             ) {
-                                warn!(
+                                // orbweb: same class as the arm above -- a downstream that vanished
+                                // mid cache-fill, one line per request it can repeat. Per event
+                                // `debug`, one `warn` per window with the count.
+                                let line = format!(
                                     "Downstream Error ignored during caching: {}, {}",
                                     e,
                                     self.inner.request_summary(session, ctx)
                                 );
+                                debug!("{line}");
+                                if let Some(note) = pingora_core::utils::log_window::note(
+                                    "cache-downstream-gone",
+                                ) {
+                                    warn!("{line}{note}");
+                                }
                             }
                             // This will not be treated as a final error, but we should signal to
                             // downstream session anyway.
@@ -642,7 +663,16 @@ where
                         },
                         Err(e) => {
                             // mark request done, attempt to drain receive
-                            warn!("Upstream h2 body send error: {e}");
+                            // orbweb: the fault is the upstream's, which a client cannot conjure at
+                            // will, so the level stays `warn` -- but a backend that dies mid-request
+                            // writes one of these per request, so one line per window carries the
+                            // count instead of one per request.
+                            let line = format!("Upstream h2 body send error: {e}");
+                            if let Some(note) =
+                                pingora_core::utils::log_window::note("upstream-body-send")
+                            {
+                                warn!("{line}{note}");
+                            }
                             // upstream is what actually errored but we don't want to continue
                             // polling the downstream body
                             downstream_state.to_errored();
@@ -729,11 +759,23 @@ where
                                     &e,
                                     ProxyWarnLogContext::DownstreamCache,
                                 ) {
-                                    warn!(
+                                    // orbweb: the client pulled the plug while pingora was still
+                                    // filling the cache on its behalf -- a cancel the server did not
+                                    // cause and can be made to repeat once per request. Per event it
+                                    // is `debug`; one `warn` per window carries the count, so a scan
+                                    // cannot turn the cache-fill path into a flood. See
+                                    // `pingora_core::utils::log_window`.
+                                    let line = format!(
                                         "Downstream Error ignored during caching: {}, {}",
                                         e,
                                         self.inner.request_summary(session, ctx)
                                     );
+                                    debug!("{line}");
+                                    if let Some(note) = pingora_core::utils::log_window::note(
+                                        "cache-downstream-gone",
+                                    ) {
+                                        warn!("{line}{note}");
+                                    }
                                 }
                                 // This will not be treated as a final error, but we should signal to
                                 // downstream session regardless
@@ -791,11 +833,21 @@ where
                                         &e,
                                         ProxyWarnLogContext::DownstreamCache,
                                     ) {
-                                        warn!(
+                                        // orbweb: same class as the read side -- a downstream write
+                                        // that failed because the reader stopped reading while the
+                                        // cache fill goes on. Per event `debug`, one `warn` per
+                                        // window with the count.
+                                        let line = format!(
                                             "Downstream write error ignored during caching: {}, {}",
                                             e,
                                             self.inner.request_summary(session, ctx)
                                         );
+                                        debug!("{line}");
+                                        if let Some(note) = pingora_core::utils::log_window::note(
+                                            "cache-downstream-gone",
+                                        ) {
+                                            warn!("{line}{note}");
+                                        }
                                     }
                                     session.downstream_session.on_proxy_failure(e);
                                 } else {

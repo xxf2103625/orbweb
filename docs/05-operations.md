@@ -85,22 +85,39 @@ ring**,第三方 target 的 debug 只写 stderr/journal —— 分块追踪本�
 `PUT /log/level {"level":"debug","target":"h2::codec::framed_write"}`(同理,查客户端撤流用
 `{"level":"debug","target":"orbweb::proxy"}`,别动全局)。
 
-**客户端造成的失败不打 ERROR。** 判断口径与 nginx 一致:nginx 把「对端没把 TLS 讲完」「客户端中途放弃」整类打成
+**客户端能随便刷的流量,不进系统日志的 warn。** 一条日志值不值得 warn,看的是**服务端有没有做错事**;而「客户端能不能按自己的意愿刷出来」决定的是另一件事:它会不会把真日志挤掉。`GET /logs` 那个 ring 只有 500 条,一次扫描能把真日志全挤出去 —— 所以这一类的口径是:**每事件 `debug`(默认阈值之下,连求值都不求值),每类每分钟一条 `warn` 带上被吞掉的条数**。开窗的键是「发生了什么」(`tls:before`、`tls:after`、`h2`、`header-read`、`admin:login-refused`…),**不是谁干的**:按来源开窗时,分布式扫描仍然是每个来源一条(部署机 24 小时 958 条握手 warn 就是这么来的),按事件开窗时,一万个来源仍然是一分钟一条。机制在 `vendor/pingora-core/src/utils/log_window.rs`(`note(key) -> Option<后缀>`),行尾挂 `(+N more in the last 60s, not written)`。
+服务端/上游造成的(`Accept() failed`、后端被标记 down、缓存盘读写失败、最终代理错误)级别不动,但同样开窗:故障成立时是**每个请求**一条,而请求量是客户端定的。
+
+部署机实测「客户端刷 60 发,系统日志涨几行」(旧二进制,`tmp/flood.sh`):
+
+| 客户端动作(各 60 发) | 收口前 | 收口后 |
+|---|---|---|
+| 请求头发一半断开 | **+60** | 1(窗口放行) |
+| 带体 POST(上游抢答 401) | **+60** | 0(已降 debug) |
+| 裸连就走(TLS 不讲话) | 1(按源限流) | 1(按事件开窗) |
+| TLS1.0 等最老协议 | 1 | 1 |
+| 假 SNI / 未知 Host / 414 / 431 / 坏请求行 | 0 | 0 |
+
+判断口径与 nginx 一致:nginx 把「对端没把 TLS 讲完」「客户端中途放弃」整类打成
 `info`(实测 1.31.6:`client closed connection while SSL handshaking`、`client prematurely closed connection
 while sending response to client`、`client terminated stream 1 with status 5 …` 全是 `[info]`),默认阈值
 `error` 之下那些行根本不落盘;留在 `[error]` 的是 `connect() failed … while connecting to upstream` 这类
 服务端能动手的事。orbweb 对应两处:① 代理最终错误由 `src/proxy.rs` 的 `suppress_error_log` 按 `ErrorSource`
 分流,`Downstream`(客户端撤流)降 `debug` 并加 `(client side)` 前缀 —— 同一件事在访问行的 `err=` 那一格里本来
 就有,状态码也在,所以这一路默认不打;`Upstream`/`Internal` 留 `ERROR`;
-② 监听阶段的握手失败在 `vendor/pingora-core` 的调用点就是 `warn!`(`services::listening` 的
-`Downstream handshake error` / `Downstream handshake timeout`、`apps` 的 `H2 handshake error`),同一段里的
-`Accept() failed`、`shutdown_signal error` 仍是 `ERROR` —— 所以这不是把整个 target 静音,真故障照打;
+② 监听阶段的握手失败(`services::listening` 的 `Downstream handshake error` / `Downstream handshake timeout`、
+`apps` 的 `H2 handshake error`)每事件 `debug`,每分钟每相位放行一条 `warn`(键 `tls:before` / `tls:after` /
+`tls:timeout` / `h2`,相位看句子里那句 `before|after the certificate callback`);同一段里的 `Accept() failed`、
+`shutdown_signal error` 仍是每事件 `ERROR` —— 这不是把整个 target 静音,真故障照打;
 ③ 请求头就没读完的那一路(`Fail to proxy: … while reading request headers`,出自 `vendor/pingora-proxy`
-读请求的那段,`suppress_error_log` 钩子根本收不到它 —— 那时还没有可判断的会话)也在调用点改成 `warn!`:
-那个分支按构造只可能是客户端侧,头没来、连接断了、流被撤了,服务端还没开始动手。
-公开端口上握手那一路是量最大的一类(部署机 48 小时里 4726 条同一句 `unexpected eof while reading`,一次突发
-的六分钟里 2400+ 条,来源见下面那一节),握手停在 `warn` 之后 `GET /logs`、`/logs/stream` 与页面的等级筛选就
-能把它们整段滤掉,不必再动 `RUST_LOG`。
+读请求的那段,`suppress_error_log` 钩子根本收不到它 —— 那时还没有可判断的会话)同样每事件 `debug` + 键
+`header-read` 的窗口:那个分支按构造只可能是客户端侧,头没来、连接断了、流被撤了,服务端还没开始动手。
+④ 同一把窗口还套在这些点上:`Content-Length` 畸形三种(键 `cl:negative`/`cl:invalid`/`cl:encoding`)、
+TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malformed-streams`)、错误应答写不回
+(`error-response`)、上游重试与最终代理错误(`upstream-retry`、`proxy-final:<状态码>`、`proxy-noupstream:<状态码>`)、
+缓存路径的下游撤流(`cache-downstream-gone`)、管理口凭据失败(`admin:throttled`、`admin:bearer-refused`、
+`admin:login-refused`)、后端被标记 down(`pool:down:<后端>`)、rewrite 链不收散(`rewrite:<站点>`)、
+缓存盘读写(`cache:*`)。
 
 **同一句话不重复说,同一件事不重复写。** 两处:
 
@@ -108,10 +125,11 @@ while sending response to client`、`client terminated stream 1 with status 5 �
   一遍不写日志 —— 部署机 48 小时里 `audit logging is fail-open` 报了 210 次,期间审计日志什么都没变。去重的粒度
   是**进程**:pingora 会 fork 工作进程,所以启动时主进程与工作进程各说一条(这台机器 2 条),之后 reload 一条
   不加。代价是某条警告修好之后又变坏不会重报,所以**第一条就是要处理的那条**;`check` 每次都是新进程,照旧全说。
-- **握手失败按来源限流**(`vendor/pingora-core` 的 `services::listening::handshake_log_note`):每个源地址
-  每分钟第一条照写,其余只计数,下一条放行时带上 `(+N more in the last 60s, not written)`;没有地址可记的
-  (h2 preface 之前断开、握手超时)共用一个聚合窗口。要保的不是磁盘,是 `GET /logs` 那个 ring 的 500 条
-  容量 —— 一次扫描(实测峰值 453 条/分)能把真日志全挤出去。
+- **客户端能刷的日志按事件开窗**(`vendor/pingora-core/src/utils/log_window.rs`):每个键每分钟第一条照写,
+  其余只计数,下一条放行时带上 `(+N more in the last 60s, not written)`;每事件那条改 `debug`,默认阈值之下
+  不产生任何写入。键是事件类别而不是来源地址 —— 按来源开窗挡不住分布式扫描(实测一次突发峰值 453 条/分、
+  24 小时 958 条),按事件开窗把它压成一分钟一条。要保的不是磁盘,是 `GET /logs` 那个 ring 的 500 条容量。
+  表膨胀也有闸:键数超过 4096 就清掉窗口已过期的那些。
 
 **`unexpected eof while reading` 是 CDN 在讲话,不是扫描器。** 这一句占握手失败的大头(部署机 24 小时
 5 503 条握手失败里 **5 173 条**是它),按 Cloudflare 公布的 IPv4 段(`https://www.cloudflare.com/ips-v4`,

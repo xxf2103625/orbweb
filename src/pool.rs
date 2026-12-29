@@ -1313,12 +1313,17 @@ impl Passive {
         if entry.fails >= fall {
             entry.fails = 0;
             entry.down_until = Some(Instant::now() + cfg.fail_timeout);
-            log::warn!(
+            // 全后端都连不上时,是客户端流量在替我们数失败:每个请求都可能把这条再刷一遍。
+            // 按后端开窗,一分钟一条,键的基数就是后端数。
+            let line = format!(
                 "backend {} marked down for {:?} after {} connect failures",
-                backend.addr,
-                cfg.fail_timeout,
-                fall
+                backend.addr, cfg.fail_timeout, fall
             );
+            if let Some(note) =
+                pingora::utils::log_window::note(&format!("pool:down:{}", backend.addr))
+            {
+                log::warn!("{line}{note}");
+            }
         }
     }
 

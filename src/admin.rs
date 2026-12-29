@@ -1330,7 +1330,13 @@ async fn authenticate(
         match state.sessions.attempt(address) {
             Ok(window) => Some(window),
             Err(wait) => {
-                log::warn!("admin: credential attempts throttled for {address}");
+                // 认证已经限流了,日志也得限:脚本狂刷口令时这条本身就能每请求一条。
+                // 每类一分钟一条,行里带的是这一分钟里第一个来源。
+                let line = format!("admin: credential attempts throttled for {address}");
+                log::debug!("{line}");
+                if let Some(note) = pingora::utils::log_window::note("admin:throttled") {
+                    log::warn!("{line}{note}");
+                }
                 return throttled(wait);
             }
         }
@@ -1341,7 +1347,11 @@ async fn authenticate(
         Ok(caller) => caller,
         Err(refusal) => {
             if bearer {
-                log::warn!("admin: bearer authentication refused for {address}");
+                let line = format!("admin: bearer authentication refused for {address}");
+                log::debug!("{line}");
+                if let Some(note) = pingora::utils::log_window::note("admin:bearer-refused") {
+                    log::warn!("{line}{note}");
+                }
             }
             return refusal.into_response();
         }
@@ -1592,7 +1602,11 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
     let reservation = match state.sessions.attempt(address) {
         Ok(window) => window,
         Err(wait) => {
-            log::warn!("admin: credential attempts throttled for {address}");
+            let line = format!("admin: credential attempts throttled for {address}");
+            log::debug!("{line}");
+            if let Some(note) = pingora::utils::log_window::note("admin:throttled") {
+                log::warn!("{line}{note}");
+            }
             return throttled(wait);
         }
     };
@@ -1621,7 +1635,11 @@ async fn login(State(state): State<Arc<AdminState>>, req: Request) -> Response {
         );
     };
     if !secret_matches(&body.password, &state.password) {
-        log::warn!("admin: login refused for {address}");
+        let line = format!("admin: login refused for {address}");
+        log::debug!("{line}");
+        if let Some(note) = pingora::utils::log_window::note("admin:login-refused") {
+            log::warn!("{line}{note}");
+        }
         return err(StatusCode::UNAUTHORIZED, "that is not the admin password");
     }
     state.sessions.authenticated(address, reservation);
@@ -2724,16 +2742,20 @@ async fn put_log_level(note: Note, Json(body): Json<LogLevelBody>) -> Response {
             );
         }
     };
-    crate::logger::set(level, body.target.as_deref());
-    // Error level, so the line survives whichever way the threshold just moved: without it the log
-    // cannot explain why a stretch of it is empty.
-    let level = crate::logger::name(level);
+    // An operator action, not a fault, so `info` -- and written *before* the threshold moves, which
+    // is the one ordering that keeps "who turned the log off" on the record: at `info` this line
+    // still passes the filter that is in force right now. Set the level first and a move to
+    // `off`/`error` would filter out its own explanation, which is why this line used to sit at
+    // `error`. What is left when a change goes unrecorded: `GET /log/level` says where the process
+    // stands, and the access log has the `PUT /log/level` line either way.
+    let name = crate::logger::name(level);
     match &body.target {
         Some(target) => {
-            log::error!("log level for {target} set to {level} over the Admin API{tail}")
+            log::info!("log level for {target} set to {name} over the Admin API{tail}")
         }
-        None => log::error!("log level set to {level} over the Admin API{tail}"),
+        None => log::info!("log level set to {name} over the Admin API{tail}"),
     }
+    crate::logger::set(level, body.target.as_deref());
     Json(crate::logger::report()).into_response()
 }
 
