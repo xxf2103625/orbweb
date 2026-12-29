@@ -6,6 +6,7 @@ mod access;
 mod account;
 mod acme;
 mod admin;
+mod aiproxy;
 mod cache;
 mod config;
 mod configdocs;

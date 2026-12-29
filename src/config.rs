@@ -1652,6 +1652,82 @@ impl Config {
         }
     }
 
+    /// 把每个 `ai_proxy` location 编译成一个内部上游组,并把 location 的 `upstream` 指过去。
+    ///
+    /// 为什么造一个真的上游组,而不是在请求路径上特殊对待:回源 TLS、SNI、证书校验、超时、健康状态、
+    /// `/status` 与 `orbweb_upstream_*` 指标就全部沿用既有那套,新代码只剩「映射路径」与「换凭据」
+    /// 两件事(第 3、4 步)。名字由站点名加 location 下标决定,同一份配置每次得到同一个名字。
+    fn synthesize_ai_upstreams(&mut self, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
+        for site in &mut self.sites {
+            for (li, loc) in site.locations.iter_mut().enumerate() {
+                let Some(ai) = &loc.ai_proxy else { continue };
+                let at = format!("site `{}` location #{li}", or_unknown(&site.name));
+                if loc.upstream.is_some() {
+                    errors.push(format!(
+                        "{at}: `ai_proxy` is the location's upstream -- its pool is built from \
+                         `base_url`, so drop the `upstream` key"
+                    ));
+                    continue;
+                }
+                let endpoint = match crate::aiproxy::parse_base_url(&ai.base_url) {
+                    Ok(endpoint) => endpoint,
+                    Err(problem) => {
+                        errors.push(format!("{at} `ai_proxy`: {problem}"));
+                        continue;
+                    }
+                };
+                let name = crate::aiproxy::ai_upstream_name(&site.name, li);
+                if self.upstreams.contains_key(&name) {
+                    errors.push(format!(
+                        "{at} `ai_proxy`: upstream `{name}` is declared as well; an `ai_proxy` \
+                         pool may not share a name with a declared one"
+                    ));
+                    continue;
+                }
+                if !endpoint.tls {
+                    warnings.push(format!(
+                        "{at} `ai_proxy`: `base_url` is plaintext \
+                         http://{}{}/, so the upstream credential crosses the network unencrypted",
+                        endpoint.host, endpoint.path_prefix
+                    ));
+                }
+                self.upstreams
+                    .insert(name.clone(), crate::aiproxy::synthesize_upstream(&endpoint));
+                loc.upstream = Some(name);
+            }
+        }
+    }
+
+    /// 替换模式下没有值的环境变量,逐条点名到站点与 location。
+    ///
+    /// 启动按这个拒绝(`src/main.rs`):缺值继续跑,要么退化成匿名转发,要么把客户端密钥原样发给
+    /// 上游。`orbweb check` 不据此报错 —— 预检不该依赖进程环境,和它不查 DNS 是同一个理由。
+    pub(crate) fn ai_key_env_missing(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        for site in &self.sites {
+            for (li, loc) in site.locations.iter().enumerate() {
+                let Some(ai) = &loc.ai_proxy else { continue };
+                if ai.key_mode() != crate::aiproxy::KeyMode::Replace {
+                    continue;
+                }
+                for name in ai.env_vars() {
+                    let set = std::env::var(name)
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .is_some();
+                    if !set {
+                        missing.push(format!(
+                            "site `{}` location #{li} `ai_proxy`: environment variable `{name}` \
+                             has no value in this process",
+                            or_unknown(&site.name)
+                        ));
+                    }
+                }
+            }
+        }
+        missing
+    }
+
     /// Static checks that can be answered without binding a socket.
     pub fn validate(&self) -> Report {
         let mut errors: Vec<String> = Vec::new();
@@ -3580,5 +3656,145 @@ sites:
     #[test]
     fn no_listeners_needs_no_threads() {
         assert!(cfg(4, &[]).worker_shares().is_empty());
+    }
+
+    /// 一份只含一个 `ai_proxy` location 的配置,`extra` 是那个 location 上多出来的几行。
+    fn ai_cfg(extra: &str) -> Result<Config, Vec<String>> {
+        let yaml = format!(
+            "listen:\n  - id: web\n    addr: 127.0.0.1:18081\nsites:\n  - name: ai\n    \
+             server_names: [ai.test]\n    listen: [web]\n    locations:\n      - path: /v1/\n{extra}"
+        );
+        let entry = PathBuf::from("/tmp/orbweb-ai-test.yaml");
+        Config::load_with(&entry, &|path: &Path| {
+            if path == entry.as_path() {
+                Ok(yaml.clone())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "nothing else is included",
+                ))
+            }
+        })
+    }
+
+    const AI_BLOCK: &str = "        ai_proxy:\n          base_url: https://api.example.test/v1\n";
+
+    #[test]
+    fn an_ai_location_gets_a_pool_built_from_its_base_url() {
+        let cfg = ai_cfg(AI_BLOCK).expect("the configuration loads");
+        let name = "ai#ai#0";
+        let pool = cfg.upstreams.get(name).expect("the pool is synthesized");
+        assert_eq!(pool.servers[0].addr(), "api.example.test:443");
+        assert!(pool.tls, "https 的 base_url 就走 TLS");
+        assert!(pool.verify_cert, "凭据只交给名字对得上的主机");
+        assert_eq!(pool.sni.as_deref(), Some("api.example.test"));
+        assert_eq!(pool.retries, 0, "一次已经计费的请求不能被自动重放");
+        assert!(pool.health_check.is_none(), "供应商没有 /healthz 可探");
+        assert_eq!(
+            cfg.sites[0].locations[0].upstream.as_deref(),
+            Some(name),
+            "location 指到这个内部上游组"
+        );
+    }
+
+    #[test]
+    fn a_half_key_pair_is_refused_by_name() {
+        let errors = ai_cfg(&format!(
+            "{AI_BLOCK}          upstream_api_key_env: ONLY_THE_UPSTREAM_ONE\n"
+        ))
+        .expect_err("one key field alone is neither replacement nor passthrough");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("upstream_api_key_env") && e.contains("client_api_key_env")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn a_key_env_named_like_a_shell_expansion_is_an_error() {
+        // 写成 `${FOO}` 的结果是运行时永远读不到值,而替换模式读不到值要拒绝启动 ——
+        // 一个不可能存在的变量名等于把这台机器锁死,还只说「变量没设置」。
+        let errors = ai_cfg(
+            "        ai_proxy:\n          base_url: https://api.example.test/v1\n          \
+             upstream_api_key_env: ${OPENAI_API_KEY}\n          client_api_key_env: OPENAI_CLIENT\n",
+        )
+        .expect_err("not a variable name");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("environment variable name")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn a_broken_base_url_is_named_and_no_pool_is_invented() {
+        let errors =
+            ai_cfg("        ai_proxy:\n          base_url: https://api.example.test/v1?model=x\n")
+                .expect_err("a query belongs to the client request");
+        assert!(errors.iter().any(|e| e.contains("query")), "{errors:#?}");
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("is required") || e.contains("unknown upstream")),
+            "base_url 写坏时不该再补一条「这个 location 缺动作」: {errors:#?}"
+        );
+    }
+
+    #[test]
+    fn ai_proxy_and_upstream_are_the_same_slot() {
+        let errors = ai_cfg(&format!("        upstream: declared_pool\n{AI_BLOCK}"))
+            .expect_err("two upstreams for one location");
+        assert!(
+            errors.iter().any(|e| e.contains("drop the `upstream` key")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn cache_and_compression_on_an_ai_location_are_refused() {
+        let errors = ai_cfg(&format!(
+            "{AI_BLOCK}        gzip: true\n        cache: true\n"
+        ))
+        .expect_err("both would break a stream");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`cache` on an AI endpoint")),
+            "{errors:#?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("text/event-stream")),
+            "{errors:#?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_key_env_warns_at_check_and_refuses_at_start() {
+        let var = "ORBWEB_TEST_UNSET_KEY_9F3C";
+        assert!(
+            std::env::var_os(var).is_none(),
+            "这一条依赖环境里没有 {var}"
+        );
+        let cfg = ai_cfg(
+            "        ai_proxy:\n          base_url: http://ai.internal.test:9999/v1\n          \
+             upstream_api_key_env: ORBWEB_TEST_UNSET_KEY_9F3C\n          client_api_key_env: ORBWEB_TEST_UNSET_KEY_9F3C\n",
+        )
+        .expect("预检不读进程环境,所以它要过");
+        let Report { errors, warnings } = cfg.validate();
+        assert!(errors.is_empty(), "{errors:#?}");
+        assert!(
+            warnings.iter().any(|w| w.contains(var)),
+            "check 要把它点出来: {warnings:#?}"
+        );
+        // 启动路径按同一份名单拒绝(`src/main.rs` 的 cmd_run)。
+        assert!(
+            cfg.ai_key_env_missing()
+                .iter()
+                .any(|m| m.contains(var) && m.contains("location #0")),
+            "{:?}",
+            cfg.ai_key_env_missing()
+        );
     }
 }
