@@ -439,8 +439,28 @@ mod tests {
         assert!(levels.allows("orbweb::pool::health", LevelFilter::Trace));
         assert!(!levels.allows("something::else", LevelFilter::Info));
     }
+
+    /// The ring is what the log page serves, and serving it produces body chunks, which is what
+    /// pingora and h2 log at `debug`. So the third-party debug of the transport layers has to stay
+    /// out of the ring or the page streams its own logging: the measured case is in `ring_worthy`.
+    #[test]
+    fn the_ring_keeps_our_debug_and_drops_the_per_chunk_noise() {
+        assert!(ring_worthy(Level::Debug, "orbweb::proxy"));
+        assert!(ring_worthy(Level::Trace, "orbweb"));
+        assert!(ring_worthy(Level::Debug, "access"));
+        assert!(ring_worthy(Level::Debug, "slow"));
+        assert!(!ring_worthy(Level::Debug, "h2::codec::framed_write"));
+        assert!(!ring_worthy(Level::Debug, "pingora_proxy::proxy_h1"));
+        assert!(!ring_worthy(
+            Level::Trace,
+            "pingora_core::protocols::http::v1::client"
+        ));
+        // Same targets, a level an operator reads: still in the ring.
         assert!(ring_worthy(
             Level::Warn,
             "pingora_core::services::listening"
         ));
+        assert!(ring_worthy(Level::Error, "pingora_proxy"));
+        assert!(ring_worthy(Level::Info, "h2::proto::streams::flow_control"));
+    }
 }
