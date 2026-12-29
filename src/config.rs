@@ -1850,21 +1850,20 @@ impl Config {
             if u.servers.is_empty() {
                 err(format!("upstream `{name}`: no servers"));
             }
-            let mut addrs: HashSet<SocketAddr> = HashSet::new();
+            // 域名后端只在这里判语法,不查 DNS:预检不能依赖外网(`orbweb check` 在一台断网的机器上
+            // 也得能验配置),真正的解析在建池与 reload 发布后端集合时发生,见 `src/dns.rs`。
+            let mut addrs: HashSet<String> = HashSet::new();
             for s in &u.servers {
-                match s.addr().parse::<SocketAddr>() {
+                match crate::dns::parse_server_addr(s.addr()) {
                     Ok(a) => {
-                        if !addrs.insert(a) {
+                        if !addrs.insert(a.to_config_string()) {
                             err(format!(
                                 "upstream `{name}`: duplicate server `{}`",
                                 s.addr()
                             ));
                         }
                     }
-                    Err(_) => err(format!(
-                        "upstream `{name}`: server `{}` must be a numeric IP:port",
-                        s.addr()
-                    )),
+                    Err(e) => err(format!("upstream `{name}`: {e}")),
                 }
                 if s.weight() == 0 || s.weight() > 1000 {
                     err(format!(
@@ -1876,6 +1875,17 @@ impl Config {
             if u.algorithm == LbAlgorithm::IpHash && u.servers.len() < 2 {
                 warnings.push(format!(
                     "upstream `{name}`: algorithm `ip_hash` with a single server"
+                ));
+            }
+            if u.servers.iter().any(|s| {
+                crate::dns::parse_server_addr(s.addr())
+                    .map(|a| a.is_name())
+                    .unwrap_or(false)
+            }) {
+                warnings.push(format!(
+                    "upstream `{name}`: a name in `servers` is resolved when the pool is built and \
+                     is not refreshed afterwards; a backend that changes its address needs a restart \
+                     (or a reload that rewrites this list) to come back"
                 ));
             }
             if u.tls && u.verify_cert && u.sni.as_deref().is_none_or(|sni| !valid_tls_name(sni)) {

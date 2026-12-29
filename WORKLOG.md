@@ -2916,3 +2916,57 @@ SSE 提前离开排空计数(`src/proxy.rs:1036-1043`)、带 `Authorization` 不
 若只在正常重启时重建,`ai_proxy` 的生效方式就是「正常重启」,要按实情写进 `docs/03` 的生效方式列。
 
 **没跑**:本轮无代码改动,只有 `docs/14`、`docs/README`、`docs/11` 三处文档;未跑构建与测试。
+### 6.108 后端可以写域名了:解析在建池时做,绝不把名字交给 `HttpPeer::new`
+
+AI 代理实现方案(6.107)的第 1 步前半。设计文档里那条「域名 Base URL 需要新增可控的 DNS 解析」在代码里
+有个具体的理由,不是偏好:`vendor/pingora-core/src/upstreams/peer.rs:718-722` 的 `HttpPeer::new` 是
+`address.to_socket_addrs().unwrap()` —— 域名走到那里就是**在 async worker 上做阻塞 getaddrinfo**,
+并且解析失败**直接 panic**。所以本轮自己解析,交给连接层的永远是数字地址。
+
+#### 改了什么
+
+- 新增 `src/dns.rs`:`parse_server_addr` 只收 `host:port` / `[ipv6]:port`(不写 scheme、不写路径、
+  **端口必须写**;裸 IPv6 必须加方括号,因为 `2001:db8::1:8080` 本身就是一个合法 IPv6 地址,把最后一段
+  当端口是猜),`resolve` 数字地址走快路径、域名解析后排序去重(同一份配置每次得到同一个后端顺序,
+  否则一次重启换了 A 记录顺序就会让一致性哈希把所有键重新分布一遍)。
+- `src/pool.rs::expand_servers`:建池与 reload 发布后端集合时把列表展开成数字 `Backend`,一个域名解析出
+  N 个地址就是 N 个后端、各带配置里的权重;主机名绝不进 `Backend::new_with_weight`。
+- `src/config.rs` 校验改成按新语法判,**不查 DNS**(预检不能依赖外网);去重键从 `SocketAddr` 换成规范化
+  字符串(域名小写);配置里出现域名时给一条明确告警:解析只在建池时发生、**之后不刷新**。
+- `orbweb check` 与启动的分工写进 `docs/03`:`check` 过仍可能启动时解析失败,那时是
+  `upstream \`app\`: resolving \`host\`: failed to lookup address information: …` + 非零退出,不是 panic。
+
+**本轮没做**:按 TTL 的后台刷新、旧地址时限、解析失败/地址年龄的指标 —— 它需要一条「只换后端集合」的
+发布路径(`PreparedPools::commit_inner` + `Pools::refresh` + `Pools::generation()`,`Pools` 已经握着
+runtime 句柄,可以原地换 `PoolGeneration` 而不走整轮 reload),记在 `docs/14` 的「第 1 步的落地进度」。
+先删掉了一个还没人调用的 `resolve_async`(clippy 的 dead-code 把它抓出来了),等刷新服务落地时连着调用方一起加。
+
+#### 顺带核实/量到的两件事
+
+- **`ai_proxy` 的生效方式是正常重启,不是 reload**:`Pools::prepare` 对没见过的上游名直接拒绝
+  (`upstream \`X\` is new; restart the process to apply`,`src/pool.rs:779-785`),上游组只在启动时由
+  `build_pools` 建,之后 reload 只换已有组的后端集合。6.107 留的那个「要先确认」的问题就此答掉,已按实情
+  写进 `docs/14`(不是 bug,但 `docs/03` 的生效方式列将来不能写「热加载」)。
+- **双栈机器上 `localhost` 是两个后端**:容器实测池日志 `upstream \`named\`: 2 backend(s)`(`127.0.0.1` 与
+  `::1`)。后端只监听单栈时另一半每次连上都失败,默认 `retries: 2` 兜得住请求,但会在访问日志与
+  `orbweb_upstream_attempts_total` 上留痕 —— 写进 `docs/03` 的一条 note。
+
+#### 验证
+
+`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings`
+0 lint;`cargo test --offline --locked` **394 passed / 0 failed**(macOS,基线 383 + 本轮 11 条);
+容器 `cargo test --offline --locked --bin orbweb` **397 passed / 0 failed**(基线 386 + 11);
+容器 `cargo build --release` 过,端到端用的是这个 release 二进制。
+
+容器端到端(`servers: ["localhost:<端口>"]` 指向一个 python 上游):
+
+- `check` 打出「不刷新」告警 ✓
+- `curl` 经域名后端拿到 `named-backend-ok` ✓,池日志 `2 backend(s)` ✓
+- 坏名字 `no-such-host.invalid:80` 启动 → `orbweb: upstream \`named\`: resolving \`no-such-host.invalid\`:
+  failed to lookup address information: Name or service not known`,**退出码 1,无 panic** ✓
+
+新单测 11 条:`dns` 7 条(数字地址不解析、大小写归一、十种含糊写法各自点名、裸 IPv6 要方括号、
+localhost 回环、`.invalid` 失败有消息),`pool` 4 条(域名展开成数字后端、回退 SNI 是名字、
+解析失败拒绝建池而不是 panic、权重落到该域名的每个地址)。
+
+**没跑**:部署机真机;`tmp/` 那套端到端夹具(本轮只跑了新写的域名后端专项脚本)。

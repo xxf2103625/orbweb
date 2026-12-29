@@ -122,6 +122,24 @@ sites:
 
 首批不做的仍然不做:模型名映射、多供应商切换、计费与配额、供应商专有认证、协议转换、跟随重定向、任何自动重试。
 
-:::note 实现第一步就要确认的一件事
-第 2 步把 `ai_proxy` 编译成「内部上游组」时,要确认 `runtime.pools` 在 reload 后会跟着 `sites:` 重建(它现在是由 `upstreams:` 编译来的)。如果 pools 只在正常重启时重建,那 `ai_proxy` 的生效方式就是「正常重启」而不是 reload —— 这是**文档口径**问题不是 bug,但必须按实情写进 `docs/03` 的生效方式列,不能沿用「reload 即可」。
+:::important 生效方式已核实:新增 `ai_proxy` 是**正常重启**,不是 reload
+`Pools::prepare` 在 reload 时对没见过的上游名直接拒绝 —— `upstream \`X\` is new; restart the process to apply`(`src/pool.rs:779-785`),上游组只在启动时由 `build_pools` 建,之后 reload 只换已有组的后端集合。所以「给某个 location 加一条 `ai_proxy`」或「换它的 `base_url` 主机」都要正常重启才能生效。这不是 bug,但必须按实情写进 `docs/03` 的生效方式列,不能沿用「reload 即可」。
+:::
+
+### 第 1 步的落地进度(2026-12-31)
+
+第 1 步拆成两半,先落的是**能用**的那一半:
+
+- **已落**:`servers` 收 `host:port`(含 `[ipv6]:port`),`src/dns.rs` 负责语法与解析,`pool.rs::expand_servers`
+  在建池与 reload 发布时把域名展开成排序去重的数字后端 —— 主机名绝不进 `Backend::new_with_weight`,
+  因此绝不碰 `HttpPeer::new` 那条 `unwrap()`。`orbweb check` 只判语法不查外网;配置里出现域名时 `check`
+  会告警说「不会自动刷新」。
+- **未落(第 1 步后半)**:按 TTL 的后台刷新、旧地址时限、解析失败与地址年龄的指标。落它之前需要一条
+  「只换后端集合」的发布路径:现成的形状是 `PreparedPools::commit_inner` + `Pools::refresh` +
+  `Pools::generation()`,而 `Pools` 已经握着 runtime 句柄(`bind_runtime`,`src/pool.rs:745-750`),
+  所以刷新可以自己在原地换 `PoolGeneration`,不必走整轮 reload。
+
+:::warning 未落的那半之前,域名后端有一个已知代价
+换 IP 不会自动跟上(要重启或改一次 `servers:`)。对 DNS 轮询式的多地址服务,启动时拿到的那批地址会一直
+用到重启为止 —— 健康检查会把死地址摘掉,但不会补新地址。这一条写在 `docs/03` 的告警块里。
 :::

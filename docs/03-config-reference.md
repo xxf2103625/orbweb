@@ -179,7 +179,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
-| `servers` | 条目列表 | `[]` | 空 → error `no servers`;见下 | **热加载** |
+| `servers` | 条目列表 | `[]` | 空 → error `no servers`;地址可写数字 `IP:port`,也可写 `域名:端口`(见下) | **热加载** |
 | `algorithm` | `round_robin` \| `random` \| `ip_hash` \| `least_conn` | `round_robin` | 只有这四个值,没有 `weighted`;单后端配 `ip_hash` 只 warn | 正常重启 |
 | `tls` | bool | `false` | 与后端讲 TLS | 热加载 |
 | `sni` | 字符串 | 未配 | TLS 校验启用时须显式配置有效 DNS 名称;明文连接配置它会告警 | 热加载 |
@@ -203,15 +203,41 @@ servers:
   - "10.0.0.11:8080"            # 等价于 weight: 1
   - addr: "10.0.0.12:8080"
     weight: 3
+  - "backend.internal:8080"     # 域名后端:建池时解析成它当前的全部地址
 ```
 
 | 写法 | 字段 | 默认 | 校验 |
 | --- | --- | --- | --- |
-| 字符串 | 整个条目 = `addr` | — | 必须是数字 `IP:port`;同池内地址重复 → error |
+| 字符串 | 整个条目 = `addr` | — | 数字 `IP:port`,或 `域名:端口` / `[ipv6]:端口`;同池内地址重复 → error |
 | 映射 | `addr` | 必填 | 同上 |
 | 映射 | `weight` | `1` | `1..=1000`,越界(含 `0`)→ error |
 
-没有域名(必须能 `parse::<SocketAddr>()`)、没有 unix 套接字、没有备份后端(`backup`)、没有 `max_conns`。`weight` 由 `round_robin` 与 `random` 直接生效,`ip_hash` 按 ketama 虚拟点分布。
+**域名后端**:形状只收 `host:port` —— 不写 scheme、不写路径、**端口必须写**(HTTP 80 还是 HTTPS 443 取决于
+`tls:`,猜错就是连到一台不相干的机器)。裸 IPv6 必须加方括号(`[::1]:8080`),因为 `2001:db8::1:8080`
+本身就是一个合法 IPv6 地址,把最后一段当端口是猜。
+
+解析发生在**建池与 reload 发布后端集合时**,不在请求路径上,也不在 `orbweb check` 里(预检不查外网,
+断网的机器也要能验配置 —— 代价是 `check` 过了仍然可能在启动时因为解析不出来而失败,那时会打
+``upstream `app`: resolving `host`: failed to lookup address information: …`` 并以非零码退出,不是 panic)。
+一个域名解析出几个地址就是几个后端,各自带这里写的 `weight`;地址顺序排过序,
+所以同一份配置每次得到同一个后端顺序(不然一次重启换了 A 记录顺序就会让一致性哈希把所有键重新分布一遍)。
+:::note 双栈机器上的 `localhost` 是两个后端
+实测容器里 `localhost:端口` 解析出 `127.0.0.1` 与 `::1`,于是池里有 **2 个后端**;后端只监听其中一个时,
+另一半每次连上都失败(默认 `retries: 2` 会兜住请求,但会在访问日志与 `orbweb_upstream_attempts_total`
+上留下痕迹)。只监听单栈的服务请把地址写成那一个具体地址,或者用只解析单栈的名字。
+:::
+
+`tls: true` 而没写 `sni:` 时,回退 SNI 就是这个主机名(`src/pool.rs:247-249`)。但注意 `verify_cert`
+默认是开的,而校验仍然要求**显式写一个 DNS `sni:`**(见下面错误表),所以域名后端要证书校验还是得把
+`sni:` 写出来 —— 这条规则是在「后端只能是数字地址」的年代定的,放宽它属于另一个决定。
+
+:::warning 域名后端不会自动刷新
+解析出的地址之后**不再重新解析**:后端换了 IP,要重启(或改一次这份 `servers:` 触发 reload)才回得来。
+配置里出现域名时 `check` 会明确告警说这件事。要「按 TTL 刷新 + 旧地址有时限」得等下一轮(见
+[14-ai-api-proxy.md](14-ai-api-proxy.md) 的实现方案第 1 步的后半)。
+:::
+
+没有 unix 套接字、没有备份后端(`backup`)、没有 `max_conns`。`weight` 由 `round_robin` 与 `random` 直接生效,`ip_hash` 按 ketama 虚拟点分布。
 
 ### `health_check`
 
@@ -506,9 +532,12 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | `connection_read_buffer` 小于 1024 字节 | ``listen `web`: `connection_read_buffer` must be at least 1024 bytes, `512` is 512`` |
 | upstream 没有后端 | ``upstream `app`: no servers`` |
 | 同池内后端地址重复 | ``upstream `app`: duplicate server `10.0.0.11:8080` `` |
-| 后端地址不是数字 `IP:port` | ``upstream `app`: server `backend.internal:8080` must be a numeric IP:port`` |
+| 后端地址少了端口 | ``upstream `app`: server `backend.internal` needs a `:port` (port 0 is not usable)`` |
+| 后端地址写了 scheme | ``upstream `app`: server `https://backend.internal:8080` must be `host:port` without a scheme`` |
+| 裸 IPv6 没加方括号 | ``upstream `app`: server `::1:8080` looks like an IPv6 literal; write it as `[::1]:8080` `` |
+| 域名解析不出地址(建池时) | ``upstream `app`: resolving `backend.internal`: No such host is known`` |
 | `weight` 越界 | ``upstream `app`: weight must be 1..=1000, got 0`` |
-| `verify_cert` 而无显式 `sni` | ``upstream `app`: `verify_cert` needs an explicit `sni` to check against`` |
+| `tls` + `verify_cert` 而没有可用的 `sni` | ``upstream `app`: TLS certificate verification is now enabled by default; configure a DNS `sni` matching the certificate before upgrading`` |
 | `retries` 越界 | ``upstream `app`: `retries` must be 0..=10`` |
 | 某个超时为 0 | ``upstream `app`: `connect_timeout` must be > 0``(`read_timeout`/`write_timeout` 同形) |
 | 探针周期太短 | ``upstream `app`: health check `interval` must be >= 100ms`` |

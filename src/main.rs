@@ -9,6 +9,7 @@ mod admin;
 mod cache;
 mod config;
 mod configdocs;
+mod dns;
 mod edit;
 mod filecache;
 mod fswatch;

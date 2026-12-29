@@ -784,22 +784,14 @@ impl Pools {
                     "upstream `{name}` is new; restart the process to apply"
                 )]);
             };
-            let mut backends: BTreeSet<Backend> = BTreeSet::new();
-            let mut errors = Vec::new();
-            for s in &u.servers {
-                match Backend::new_with_weight(s.addr(), s.weight()) {
-                    Ok(b) => {
-                        backends.insert(b);
-                    }
-                    Err(e) => errors.push(format!("upstream `{name}`: {}: {e}", s.addr())),
+            // 同一条展开路径:reload 换后端列表时,域名也是在这里解析的(而不是在请求路径上)。
+            let backends = expand_servers(name, u).map_err(|errors| {
+                if errors.is_empty() {
+                    vec![format!("upstream `{name}`: no usable backend")]
+                } else {
+                    errors
                 }
-            }
-            if backends.is_empty() {
-                errors.push(format!("upstream `{name}`: no usable backend"));
-            }
-            if !errors.is_empty() {
-                return Err(errors);
-            }
+            })?;
             let mut opts =
                 UpstreamOptions::new(u).map_err(|e| vec![format!("upstream `{name}`: {e}")])?;
             let old = group.options();
@@ -974,26 +966,68 @@ impl PreparedPools<'_> {
     }
 }
 
+/// 把配置里的后端列表展开成 pingora 的 `Backend`。
+///
+/// 数字地址原样用;域名在这里解析成它**当前**的全部地址(排序去重,所以同一份配置每次得到同一个
+/// 后端顺序 —— 否则一次重启换了 A 记录的顺序就能让一致性哈希把所有键重新分布一遍)。一个域名解析出
+/// N 个地址就是 N 个后端,各自带配置里写的权重。
+///
+/// 绝不允许把主机名交给 `Backend::new_with_weight`(它下面就是 `HttpPeer::new` 那条
+/// `to_socket_addrs().unwrap()`,见 `src/dns.rs` 顶部):解析必须在这里做完并且已经变成数字。
+///
+/// 解析发生在建池与 reload 发布时,不在请求路径上,也不在 `orbweb check` 里(预检不查外网)。
+/// 解析出的地址之后不会自动刷新,这一条由 `Config::validate` 的告警说给操作者。
+fn expand_servers(name: &str, u: &UpstreamConfig) -> Result<BTreeSet<Backend>, Vec<String>> {
+    let mut backends: BTreeSet<Backend> = BTreeSet::new();
+    let mut errors: Vec<String> = Vec::new();
+    for s in &u.servers {
+        let addr = match crate::dns::parse_server_addr(s.addr()) {
+            Ok(a) => a,
+            Err(e) => {
+                errors.push(format!("upstream `{name}`: {e}"));
+                continue;
+            }
+        };
+        let addrs = match crate::dns::resolve(&addr) {
+            Ok(a) => a,
+            Err(e) => {
+                errors.push(format!("upstream `{name}`: {e}"));
+                continue;
+            }
+        };
+        for a in addrs {
+            let text = a.to_string();
+            match Backend::new_with_weight(&text, s.weight()) {
+                Ok(b) => {
+                    backends.insert(b);
+                }
+                Err(e) => errors.push(format!("upstream `{name}`: {a}: {e}")),
+            }
+        }
+    }
+    if errors.is_empty() && backends.is_empty() {
+        errors.push(format!("upstream `{name}`: no usable backend"));
+    }
+    if errors.is_empty() {
+        Ok(backends)
+    } else {
+        Err(errors)
+    }
+}
+
 /// Build every pool and register a background health-check service per pool.
 pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<String>> {
     let mut errors = Vec::new();
     let mut groups: BTreeMap<String, Arc<UpstreamGroup>> = BTreeMap::new();
 
     for (name, u) in &cfg.upstreams {
-        let mut backends: BTreeSet<Backend> = BTreeSet::new();
-        for s in &u.servers {
-            match Backend::new_with_weight(s.addr(), s.weight()) {
-                Ok(b) => {
-                    backends.insert(b);
-                }
-                Err(e) => errors.push(format!("upstream `{name}`: {}: {e}", s.addr())),
+        let backends = match expand_servers(name, u) {
+            Ok(b) => b,
+            Err(e) => {
+                errors.extend(e);
+                continue;
             }
-        }
-        if backends.is_empty() {
-            errors.push(format!("upstream `{name}`: no usable backend"));
-            continue;
-        }
-
+        };
         let opts = match UpstreamOptions::new(u) {
             Ok(opts) => opts,
             Err(e) => {
@@ -1352,6 +1386,58 @@ mod tests {
     use pingora::lb::selection::RoundRobin;
     use pingora::upstreams::peer::Peer as _;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_named_backend_becomes_its_resolved_numeric_addresses() {
+        let u = upstream("servers: [localhost:8080]");
+        let backends = expand_servers("named", &u).expect("localhost resolves anywhere");
+        // 交给 pingora 的必须是数字地址:主机名一路走到 `HttpPeer::new` 就是拿 panic 赌解析。
+        // `Backend::addr` 是 pingora 自己的 SocketAddr 枚举,能 parse 回 std 的就一定是数字形式。
+        let numeric: Vec<std::net::SocketAddr> = backends
+            .iter()
+            .map(|b| {
+                b.addr
+                    .to_string()
+                    .parse()
+                    .expect("a numeric address, never a name")
+            })
+            .collect();
+        assert!(!numeric.is_empty());
+        for a in &numeric {
+            assert_eq!(a.port(), 8080, "the configured port survives");
+            assert!(a.ip().is_loopback(), "{a}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_the_fallback_sni_for_peers_that_do_not_set_one() {
+        // `UpstreamOptions` 的回退 SNI 取第一个后端去端口;写成域名时它终于是一个名字而不是 IP。
+        // (`Config::validate` 另有规矩:`verify_cert` 打开时仍要求显式 `sni:`,那是校验层的事。)
+        let u = upstream("servers: [localhost:8080]\ntls: true");
+        let opts = UpstreamOptions::new(&u).expect("options");
+        assert_eq!(opts.sni, "localhost", "the fallback SNI is the name");
+    }
+
+    #[test]
+    fn an_unresolvable_name_refuses_the_pool_instead_of_panicking() {
+        let u = upstream("servers: [no-such-host.invalid:443]");
+        let errors = expand_servers("gone", &u).expect_err(".invalid must not resolve");
+        assert!(
+            errors.iter().any(|e| e.contains("no-such-host.invalid")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn the_weight_of_a_name_carries_onto_every_address_it_resolves_to() {
+        let u = upstream("servers:\n  - addr: localhost:8080\n    weight: 7");
+        let backends = expand_servers("weighted", &u).expect("localhost resolves");
+        assert!(
+            backends.iter().all(|b| b.weight == 7),
+            "{:?}",
+            backends.iter().map(|b| b.weight).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn collection_keeps_new_and_reused_active_slots_visible() {
