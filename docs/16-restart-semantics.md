@@ -171,4 +171,4 @@ A 的部分,部署机(数字见 §8):
 | 80 | 同上一并失败 | 75 次:74×301 + 1 次连上无响应,**0 次被拒** |
 | 空窗里那条连接 | 直接被拒 | 排队,最慢 0.54 s 后正常答 |
 
-同一次改动顺带核对:`systemctl reload`(SIGHUP)不受影响,重启后仍是单进程、`MainPID` 与 pid 文件一致,`journalctl -p warning` 无新增条目。
+同一次改动顺带核对:`systemctl reload`(SIGHUP)不受影响,重启后仍是单进程、`MainPID` 与 pid 文件一致;`journalctl -u orbweb -p warning` 里 orbweb 自己没有新增条目(唯一的两条是 systemd 记那次故意 `kill -9` 的,见 §7 崩溃路径)。
