@@ -1999,6 +1999,7 @@ async fn respond_typed(
         }
     }
     header
+        .append_header(header::CONTENT_TYPE, content_type)
         .ok();
     header
         .append_header(header::CONTENT_LENGTH, body.len().to_string())
