@@ -2213,3 +2213,34 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   (`services/listening.rs:361` `Failed to build listeners`)。**先前两次「升级进程 25 s 不退」的错判就是这么来的**:
   副本名不对 → 冷启动 → 30 s 绑定重试(还把 pid 文件改成了自己,于是后面几次也一起冷启动)。把副本
   `cp` 成 `/tmp/oldbin/orbweb` 之后 A/B 立刻干净。
+
+### 6.96 `--upgrade` 谈不成交接又抢不到端口:立刻报错,不再 30 秒后 panic
+
+- **是什么**(TODO「未修小问题」那条的落地):接棒进程的二进制名与运行中那个不同(拿备份名
+  `orbweb.prev-*` 启动是最容易踩的来路),`reload::same_program` 判「not an orbweb」→ 交接作废 → 它去自己
+  绑口 → 端口正被运行中那个占着。改前:pingora 的 `bind_tcp` 每秒重试一次、30 次后在
+  `services/listening.rs:361` 抛 `Failed to build listeners`,**而且 panic 落在服务工作线程里、主线程还在跑,
+  进程不退出**,留下一个占着 pid 文件的僵尸。
+- **改**(`src/main.rs` 的 `build_launch`):preflight 的端口探针从「只有 `--test`」扩到「`--test`,或
+  `--upgrade` 且已判定没有可交接的对象」—— 后者就是要自己绑口,绑不上必须在动手前知道;这条路上等待
+  没有意义(占着端口的那个活着,没人会去停它)。报错补一句可操作的:先停掉占端口的进程,或者用与运行中
+  那个**同名**的二进制启动让 fd 能交接。边界:认出前手时绝不探针(端口本来就该被前手占着,fd 由它递);
+  `--test --upgrade` 仍不绑口;socket activation 递来监听 fd 时不探针;不带 `--upgrade` 的普通冷启动不动
+  (那里等 30 秒常常能等到前手排空退出,是有用的)。
+- **现场 A/B**(部署机,夹具监听 `127.0.0.1:18099`,前手活着):
+  | 接棒进程 | 结果 |
+  | --- | --- |
+  | 改前 `b25757d1…` | 29 行 `is in use, will try again` + 1 行 `panicked … Failed to build listeners`,**进程不退**(最后被我 kill,累计 400 s) |
+  | 改后 `2b0a1ff8…` | **0 秒退 1**,0 行重试、0 行 panic;两句可操作的话:`listen a: bind 127.0.0.1:18099: Address already in use (os error 98)` 与 `--upgrade: nothing was taken over from …, and binding fresh is not possible …`;前手继续应答,无残留进程 |
+  同一轮里另外三条边界(改后):`--test --upgrade`(有前手)退出码 0、0 行绑定重试;普通 `--test` 撞占用端口
+  退出码 1 并报 `bind …`;杀掉前手后 `--upgrade` 无前手 → 冷启动绑上并开始应答(fixture 无后端所以 502)。
+  **改前那一轮的第 2/3/4 步作废**:我为了脱困中途 `pkill -f "run -c /tmp/tf"`,把前手一起杀了,那三步是在
+  端口已空的情况下跑的(所以它们当时报退出码 0)。
+- **回归**:`cargo fmt --check` 干净、`clippy --locked --all-targets --all-features -- -D warnings` 无告警、
+  `cargo test --locked --all-features` **366/366**;部署机 `deploy/ci_e2e.py` **退出码 0**,其中两条正是
+  `Linux upgrade drains the old process while both listeners and in-flight requests continue` 与
+  `cold --upgrade binds fresh; --test --upgrade leaves the running process alone`。
+- **上线**:二进制 `b25757d19634dfc5` → **`2b0a1ff81ef82d73`**(备份 `orbweb.prev-20261230-0210`),
+  `service=active`、单进程、`www 200` / `ws80 301`。
+- **顺手记下、未修**:pingora 的 `Failed to build listeners` panic 之后进程不退出(见上)。所以不带
+  `--upgrade` 的普通冷启动撞上端口占用时,仍是「30 秒 + panic + 僵尸」。已进 TODO。

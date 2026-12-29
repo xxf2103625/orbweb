@@ -408,9 +408,12 @@ orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
 
 **接棒进程的二进制必须与运行中那个同名。** `--upgrade` 先认「pid 文件里那个进程是不是同一个 orbweb」,判据是
 `/proc/<pid>/exe` 的**文件名**(`reload.rs::same_program`)。用备份名(如 `orbweb.prev-20261230-0112`)启动接棒进程,
-它会告警 `… is not an orbweb: nothing to upgrade from`,然后**按冷启动去绑端口** —— 旧进程还占着端口时就是
-30 秒绑定重试再 `Failed to build listeners` panic(TODO 基线表里那条「端口重复 = 延迟 30 s 的 panic」),而且它会把
-pid 文件改成自己,后面几次一起跟着冷启动。要做新旧版本的对照实验,先把旧版本 `cp` 成一个叫 `orbweb` 的路径。
+它会告警 `… is not an orbweb: nothing to upgrade from`,然后想按冷启动去绑端口 —— 而端口正被运行中那个占着,于是
+**立刻**失败:先一句 `listen <id>: bind <addr>: Address already in use`,再一句 `--upgrade: nothing was taken over
+from <pid 文件>, and binding fresh is not possible …`,退出码 1。实测(2026-12-30)**0 秒退 1、0 行绑定重试、0 行
+panic**,运行中的那个不受影响。改之前这里是 29 行 `is in use, will try again` 然后 `Failed to build listeners`
+panic,而且 **panic 之后进程不退出**(panic 落在服务工作线程里,主线程还在跑),等于留一个占着 pid 文件的僵尸。
+要做新旧版本的对照实验,先把旧版本 `cp` 成一个叫 `orbweb` 的路径。
 
 ### systemd 监管下的二次交接
 
@@ -579,7 +582,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | `X-Cache: STALE` | 条目已过期但还在窗口里,于是直接回旧 body:上游慢(`stale-while-revalidate`,同时有一个请求在后台重新拉),或上游报错(`stale-if-error`,这一次没有后台刷新,客户端拿到的就是旧的) | 不是错误,是故意的降级。两个窗口的数值都是上游的 `Cache-Control` 优先、location 的 `stale_while_revalidate`/`stale_if_error` 兜底;`must-revalidate`/`proxy-revalidate`/`s-maxage` 会把它们关掉。上游挂了却拿到 502,就是这条 URL 不在 `stale-if-error` 窗口里(或进程刚重启过,而 `server.cache.dir` 没配 —— 纯内存的存储重启即空)。要立刻见到新内容就 `POST /cache/purge`(见上面 [Admin API](#admin-api))。 |
 | reload 后配置没变 | 结构指纹不匹配,整次被拒 | 看 error log 的 `reload failed, keeping the running configuration: …`,按点名的项正常重启或在 Linux 使用 `--upgrade`,见升级章节的风险与兼容边界。 |
 | 证书快到期了却没续上,`GET /certs` 的 `pending.error` 是 `… the CA did not answer within 1m` | CA 连上了却不回话:DNS 切过去被黑洞的地址、吞掉 socket 的出口代理、被压垮的私有 CA。每一次 CA 请求都有期限(单发 60s,两个轮询调用 240s) | 超时算一次失败,进退避(60s 起、封顶 6h),旧证继续服务,`pending.retry_in_secs` 说下一轮什么时候试。要查的是出口网络与 `ca` / `ca_root`,不是配置写法,见 [08-tls-acme.md](08-tls-acme.md) |
-| 启动卡约 30 秒后 panic | 端口被别的进程占着:pingora 的 `bind_tcp` 对 `EADDRINUSE` 重试 30×1s,然后在服务里 panic,此时别的 listener 已经在收流量 | 先 `orbweb run -c ... --test`,它自己会逐个试绑并报 `listen <id>: bind <addr>: Address already in use`。`check` 不绑端口,查不出这个。 |
+| 启动卡约 30 秒后 panic | 端口被别的进程占着:pingora 的 `bind_tcp` 对 `EADDRINUSE` 重试 30×1s,然后在服务里 panic,此时别的 listener 已经在收流量 | 先 `orbweb run -c ... --test`,它自己会逐个试绑并报 `listen <id>: bind <addr>: Address already in use`。`check` 不绑端口,查不出这个。`--upgrade` 谈不成交接时也是这一类,但它不等 30 秒:立刻报同样的 `bind …` 再退非零(见交接一节)。 |
 | `check` 通过但起不来 | 端口占用、证书文件权限、`pid_file` 目录不可写 | 用 `--test`;`ProtectSystem=strict` 下确认路径在 `ReadWritePaths` 里。 |
 | reload 被拒 `cannot write <入口文件>.probe: Read-only file system` 或 `Permission denied` | 配置目录对服务用户不可写:`ProtectSystem=strict` 把 `/etc` 挂成只读,或者目录属主是 root 而进程跑在 `User=orbweb` 下 | 把配置目录加进 `ReadWritePaths` 并让它对服务账号可写(见 systemd 一节)。`check`、启动日志与 `orbweb reload` 的退出码现在都会说出这件事,但测的是**跑这条命令的那个用户**:root 手跑通过,不代表 `User=orbweb` 的服务写得进去 |
 | 静态站点全 404,`root` 指向 `/home/...` | unit 的 `ProtectHome=true` 给服务看到的是空的 `/home` | 改 `ProtectHome=read-only`;`check` 会先 warn(见 systemd 一节),确认方式是 `systemctl edit` 加一行 `ProtectHome=false` 再请求一次 |
