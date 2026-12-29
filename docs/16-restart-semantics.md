@@ -79,6 +79,8 @@ nginx 就是这个形状:老 worker 停止接受新连接、把手上的请求�
 
 **D 紧急旁路(不当默认)。** pingora 已把 `SIGINT` 映射成 `FastShutdown`:不睡 grace、runtime 收尾 0 秒、**也不发 shutdown 广播** → `src/onexit.rs` 的日志排空根本不跑。所以「立即停」在 supervisor 侧就是 `systemctl kill --signal=SIGINT orbweb`,服务侧可给 `orbweb stop --now`,文档要写清丢什么(缓冲的访问行、在途请求)。systemd 侧**没有 `StopSignal=`**,想改默认只能动 `KillSignal=` / `RestartKillSignal=`(v244+),那是语义倒挂,不推荐。
 
+**实测(部署机,`Restart=on-failure` + `RestartSec=2s`):`systemctl kill` 停不住服务。** journald `short-precise`:`48.061260` 发 SIGINT → `48.063785` orbweb 记 `SIGINT received, exiting` → `48.093011` systemd `Deactivated successfully.`(退出码 0)→ `48.761511` systemd 又 `Starting orbweb.service`。两件事要记:① **32 ms 就退完了**(对照 SIGTERM 的 40 ms 排空,快是快,代价是没排空);② `kill` 不是 stop job,进程一退 systemd 就按重启策略把它拉回来,而且这一跳只隔 **0.70 s**(比 `RestartSec=2s` 还短)。所以「立即停」之后要么紧接 `systemctl stop`,要么它自己带着新进程回到端口上 —— 写进 `docs/05` 的排障口径,别把 `kill` 当停机用。
+
 **E 管理会话。** 任何新进程都要重登(会话在进程内存,`docs/05` 已记)。跨进程会话是独立议题,进 `TODO.md`。
 
 ## 5. 实现前要先定的
@@ -88,7 +90,7 @@ nginx 就是这个形状:老 worker 停止接受新连接、把手上的请求�
 3. 自动交接与 `Restart=on-failure` 的交互:崩溃重启时 pid 文件里是**死进程**,必须走正常启动 —— 今天 `--upgrade` 遇到「没有可交接对象」是**拒绝启动**并提示(`src/main.rs:457`),auto 语义要反过来:降级为正常启动并 warn 一条。
 4. 交接窗口里短暂双进程:systemd 只看它起的进程,但 `ss -ltnp` 会短暂出现两个进程持有同一组口(交接期 `admin ... still held` 那 14 条日志就是这件事),要确认监控与告警不会误判。
 5. 管理口不参与 fd 交接,旧进程排空到一半才放手(实测 3–6 s;等待上限已改成 `grace_period + shutdown_drain + 5 s`,它是上限不是固定等待,旧进程一松手就绑上)。空窗本身要等 A 或把管理口接进 fd 交接才能消掉。
-6. `systemctl kill --signal=SIGINT` 之后 `Restart=on-failure` 会不会把服务在 2 秒后拉起来 —— 规范说 restart 的抑制只覆盖「systemd 自己的 stop/restart 操作」,`kill` 不在里面,所以要看退出码。**未实测**,写进文档前必须先量。
+6. `systemctl kill --signal=SIGINT` 之后 `Restart=` 会不会把服务拉起来 —— **已实测(§4-D):会**,退出码是 0(`Deactivated successfully`)也照样拉,而且隔 0.70 s 就拉,不等 `RestartSec=2s`。
 7. ~~`reload-or-restart` 对本单元永远只 reload~~ —— 已写进 `docs/05` 的 systemd 一节。
 
 ## 6. C2 的实现与实测(2026-12-29)
@@ -142,7 +144,7 @@ A 的部分,部署机(数字见 §8):
 
 - ✓ 对 443/80 密探测,`systemctl restart` 全程 **0 次连接失败**(改前 7 次 `ConnectionRefused`)、0 次被硬切;
 - ◐ 「0 次 5xx」没做到:每次 restart 每口仍有 1 次拿到 `503` 或连上无响应 —— 老进程在停接受的最后一瞬把连接接走了又随排空关掉,与端口关不关无关(`src/proxy.rs` 里静态文件那次 `spawn_blocking` 被取消就是那个 503)。要消它得让老进程**先停接受再排空**,是另一件事;
-- ○ 崩溃路径(§5 第 3 条):装了 socket unit 之后 `Restart=on-failure` 拉起的新进程同样拿继承 fd,不涉交接 —— **未实测**;
+- ✓ 崩溃路径(§5 第 3 条):`kill -9` 主进程 → 0.08 s 消失、**2.16 s** 后 systemd 拉起新进程,新进程照旧从继承 fd 起来(journal 里那句 `socket activation: listening on 2 socket(s)` 在),不试交接、不报 EADDRINUSE,`journalctl -p warning` 0 条。崩溃那 2.1 s 里每 20 ms 探测 12 次:**0 次 `ConnectionRefused`**(没装 socket unit 时这 2 秒全是拒),2 次排队超时、1 次连上无响应(被杀之前已经接走的那条)、9 次 200,最慢成功 0.559 s;
 - ○ 管理口重登:管理口不接 socket unit,重启后仍要重登(现状不变),**未实测**。
 
 ## 8. A 的实现与实测:socket activation(2026-12-29)

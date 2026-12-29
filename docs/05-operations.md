@@ -435,7 +435,7 @@ TimeoutStopSec=45s
 - `ExecReload=/bin/kill -HUP $MAINPID`:`systemctl reload orbweb` 直接给主进程发 `SIGHUP`,**不读 pid 文件**,因此不受 pid 文件路径影响。unit 的注释也说明:等价的 `orbweb reload -c ...` 会先校验文件再发信号,所以 `ExecStartPre` 不需要为 reload 兜底。
 - `ExecStartPre` 跑 `check`:配置坏了根本起不来,`Restart=on-failure` 也就不会反复重启刷日志。
 - `KillSignal=SIGTERM` 是优雅停机:停止接受新连接并等待存量请求排空。等待现在是**条件等** —— 在途计数归零就提前结束,所以空闲时 `systemctl stop` 是几十毫秒而不是睡满 grace;`TimeoutStopSec=45s` 仍要明显大于 `server.grace_period + server.shutdown_drain`,否则 systemd 会在排空中途 `SIGKILL`。
-- **`systemctl reload-or-restart` 对本 unit 永远只 reload**:unit 有 `ExecReload=`,systemd 认为它可 reload,于是 `reload-or-restart` 走 reload 那一支 —— 配置与站点改了,**换上的新二进制不会生效**。要换二进制就明确 `systemctl restart` 或走交接。另外 `systemctl kill` 不是 stop job,不在 `Restart=` 的抑制范围内,`Restart=on-failure` 下它可能很快被拉起(未实测)。
+- **`systemctl reload-or-restart` 对本 unit 永远只 reload**:unit 有 `ExecReload=`,systemd 认为它可 reload,于是 `reload-or-restart` 走 reload 那一支 —— 配置与站点改了,**换上的新二进制不会生效**。要换二进制就明确 `systemctl restart` 或走交接。另外 **`systemctl kill` 停不住服务**:`kill` 不是 stop job,进程一退 systemd 就按重启策略拉回来 —— 实测 `systemctl kill --signal=SIGINT orbweb` 之后 32 ms 退完(`Deactivated successfully`,退出码 0),**0.70 s 后 systemd 就把它重新拉起**,连 `RestartSec=2s` 都没等到。要真停就接着 `systemctl stop`。
 - 降权靠 `User=`/`Group=`(见「前台与 daemon」),不靠 `server.user`/`server.group`。
 - `ProtectSystem=strict` 下只有 `ReadWritePaths=/etc/orbweb /var/lib/orbweb /var/log/orbweb /run` 可写:配置(热加载的 probe、Admin API 写回)、证书/ACME 状态、访问日志、pid 与 upgrade socket。
 - **`PrivateTmp=true` 与默认 pid 文件的冲突**:默认 `pid_file: /tmp/orbweb.pid` 会落进服务的私有 `/tmp`,宿主机上的 `orbweb reload` 看不到它。要么用 `systemctl reload orbweb`(走 `$MAINPID`,推荐),要么把 `server.pid_file` 指到 `/run` 下对 `User=orbweb` 可写的路径。
@@ -483,6 +483,7 @@ INFO orbweb] socket activation: listening on 2 socket(s) held by the supervisor:
 两个要提前知道的口径变化:
 
 - **服务停着的时候端口仍然是开的**(systemd 还持有 socket)。这时连接不会被拒,而是排进队列**一直挂着**直到客户端超时。要让端口真的关掉,`systemctl stop orbweb.socket orbweb.service` 一起停;排障时看到 `curl` 卡住而不是 `Connection refused`,先 `systemctl is-active orbweb`。
+- **进程崩了也一样排队**:`kill -9` 主进程之后 systemd 2.16 s 才把它拉起,这 2.1 s 里每 20 ms 探测 443 是 **0 次 `ConnectionRefused`**(改前这 2 秒全是拒),代价是排队的连接最慢等了 0.56 s。所以装了 socket unit 之后「端口没人听」这件事在监控里不再出现,出现的是**延迟** —— 告警要按延迟与超时来设,别再盯 `Connection refused`。
 - 端口不再由 orbweb 绑之后,unit 里的 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` / `AmbientCapabilities=` 理论上可以一并去掉(低端口由 systemd 绑)。仓库 unit 仍留着:一旦有人停掉 socket unit 让 orbweb 自己绑,少了这两个能力就是起不来,不是降级。
 
 实测(x86 测试机,`tmp/socket_activation_check.py` 用父进程持有监听口演 systemd,10 条全过;线上再量一次 `systemctl restart`,每 20 ms 探测):
