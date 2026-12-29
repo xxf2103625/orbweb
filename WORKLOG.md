@@ -2318,3 +2318,38 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   与实例注释按实测口径写。
 - **提交注**:第一个提交 `b64838d` 漏了 `src/configdocs.rs` 与 admin 的四个 handler(选择性提交时
   那两个文件的行没被记成本轮所写),那棵树单独检出编译不过;`2f208d4` 补齐。
+
+### 6.99 部署机配置体检:没有未知键,清掉的是注释、空行与实验残留
+
+- **起因**:概览页那条「有 7 次握手要的名字没有对应证书」把人的视线带回配置文件,顺手做了一次
+  遗留项体检。
+- **结构上不可能有「旧版本删掉的键」**:配置里每个结构体都带 `#[serde(deny_unknown_fields)]`
+  (`src/config.rs:27,38,170,184,304…`),认不出的键直接让 `check` 与启动失败。机上 `check` 通过,
+  所以不存在「旧键被静默忽略」这一类;能清的只有注释、空行、备份与实验残留。
+- **清掉**:
+  1. 入口文件顶部一句过期注释 —— 写着管理页在公网地址 `:18080`、`allow` 是 `all`,而实际是只听回环、
+     `allow` 只放回环(下面那段才是现行口径)。顺带把公网 IP 从注释里去掉。
+  2. `conf.d/backrun.yaml` 头部 5 行下单实验的叙述(提到临时塞进 `server_names` 的那个 NXDOMAIN
+     域名,名字早已不在配置里)→ 压成两行现行事实。
+  3. `conf.d/xg.yaml` 里删站点留下的 3 连空行。
+  4. 配置备份按 6.97 定的口径留两个:删 `orbweb.yaml.prev-20261228-1740`,留 `-20261229-0155`、
+     `-20261229-0205`;`orbweb.yaml.last-good/`(进程自己维护的目录,`src/main.rs:243`)不动。
+  5. 日志目录里早先做 fd 交接实验留下的 15 个文件(`handover*.log`、`handoff.log` 及其 4 个 `.gz`、
+     `manual-successor.log`)—— 配置里没有任何 `access_log.file` 指向它们。目录从 52 个文件降到 37 个、
+     共 3.9 MB,剩下的都对得上配置点名的那 8 个路径。
+- **报告但没动**:
+  - 与默认值相同的键:`daemon: false`、`max_retries: 3`、`shutdown_drain: 2s`、
+    `upstream_keepalive_pool_size: 128`、`cache.max_object_size: 4m`。删了行为不变,留着是显式。
+  - **`server.cache` 现在空转**:响应缓存只在 location 写了 `cache:` 时才启用
+    (`src/proxy.rs:996 if location.cache.is_some()`),机上没有任何一处写 → `max_bytes: 64m` 那份
+    预算从没存过一个字节。留着当上限比删掉稳(默认是 256m),但要知道它当下不干活。
+  - `/etc/nginx/sites-enabled/{book,manju,rust_ws}` 仍在(`nginx` 是 `disabled`),orbweb 的注释还拿它们
+     做对照 → 没删。
+  - `metrics_token` 仍未配,但公网侧 `GET /metrics` 实测 **401**(要管理凭据),不构成暴露。
+- **顺带查了那条提示**:`sni_unmatched` 是进程启动以来的累计(`src/tls.rs:691`),未命中的名字只在
+  debug 级出现。提了 150 s 的 debug 窗口,抓到 **0 行** —— 那 7 次发生在窗口之前,当时级别是 info,
+  名字没落盘,追不回来。级别已改回 `info`(`GET /log/level` 复核 `{"level":"info"}`)。
+- **验证**:改完 `orbweb check -c /etc/orbweb/orbweb.yaml` 仍是
+  `9 site(s), 4 upstream(s), 2 listener(s): configuration is valid`(与改前同一组数);只动注释与空行,
+  语义没变,所以不 reload。`service=active`,`443(book) 200`、`80(book) 301`、`443(admin /ui/) 200`。
+  编辑前把三份文件抄进一个 700 权限的目录,`check` 过了才删那份抄本。
