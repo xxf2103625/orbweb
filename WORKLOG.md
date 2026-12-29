@@ -2851,6 +2851,7 @@ nginx 同机常驻,还夹一轮 TLS/h2。这一格没再往下追,单站夹具�
 **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -D warnings`
 0 lint;`cargo test --offline --locked` **384 passed / 0 failed**(macOS 开发机);容器
 `cargo test --offline --locked --bin orbweb` **387 passed / 0 failed**;容器 `cargo build --release --bin orbweb`
-过(表里所有数字都出自这个 release 二进制)。新单测在 macOS 与容器都跑。
+过(表里所有数字都出自这个 release 二进制)。新单测在 macOS 与容器都跑。容器里 `tmp/metrics_check.sh`
+**61 项全过**(加了两条 gauge 之后跑的;它自带 61 条断言,不数 `/metrics` 的行数,所以新指标不会打红它)。
 **没跑**:部署机真机;NFS / 慢 SSD / 冷页缓存上的定标(只有一对文件系统,阈值带是这一对上定的);
 基准的 h2 四格(夹具还缺可读的证书键)。
