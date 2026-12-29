@@ -2159,3 +2159,16 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   request header timed out` 不再互顶。
 - **顺带订正**:上一轮说「慢客户端被掐一行都不留」是错的(见本节的 30.0 s 与窗口行);`first_saying` 那条旧口径
   里「主进程与工作进程各说一条」在 systemd 之路上不成立(不 fork),docs/05 已按实测改成「`daemon: true` 才各说一条」。
+
+### 6.94 `--upgrade` 等 fd 的那几秒不再写 ERROR
+
+- **是什么**:`transfer_fd::accept_with_retry_timeout` 在 `EAGAIN` 分支上 `error!("No incoming socket transfer,
+  sleep 1s and try again")`,每重试一次一条、最多 5 次 —— 也就是**一次成功的升级也要写 5 条 error**。部署机 24 小时
+  16 条(`01:50`/`01:52` 两个不同 pid),而那些升级全都成功。
+- **改**:该分支降 `debug`(`vendor/pingora-core/src/server/transfer_fd/mod.rs:324`)。终态失败不丢:放弃时返回
+  `Err`,`load_fds` 的调用方写 `Bootstrap failed on error: …, exiting.` 并 `exit(1)`(`bootstrap_services.rs:224-235`);
+  非 `EAGAIN` 的 socket 错仍 `error!`。
+- **验证(本地)**:`cargo fmt --check` 与 `cargo clippy --locked --all-targets --all-features -- -D warnings` 干净;
+  `cargo test --locked --all-features` **366/366**。部署机上的复验计划:拿一个没有前手的 `--upgrade` 单独跑,等满
+  5 秒退非零,默认阈值下 `No incoming socket transfer` 该 0 行、`RUST_LOG=debug` 下该 5 行,终态
+  `Bootstrap failed on error:` 仍是 ERROR —— 实跑数字见下条。

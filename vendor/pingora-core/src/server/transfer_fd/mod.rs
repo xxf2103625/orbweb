@@ -312,13 +312,22 @@ fn accept_with_retry_timeout(listen_fd: i32, max_retry: usize) -> Result<i32, Er
                 }
                 match e {
                     Errno::EAGAIN => {
-                        error!(
-                            "No incoming socket transfer, sleep {RETRY_INTERVAL:?} and try again"
-                        );
+                        // The normal state of this listener while the old process has not handed
+                        // over yet: `--upgrade` binds and accepts before the predecessor is told to
+                        // send, so "nothing arrived this second" is what waiting looks like, and it
+                        // is said once per second for five seconds on every successful upgrade. The
+                        // failure an operator needs is the terminal one, and it is not lost: giving
+                        // up returns `Err`, which `load_fds`' caller writes as
+                        // `Bootstrap failed on error: …, exiting.` before `exit(1)`
+                        // (`bootstrap_services.rs`). Measured: 16 of these in 24 hours on a host
+                        // whose upgrades all succeeded.
+                        debug!("No incoming socket transfer, sleep {RETRY_INTERVAL:?} and try again");
                         retried += 1;
                         thread::sleep(RETRY_INTERVAL);
                     }
                     _ => {
+                        // A real error on the handover socket, and this attempt is the last one
+                        // this arm will make: `Err` goes to `load_fds`, which reports and exits.
                         error!("Error accepting socket transfer: {e}");
                         return Err(e);
                     }
