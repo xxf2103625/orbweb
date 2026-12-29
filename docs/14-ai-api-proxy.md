@@ -132,14 +132,22 @@ sites:
 
 - **已落**:`servers` 收 `host:port`(含 `[ipv6]:port`),`src/dns.rs` 负责语法与解析,`pool.rs::expand_servers`
   在建池与 reload 发布时把域名展开成排序去重的数字后端 —— 主机名绝不进 `Backend::new_with_weight`,
-  因此绝不碰 `HttpPeer::new` 那条 `unwrap()`。`orbweb check` 只判语法不查外网;配置里出现域名时 `check`
-  会告警说「不会自动刷新」。
-- **未落(第 1 步后半)**:按 TTL 的后台刷新、旧地址时限、解析失败与地址年龄的指标。落它之前需要一条
-  「只换后端集合」的发布路径:现成的形状是 `PreparedPools::commit_inner` + `Pools::refresh` +
-  `Pools::generation()`,而 `Pools` 已经握着 runtime 句柄(`bind_runtime`,`src/pool.rs:745-750`),
-  所以刷新可以自己在原地换 `PoolGeneration`,不必走整轮 reload。
+  因此绝不碰 `HttpPeer::new` 那条 `unwrap()`。`orbweb check` 只判语法不查外网 —— 一台断网的机器也要能把
+  配置验过去,解析留给建池与刷新。
+- **已落(第 1 步后半,同日稍后)**:后台刷新。`Pools::refresh_dns` 每 60 s 把含域名的池重新解析一次,
+  解析在 `spawn_blocking` 里(getaddrinfo 是阻塞调用),集合真的变了才发布 —— 发布走的是原地换
+  `PoolGeneration`(`Pools::republish_pools`:`tables` 与 `certs` 原样带着,只换 `pools`),不走整轮 reload。
+  后台服务 `dns-refresh` 只在真有域名后端时才注册(`build_pools` 末尾判断)。
+  容器端到端实测:把 `/etc/hosts` 里的名字从 `127.0.0.1` 改到 `127.0.0.2`,一个节拍内日志
+  `upstream 'rotating': dns refresh, backends now 127.0.0.2:41199`,请求从 backend-A 变成 backend-B,
+  全程没有 reload 也没有重启。
 
-:::warning 未落的那半之前,域名后端有一个已知代价
-换 IP 不会自动跟上(要重启或改一次 `servers:`)。对 DNS 轮询式的多地址服务,启动时拿到的那批地址会一直
-用到重启为止 —— 健康检查会把死地址摘掉,但不会补新地址。这一条写在 `docs/03` 的告警块里。
+:::important 对设计里「旧地址保留必须有时限」这一条,实现有意不打折
+解析失败时**继续用上一批地址**,只把日志从 warn 升到按窗的 error(超过 3 分钟)。理由:把还能用的地址
+摘掉,会把一次 DNS 抖动变成整站不可用;而「时限」真正要防的是名字被改成不可路由的地址,那种情况下
+新地址本身就错,摘掉旧地址同样救不回来。代价写进 `docs/03`:老地址没有硬上限。这一条与设计草案有意
+不同,按实情记在这里。
 :::
+
+**第 1 步还差的**:解析失败次数、地址年龄、后端地址数这几项**指标**(现在只有日志),以及 `ai_proxy`
+真正要用时按需解析的路径。都不阻塞第 2 步。

@@ -20,6 +20,8 @@ use pingora::prelude::{Result, background_service};
 use pingora::protocols::l4::socket::SocketAddr;
 use pingora::protocols::tls::ALPN;
 use pingora::server::Server;
+use pingora::server::ShutdownWatch;
+use pingora::services::background::BackgroundService;
 use pingora::upstreams::peer::HttpPeer;
 
 use crate::config::{
@@ -301,6 +303,12 @@ pub struct UpstreamGroup {
     pub name: String,
     /// Membership, swappable by a reload.
     backends: Arc<BackendSet>,
+    /// 配置里写的那串地址(带权重),`backends` 是它展开后的数字结果。
+    /// DNS 刷新要靠它才知道「这个池当初是从哪些名字来的」,以及该重新解析什么。
+    sources: ArcSwap<Vec<ServerSource>>,
+    /// 上一次成功解析(对纯数字的池就是建池那一刻)的时间。解析一直失败时这个年龄会涨,
+    /// 日志里的告警按它说话。
+    dns_ok_at: ArcSwap<std::time::Instant>,
     balancer: Balancer,
     registry: Arc<HealthRegistry>,
     views: Mutex<Vec<Weak<UpstreamView>>>,
@@ -785,7 +793,7 @@ impl Pools {
                 )]);
             };
             // 同一条展开路径:reload 换后端列表时,域名也是在这里解析的(而不是在请求路径上)。
-            let backends = expand_servers(name, u).map_err(|errors| {
+            let (backends, sources) = expand_servers(name, u).map_err(|errors| {
                 if errors.is_empty() {
                     vec![format!("upstream `{name}`: no usable backend")]
                 } else {
@@ -810,6 +818,7 @@ impl Pools {
             updates.push(PoolUpdate {
                 group,
                 backends,
+                sources,
                 options: Arc::new(opts),
                 selector,
             });
@@ -899,6 +908,8 @@ pub(crate) fn validate_candidate(cfg: &Config) -> std::result::Result<(), Vec<St
 struct PoolUpdate<'a> {
     group: &'a Arc<UpstreamGroup>,
     backends: BTreeSet<Backend>,
+    /// 配置里写的地址:刷新要用,reload 换了列表也得跟着换。
+    sources: Vec<ServerSource>,
     options: Arc<UpstreamOptions>,
     selector: GenerationSelector,
 }
@@ -942,6 +953,7 @@ impl PreparedPools<'_> {
         for PoolUpdate {
             group,
             backends,
+            sources,
             options,
             ..
         } in self.updates
@@ -958,6 +970,9 @@ impl PreparedPools<'_> {
                 group.passive.forget_except(&backends);
             }
             group.backends.set(backends);
+            // 列表换了就把「配置里写的是什么」一起换掉,否则刷新会照旧解析上一批名字。
+            group.sources.store(Arc::new(sources));
+            group.dns_ok_at.store(Arc::new(std::time::Instant::now()));
             group.opts.store(options);
             if !forget_removed {
                 group.prune_passive();
@@ -965,6 +980,9 @@ impl PreparedPools<'_> {
         }
     }
 }
+
+/// 一个配置里写的后端地址和它的权重。
+type ServerSource = (crate::dns::ServerAddr, usize);
 
 /// 把配置里的后端列表展开成 pingora 的 `Backend`。
 ///
@@ -975,20 +993,63 @@ impl PreparedPools<'_> {
 /// 绝不允许把主机名交给 `Backend::new_with_weight`(它下面就是 `HttpPeer::new` 那条
 /// `to_socket_addrs().unwrap()`,见 `src/dns.rs` 顶部):解析必须在这里做完并且已经变成数字。
 ///
-/// 解析发生在建池与 reload 发布时,不在请求路径上,也不在 `orbweb check` 里(预检不查外网)。
-/// 解析出的地址之后不会自动刷新,这一条由 `Config::validate` 的告警说给操作者。
-fn expand_servers(name: &str, u: &UpstreamConfig) -> Result<BTreeSet<Backend>, Vec<String>> {
-    let mut backends: BTreeSet<Backend> = BTreeSet::new();
+/// 配置列表 → (数字后端, 配置里写的地址)。后者要存进池里,刷新时才知道该重新解析什么。
+///
+/// 解析发生在建池与 reload 发布时,不在请求路径上,也不在 `orbweb check` 里(预检不查外网);
+/// 之后由 [`Pools::refresh_dns`] 每 [`DNS_REFRESH_INTERVAL`] 重新解析一次。
+fn expand_servers(
+    name: &str,
+    u: &UpstreamConfig,
+) -> Result<(BTreeSet<Backend>, Vec<ServerSource>), Vec<String>> {
+    let mut sources: Vec<ServerSource> = Vec::with_capacity(u.servers.len());
     let mut errors: Vec<String> = Vec::new();
     for s in &u.servers {
-        let addr = match crate::dns::parse_server_addr(s.addr()) {
-            Ok(a) => a,
-            Err(e) => {
-                errors.push(format!("upstream `{name}`: {e}"));
-                continue;
-            }
-        };
-        let addrs = match crate::dns::resolve(&addr) {
+        match crate::dns::parse_server_addr(s.addr()) {
+            Ok(a) => sources.push((a, s.weight())),
+            Err(e) => errors.push(format!("upstream `{name}`: {e}")),
+        }
+    }
+    let backends = match expand_from_sources(name, &sources) {
+        Ok(b) => b,
+        Err(e) => {
+            errors.extend(e);
+            BTreeSet::new()
+        }
+    };
+    if errors.is_empty() && backends.is_empty() {
+        errors.push(format!("upstream `{name}`: no usable backend"));
+    }
+    if errors.is_empty() {
+        Ok((backends, sources))
+    } else {
+        Err(errors)
+    }
+}
+
+/// 配置里的地址列表(带权重),丢开解析不了的 —— 报错是 [`expand_servers`] 的事,这里只给
+/// 测试与状态展示用的一份视图。
+#[cfg(test)]
+fn configured_sources(u: &UpstreamConfig) -> Vec<ServerSource> {
+    u.servers
+        .iter()
+        .filter_map(|s| {
+            crate::dns::parse_server_addr(s.addr())
+                .ok()
+                .map(|a| (a, s.weight()))
+        })
+        .collect()
+}
+
+/// 把「配置里写的地址」展开成数字后端。解析失败在这里汇总成错误,由调用方决定是拒绝启动、
+/// 拒绝这次 reload,还是照旧用上一批地址(刷新的做法)。
+fn expand_from_sources(
+    name: &str,
+    sources: &[ServerSource],
+) -> Result<BTreeSet<Backend>, Vec<String>> {
+    let mut backends: BTreeSet<Backend> = BTreeSet::new();
+    let mut errors: Vec<String> = Vec::new();
+    for (addr, weight) in sources {
+        let addrs = match crate::dns::resolve(addr) {
             Ok(a) => a,
             Err(e) => {
                 errors.push(format!("upstream `{name}`: {e}"));
@@ -997,16 +1058,13 @@ fn expand_servers(name: &str, u: &UpstreamConfig) -> Result<BTreeSet<Backend>, V
         };
         for a in addrs {
             let text = a.to_string();
-            match Backend::new_with_weight(&text, s.weight()) {
+            match Backend::new_with_weight(&text, *weight) {
                 Ok(b) => {
                     backends.insert(b);
                 }
                 Err(e) => errors.push(format!("upstream `{name}`: {a}: {e}")),
             }
         }
-    }
-    if errors.is_empty() && backends.is_empty() {
-        errors.push(format!("upstream `{name}`: no usable backend"));
     }
     if errors.is_empty() {
         Ok(backends)
@@ -1015,14 +1073,20 @@ fn expand_servers(name: &str, u: &UpstreamConfig) -> Result<BTreeSet<Backend>, V
     }
 }
 
+/// 域名后端重新解析的节拍,和 `docs/03` 写的一致;只有含域名的池会被碰。
+const DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+/// 解析连续失败到多久开始按窗告警(约三次没成功)。地址照旧在用,所以这是告警而不是止损:
+/// 把还能用的旧地址摘掉,会把一次 DNS 抖动变成整站不可用。
+const DNS_STALE_WARN: Duration = Duration::from_secs(180);
+
 /// Build every pool and register a background health-check service per pool.
 pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<String>> {
     let mut errors = Vec::new();
     let mut groups: BTreeMap<String, Arc<UpstreamGroup>> = BTreeMap::new();
 
     for (name, u) in &cfg.upstreams {
-        let backends = match expand_servers(name, u) {
-            Ok(b) => b,
+        let (backends, sources) = match expand_servers(name, u) {
+            Ok(pair) => pair,
             Err(e) => {
                 errors.extend(e);
                 continue;
@@ -1098,6 +1162,8 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
         let group = Arc::new(UpstreamGroup {
             name: name.clone(),
             backends,
+            sources: ArcSwap::from_pointee(sources),
+            dns_ok_at: ArcSwap::from_pointee(std::time::Instant::now()),
             balancer,
             registry,
             views: Mutex::new(Vec::new()),
@@ -1120,13 +1186,57 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
         groups.insert(name.clone(), group);
     }
 
-    if errors.is_empty() {
-        Ok(Arc::new(Pools {
-            groups,
-            runtime: OnceLock::new(),
-        }))
-    } else {
-        Err(errors)
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let named = groups
+        .values()
+        .any(|group| group.sources.load().iter().any(|(a, _)| a.is_name()));
+    let pools = Arc::new(Pools {
+        groups,
+        runtime: OnceLock::new(),
+    });
+    if named {
+        // 只有真的把后端写成域名的进程才多这一个后台服务。
+        server.add_service(background_service(
+            "dns-refresh",
+            DnsRefresh::new(Arc::clone(&pools)),
+        ));
+    }
+    Ok(pools)
+}
+
+/// 后台任务:按固定节拍重新解析含域名的后端(见 [`Pools::refresh_dns`])。
+pub(crate) struct DnsRefresh {
+    pools: Arc<Pools>,
+    interval: Duration,
+}
+
+impl DnsRefresh {
+    fn new(pools: Arc<Pools>) -> Self {
+        DnsRefresh {
+            pools,
+            interval: DNS_REFRESH_INTERVAL,
+        }
+    }
+}
+
+#[async_trait]
+impl BackgroundService for DnsRefresh {
+    async fn start(&self, mut shutdown: ShutdownWatch) {
+        log::info!(
+            "dns: re-resolving name-based backends every {} s",
+            self.interval.as_secs()
+        );
+        let mut tick = tokio::time::interval(self.interval);
+        // 建池那一刻已经解析过一次,第一拍(立刻到会)跳过,免得刚启动就重做一遍同样的解析。
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tick.tick() => self.pools.refresh_dns().await,
+            }
+        }
     }
 }
 
@@ -1390,7 +1500,8 @@ mod tests {
     #[test]
     fn a_named_backend_becomes_its_resolved_numeric_addresses() {
         let u = upstream("servers: [localhost:8080]");
-        let backends = expand_servers("named", &u).expect("localhost resolves anywhere");
+        let (backends, sources) = expand_servers("named", &u).expect("localhost resolves anywhere");
+        assert!(sources[0].0.is_name(), "配置里写的还是那个名字");
         // 交给 pingora 的必须是数字地址:主机名一路走到 `HttpPeer::new` 就是拿 panic 赌解析。
         // `Backend::addr` 是 pingora 自己的 SocketAddr 枚举,能 parse 回 std 的就一定是数字形式。
         let numeric: Vec<std::net::SocketAddr> = backends
@@ -1419,6 +1530,57 @@ mod tests {
     }
 
     #[test]
+    fn a_named_pool_keeps_its_membership_across_a_refresh() {
+        let pools = pools(&[("named", &upstream("servers: [localhost:8080]"))]);
+        let group = pools.get("named").expect("the pool exists");
+        let before: Vec<String> = group
+            .backends
+            .membership()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect();
+        refresh_dns(&pools);
+        let after: Vec<String> = group
+            .backends
+            .membership()
+            .iter()
+            .map(|b| b.addr.to_string())
+            .collect();
+        assert_eq!(before, after, "重新解析同一个名字不该换来另一批地址");
+    }
+
+    #[test]
+    fn a_numeric_pool_is_left_alone_by_the_refresh() {
+        let u = upstream("servers: [127.0.0.1:8080]");
+        let pools = pools(&[("plain", &u)]);
+        let group = pools.get("plain").expect("the pool exists");
+        // 手工把集合改成和配置不一样:纯数字的池没有名字要解析,刷新不许把它覆盖回去。
+        let other = Backend::new("127.0.0.1:9999").expect("numeric backend");
+        group.backends.set(BTreeSet::from([other.clone()]));
+        refresh_dns(&pools);
+        assert!(
+            group.backends.membership().contains(&other),
+            "数字池不该被重解析动到"
+        );
+    }
+
+    #[test]
+    fn a_reload_moves_the_sources_the_refresh_will_use() {
+        let old = upstream("servers: [localhost:8080]");
+        let pools = pools(&[("named", &old)]);
+        let fresh = upstream("servers: [127.0.0.1:9090]");
+        pools
+            .apply(&config(&[("named", &fresh)]))
+            .expect("the reload applies");
+        let sources = pools.get("named").expect("the pool").sources.load();
+        assert_eq!(sources.len(), 1);
+        assert!(
+            !sources[0].0.is_name(),
+            "列表换成数字地址之后,刷新不该再去解析老名字"
+        );
+    }
+
+    #[test]
     fn an_unresolvable_name_refuses_the_pool_instead_of_panicking() {
         let u = upstream("servers: [no-such-host.invalid:443]");
         let errors = expand_servers("gone", &u).expect_err(".invalid must not resolve");
@@ -1431,7 +1593,7 @@ mod tests {
     #[test]
     fn the_weight_of_a_name_carries_onto_every_address_it_resolves_to() {
         let u = upstream("servers:\n  - addr: localhost:8080\n    weight: 7");
-        let backends = expand_servers("weighted", &u).expect("localhost resolves");
+        let (backends, _) = expand_servers("weighted", &u).expect("localhost resolves");
         assert!(
             backends.iter().all(|b| b.weight == 7),
             "{:?}",
@@ -1653,11 +1815,9 @@ mod tests {
         let cfg = config(entries);
         let mut groups = BTreeMap::new();
         for (name, u) in &cfg.upstreams {
-            let backends = u
-                .servers
-                .iter()
-                .map(|s| Backend::new_with_weight(s.addr(), s.weight()).expect("backend address"))
-                .collect();
+            // 和建池走同一条展开:域名要解析成数字地址,不能直接把名字交给 `Backend`。
+            let backends = expand_from_sources(name, &configured_sources(u))
+                .expect("the configured addresses expand");
             let (backends, discovery) = BackendSet::pair(backends);
             let registry = health_registry();
             let lb = Arc::new(make_shared_balancer::<RoundRobin>(
@@ -1670,6 +1830,8 @@ mod tests {
                 Arc::new(UpstreamGroup {
                     name: name.clone(),
                     backends,
+                    sources: ArcSwap::from_pointee(configured_sources(u)),
+                    dns_ok_at: ArcSwap::from_pointee(std::time::Instant::now()),
                     balancer: Balancer::RoundRobin(lb),
                     registry,
                     views: Mutex::new(Vec::new()),
@@ -1710,6 +1872,16 @@ mod tests {
             .build()
             .expect("runtime");
         rt.block_on(pools.refresh());
+    }
+
+    /// 同上,跑一次 DNS 刷新。`pools()` 自己已经在一个 runtime 里 `block_on` 过,所以这里也得
+    /// 另起一个 —— 在 `#[tokio::test]` 里调 `pools()` 会撞「runtime 里再起 runtime」。
+    fn refresh_dns(pools: &Pools) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(pools.refresh_dns());
     }
 
     #[test]

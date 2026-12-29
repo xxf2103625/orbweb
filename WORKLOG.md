@@ -2970,3 +2970,20 @@ localhost 回环、`.invalid` 失败有消息),`pool` 4 条(域名展开成数�
 解析失败拒绝建池而不是 panic、权重落到该域名的每个地址)。
 
 **没跑**:部署机真机;`tmp/` 那套端到端夹具(本轮只跑了新写的域名后端专项脚本)。
+
+## 6.109 域名后端每 60 秒重新解析:换 IP 不再要重启(6.108 那一步的后半)
+
+**代码**(`src/pool.rs`、`src/config.rs`、`docs/03`、`docs/14`):
+- `Pools::refresh_dns()` 每 60 s 把**含域名的池**重新解析一次:解析放在 `spawn_blocking` 里(getaddrinfo 是阻塞调用,不许占 worker),后端集合真的变了才动 `BackendSet` 并重新发布;纯数字的池整个跳过,连解析都不做。
+- 发布走 `Pools::republish_pools()`:**原地换 `PoolGeneration`** —— `RuntimeGeneration` 的 `tables` 与 `certs` 原样 clone 带着走,只换 `pools`。不能走整轮 reload:`reload_applies_structural_change_without_restart` 那套要求结构指纹相同,而刷新本来就不换结构;请求各自钉在旧快照上跑完,新请求看到新后端,所以这一步不等任何连接。
+- 后台服务 `DnsRefresh` 只在 `build_pools` 发现真有域名后端时才注册,数字后端的进程不多这个任务;第一拍(建池刚解析过)跳过。
+- `UpstreamGroup` 新增 `sources`(配置里写的地址 + 权重)与 `dns_ok_at`(上次解析成功的时间)。前者是刷新能自洽的关键:池里存的是**数字**后端,没有这串名字就不知道该重新解析什么;reload 换列表时 `PoolUpdate.sources` 一起换,否则刷新会照旧解析上一批名字。
+- 解析失败**照旧用上一批地址**,日志从 warn 升到按窗 error(超过 180 s)。这是对设计草案「旧地址保留必须有时限」的有意偏离,理由与代价都写在 `docs/14` 与 `docs/03`:摘掉还能用的地址会把一次 DNS 抖动变成整站不可用,而时限真正要防的(名字被改成不可路由的地址)摘旧地址也救不回来;代价是老地址没有硬上限。
+- `src/config.rs` 撤掉 6.108 加的「不会自动刷新」告警(现在会刷新,留着就是假告警);`docs/03` 那个 warning 块换成说明刷新语义与代价的 note。
+- `expand_servers` 拆成「列表 → (数字后端, 配置地址)」加 `expand_from_sources`(建池、reload、刷新三条路共用同一条展开)。
+
+**验证**:
+- macOS:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 0 lint;`cargo test --offline --locked` **397 passed / 0 failed**(基线 394 + 3 条新测试:同一个名字刷新不换集合、纯数字池不被刷新覆盖、reload 会把 `sources` 一起换掉)。
+- Linux 容器:`cargo build --release` 过,`cargo test --offline --locked --bin orbweb` **400 passed / 0 failed**(386 基线 + 7 条 `dns` + 7 条 `pool`)。
+- 容器端到端(刷新是真跑出来的,不是推断):上游写 `rotating.test:端口`,两个上游分别绑 `127.0.0.1` 与 `127.0.0.2` 同一端口;`/etc/hosts` 先把名字指到 `.1`,请求返回 backend-A;改成 `.2` 后等一个节拍,日志出现 `upstream 'rotating': dns refresh, backends now 127.0.0.2:41199`,同一个请求返回 backend-B —— 全程没有 reload 也没有重启。
+- **没跑**:部署机真机(本轮全部只在开发机 + 容器);解析失败次数 / 地址年龄 / 后端地址数这几项**指标没加**,失败目前只有日志。

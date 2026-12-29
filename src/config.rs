@@ -1877,17 +1877,8 @@ impl Config {
                     "upstream `{name}`: algorithm `ip_hash` with a single server"
                 ));
             }
-            if u.servers.iter().any(|s| {
-                crate::dns::parse_server_addr(s.addr())
-                    .map(|a| a.is_name())
-                    .unwrap_or(false)
-            }) {
-                warnings.push(format!(
-                    "upstream `{name}`: a name in `servers` is resolved when the pool is built and \
-                     is not refreshed afterwards; a backend that changes its address needs a restart \
-                     (or a reload that rewrites this list) to come back"
-                ));
-            }
+            // 域名后端不再单独告警:建池时解析、之后每 60 s 重新解析(`src/pool.rs::DnsRefresh`),
+            // 语义写在 docs/03 的 `servers` 一节里。解析失败时沿用旧地址并升级日志,这条取舍也在同一处。
             if u.tls && u.verify_cert && u.sni.as_deref().is_none_or(|sni| !valid_tls_name(sni)) {
                 err(format!(
                     "upstream `{name}`: TLS certificate verification is now enabled by default; \
