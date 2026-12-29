@@ -472,8 +472,9 @@ fn plan_launch(
     // upgrade, and nothing in pingora does the telling -- the supervisor is expected to `SIGQUIT`
     // it (`SIGTERM` shuts it down without sending anything). So `--upgrade` with nothing running
     // would wait for descriptors nobody is going to send, give up after a few seconds and exit;
-    // with something running it would wait just as long while the old process served on, both of
-    // them oblivious to the fact that the other was waiting.
+    // with something running that never sends, it waits just as long while the old process keeps
+    // serving (the wait says what it is waiting for now -- see `transfer_fd` -- but it still ends
+    // with this process not starting). Either way the outcome is decided by this read, so read it.
     let previous = if upgrade && !test {
         upgrade_source(Path::new(&pid_file))
     } else {
@@ -510,7 +511,33 @@ fn plan_launch(
     };
     // Pingora's own `--test` exits inside bootstrap before any socket is created, so the
     // preflight that actually catches an unparseable key or a busy port is ours.
-    preflight(cfg, test && !upgrade)?;
+    //
+    // Who gets the port probe: `--test` alone, because that is what it is for; and `--upgrade` that
+    // found nothing to take over, because that one is about to bind fresh itself. `--upgrade` with a
+    // predecessor must not probe -- the predecessor is *supposed* to be holding those listeners and
+    // will hand the descriptors over. But once the handover is off the table, probing is the only
+    // way to learn the port is taken before pingora's bind-retry loop finds out: that loop retries
+    // once a second for 30 seconds and then panics (`Failed to build listeners`,
+    // services/listening.rs), and waiting cannot help here -- the process holding the port is alive
+    // and nobody is going to stop it. That is exactly what starting a renamed copy does: a binary
+    // called `orbweb.prev-*` is not "the same program" as the running one (`reload::same_program`
+    // compares file names), so it declines the handover and then collides with it.
+    // Sockets the supervisor already holds for us are not ours to probe -- with socket activation
+    // the listener does not bind those addresses either (see the matching of inherited fds below).
+    let activating = !socket_activation::collect().is_empty();
+    let probe_ports =
+        !activating && ((test && !upgrade) || (upgrade && !test && previous.is_none()));
+    if let Err(mut errors) = preflight(cfg, probe_ports) {
+        if upgrade && !test && probe_ports {
+            errors.push(format!(
+                "--upgrade: nothing was taken over from {}, and binding fresh is not possible while \
+                 another process holds the listener. Stop that process first, or run this binary \
+                 under the same file name as the running one so the listeners can be handed over.",
+                pid_file
+            ));
+        }
+        return Err(errors);
+    }
     Ok(Launch {
         opt,
         conf,
