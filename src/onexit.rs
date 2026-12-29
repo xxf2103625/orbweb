@@ -164,8 +164,9 @@ fn tasks() -> Vec<Arc<dyn DrainTask>> {
 /// Drives the registry once pingora broadcasts shutdown.
 pub struct ExitService {
     /// Longest the drain keeps polling. pingora gives the process `grace_period` before it
-    /// starts tearing runtimes down, and the admin port already waits `grace_period + 5 s`
-    /// for the retiring process, so outlasting the grace here would only race the exit.
+    /// starts tearing runtimes down, and the admin port already waits `grace_period +
+    /// shutdown_drain + 5 s` for the retiring process (`main.rs`, same two timers as here), so
+    /// outlasting the grace here would only race the exit.
     grace: Duration,
 }
 

@@ -42,14 +42,20 @@ Description=orbweb listening sockets
 Documentation=man:systemd.socket(5)
 
 [Socket]
-# Match the two entries in orbweb.yaml: addr "0.0.0.0:80" and addr "0.0.0.0:443".
+# Match the two entries in the *deployed* config (/etc/orbweb/orbweb.yaml): addr "0.0.0.0:80" and
+# addr "0.0.0.0:443". The copies that ship in this repo listen elsewhere (conf/ on loopback:8080,
+# deploy/orbweb.yaml on 0.0.0.0:8080), so this pair is not copied from them -- orbweb matches an
+# inherited fd by the address it is bound to and binds any address the socket did not give it.
 ListenStream=0.0.0.0:80
 ListenStream=0.0.0.0:443
 # systemd's default is 128. During a restart this queue is the only thing absorbing traffic, and
 # a full queue is where "queued, not refused" turns back into dropped SYNs.
 Backlog=1024
 NoDelay=yes
-# Empty on purpose: no service is activated by incoming traffic (see the note above).
+# Empty -- which on systemd 255 buys nothing: an empty Service= falls back to the unit named after
+# the socket (measured 2026-12-29, and `man 5 systemd.socket` says the default is the same-named
+# service), so incoming traffic can still start orbweb.service. Keeping this line empty does not
+# decouple the two; the installed copy on the deployment machine names orbweb.service explicitly.
 Service=
 
 [Install]

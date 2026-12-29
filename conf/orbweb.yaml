@@ -68,8 +68,9 @@ server:
   #                                       # printed, for that process only — nothing is written down,
   #                                       # so the next start has another one. A non-loopback
   #                                       # `listen` requires this key to be written here
-  #   allow: ["all"]                      # who may connect; unset means every address, because the
-  #                                       # default bind is public — name one net to narrow it
+  #   allow: ["all"]                      # who may connect; unset means every address (the gate on
+  #                                       # a non-loopback bind is the password instead) — name one
+  #                                       # net to narrow it
   #   # real_ip_from: ["127.0.0.1"]      # a front whose X-Forwarded-For names the browser: the login
   #   #                                  # throttle then counts browsers, not the proxy
   #   audit_log: /tmp/orbweb_audit.jsonl
