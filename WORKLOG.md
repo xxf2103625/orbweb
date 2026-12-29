@@ -2044,3 +2044,15 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   - 打开 `pingora_proxy=debug` 后刷 10 发半截请求头:journald **10** 条 DEBUG(逐条可见),日志页 **0** 条(`ring_worthy` 不收第三方 debug),日志页里同类 warn 只有窗口放行那几条。
   - 复位要连 target 一起按:`{"level":"info"}` + `{"level":"info","target":"pingora_proxy"}` 之后 6 秒 DEBUG **0** 条。
 - **没做的**:`protocols/tls/rustls/server.rs` 里同一句 `TLS shutdown failed` 没开窗(当前只编 `openssl` feature,该路径不编译);`slow` 阈值仍会把 `/logs/stream` 这类长连接记成慢请求(用户批的下一项);管理口那几条需要凭据才会到的 `refused`(写配置被拒)没开窗 —— 它们要凭据,刷不出来。
+
+### 6.88 交接轮:apex 从 `server_names` 去掉、`slow` 阈值那条查清是已修(配置与验证,不改代码)
+
+**结论:两条待办收口。① apex `rust-doc.com` 从站点 `rust-doc` 的 `server_names` 里删掉,那条随启动/reload 走的警告归零;② 「`slow` 阈值把 `/logs/stream` 记成慢请求」查清是已经修掉的(`4e644c7`,12-29 05:32),本轮在真机坐实,并订正一处我先前写错的验收预期。**
+
+- **apex 怎么改**:配置只在部署机 `/etc/orbweb/conf.d/` 下那份站点配置(仓库不持有这个站点)。备份到 `conf.d` 之外的备份目录(**不能留在 `conf.d/` 里** —— 那是 include 目录),删掉 `"rust-doc.com"`,改掉上面那段还写着「名字仍留在 443 站点上」的注释,`orbweb check`(9 站点 / 4 上游 / 2 监听口 valid)→ `orbweb reload`(应用为 `listener web-tls: configuration 2 applied, 7 site(s)`,不需要 `--upgrade`)。
+- **实测**:reload 之后 `no certificate for rust-doc.com` **0 条**(改前 24 小时 **19** 条);`www.rust-doc.com` 仍是 `CN = www.rust-doc.com`、`200 9318B`;明文口 `Host: rust-doc.com` → **404**,与任意未知 Host 走同一条兜底路。
+- **订正一处错判**:TODO 里原先写「去掉之后 `SNI=rust-doc.com` 会变成『无匹配站点』而不是 `alert 40`」—— 实测改前改后**都是** `alert 40 handshake failure`、`no peer certificate available`。没有可发的证书就发不出证书,去掉名字消掉的是「站点表声称一个它终结不了的名字」和那条启动警告,不是握手失败本身。要真让 apex 能用,只有 DNS 加 A 记录 + 双 SAN 证书这一条路。
+- **`slow` 那条查清**:`/logs/stream` 是走代理的(站点 `orbweb-ui` 的 `location /` → 上游 `orbweb-admin`),所以慢行确实由 `src/proxy.rs:1420` 写出;而 `src/proxy.rs:1377-1400` 已经把 `101` 与 `text/event-stream` 排除在再打一份之外(`total_ms` 是这条流的寿命,不是哪一步慢;无长度的 chunked 下载仍然算慢),`tmp/logs_check.sh` 里钉着 `has "the slow event-stream was served and logged"` 与 `hasnt "but it is not re-logged at WARN"` 两条。journal 里那 55 条(含 `rt=1139.379` 的那条)全部来自 05:18–17:54 的旧进程。
+- **真机坐实**(阈值 `access_log.slow: 500ms`,二进制 `b61bd493…`):打开 `/logs/stream` 3.5 秒再关 → 访问行 `200 … rt=3.457`,`slow` 行 **0 条**;本进程 20:31:21 起来之后 `slow` 累计 **0 条**。中间踩了一次空:第一次探测把 URL 写成 `https://127.0.0.1/…` 而 `--resolve` 指向另一个名字,Host/SNI 成了 `127.0.0.1` → 兜底站点 `404 rt=0.000`,「0 条慢行」是假的,补测才成立 —— 断言之前先证明请求真的到了上游。
+- **顺带核实**:`conf.d/` 里那份 `.prev-<时分>` 命名的旧副本 一直躺着,而 `check` 一直是 9 站点 valid —— include 只吃 `*.yaml`,带后缀的备份不会被合并(所以刚才那份 `.bak-*` 是多余的谨慎,还是搬出去了)。
+- **没跑的**:本轮不改 Rust 代码,`cargo fmt/clippy/test` 与 `tmp/*_check.sh` 都没重跑(上一条 6.87 全绿过)。docs/16 的重启语义方案等拍板。
