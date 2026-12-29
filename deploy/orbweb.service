@@ -19,6 +19,11 @@
 # handover. PrivateTmp isolates the default /tmp pid file and upgrade socket from host processes;
 # configure shared paths accessible to both generations before attempting a handover. Never send
 # a second SIGQUIT after --upgrade has signalled: the pid file may already name the successor.
+#
+# To make `systemctl restart` stop closing the ports at all, install deploy/orbweb.socket plus
+# deploy/socket-activation.conf: systemd then owns the listening sockets and orbweb inherits them.
+# That is what a handover was trying to avoid, and it also makes --upgrade unusable while the
+# socket unit is active (see the notes in deploy/orbweb.socket).
 
 [Unit]
 Description=orbweb reverse proxy
@@ -39,8 +44,9 @@ RestartSec=2s
 # Keep SIGTERM for ordinary stops; SIGQUIT attempts a listener handover.
 KillSignal=SIGTERM
 TimeoutStopSec=45s
-# Must be longer than `server.grace_period` + 5s (pingora's per-runtime shutdown budget), or systemd
-# sends SIGKILL mid-drain. The grace period itself is a fixed sleep: it is a floor, not a cap.
+# Must be clearly longer than `server.grace_period` + `server.shutdown_drain`, or systemd sends
+# SIGKILL mid-drain. The grace period is a cap, not a fixed sleep: the wait ends as soon as the
+# in-flight request counter drops to zero, so an idle stop costs tens of milliseconds.
 LimitNOFILE=1048576
 NoNewPrivileges=true
 PrivateTmp=true

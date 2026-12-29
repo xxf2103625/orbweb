@@ -1,0 +1,48 @@
+# orbweb listening sockets, held by systemd instead of the worker process.
+#
+#   sudo cp deploy/orbweb.socket /etc/systemd/system/
+#   sudo mkdir -p /etc/systemd/system/orbweb.service.d
+#   sudo cp deploy/socket-activation.conf /etc/systemd/system/orbweb.service.d/
+#   sudo systemctl daemon-reload
+#   # the switch costs one real outage: orbweb must let go of the ports before systemd can bind
+#   sudo systemctl stop orbweb && sudo systemctl start orbweb.socket && sudo systemctl start orbweb
+#   sudo systemctl enable orbweb.socket
+#
+# What this buys: `systemctl restart` no longer closes the ports. systemd keeps the listening
+# sockets, orbweb inherits them as fds 3..N, so during the "old process exited, new one has not
+# started yet" stretch connections are queued by the kernel instead of getting ECONNREFUSED.
+# Measured on an x86 Linux host: 0 refused across a full restart (before: 7 in ~0.7 s), worst
+# queue stall 0.54 s. See docs/16-restart-semantics.md section 8.
+#
+# Rules that follow from how orbweb matches the fds (src/socket_activation.rs):
+#   - Every `ListenStream=` must be spelled exactly like a `listen[].addr` in orbweb.yaml;
+#     orbweb matches by resolved address, and the config string is the key pingora looks up.
+#   - Spell out the family. `ListenStream=80` also binds [::]:80; that extra fd is inherited,
+#     claimed by no `listen[]` entry, so orbweb closes it and logs a warning every start.
+#   - A `listen[].addr` with no matching `ListenStream=` still works: orbweb binds it itself and
+#     says which one to add here.
+#   - Socket activation and `orbweb run --upgrade` are mutually exclusive: --upgrade takes fds
+#     from the process it replaces, the supervisor hands these over. Starting one with both exits
+#     rather than guessing. A manual handover therefore needs `systemctl stop orbweb.socket`
+#     first -- but with this unit installed, a plain `systemctl restart` is already gapless, so
+#     the handover dance is what you were doing to avoid, and you no longer need it.
+#
+# The Admin listener (default 127.0.0.1:18080) is deliberately not here: it is orbweb's own
+# control plane, and an operator who restarts the proxy expects to log in again (docs/05).
+
+[Unit]
+Description=orbweb listening sockets
+Documentation=man:systemd.socket(5)
+
+[Socket]
+# Match the two entries in orbweb.yaml: addr "0.0.0.0:80" and addr "0.0.0.0:443".
+ListenStream=0.0.0.0:80
+ListenStream=0.0.0.0:443
+# systemd's default is 128. During a restart this queue is the only thing absorbing traffic, and
+# a full queue is where "queued, not refused" turns back into dropped SYNs.
+Backlog=1024
+NoDelay=yes
+Service=orbweb.service
+
+[Install]
+WantedBy=sockets.target

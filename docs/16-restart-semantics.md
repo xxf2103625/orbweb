@@ -70,12 +70,12 @@ nginx 就是这个形状:老 worker 停止接受新连接、把手上的请求�
 | | 今天 | C1(`grace_period: 3s`) | C2 | C2 + A |
 | --- | --- | --- | --- | --- |
 | `systemctl stop` 的等待 | 睡满 15.24 s | 睡满 3 s | 空闲 **40 ms**(部署机 journald 精确时间戳);有在途则等它跑完,上限 `grace_period` | 同左 |
-| `systemctl restart` 全程 | 15.24 s | ≈3.7 s | **0.23 s**(部署机实测:stop 40 ms + 起进程 ≈0.7 s 的空窗,探测到 7 次 `ConnectionRefused`) | **0**(端口不断) |
+| `systemctl restart` 全程 | 15.24 s | ≈3.7 s | **0.23 s**(部署机实测:stop 40 ms + 起进程 ≈0.7 s 的空窗,探测到 7 次 `ConnectionRefused`) | **0.21–0.27 s,0 次被拒**(端口不断,§8 实测) |
 | 系统侧收尾 | 与 grace 共用 15 s | 共用 3 s | 独立 `shutdown_drain`,默认 2 s | 同左 |
 | 长连接 | 被硬切,还把停机拖满 | 同左 | **不计入等待**,主动关 | 同左 |
 | 手工两步 drop-in | 需要 | 需要 | 需要 | 不再需要 |
 
-**A 交接式重启:让这段等待对访客不可见。** `run` 增加「pid 文件里活着的老进程 + `upgrade_sock` 可用就走交接,否则正常启动」的判定,材料都已有(`upgrade_source`、`check_upgrade_sock`、`upgrade_receiver_ready`、`handover_begins/phase`、`upgrade_lock`)。旧进程后台等多久都不影响可用性,管理口那 3–6 秒空窗(`src/main.rs:814` 等 `grace_period + 5 s`)随 C2 一起缩 —— **A 与 C2 一起做收益最大**。
+**A 让 restart 不再关端口。** 这一节原来的写法是:给 `run` 加一条判定 —— 「pid 文件里有活着的老进程且 `upgrade_sock` 可用就走交接,否则正常启动」。**这条对 `systemctl restart` 不成立**:systemd 的 restart 是串行的 stop→start,老进程没退干净之前新进程根本不会被启动,所以自动判定只对**手工起的接棒进程**有用,而那件事手工两步 drop-in 今天就能做。C2 之后 restart 全程只剩 0.23 s,剩下的成本是**端口空着的那 0.7 s**,再动等待也动不了它。真正消掉它的形状是 **socket activation**:监听 socket 交给 supervisor 持有,新进程拿继承来的 fd 直接 accept,端口全程不关。落地与实测见 §8。
 
 **D 紧急旁路(不当默认)。** pingora 已把 `SIGINT` 映射成 `FastShutdown`:不睡 grace、runtime 收尾 0 秒、**也不发 shutdown 广播** → `src/onexit.rs` 的日志排空根本不跑。所以「立即停」在 supervisor 侧就是 `systemctl kill --signal=SIGINT orbweb`,服务侧可给 `orbweb stop --now`,文档要写清丢什么(缓冲的访问行、在途请求)。systemd 侧**没有 `StopSignal=`**,想改默认只能动 `KillSignal=` / `RestartKillSignal=`(v244+),那是语义倒挂,不推荐。
 
@@ -127,7 +127,7 @@ nginx 就是这个形状:老 worker 停止接受新连接、把手上的请求�
 
 SIGTERM → 进程退出 **40 ms**(改前同一台是 15.001350 s)。同一次 `systemctl restart` 全程 0.23 s,但每 100 ms 探测 443 仍看到 7 次 `ConnectionRefused`(0.16–0.66 s)—— 那是**起进程**那一半(`ExecStartPre` 的 `check` + 启动 + 绑口),不是等待;只有 A 能消掉。
 
-没做的:§4 的 A(交接式 restart)与消掉管理口空窗。
+没做的:消掉管理口空窗(管理口不接 socket unit,见 §8)。
 
 ## 7. 验收(实现时跑)
 
@@ -138,8 +138,35 @@ C2 的部分,本地 `tmp/shutdown_check.sh` 已跑(数字见 §6):
 - ✓ 上限有效:`grace_period: 2s` 配 6s 的传输,到点被切;
 - ✓ 长流(SSE)不把停机拖长。
 
-A 的部分,要部署机:
+A 的部分,部署机(数字见 §8):
 
-- ○ 对 443 每 100 ms 探测一次,`systemctl restart` 全程 0 次连接失败、0 次 5xx —— C2 之后仍失败 7 次(共约 0.7 s 的启动空窗,见 §6),这条要等 A;
-- ○ 崩溃路径:杀掉进程后 `systemctl restart` 走正常启动(不试图交接),`journalctl` 里能看到降级原因;
-- ○ 交接后管理页重登一次(现状),数字记进 `WORKLOG.md`。
+- ✓ 对 443/80 密探测,`systemctl restart` 全程 **0 次连接失败**(改前 7 次 `ConnectionRefused`)、0 次被硬切;
+- ◐ 「0 次 5xx」没做到:每次 restart 每口仍有 1 次拿到 `503` 或连上无响应 —— 老进程在停接受的最后一瞬把连接接走了又随排空关掉,与端口关不关无关(`src/proxy.rs` 里静态文件那次 `spawn_blocking` 被取消就是那个 503)。要消它得让老进程**先停接受再排空**,是另一件事;
+- ○ 崩溃路径(§5 第 3 条):装了 socket unit 之后 `Restart=on-failure` 拉起的新进程同样拿继承 fd,不涉交接 —— **未实测**;
+- ○ 管理口重登:管理口不接 socket unit,重启后仍要重登(现状不变),**未实测**。
+
+## 8. A 的实现与实测:socket activation(2026-12-29)
+
+形状:监听 socket 由 systemd 的 `orbweb.socket` 持有,orbweb 启动时按 `LISTEN_FDS`/`LISTEN_FDNAMES` 收下 fd 3..N,**不再自己 bind**;老进程排空、新进程起来这一段里,内核把连接收进 accept 队列,新进程一 accept 就接上。unit 全文与安装步骤在 `deploy/orbweb.socket`、`deploy/socket-activation.conf`,口径写在 `docs/05` 的 systemd 一节。
+
+| 落点 | 做什么 |
+| --- | --- |
+| `src/socket_activation.rs`(新) | 收 fd:`getsockname` 读回本地地址,**按地址**与 `listen[].addr` 对号;没人认领的 `close()` 并点名;配置里有而没递来的口自己去 bind 并 warn |
+| 同上 | **补 `O_NONBLOCK`**:pingora 复用 fd 走 `TcpSocket::from_std_stream` + 再 `listen()`(`vendor/pingora-core/src/listeners/l4.rs:227-239`),默认 fd 已带 `O_NONBLOCK`(它自己交接的 fd 来自 tokio 建的监听口)。systemd 递来的是**阻塞** fd,那样 accept 阻塞在内核、连接被 accept 之后没人读 —— 实测连接 `ESTAB`、`Recv-Q` 里堆着请求字节,进程活着永远不答话 |
+| vendored `pingora-core/src/server/{mod,bootstrap_services}.rs` | `Server::add_inherited_listen_fd` / `Bootstrap::add_listen_fd`:把 fd 塞进服务已经拿到的那张 `Arc<Mutex<Fds>>` |
+| `src/main.rs::seed_inherited_listeners` | 在 `bootstrap()` **之前**跑(pingora 到 `run()` 里才剪没人认领的地址);与 `--upgrade` 同时出现直接退出;非 Linux 收到继承 fd 也直接退出 |
+
+匹配按地址、不按 `LISTEN_FDNAMES`:一个 socket unit 里多条 `ListenStream=` 共享同一个 fd 名,名字对不上 `listen[].id`;而 `validate()` 已强制 `listen[].addr` 是 `ip:port`,两边能解析成同一个 `SocketAddr`。登记进 pingora 那张表的键必须是**配置里的原样写法**(那张表按 `listen[].addr` 字符串查)。
+
+夹具 `tmp/socket_activation_check.py`(父进程 bind + listen 后 `dup2` 到 fd 3、写 `LISTEN_FDS`/`LISTEN_FDNAMES`,演的就是 systemd)**10 条全过**,其中换进程那条:stop 0.13 s、换完共 0.77 s、探测 42 次全成功、**被拒 0 次、被硬切 0 次、排队超时 0 次**。
+
+部署机装完之后 `ss -ltnp` 上 80/443 各有两个持有者(`orbweb` 的 fd 3/4 与 `systemd` 的 fd 68/69),`systemctl restart` 每 20 ms 探测:
+
+| | 改前(C2) | 改后 |
+| --- | --- | --- |
+| restart 全程 | 0.23 s | 0.21 s / 0.27 s(两轮) |
+| 443 | 探测 4 次成功、**7 次 `ConnectionRefused`** | 20 次:19×200 + 1×`503`,**0 次被拒、0 次被硬切** |
+| 80 | 同上一并失败 | 75 次:74×301 + 1 次连上无响应,**0 次被拒** |
+| 空窗里那条连接 | 直接被拒 | 排队,最慢 0.54 s 后正常答 |
+
+同一次改动顺带核对:`systemctl reload`(SIGHUP)不受影响,重启后仍是单进程、`MainPID` 与 pid 文件一致,`journalctl -p warning` 无新增条目。

@@ -444,6 +444,58 @@ TimeoutStopSec=45s
 - 普通停机保留 `SIGTERM`;Linux 交接由 `--upgrade` 自动发 `SIGQUIT`。三种动词的分工、`systemctl restart` 那 15 秒的来历与「要不要把 restart 改成交接式」的方案见 [docs/16](16-restart-semantics.md)。手工启动的接棒进程不自动归原 unit 监管,旧主进程退出后 `Restart=on-failure` 不会接管它;恢复监管的二次交接见上节,不要把 `systemctl restart` 当成平滑交接。
 - `PrivateTmp=true` 也会隔离默认的 `/tmp/orbweb.sock`:宿主机启动的接棒进程看不到服务的私有路径。交接时将 pid 文件和 socket 配到两代进程都能访问的专用目录,并确保服务账号可写;改变路径本身需先让旧进程以该路径启动。目录访问限制不能替代对端认证。
 
+### socket activation:让 `systemctl restart` 不关端口
+
+C2 之后 `systemctl restart` 全程只剩 0.23 s,但那一段里端口仍然是关的:老进程一退,到新进程绑上口之前,连接直接吃 `ConnectionRefused`(部署机实测 0.16–0.66 s 里 7 次)。这一段**不是等出来的,是空出来的**,再缩 grace 也缩不掉。
+
+`deploy/orbweb.socket` 把它换成内核排队:**监听 socket 由 systemd 持有**,orbweb 只是拿 fd 去 accept。systemd 不退出,端口就一直开着,「老进程已退、新进程未 accept」那一段里连接排在 accept 队列里等新进程来收。装法(两个文件,unit + 服务侧 drop-in):
+
+```sh
+sudo cp deploy/orbweb.socket /etc/systemd/system/
+sudo mkdir -p /etc/systemd/system/orbweb.service.d
+sudo cp deploy/socket-activation.conf /etc/systemd/system/orbweb.service.d/
+sudo systemctl daemon-reload
+# 切过去要一次性真空窗:orbweb 先放开端口,systemd 才绑得上(同时绑会 EADDRINUSE)
+sudo systemctl stop orbweb && sudo systemctl start orbweb.socket && sudo systemctl start orbweb
+sudo systemctl enable orbweb.socket
+```
+
+装完之后 `ss -ltnp` 上每个口有两个持有者,这就是端口不再属于工作进程的证据:
+
+```text
+LISTEN 0 1024 0.0.0.0:80  users:(("orbweb",pid=…,fd=3),("systemd",pid=1,fd=68))
+```
+
+orbweb 自己会在启动日志里点名用了哪几个 fd:
+
+```text
+INFO orbweb] socket activation: listening on 2 socket(s) held by the supervisor: 0.0.0.0:80 (fd 3), 0.0.0.0:443 (fd 4)
+```
+
+对号规则(实现见 `src/socket_activation.rs`,三条都会在日志里说出来):
+
+- **`ListenStream=` 要和 `listen[].addr` 逐字一样**。orbweb 按解析后的地址对号,但登记进 pingora 那张表的键必须是配置里的原样写法(那张表就是按 `listen[].addr` 字符串查的)。
+- **点名地址族**。写 `ListenStream=80` 会连 `[::]:80` 一起绑,那个 fd 没有任何 `listen[]` 条目认领,orbweb 会关掉它(不关就一直占着端口,下次自己 bind 不上)并 warn `closing inherited socket …`。
+- **配置里有、unit 里没有的口照旧能用**:orbweb 自己去 bind,并 warn 哪一条该补进 unit。
+- **与 `--upgrade` 互斥**:`--upgrade` 是从「被它替换的那个进程」收 fd,supervisor 递 fd 是另一回事,同时来两边就会撞 EADDRINUSE,所以 orbweb 直接退出而不是猜。要手工交接就先 `systemctl stop orbweb.socket orbweb.service`。不过装了 socket unit 之后 `systemctl restart` 本身已经不空了 —— 手工两步交接(见上一节)本来就是为躲这个空窗才做的。
+- **只有 Linux 能用**:复用别人递来的 fd 走的是 pingora 的 `from_raw_fd` + 再 `listen()` 那条路,和 `--upgrade` 同一个限制。非 Linux 上收到继承 fd 会拒绝启动并说明,不会起一个「连得上但永远不答话」的进程(本机 macOS 实测过那个样子)。
+
+两个要提前知道的口径变化:
+
+- **服务停着的时候端口仍然是开的**(systemd 还持有 socket)。这时连接不会被拒,而是排进队列**一直挂着**直到客户端超时。要让端口真的关掉,`systemctl stop orbweb.socket orbweb.service` 一起停;排障时看到 `curl` 卡住而不是 `Connection refused`,先 `systemctl is-active orbweb`。
+- 端口不再由 orbweb 绑之后,unit 里的 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` / `AmbientCapabilities=` 理论上可以一并去掉(低端口由 systemd 绑)。仓库 unit 仍留着:一旦有人停掉 socket unit 让 orbweb 自己绑,少了这两个能力就是起不来,不是降级。
+
+实测(x86 测试机,`tmp/socket_activation_check.py` 用父进程持有监听口演 systemd,10 条全过;线上再量一次 `systemctl restart`,每 20 ms 探测):
+
+| | 装 socket unit 前 | 装之后 |
+| --- | --- | --- |
+| `systemctl restart` 全程 | 0.23 s | 0.21–0.27 s |
+| 443 探测(100 ms / 20 ms 一轮) | **7 次 `ConnectionRefused`** | 20 次里 19×200,0 次被拒、0 次被硬切 |
+| 80 探测 | 同上一并失败 | 75 次里 74×301,0 次被拒 |
+| 空窗里那条连接的代价 | 直接被拒 | 排队,最慢一次 0.54 s 后正常答 |
+
+残留:每次 restart 每口仍有 **1 次**探测拿到 `503` 或连上无响应 —— 那是老进程在停接受的最后一瞬把连接接走了又随排空关掉(静态文件在 blocking 池里被取消就是那个 503),与端口关不关无关,记在 [docs/16](16-restart-semantics.md) §7。
+
 ## Docker
 
 `deploy/Dockerfile` 用 Node 构建 UI、Rust 编译,最终以非 root 用户运行。默认的 `deploy/orbweb.yaml` 监听 `0.0.0.0:8080`,不启用管理 API:
