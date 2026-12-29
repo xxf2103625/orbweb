@@ -2000,9 +2000,9 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **复验**:本地 `fmt --check` 与 `clippy --all-targets --all-features -D warnings` 干净,单测 350 → 351(新增 ring 入口那条,正反两向都钉),`tmp/logs_check.sh` 95 → 97(新增:ring 里没有 `h2::codec::framed_write`、没有 `upstream event`)。部署机换进程两轮交接(手工 3370648 → systemd 3370811),探针 `SAMPLES=300`:p80host 299/300(1 个 `000`)、p80ip 300/300、p443 300/300、pui 300/300、p18080 300/300;新二进制 `aacec6eb…`,旧那份备份成 `orbweb.prev-20261229-0830`(`b54684b1…`)。
 - **ring 那两笔也上线了(同日)**:`a3effde4…` 编译 4m57s,旧镜像备份 `orbweb.prev-20261229-1746`,两轮交接后 `MainPID` = 3379465、80/443/18080 同一个进程,探针 `SAMPLES=300` 五个入口全 **300/300**。真流量上验 ring 收口:同一句 `?kind=both&tail=1` 开两秒 **10 443 121 B → 4 237 B**,窗口 journald 516 行、`Suppressed` **0**(之前 ≥10 001 行、抑制 167 631 行),ring 里 `framed_write`/`upstream event` 0 条,而 `orbweb::proxy` 的 debug 照旧在。
 - **相位计数还太小,不敢下结论**:17:15:50–18:21 这 63 分钟里 `before` **3** 条(全是 `0A00006E tls_parse_ctos_psk`,CDN 段 0/3)、`after` **3** 条(2× `0A000076 tls_choose_sigalg`、1× `0A000126` 来自 CDN 段地址 `104.22.24.138`)。同期 `Downstream handshake` 总共只有 3 行,而昨天 24 小时是 5 465 行 —— 正好是低谷。方向与 6.83 一致(刷屏那句 eof 落在 after,before 一侧一条 CDN 都没有),但 n=3。采集器每小时把累计数写进部署机的 `/tmp/phase-stats.log`(按 tmp 的口径不入库)。
-- **顺带查清「管理页要登录好几次」的一半**:一次两步交接要重登**两次**,因为会话在进程内存里、而管理口不参与 fd 交接(实测空窗 3–6 秒,期间登录请求本身失败)。复现是一个每 0.3 秒读 `/status`、遇 401 自动重登的 curl:18:14:32 登录 → 18:14:45 SIGQUIT → 18:14:51 401 → 重登(登进正在退休的那一代)→ 18:15:12 二次接管 → 18:15:18 又 401 → 再登 → 之后 173 次全 200。口径写进 `docs/05` 新增的「换进程之后为什么要重新登录」与排障表。另外 401 的正文 `missing or wrong bearer token` 对 cookie 调用方是误导,还没改。
+- **顺带查清「管理页要登录好几次」的一半**:一次两步交接要重登**两次**,因为会话在进程内存里、而管理口不参与 fd 交接(实测空窗 3–6 秒,期间登录请求本身失败)。复现是一个每 0.3 秒读 `/status`、遇 401 自动重登的 curl:18:14:32 登录 → 18:14:45 SIGQUIT → 18:14:51 401 → 重登(登进正在退休的那一代)→ 18:15:12 二次接管 → 18:15:18 又 401 → 再登 → 之后 173 次全 200。口径写进 `docs/05` 新增的「换进程之后为什么要重新登录」与排障表。另外 401 的正文 `missing or wrong bearer token` 对 cookie 调用方是误导,已在 6.86 改掉。
 
-### 6.85 「要登录好几次」的另一半根因:会话票换进程就失效,openssl 直接掐断重连(已查明,未修)
+### 6.85 「要登录好几次」的另一半根因:会话票换进程就失效,openssl 直接掐断重连(已查明,修在 6.86)
 
 **结论:不是认证不稳,也不是 axum 起得晚 —— 是 TLS 1.3 会话票用每个进程自己随机的票密钥加密,换进程之后老票全部解不开,而这个 openssl 不退回全握手,直接判「PSK 扩展不合法」把连接掐了。浏览器要重试到不带票的那一次才连上,于是「第三次才登录上」;请求根本没生成,所以访问日志里干干净净。**
 
@@ -2011,5 +2011,19 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **失败在握手层**:访问日志里 18:13→18:42 有 29 分钟空档,而 18:42:20 那次成功登录之前 8 秒与 2 秒各有一条握手失败 —— 18:42:12 `171.40.212.14:13377`、18:42:18 `104.234.86.12:33780`,相位都是 **before the certificate callback**,错误码都是 `error:0A00006E:SSL routines:tls_parse_ctos_psk:bad extension:ssl/statem/extensions_srvr.c:1610`。同样的形状还有 18:04:13/18:04:15 → 18:04:17、17:18:58 → 17:19:01。6.84 的分相位措辞在这里第一次派上用场:一眼就知道请求没到应用层。
 - **复现(部署机真 443,`openssl s_client -sess_out/-sess_in`)**:交接前拿本进程的票续 → `Reused, TLSv1.3`;做一次 fd 交接,同一张票再续 → 客户端收到 `alert 51 decrypt error`,服务端写下与生产一字不差的 `tls_parse_ctos_psk:bad extension`。拿另一张 SSL 上下文(自签 `s_server`)发的票去续,结果相同 —— 变量只有票密钥。
 - **口径**:票密钥是 openssl 建 `SSL_CTX` 时随机生成的,全仓库没人调 `SSL_CTX_set_tlsext_ticket_key_*`,pingora 的 `TlsSettings` 也没暴露(`vendor/pingora-core/src/listeners/tls/boringssl_openssl/mod.rs:42` 只 deref 到 `SslAcceptorBuilder`)。所以每次换进程 = 所有客户端的票作废,**影响所有站点的所有访客**,只是管理页要输密码最容易被注意到;浏览器一般 2–6 秒自愈(重试到不带票的那一次)。
-- **四条修法与代价**(未拍板):A `src/main.rs:1004` 造完 `TlsSettings` 加一行 `set_num_tickets(0)`,零密钥零状态,代价是没有续用、每条新连接多 1 个 RTT;B 交接时把票密钥传给后继(要动 vendor 的交接通道,openssl 0.10.83 不暴露那个回调,得走 `openssl-sys` 的 unsafe),续用与不落盘密钥都保住;C 落盘一把票密钥(nginx `ssl_session_ticket_key` 的做法),引入要管理的长期密钥、削弱跨重启 PFS,与 `src/session.rs` 拒绝会话落盘的口径冲突;D 不改,只把「部署后首连要重试」写进 `docs/05`。
+- **当时摆出的四条修法与代价**(A 被选中,落地见 6.86):A `src/main.rs:1004` 造完 `TlsSettings` 加一行 `set_num_tickets(0)`,零密钥零状态,代价是没有续用、每条新连接多 1 个 RTT;B 交接时把票密钥传给后继(要动 vendor 的交接通道,openssl 0.10.83 不暴露那个回调,得走 `openssl-sys` 的 unsafe),续用与不落盘密钥都保住;C 落盘一把票密钥(nginx `ssl_session_ticket_key` 的做法),引入要管理的长期密钥、削弱跨重启 PFS,与 `src/session.rs` 拒绝会话落盘的口径冲突;D 不改,只把「部署后首连要重试」写进 `docs/05`。
 - **验证情况**:这一条只有排查与文档,没改代码,所以没跑检查。复现脚本在部署机 `/tmp/ticket_across_upgrade.sh`、`/tmp/psk_replay.sh`(按 tmp 的口径不入库)。
+
+### 6.86 监听口关掉 TLS 1.3 会话票,401 的正文点名两种凭据(已实现,已部署)
+
+**结论:6.85 查到的根因按「不发票」修掉 —— `tls_listener` 里 `set_num_tickets(0)`;顺带把 401 的正文改成同时点名 bearer 头与 session cookie。**
+
+- **代码与测试**:`src/main.rs::tls_listener` 的开关带注释与错误处理;新增 `tls_listener_tests::a_tls_listener_issues_no_session_tickets`,从 `SSL_CTX` 上读回票数(`TlsSettings` 不 deref 到 `SslContextRef`,getter 拿不到,所以走 `openssl_sys::SSL_CTX_get_num_tickets`)。`src/tls.rs::no_tickets_leaves_nothing_stale_for_the_next_process_to_refuse` 在同一个 acceptor 形状下连两次并交出上一次的会话:发 2 张票时第二次 `Reused`(对照组,证明是这个数在起作用),发 0 张时无可复用。`src/admin.rs` 的 401 正文抽成常量 `UNAUTHORIZED`,`message()` 与响应体共用一份,新增 `a_refused_caller_hears_both_credentials_it_might_have_sent`。
+- **本地检查**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 干净;`cargo test --locked --all-features` 351 → **354** 全过。
+- **线上**(部署机新二进制 `dd665ee7…`,旧镜像备份 `orbweb.prev-20261229-1913` = `a3effde4…`;两次交接后 `MainPID` = pid 文件 = 3385725、单进程、80/443/18080 都在、drop-in 目录已空):
+  - 老进程(还发)一次握手发 **2** 张票;拿它跨交接再续 → 客户端 `alert 51 decrypt error`、服务端 `tls_parse_ctos_psk:bad extension`,与 6.85 的复现一字不差。
+  - 新进程握手是 `New`,而且 `openssl s_client -sess_out` **连会话文件都不生成** —— 没票可存,客户端手上不会再有旧票。
+  - 部署到检查为止 `bad extension` 只有 **1** 条,就是上面那次故意重放;真实客户端 **0** 条。
+  - 代价按预期落地:每次连接都是全握手,h2 不受影响(`https://…/healthz` 仍 `200 (h2)`,`http://127.0.0.1/` 404、`127.0.0.1:18080/healthz` 200 都照旧)。
+  - 401 正文实报:`missing or wrong credentials: send "Authorization: Bearer <password>", or POST /login for a session cookie`;`POST /login` 错密码仍是自己那句 `that is not the admin password`;登录 → `/whoami`(`via:session`)→ `/status` 全 200。
+- **还没治的**:会话在进程内存里,换进程仍要重登一次(6.84 记的那一半);管理口在旧进程放手前的 3–6 秒空窗也还在。手上还留着老票的客户端会各撞一次,用完就没有了(`docs/05` 已写明)。

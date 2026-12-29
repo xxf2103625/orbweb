@@ -286,6 +286,8 @@
 
 - [x] **握手失败的日志分开出不出过 ClientHello**(2026-12-29 做完,见 [WORKLOG.md](WORKLOG.md) 6.84)。`Downstream handshake error … unexpected eof while reading` 一句盖住四种情形:一个字节都没发、半个 ClientHello、整个 ClientHello、把服务端那一趟读完再关 —— 本地 `tls::tests::four_peers_at_four_stages_one_line` 断言这四条文本一字不差,所以线上读不出「对端在哪个阶段放弃」(见 [WORKLOG.md](WORKLOG.md) 6.83)。落点 `vendor/pingora-core` 的 `protocols::tls::boringssl_openssl::server::handshake_with_callback`:空 acceptor 下 `start_accept()` 返回 `Ok(false)` 恰好等价于「ClientHello 已解析」(证书回调只在解析之后跑),于是把 `start_accept` 与 `resume_accept` 两处失败的措辞分开(`before`/`after` ClientHello)就能把这一类一分为二。改动只碰已经打过补丁的那个文件;日志文本变成 `TLS accept() failed before/after the certificate callback: …`,本地单测改名成 `early_closes_split_at_the_certificate_callback`(两半各自钉死),`tmp/logs_check.sh` 加了两个阶段各打一次的轮次(第二段要等限流窗口翻过去),`docs/05` 的措辞与那句 CDN 结论一起改了。
 
+- [x] **监听口不发 TLS 1.3 会话票**(2026-12-29 做完,见 [WORKLOG.md](WORKLOG.md) 6.85、6.86)。票密钥是 openssl 建 `SSL_CTX` 时随机生成的,没有交给后继进程的通道,换进程之后老票全解不开;而这个 openssl 不退回全握手,直接判 PSK 扩展不合法并掐断连接(`tls_parse_ctos_psk:bad extension`,相位「证书回调之前」),于是每次换进程之后访客的头一两次重连必失败,而访问日志里什么都没有 —— 管理页上就是「点两三次登录才进得去」。落点 `src/main.rs::tls_listener` 的 `set_num_tickets(0)`,代价是每条新连接多一个往返;`tls::tests::no_tickets_leaves_nothing_stale_for_the_next_process_to_refuse` 用「发 2 张票时第二次 `Reused`、发 0 张时无可复用」钉住是这个数在起作用。顺带把 401 的正文改成同时点名 bearer 头与 session cookie(原来只说 bearer,拿 cookie 的浏览器被指错方向)。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 226 项(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址、改每口的 `threads:`(插入/替换/删掉那一行,注释与邻居不动)与「文件里写的 vs 在听的」差值(地址与线程数两种)),`pnpm lint` 与 `pnpm build` 干净
