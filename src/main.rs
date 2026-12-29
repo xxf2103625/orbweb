@@ -1011,6 +1011,17 @@ fn tls_listener(
     if tls.h2 {
         settings.enable_h2();
     }
+    // No session tickets. openssl encrypts them with a key it invents when the `SSL_CTX` is built,
+    // and nothing carries that key to the next process, so every ticket issued before an upgrade is
+    // unreadable afterwards -- and this openssl does not fall back to a full handshake when it
+    // cannot read one: it rejects the ClientHello as a malformed PSK extension
+    // (`tls_parse_ctos_psk:bad extension`) and drops the connection, so each visitor's first
+    // reconnect after a handover has to fail before it can succeed. Issuing no tickets leaves
+    // nothing stale to bring back; the price is one extra round trip per new connection.
+    if let Err(e) = settings.set_num_tickets(0) {
+        return Err(format!("listen {id}: tls tickets: {e}"));
+    }
+
     // Ours last, so it wins: pingora's selection knows `h2` and `http/1.1` only, and a CA offering
     // `acme-tls/1` alone would be refused before it could show its certificate.
     let picker = AlpnPicker::new(alpn, Arc::clone(&store), Arc::clone(&pair));

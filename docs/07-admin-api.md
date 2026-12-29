@@ -170,7 +170,7 @@ API 操作的审计主体始终是已认证的 `server.admin.account`(默认 `or
 | 码 | 条件 |
 | --- | --- |
 | 400 | JSON 请求体语法错(`/upstreams/{name}/servers` 这类接口收 JSON,要带 `Content-Type: application/json`) |
-| 401 | 没带密码、scheme 不是 `Bearer`、密码不符 |
+| 401 | 没带密码、scheme 不是 `Bearer`、密码不符,或 cookie 不认识/已过期;正文同时点名两种凭据(`missing or wrong credentials: send "Authorization: Bearer <password>", or POST /login for a session cookie`) |
 | 404 | `/sites/{name}`、`/upstreams/{name}/…` 在运行配置读的那些文件里找不到这个名字(正文把找过的文件列出来) |
 | 409 | 变更是结构性的,需要 正常重启;正文点名是哪一项(带 `X-Orbweb-Stage: 1` 的 `PUT /config` 不走这条,见下一节) |
 | 412 | `If-Match` 缺失或与当前版本不符;或拿到 apply 锁之后版本已经动了、盘上出现没被应用的改动(见「为什么需要版本号」)。三种都是**一个字没写进去** |

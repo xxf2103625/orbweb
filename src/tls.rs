@@ -1874,4 +1874,111 @@ mod tests {
         assert_eq!(out.said, "ok", "the acceptor and the selector do work");
         assert_eq!(out.hello, vec![Some("eof.test".to_string())]);
     }
+
+    // ---- Why the listener issues no session tickets ------------------------------------------
+    //
+    // `main.rs::tls_listener` calls `set_num_tickets(0)`. openssl encrypts a ticket with a key it
+    // invents when the `SSL_CTX` is built and nothing carries that key to the next process, so a
+    // ticket issued before an upgrade is unreadable afterwards -- and the answer to an unreadable
+    // PSK is not a full handshake but a dropped connection
+    // (`error:0A00006E:SSL routines:tls_parse_ctos_psk:bad extension`), which is what a visitor
+    // feels as "the first two tries after a deploy do nothing": the request never exists, so the
+    // access log stays clean. A client that was never handed a ticket has nothing stale to bring.
+
+    /// Handshake twice through an acceptor built the way `tls_listener` builds one, offering the
+    /// session the first connection left behind, and report whether the second one resumed.
+    fn second_connection_resumed(tickets: usize) -> bool {
+        use openssl::ssl::SslSessionCacheMode;
+        use std::io::Write as _;
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+
+        let pair = pair("tickets.test", 30);
+        let mut accept = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).expect("acceptor");
+        accept.set_certificate(&pair.leaf).expect("the leaf");
+        for cert in &pair.chain {
+            accept
+                .add_extra_chain_cert(cert.clone())
+                .expect("the chain");
+        }
+        accept.set_private_key(&pair.key).expect("the key");
+        accept
+            .check_private_key()
+            .expect("the pair belongs together");
+        accept.set_num_tickets(tickets).expect("the ticket count");
+        let acceptor = accept.build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let addr = listener.local_addr().expect("the address");
+        let server = thread::spawn(move || {
+            let mut reused = Vec::new();
+            for (index, stream) in listener.incoming().take(2).enumerate() {
+                let mut ssl = acceptor
+                    .accept(stream.expect("a connection"))
+                    .expect("the handshake");
+                if index == 0 {
+                    // Two rounds, so a post-handshake NewSessionTicket has arrived and been cached
+                    // before the client hangs up. The second connection is only there to be asked
+                    // for a resume, so nothing is read from it.
+                    for _ in 0..2 {
+                        let mut line = [0u8; 5];
+                        ssl.read_exact(&mut line).expect("the line");
+                        ssl.write_all(b"ok\n").expect("the answer");
+                    }
+                }
+                reused.push(ssl.ssl().session_reused());
+            }
+            reused
+        });
+
+        let mut client = SslContext::builder(SslMethod::tls()).expect("client context");
+        client.set_verify(SslVerifyMode::NONE);
+        client.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+        let client = client.build();
+
+        let mut first = Ssl::new(&client).expect("a client");
+        first.set_hostname("tickets.test").expect("an SNI");
+        let mut first = first
+            .connect(TcpStream::connect(addr).expect("the server"))
+            .expect("the first handshake");
+        for _ in 0..2 {
+            first.write_all(b"ping\n").expect("the line");
+            let mut answer = [0u8; 3];
+            first.read_exact(&mut answer).expect("the answer");
+        }
+        let held = first
+            .ssl()
+            .session()
+            .expect("the client keeps a session after a TLS 1.3 handshake");
+
+        let mut again = Ssl::new(&client).expect("a second client");
+        again.set_hostname("tickets.test").expect("an SNI");
+        unsafe { again.set_session(held) }.expect("to offer the session");
+        let again = again
+            .connect(TcpStream::connect(addr).expect("the server"))
+            .expect("the second handshake");
+        let client_says = again.ssl().session_reused();
+        drop(again);
+
+        let server_says = server.join().expect("the server thread");
+        assert_eq!(server_says.len(), 2, "both connections should complete");
+        assert_eq!(
+            client_says, server_says[1],
+            "both ends should agree on whether the second connection resumed"
+        );
+        client_says
+    }
+
+    #[test]
+    fn no_tickets_leaves_nothing_stale_for_the_next_process_to_refuse() {
+        assert!(
+            second_connection_resumed(2),
+            "control: while tickets are issued the second connection resumes, so the count is what \
+             decides it"
+        );
+        assert!(
+            !second_connection_resumed(0),
+            "with no ticket issued there is nothing to bring back"
+        );
+    }
 }

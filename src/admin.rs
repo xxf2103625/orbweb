@@ -1043,7 +1043,8 @@ fn err(status: StatusCode, message: &str) -> Response {
 /// apart. A new failure now has exactly one `match` to be taught.
 enum ApiError {
     /// The caller proved nothing. Not JSON: a line of text with `WWW-Authenticate: Bearer` is what
-    /// a curl without a token has always gotten, and an expired browser cookie gets the same.
+    /// a curl without a token has always gotten, and an expired browser cookie gets the same --
+    /// with a sentence that names both kinds of credential, not the bearer one alone.
     Unauthorized,
     /// A configuration the `Applier` refused, so the running one is untouched: something outside
     /// `sites:` moved, which no reload can apply (`409`), or the text does not parse or validate,
@@ -1072,12 +1073,18 @@ enum ApiError {
     Status(StatusCode, String),
 }
 
+/// What a caller that proved nothing is told. Both credentials are named: a browser's is a session
+/// cookie and a curl's is a bearer header, and a sentence about bearer tokens alone sent cookie
+/// callers looking for a header they had never been asked to send.
+const UNAUTHORIZED: &str = "missing or wrong credentials: send \"Authorization: Bearer <password>\", \
+                            or POST /login for a session cookie";
+
 impl ApiError {
     /// The sentence the caller reads -- which is also what a refused change is logged as, so the
     /// response and the log line cannot tell two different stories about one refusal.
     fn message(&self) -> String {
         match self {
-            ApiError::Unauthorized => "missing or wrong bearer token".to_string(),
+            ApiError::Unauthorized => UNAUTHORIZED.to_string(),
             ApiError::Reject(reject) => reject.message(),
             ApiError::Io(message) | ApiError::Status(_, message) => message.clone(),
             ApiError::Refused {
@@ -1127,11 +1134,12 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
             // `WWW-Authenticate: Bearer` is a lie to a browser whose cookie just expired, but it is
-            // the same lie the API has always told, and nothing keys off it.
+            // the same lie the API has always told, and nothing keys off it. The body is the shared
+            // sentence rather than a second copy, so the two cannot drift apart.
             ApiError::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
-                "missing or wrong bearer token\n",
+                format!("{UNAUTHORIZED}\n"),
             )
                 .into_response(),
             ApiError::Errors(errors) => (
@@ -3019,6 +3027,29 @@ mod tests {
     use axum::extract::Request;
     use axum::extract::connect_info::ConnectInfo;
     use std::time::Duration;
+
+    /// A browser sends a cookie, a script sends a header: the 401 has to name both, or the cookie
+    /// caller goes looking for a bearer token it was never asked to send.
+    #[test]
+    fn a_refused_caller_hears_both_credentials_it_might_have_sent() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse as _;
+
+        let message = ApiError::Unauthorized.message();
+        assert_eq!(message, super::UNAUTHORIZED);
+        assert!(message.contains("Bearer"), "{message}");
+        assert!(message.contains("session cookie"), "{message}");
+
+        let response = ApiError::Unauthorized.into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get("www-authenticate")
+                .map(|value| value.as_bytes()),
+            Some(b"Bearer".as_ref())
+        );
+    }
 
     #[test]
     fn level_is_a_threshold_and_never_hides_an_unranked_line() {

@@ -377,6 +377,22 @@ orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
 3. 在 unit 外以服务账号和所需权限启动新二进制:`runuser -u orbweb -- setsid /usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml --upgrade &`。它会自动向旧主进程发 `SIGQUIT`,不要补发。确认新进程已接管业务监听并健康应答,等待旧 unit 主进程排空退出、unit 变为 inactive;失败时先排查日志和实际监听者,不要盲目继续。
 4. 执行 `systemctl start orbweb`。临时 drop-in 使 systemd 启动的进程从手工进程再次接管;再次核对业务监听、管理口、日志以及 `systemctl show -p MainPID --value orbweb` 与 pid 文件,并等待手工进程排空退出。确认成功后删除临时 drop-in 并 `systemctl daemon-reload`,无需再重启。不要用 `systemctl restart` 代替任一次交接,也不要依据固定 sleep 猜测进程已就绪或退出。
 
+### 换进程之后客户端要重试一次:监听口不发会话票
+
+TLS 1.3 的会话票让客户端下次连接少一个来回,但票是用 openssl 建 `SSL_CTX` 时**随机生成的密钥**加密的,orbweb 没有把它交给后继进程的通道 —— 换进程之后,老进程发的票全部解不开。而这个 openssl 遇到解不开的 PSK **不退回全握手**,直接判 ClientHello 里的 PSK 扩展不合法并掐断连接:
+
+```
+WARN  pingora_core::services::listening] Downstream handshake error from <对端>:
+  TLSHandshakeFailure context: TLS accept() failed before the certificate callback:
+  error:0A00006E:SSL routines:tls_parse_ctos_psk:bad extension:ssl/statem/extensions_srvr.c:1610:
+```
+
+客户端那一头只是「连接失败了」,浏览器重试到不带票的那一次才连上(实测 2–6 秒,管理页上就是「要点两三次登录」);请求根本没生成,所以访问日志里查不到,只有上面这行握手日志。为此监听口**不发会话票**(`src/main.rs` 的 `tls_listener` 里 `set_num_tickets(0)`):没有票就没有能带回来的旧票,代价是每条新连接多一个往返。
+
+- 验:握手永远是新会话 —— `{ sleep 2; echo Q; } | openssl s_client -connect 127.0.0.1:443 -servername <名>` 那一格永远是 `New`,不会出现 `Reused`。
+- 改配置之前手上已经有票的客户端,还会各撞一次,用完就没了。
+- 要恢复续用只有两条路:交接时把票密钥传给后继(要动 pingora 的交接通道,openssl crate 也不暴露那个回调),或者落盘一把票密钥(nginx `ssl_session_ticket_key` 的做法,代价是一把要轮换的长期密钥)。
+
 ## systemd
 
 仓库的 unit 在 `deploy/orbweb.service`,关键几行:
@@ -454,6 +470,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | 带 `.`/`..` 段的路径 404,而 nginx 回 200 | orbweb 不规范化点段,逐段拼接时直接拒绝 | 让客户端或前面那层代理先规范化;复现方式 `curl --path-as-is`,见 [04-features.md](04-features.md) 的静态文件 |
 | journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器、CDN 回源连接与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话,或握手做一半就丢连接。pingora 把这些报成 ERROR。`unexpected eof while reading` 那一类实测九成来自 CDN 的回源网段,不是扫描器(见上面「`unexpected eof while reading` 是 CDN 在讲话」)| 客户端侧行为,与业务无关。**默认就已经清静**(见上面「客户端造成的失败不打 ERROR」:客户端撤流默认 `debug` 不打,握手失败停在 `warn` 并按源限流),要再压一层才用 target 阈值:`RUST_LOG='info,pingora_core::services::listening=error'`;`H2 handshake error` 在 `pingora_core::apps`、`Downstream handshake error` 在 `pingora_core::services::listening`,写法同理。运行中也能关:`PUT /log/level {"level":"off","target":"pingora_proxy"}`(不写回配置,重启失效)。别调全局级别,那会连真错误一起丢。**客户端侧那一路已经不用关了**:代理最终错误里来源是下游的(浏览器提前撤流、响应写进已断的连接、请求头没来)由 orbweb 降成 `debug`,行首改成 `Fail to proxy (client side)`;上游与内部错误照旧 `ERROR`。管理页日志页每次切标签页留下的那条 `Client closed H2` 属于前者。请求头都没读完的那种(`while reading request headers`)出自 pingora 读请求那一段,不经过这个钩子,现在也在调用点降成 `WARN`(整类都是客户端侧)。握手失败那一整类还按来源限流:每个地址每分钟只写第一条,其余计数附在下一条上 |
 | 管理页要输好几次密码才进得去 | 正好赶上换进程:会话在进程内存里,新进程一启就全作废;管理口又不参与 fd 交接,旧进程排空到一半才放手(实测 3–6 秒),这几秒里登录请求本身就失败 | 等几秒再登一次就稳。两步交接(手工接棒 + `systemctl start`)多造一代,于是要登两次 —— 见「换进程之后为什么要重新登录」 |
+| 每次换进程之后,访客的第一次连接要重试一次(管理页表现为「点两三次登录」),访问日志里却什么都没有 | 客户端拿着上一个进程发的 TLS 会话票来续,新进程解不开,openssl 直接掐断连接(`tls_parse_ctos_psk:bad extension`,相位是「证书回调之前」) | 监听口已不发票(`set_num_tickets(0)`),老客户端手上残留的票各撞一次就没了 —— 见「换进程之后客户端要重试一次:监听口不发会话票」 |
 | `cargo` 打印 `failed to auto-clean cache data … Permission denied` | 全局 registry 里有 root 属主的旧目录挡住 cargo 的缓存 GC | 与 orbweb 运行无关,只是构建期告警。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。 |
 | 启动就一条 `server.error_log only takes effect …` | 前景模式跑,配了 `error_log` | 预期告警。systemd 下让 journald/stderr 收日志,或改 `daemon: true`。 |
 | 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |
