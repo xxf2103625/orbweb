@@ -16,7 +16,7 @@
 | 头名大小写 | `insert_header(&HeaderName, …)` 上线是小写;要保留配置文件里的写法需传 `Bytes`/`String`(见 `router::HeaderEdit.wire`) |
 | `ServerConf.max_retries` 是**总尝试次数** | 循环是 `while retries < max_retries { retries += 1; proxy_to_upstream() }`;填 0 表示「一次都不碰上游」,响应头都不会写 → 客户端拿到空回复 |
 | `Opt.test` 不做真正预检 | `bootstrap()` 里 `if self.test { exit(0) }` 发生在建 socket 之前(`bootstrap_services.rs:207`),端口占用/证书解析错误都测不出来 → orbweb 自己实现 `preflight()` |
-| 端口重复 = 延迟 30 s 的 panic | `bind_tcp` 对 `AddrInUse` 重试 30×1 s(`listeners/l4.rs:62`),然后 `listeners.build(..).expect("Failed to build listeners")`(`services/listening.rs:361`)在服务内 panic,此时其它监听口已在收流量;`--upgrade` 谈不成交接那一支已改成启动前探针、立刻退非零(WORKLOG 6.96),普通启动这一支仍是这样 |
+| 端口重复 = 启动前探针就报错 | `bind_tcp` 仍对 `AddrInUse` 重试 30×1 s(`listeners/l4.rs:62`),但 orbweb 在动手前自己逐个试绑并报错退非零,`--test`、`--upgrade` 谈不成交接、普通启动三条路都探针(WORKLOG 6.96 / 6.97);探针覆盖不到的竞态(两个实例同时启动)由 `vendor/pingora-core/src/services/listening.rs` 的终态兜底 —— 一行 `Failed to build listeners, exiting:` 然后 `exit(1)`,不再 panic 也不留僵尸 |
 | `select_with` 自带去重 | 迭代器被 `UniqueIterator` 包住,每个后端只看一次;`Consistent::iter(key)` 每次都从 `ring.node_idx(key)` 重新开始 → **重试必须换 key**,否则会反复选中刚失败的那个后端 |
 | 重试不会重放非幂等请求 | 默认 `error_while_proxy`(`proxy_trait.rs:596`)在方法非幂等或重试缓冲区被截断时强制 `retry=false`;`fail_to_connect` 里 `set_retry(true)` 只影响连接建立前的失败 |
 | `PeerOptions::new()` 默认 `verify_cert: true` | 健康检查的 peer 模板也用它,不显式继承上游的 `verify_cert: false` 时,自签后端的探测永远失败并被钉成不健康 |
@@ -356,7 +356,6 @@
 - 相对路径的基准不一致:`listen[].tls.cert`/`key` 与 `server.mime_types`、`root`/`alias`、`basic_auth.file`、`upstreams.*.ca_file` 一样按**所在文件**解析,但 `sites[].tls.cert`/`key` 按**进程当前目录**解析(2026-12-30 写 `conf/full-example.yaml` 时实测:同一份文件里 `certs/example.crt` 在监听口那条能读到,在站点那条报 `No such file`)。生产里站点证书都写绝对路径所以看不出来,但同一份配置里两种基准会让人写错。要么统一到所在文件,要么在 `check` 里对站点证书也按所在文件解析并给一条 warning。docs/17 与实例的注释目前按实测口径写。
 
 - 校验探针的报错与磁盘上的文件名不一致:`reload.rs:1372` 那句把探针说成 `<入口文件>.probe`,实际写出去的是 `<入口文件>.probe.<pid>.<序号>`(`reload.rs:1364`)。排障时照着报错去找那个文件会找不到。docs/05 忠实引用了这句报错,所以改代码时要连它一起改。
-- **端口被占时,普通启动的 bind 失败是「panic 在服务工作线程里、进程不退出」**(2026-12-30 实测):不带 `--upgrade` 冷启动撞上别的进程占着监听口,pingora 重试 30×1s 后在 `services/listening.rs:361` 抛 `Failed to build listeners`,但主线程还在跑,进程留着继续占 pid 文件(实测 400 秒不退出,只能 kill)。`--upgrade` 那条已改成启动前探针、立刻报错退非零(WORKLOG 6.96);普通冷启动这条待改:bind 失败要么真把进程带下去(非零退出),要么把重试做成有界且失败即退 —— 现在这个形态对 systemd 来说是「进程还活着」,`Restart=` 不会介入。
 - 已推历史里那几行 `WORKLOG.md` 的本地私有信息(主机别名、公网 IP、`/home/…` 路径):**GitHub 侧已于 2026-12-29 清理,不再追**(2026-12-30 定的口径)。往后只守新行 —— 落笔之后按 AGENTS.md 规则 10 扫一遍。`src/access.rs:543` 里那个 RFC1918 文档段的测试地址会命中扫描正则,属误报。
 - ~~前手被冻住时 `--upgrade` 挂住~~ —— **订正**(2026-12-30 重跑探针):没挂。前手被 `SIGSTOP` 冻住时新进程等满 6 秒自己退非零(退出码 1,`Bootstrap failed on error: EAGAIN, exiting.`),`MAX_RETRY` 那道闸正常生效(收 fd 的监听 fd 带 `SOCK_NONBLOCK`)。真正的问题是那句报错没信息量,已修:等之前一条 `info!` 说在等什么、等多久,失败时一条 `error!` 说清前手活着但没递的三种可能(被冻住 → SIGQUIT 排在队列里 / 还在排空 / 用了 SIGQUIT 以外的信号)以及「前手继续服务、新进程不启动」,见 WORKLOG 6.95。
 

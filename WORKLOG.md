@@ -2244,3 +2244,69 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   `service=active`、单进程、`www 200` / `ws80 301`。
 - **顺手记下、未修**:pingora 的 `Failed to build listeners` panic 之后进程不退出(见上)。所以不带
   `--upgrade` 的普通冷启动撞上端口占用时,仍是「30 秒 + panic + 僵尸」。已进 TODO。
+
+### 6.97 不带 `--upgrade` 的普通启动撞端口:也立刻报错,绑定彻底失败退非零
+
+- **是什么**:6.96 只把探针加在「`--upgrade` 且没有可交接对象」那一支。不带 `--upgrade` 的普通
+  冷启动撞上端口占用,仍是 pingora 每秒重试一次、30 次后在 `services/listening.rs` 抛
+  `Failed to build listeners`,panic 落在服务工作线程、主线程继续跑,**进程不退出**,占着 pid 文件;
+  对 systemd 来说是「进程还活着」,`Restart=` 不介入。
+- **改**(提交 `86e676f`):
+  - `src/main.rs` 探针条件扩成 `let probe_ports = !activating && previous.is_none() && !(test && upgrade);`
+    —— 除 socket activation 递来 fd、以及「有前手的 `--test --upgrade`」之外都探针。提示语分两支:
+    `--upgrade` 那支保留「同名二进制才能交接」,普通启动那支说 `another process is already serving
+    these ports: stop it (or move this one's listen[].addr)`;两支都只在错误里真有 `: bind ` 时才附加。
+  - `vendor/pingora-core/src/services/listening.rs:354-374`:探针覆盖不到的竞态(两个实例同时启动)
+    兜底 —— `.expect("Failed to build listeners")` 换成 `error!("Failed to build listeners, exiting: {e}")`
+    + `std::process::exit(1)`。30×1 s 的重试循环本身没动。
+- **装机 `94efd21e57594332…` 现场**(部署机,夹具监听 `127.0.0.1:18099`,前手活着;夹具后端无服务,
+  所以「在应答」表现为 502):
+
+  | 场景 | 实得 |
+  | --- | --- |
+  | A 普通启动撞占用 | **退出码 1、耗时 0 s、绑定重试行 0、panic 行 0**;两句提示都在;残留进程 1(就是前手),前手仍应答 |
+  | B 同名副本 `--upgrade` | 0 行绑定重试、无 `nothing was taken over` —— 交接成功接管,跑到脚本 90 s 上限被杀(退出码 124) |
+  | C 端口被占时 `--test` | 退出码 0、bind 行 0、交接提示 0(`--test` 不绑口) |
+  | D `--test --upgrade`(有前手) | 退出码 0、bind 行 0 |
+  | E 两个实例同时普通启动 | 一方存活,另一方**退出码 1**、终态 1 行 `ERROR … Failed to build listeners, exiting:`、**panic 行 0**、残留 1 |
+  | F 无前手 `--upgrade` | 冷启动绑上并开始应答 |
+  | 收尾 | 夹具残留 0,线上主服务 1 |
+- **回归**:`deploy/ci_e2e.py`(`BIN=/usr/local/bin/orbweb`)**退出码 0**,9 行全过(含
+  `Linux upgrade drains the old process …` 与 `cold --upgrade binds fresh …`);装机后
+  `service=active`、单进程、`www 200` / `ws80 301`。
+- **上线**:二进制 `2b0a1ff81ef82d73` → **`94efd21e57594332…`**(备份 `orbweb.prev-20261230-b`)。
+
+### 6.98 管理页「配置说明」:指南 + 完整实例 + 归一化字段表
+
+- **是什么**:管理页多一页配置文档。口径是**不写第二份说明** —— 页面只渲染仓库里已有的三份文件:
+  `docs/17-config-guide.md`(新,用法)、`docs/03-config-reference.md` 的**表格**(按小节归并)、
+  `conf/full-example.yaml`(新,每个字段一次 + 一行注释)。散文、踩坑、论证不进那一页。
+- **改**(提交 `b64838d` + `2f208d4`):
+  - `src/configdocs.rs`:`include_str!` 三份文件,行状态机解析(围栏、`##/###` 分节、表格、折行段落与
+    列表,认 `\|` 转义),字段表归并成「键 / 类型 / 默认 / 取值 / 生效方式」;路径补全不重复父级最后
+    一段(`locations[].gzip` 表里的 `gzip.level` 不再变成 `…gzip.gzip.level`),只收首列是「字段」的表;
+    行锚点后端算好(`s<节>-r<行>`)随 JSON 下发。整页 `OnceLock` 缓一次。
+  - `src/admin.rs` 四个只读路由(都在口令后):`GET /docs/config`、`/docs/config.md`、`/docs/guide.md`、
+    `/docs/config.example.yaml`。
+  - 前端 `web/src/pages/ConfigDocs.tsx` + `web/src/configDocs.ts`:左侧目录可搜(空格分词全命中、整条
+    路径优先),点一条滚到那一行并高亮;取值列默认只给第一句(或 120 字)其余「展开」;生效方式按
+    要不要换进程三档配色;五列固定列宽。
+  - `docs/03` 删掉手写的「带注释的完整示例」(~165 行,与实例文件必然漂移),换成指向
+    `conf/full-example.yaml` 并贴真实 `check` 输出:**850 → 692 行**。
+  - 两条测试盯着实例:`Config::load` + `validate` + 每个监听口建表 + 站点证书读取全过;字段全表每个键
+    都在实例里出现过。
+- **数字**:字段 169、分组 20;指南 71 行;实例 250 行(页面代码块 251 行含末行空行)。
+- **本机浏览器实测**(实例在 `127.0.0.1:18099`):提示框 0 个;小节 = 配置指南 / 配置文件在哪 /
+  怎么改 / 改了要不要重启 / 值的写法 / 最小可用配置 / 完整实例 / 字段表;字段行 169;搜 `grace_period`
+  点一条 → 高亮行 `s2-r8`;取值列超 140 字的格子 0 个、展开按钮 41 个;五列都在视口内
+  (最后一列右边界 1324 / 视口 1365)。
+- **机上**:`/docs/config`、`/docs/config.md`、`/docs/guide.md`、`/docs/config.example.yaml` 无凭据
+  **全部 401**(`/healthz` 仍 200);`orbweb check -c conf/full-example.yaml` 在机上仓库根跑通 ——
+  `5 site(s), 5 upstream(s), 2 listener(s): configuration is valid`。**没做**:机上管理页那一眼
+  (要口令)。
+- **顺手发现、未修**(已进 TODO):相对路径基准不一致 —— `listen[].tls.cert`/`key`、`server.mime_types`、
+  `root`/`alias`、`basic_auth.file`、`upstreams.*.ca_file` 按所在文件解析,`sites[].tls.cert`/`key` 按进程
+  当前目录解析(同一份实例里同一个 `certs/example.crt`,前者读得到、后者报 No such file)。docs/17
+  与实例注释按实测口径写。
+- **提交注**:第一个提交 `b64838d` 漏了 `src/configdocs.rs` 与 admin 的四个 handler(选择性提交时
+  那两个文件的行没被记成本轮所写),那棵树单独检出编译不过;`2f208d4` 补齐。
