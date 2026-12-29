@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -63,18 +64,32 @@ def stop(process):
             process.kill()
             process.wait()
 
-def stranger_connects(path):
-    """Can a process of another account connect? Only ever called in a forked child."""
+def stranger_knocks(path, seconds=3.0):
+    """Knock on the transfer socket as another account until the handover is over.
+
+    Only ever called in a forked child. Knocking repeatedly rather than once matters: the receiving
+    end accepts for as long as it takes the real predecessor to show up, and which of the two
+    connections lands first is a race. Refusals cost microseconds, so a knock every few milliseconds
+    cannot starve the predecessor out of the queue, while a single knock could simply arrive late.
+    """
     try:
         os.setgid(65534)
         os.setuid(65534)
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        probe.settimeout(2)
-        probe.connect(path)
-        probe.close()
-        return True
     except OSError:
         return False
+    got_in = False
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and os.path.exists(path):
+        try:
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.2)
+            probe.connect(path)
+            got_in = True
+            probe.close()
+        except OSError:
+            pass
+        time.sleep(0.005)
+    return got_in
 
 
 class Origin(BaseHTTPRequestHandler):
@@ -368,19 +383,17 @@ sites:
                 mode = transfer.stat().st_mode & 0o777
                 assert mode == 0o600, f"the transfer socket is reachable by others: {oct(mode)}"
 
-                # Now open the name on purpose, so what gets tested is the credential check and not
-                # the file mode: SO_PEERCRED has to work even when the path stops being private.
+                # Open the name on purpose: SO_PEERCRED has to hold even when the path stops being
+                # private, which is the only case where the kernel's word is all that is left.
                 os.chmod(run, 0o711)
                 os.chmod(transfer, 0o666)
-                silent = None
                 if os.geteuid() == 0:
-                    GOT_IN = 3
                     stranger = os.fork()
                     if stranger == 0:
-                        os._exit(GOT_IN if stranger_connects(str(transfer)) else 0)
-                    _, stranger_status = os.waitpid(stranger, 0)
-                    assert os.waitstatus_to_exitcode(stranger_status) == GOT_IN, \
-                        "the fixture never got a foreign peer onto the socket to be refused"
+                        # exit 3 = the foreign account got connections through, which is what the
+                        # receiving end has to survive; it keeps knocking alongside the assertions
+                        os._exit(3 if stranger_knocks(str(transfer)) else 0)
+                    knock = stranger
                 else:
                     # No second account to switch to: hold the socket with a silent peer of our own,
                     # which the receiver has to give up on rather than give up the upgrade over.
@@ -394,25 +407,70 @@ sites:
                 for port, expected in ((web_a, b"origin-a"), (web_b, b"origin-b")):
                     status, _, body = request(port, "/same", headers=headers)
                     assert (status, body) == (200, expected), (port, status, body)
-                if silent is not None:
+                if os.geteuid() != 0:
                     silent.close()
-                for handle in (logs[-1], logs[-2]):
-                    handle.flush()
-                successor_log = Path(logs[-1].name).read_text(errors="replace")
+                else:
+                    _, knock_status = os.waitpid(knock, 0)
+                    assert os.waitstatus_to_exitcode(knock_status) == 3, \
+                        "the fixture never got a foreign peer onto the transfer socket"
+                logs[-2].flush()
                 predecessor_log = Path(logs[-2].name).read_text(errors="replace")
                 assert "listener sockets sent" in predecessor_log, \
                     "the predecessor never got its descriptors through"
-                if os.geteuid() == 0:
-                    assert "Refusing a handover connection" in successor_log, \
-                        "the successor took a descriptor send from another account"
-                else:
-                    assert "Refusing a handover connection" not in successor_log, \
-                        "the successor turned its own predecessor away"
-                    print("a silent peer costs one attempt and the handover still completes")
-                if os.geteuid() == 0:
-                    print("a peer of another account is refused by SO_PEERCRED and the handover continues")
-                stop(noisy)
+                print("hostile peers on the transfer socket do not break the handover")
 
+                # The refusal itself, with the competition out of the way. A `connect()` on a
+                # listening socket succeeds as soon as the backlog has room, so in the run above the
+                # stranger may never be accepted -- the predecessor can win the queue, which is the
+                # right outcome and says nothing about the check. Freeze the predecessor instead:
+                # its SIGQUIT stays queued, nothing arrives, and the only connections this receiver
+                # can accept are the ones the fixture makes.
+                noisy.send_signal(signal.SIGSTOP)
+                before = transfer.stat().st_ino if transfer.exists() else None
+                frozen = launch(True)
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if transfer.exists() and (before is None or transfer.stat().st_ino != before):
+                        break
+                    assert frozen.poll() is None, "the successor died before binding the transfer socket"
+                    time.sleep(0.001)
+                else:
+                    raise AssertionError("the successor never bound the transfer socket")
+                os.chmod(run, 0o711)
+                os.chmod(transfer, 0o666)
+                if os.geteuid() == 0:
+                    stranger = os.fork()
+                    if stranger == 0:
+                        os._exit(3 if stranger_knocks(str(transfer), seconds=2.0) else 0)
+                else:
+                    held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    held.connect(str(transfer))
+                # Nobody can send: the wait has to end on its own budget, not hang.
+                assert frozen.wait(timeout=40) != 0, \
+                    "a receiver with nothing arriving must give up within its budget and exit non-zero"
+                if os.geteuid() != 0:
+                    held.close()
+                else:
+                    _, knock_status = os.waitpid(stranger, 0)
+                    assert os.waitstatus_to_exitcode(knock_status) == 3, \
+                        "the fixture never got a foreign peer onto the transfer socket"
+                # Let the frozen predecessor run again before it is signalled: a signal sent to a
+                # stopped process stays queued, and `stop()` would wait for a handler that cannot run.
+                noisy.send_signal(signal.SIGCONT)
+                logs[-1].flush()
+                frozen_log = Path(logs[-1].name).read_text(errors="replace")
+                assert "No listening fd arrived" in frozen_log, \
+                    "the give-up has to say what it waited for: " + frozen_log[-400:]
+                if os.geteuid() == 0:
+                    assert "Refusing a handover connection" in frozen_log, \
+                        "the receiver took a connection from another account"
+                    print("a peer of another account is refused by SO_PEERCRED")
+                else:
+                    assert "Refusing a handover connection" not in frozen_log, \
+                        "a peer of our own account is not the one to refuse"
+                    print("a silent peer is waited on, then the budget runs out and says so")
+
+                stop(noisy)
                 stop(upgraded)
                 cold = launch(True)
                 wait_http(admin, "/healthz")

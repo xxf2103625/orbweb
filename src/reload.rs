@@ -764,8 +764,7 @@ fn write_last_good_impl(
     files: &[PathBuf],
     expected: Option<&Config>,
 ) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let loaded;
     let expected = match expected {
         Some(cfg) => cfg,
@@ -812,6 +811,38 @@ fn write_last_good_impl(
     };
     std::fs::set_permissions(&generation, std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("{}: {e}", generation.display()))?;
+    if let Err(why) = fill_snapshot_generation(entry, &generation, files, expected) {
+        // Nothing was published, so nothing is left behind either: the next write would walk and
+        // chmod this directory, and whoever reads the snapshot directory cannot tell an abandoned
+        // generation from a real one.
+        let _ = std::fs::remove_dir_all(&generation);
+        return Err(why);
+    }
+    write_atomic(&dir.join("current"), &name)?;
+    std::fs::File::open(&dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| {
+            format!(
+                "{}: snapshot pointer was switched but could not be synced: {e}",
+                dir.display()
+            )
+        })?;
+    // Only now: until the pointer moved, the generation this one replaces is still what a reader
+    // following `current` would open.
+    prune_snapshot_generations(&dir, &name);
+    Ok(())
+}
+
+/// Copy one generation's files in and check that reading them back gives the configuration we are
+/// running. Only after this returns `Ok` may the generation be published.
+fn fill_snapshot_generation(
+    entry: &Path,
+    generation: &Path,
+    files: &[PathBuf],
+    expected: &Config,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     for (index, path) in files.iter().enumerate() {
         let captured_ca = expected.upstreams.values().find_map(|upstream| {
             (upstream.ca_file.as_ref() == Some(path))
@@ -869,12 +900,12 @@ fn write_last_good_impl(
         .flush()
         .and_then(|_| output.sync_all())
         .map_err(|e| format!("{}: {e}", manifest.display()))?;
-    std::fs::File::open(&generation)
+    std::fs::File::open(generation)
         .and_then(|f| f.sync_all())
-        .map_err(|e| format!("{}: {e}", generation.display()))?;
+        .map_err(|e| format!("{}: could not be synced: {e}", generation.display()))?;
     let mut copied =
-        load_snapshot_generation(entry, &generation, files).map_err(|e| e.join("; "))?;
-    restore_original_resource_paths(&mut copied, &generation, files);
+        load_snapshot_generation(entry, generation, files).map_err(|e| e.join("; "))?;
+    restore_original_resource_paths(&mut copied, generation, files);
     let identity = |cfg: &Config| {
         format!(
             "{:?}",
@@ -890,17 +921,92 @@ fn write_last_good_impl(
     if identity(&copied) != identity(expected) || copied.mime.as_ref() != expected.mime.as_ref() {
         return Err("configuration changed while preparing last-good snapshot".into());
     }
-    write_atomic(&dir.join("current"), &name)?;
-    std::fs::File::open(&dir)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| {
-            format!(
-                "{}: snapshot pointer was switched but could not be synced: {e}",
-                dir.display()
-            )
-        })
+    Ok(())
 }
 
+/// How many generations a snapshot keeps: the published one and the one before it.
+///
+/// Nothing reads anything older -- `load_last_good` follows `current` -- yet every write walks the
+/// whole snapshot tree to tighten permissions (`secure_snapshot_tree`), so an instance that reloads
+/// often paid for its entire history on each reload and never got the inodes back. The previous
+/// generation stays because it is the one `secure_snapshot_tree` tightens alongside the new one and
+/// the one an operator diffs a surprise against, and two generations also cover a reader that read
+/// `current` just before a switch.
+const SNAPSHOT_GENERATIONS: usize = 2;
+
+/// Drop generations beyond `SNAPSHOT_GENERATIONS`.
+///
+/// A generation another live process is still filling has to survive: `write_last_good_impl` writes
+/// the directory first and publishes it last, so deleting it mid-write turns that process's own
+/// read-back check into a failure. The directory name carries its writer's pid, so a foreign pid that
+/// is still around is left alone; our own pid means us, and here we are between writes -- the applier
+/// holds `apply_lock` around every call, and a `--upgrade` successor publishes its first snapshot
+/// before the predecessor is signalled.
+fn prune_snapshot_generations(dir: &Path, published: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for item in entries.flatten() {
+        let path = item.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name == published || !name.starts_with("generation-") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        others.push((
+            meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            path,
+        ));
+    }
+    // `published` is already out of the list, so the remaining budget is one less.
+    if others.len() < SNAPSHOT_GENERATIONS {
+        return;
+    }
+    others.sort_by_key(|(when, _)| std::cmp::Reverse(*when));
+    for (_, path) in others.iter().skip(SNAPSHOT_GENERATIONS - 1) {
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(generation_writer_alive)
+        {
+            continue;
+        }
+        if let Err(why) = std::fs::remove_dir_all(path) {
+            // The snapshot is published and usable; one leftover directory is not a reason to tell
+            // the operator that applying the configuration failed.
+            log::warn!("last-good snapshot: keeping {}: {why}", path.display());
+        }
+    }
+}
+
+/// Is the process named by this generation still running? Anything we cannot read counts as alive:
+/// keeping a directory one cycle longer costs disk, deleting a live writer's work costs an apply.
+fn generation_writer_alive(name: &str) -> bool {
+    let Some(pid) = name
+        .strip_prefix("generation-")
+        .and_then(|rest| rest.split('-').next())
+        .and_then(|text| text.parse::<i32>().ok())
+    else {
+        return true;
+    };
+    if pid as u32 == std::process::id() {
+        return false;
+    }
+    // SAFETY: signal 0 performs the existence and permission check without delivering anything.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    // EPERM says "such a process exists, you may not signal it" -- alive for what this decides.
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
 /// Load only from one published generation. Include expansion is still done by the configuration
 /// loader; if disk no longer has the same include topology, fail rather than silently mixing files.
 pub fn load_last_good(entry: &Path) -> Result<Config, Vec<String>> {
@@ -3029,6 +3135,56 @@ sites:
                 .mode()
                 & 0o777,
             0o400
+        );
+    }
+
+    /// A snapshot is two generations deep and no deeper: nothing reads anything older, every write
+    /// walks and tightens whatever is in the directory, and a failed write used to leave its
+    /// half-written generation behind forever.
+    #[test]
+    fn the_snapshot_keeps_two_generations_and_no_orphans() {
+        let dir = Dir::new("snapshot-pruned");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).unwrap();
+        let snapshot = last_good_dir(&path);
+        let generations = || -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&snapshot)
+                .expect("snapshot dir")
+                .flatten()
+                .filter_map(|item| {
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    name.starts_with("generation-").then_some(name)
+                })
+                .collect();
+            names.sort();
+            names
+        };
+
+        for _ in 0..3 {
+            write_last_good(&path, std::slice::from_ref(&path)).expect("snapshot");
+        }
+        // Somebody else's in-progress generation, older than everything written after this point.
+        std::fs::create_dir(snapshot.join("generation-1-1")).expect("a foreign generation");
+        for _ in 0..2 {
+            write_last_good(&path, std::slice::from_ref(&path)).expect("snapshot");
+        }
+
+        let left = generations();
+        assert!(
+            left.contains(&std::fs::read_to_string(snapshot.join("current")).expect("pointer"))
+                && left.contains(&"generation-1-1".to_string())
+                && left.len() == 3,
+            "the published generation and the one before it stay, a live writer's stays too: {left:?}"
+        );
+        assert!(load_last_good(&path).is_ok(), "the pointer still resolves");
+
+        // A write that fails after creating its directory leaves no orphan for the next one to walk.
+        let missing = dir.0.join("missing.yaml");
+        assert!(write_last_good(&path, &[path.clone(), missing]).is_err());
+        assert_eq!(
+            generations(),
+            left,
+            "nothing was published, nothing was left"
         );
     }
 

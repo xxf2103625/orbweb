@@ -330,7 +330,7 @@ curl -s -H "$H" -H 'Content-Type: text/yaml' \
 curl -s -H "$H" -H 'If-Match: "3"' \
      --data-binary @candidate.yaml $A/config          # 版本不对就 412,不会覆盖别人
 curl -s -X POST -H "$H" $A/reload                     # 等价于 orbweb reload
-ls -l /etc/orbweb/orbweb.yaml.last-good/              # 上一次能正常启动的配置(入口文件坏到来不及启动时,进程用它顶着)
+ls -l /etc/orbweb/orbweb.yaml.last-good/              # 上一次能正常启动的配置(入口文件坏到来不及启动时,进程用它顶着);只留最近两代,更早的自动删
 curl -s -X POST -H "$H" -H 'Content-Type: application/json' \
      -d '{"url":"https://one.test/img/logo.png"}' $A/cache/purge    # 发布后清掉一个 URL
 curl -s -X POST -H "$H" -H 'Content-Type: application/json' \

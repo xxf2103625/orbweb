@@ -2427,7 +2427,8 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
     是凭据而不是文件权限),fork 一个 `setgid/setuid(65534)` 的子进程连上去(连不上算夹具自己失败),
     断言后继日志里出现 `Refusing a handover connection`、前手日志里出现 `listener sockets sent`、两代交接
     照常完成、两个业务口仍 `200 origin-a/origin-b`。非 root 环境走另一支:同账号哑对端占不住交接,且
-    **不该**出现拒绝行(别把合法前手挡掉)。
+    **不该**出现拒绝行(别把合法前手挡掉)。这一段在 6.101 里被拆成两段 —— 「日志里必须有拒绝行」那条断言
+    其实有竞态,原因与修法见 6.101。
   - 夹具返工两轮,教训记一下:第一轮断言方向写反(子进程 0 = 邻居被拒 = 好事,却断成要求非 0);第二轮
     跑的是**没重编**的旧二进制(还带着 `euid == 0` 那一臂),于是「没拒绝」被测成了「拒绝」。`cargo test
     --bin orbweb` 产出的是测试二进制,`ci_e2e.py` 用的 `target/debug/orbweb` 要单独 `cargo build`。
@@ -2439,3 +2440,57 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   `/tmp/orbweb.sock`(开发机上非 root 建不了 `/run`),所以开发机每次 `check`/启动会看到那条警告 —— 这是
   故意的:`/tmp` 里名字确实可能被别人先建走;`deploy/orbweb.yaml` 改指 `/run/orbweb.sock`(容器里 root,
   `/run` 只有 root 可写,不警告)。
+
+---
+
+### 6.101 last-good 快照只留两代:更早的自动回收,写失败的半成品自己删
+
+- **起因**:`docs/13` 的 C04 挂着「last-good 旧代尚无自动回收」,`docs/07` 更直白 ——「旧代保留……应由运维
+  在确认没有进程读取后安全清理」。把回收推给运维的意思是:每次成功应用配置都在 `<入口文件>.last-good/` 里
+  多留一整份配置副本(入口 + include 片段 + 外置 MIME 表 + 上游 CA),而 `write_last_good_impl` 每次写之前
+  还要 `secure_snapshot_tree` 走一遍**整棵树**逐文件 chmod —— 攒得越多,每次 reload 越慢,而且没人会去读
+  那些旧代(`load_last_good` 只跟着 `current` 那个指针)。M3 之后配置是从管理页上改的,一天十几次 reload
+  很平常。
+- **口径**:
+  - 留**当前代 + 前一代**(`SNAPSHOT_GENERATIONS = 2`)。两代不是随手取的数:一个读者读完 `current` 之后还
+    来得及打开它指的那一代;运维也还剩一份能和当前代并排 diff 的旧文件。更早的没有任何读者。
+  - 删除发生在**指针切换并 fsync 之后** —— 切换之前,上一代仍然是「跟着 `current` 会打开的那一个」,那时删
+    它就是在给并发读者挖坑。
+  - **别人正在填的代不删**:目录名是 `generation-<pid>-<n>`,pid 不是自己、`kill(pid, 0)` 又说它还在
+    (EPERM 也算在)就留着;名字读不出 pid 的一律当活的。判据错向便宜的那一侧:多留一程只是磁盘,
+    删掉一个活人的半成品是把别人那次 apply 变成失败。
+  - **写失败那一支自己删**:原来一次失败的写会留下一个永远不会被 publish 的目录,下一次写要遍历它、chmod 它,
+    看目录的人也分不出它和真代际。为此把「填文件 + 回读校验」抽成 `fill_snapshot_generation`,它返 `Err`
+    就 `remove_dir_all`;publish 之后不再许删。
+  - 回收失败只 `warn`,不让 apply 失败:快照已经发布可用,一个删不掉的目录不该被报成「配置没应用上」。
+- **验证**(数字都来自实跑输出):
+  - macOS:`cargo fmt --check` 过;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings`
+    过(它抓到 `sort_by(|a,b| b.0.cmp(&a.0))` 该写成 `sort_by_key(Reverse)`);
+    `cargo test --offline --locked` **380 passed / 0 failed**(改前基线 379)。
+  - Linux 容器:clippy `-D warnings` 过;`cargo test --offline --locked --bin orbweb`
+    **383 passed / 0 failed**,含新增 `reload::tests::the_snapshot_keeps_two_generations_and_no_orphans`
+    (五次写之后目录里只剩三代:publish 的那一代、它前一代,加一个手工造的 `generation-1-1` —— pid 1 还活着,
+    所以它越过预算也得留下;然后一次失败的写不留第四代)。原有两条依赖「上一代还在」的测试
+    (`failed_snapshot_generation_preserves_the_previous_complete_generation`、
+    `prior_generation_is_tightened_when_source_mode_is_tightened`)仍绿。
+  - `deploy/ci_e2e.py` **连跑三轮全绿**,每轮 11 行断言,新增两行
+    `hostile peers on the transfer socket do not break the handover` 与
+    `a peer of another account is refused by SO_PEERCRED`。
+  - 冻结前手那一支先手工复现过(容器里单站点最小配置):后继 6 秒后打
+    `No listening fd arrived on …: EAGAIN: Try again -- the previous process is alive but is not sending:
+    stopped (SIGSTOP/SIGTSTP queues the SIGQUIT it was sent)…` 然后 `Bootstrap failed on error: EAGAIN,
+    exiting.` 退非零;交接口 `srw-------`,`nobody` 直接连是 `PermissionError: [Errno 13] Permission denied`。
+- **没跑**:部署机真机(本轮全部在开发机与 Linux 容器);`tmp/upgrade_check.sh` 那套打流夹具没跑。
+- **顺带把 6.100 那条夹具断言的竞态修掉了**:`connect()` 在一个 listen 口上**只要 backlog 有空位就成功**,
+  不需要对方 `accept()`。所以「邻居连上了」根本不代表「接收端看见了它」—— 真前手常常先排进队列并被 accept,
+  交接成功结束,接收端一辈子没 accept 过邻居那条,于是「日志里必须有拒绝行」就成了偶发失败(容器里三轮里
+  挂一轮)。拆成两段:
+  - 真交接那一段只断言**搅不黄**:0600、邻居每 5 ms 敲一次门、交接照常完成、两个业务口仍 200、前手日志有
+    `listener sockets sent`。
+  - 拒绝那一段把竞争者拿掉:**先 `SIGSTOP` 前手再启动后继**,前手的 SIGQUIT 排在队列里送不进去,接收端
+    在 6 秒预算里能 accept 到的只有夹具自己造的连接 —— 于是「拒绝行必须出现」是确定的。收尾断言这个后继
+    **自己退非零**并留下 6.95 那句 `No listening fd arrived …`,不是挂住。非 root 走同一形状的哑对端分支
+    (同账号不该被拒)。
+    两个坑记一下:`stop()` 之后不能再拿那个 Popen 发信号(Python 对已退进程是静默 no-op,于是「前手」根本
+    没被冻住,后继直接冷启动、压根不绑交接口);`SIGSTOP` 住的进程收不到信号,`stop()` 的 SIGTERM 会一直排队,
+    所以收尾要先 `SIGCONT`。
