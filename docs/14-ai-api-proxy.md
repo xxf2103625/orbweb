@@ -1,6 +1,6 @@
 # OpenAI 兼容 AI API 代理(规划)
 
-**状态:功能设计已定,实现方案已定(见文末「实现方案」一节,2026-12-31),仍未实现。** 本文是功能设计,不是当前配置参考:下面的 `ai_proxy` 及其字段目前不能使用,现有 `orbweb check` 会拒绝它们(`LocationConfig` 带 `deny_unknown_fields`,`src/config.rs:829`)。目标是在既有站点的一个 location 中,用少量配置把 OpenAI 兼容客户端的 HTTP 请求转发给指定服务商或自建服务,而不是实现模型服务。
+**状态:设计已定,实现方案已定(见文末「实现方案」一节,2026-12-31)。落地进度:第 1 步(域名后端与刷新)与第 2 步(`ai_proxy` 字段、`check` 校验、由 `base_url` 编译出的回源池)已落;第 3 步起未落 —— 客户端 `Bearer` 闸门与凭据替换还没有,现在把 `ai_proxy` 放到公网上等于把上游密钥敞给任何能连上的人。** 本文是功能设计,不是当前配置参考:下面的 `ai_proxy` 及其字段目前不能使用,现有 `orbweb check` 会拒绝它们(`LocationConfig` 带 `deny_unknown_fields`,`src/config.rs:829`)。目标是在既有站点的一个 location 中,用少量配置把 OpenAI 兼容客户端的 HTTP 请求转发给指定服务商或自建服务,而不是实现模型服务。
 
 ## 最简配置草案
 
@@ -151,3 +151,42 @@ sites:
 
 **第 1 步还差的**:解析失败次数、地址年龄、后端地址数这几项**指标**(现在只有日志),以及 `ai_proxy`
 真正要用时按需解析的路径。都不阻塞第 2 步。
+
+### 第 2 步的落地进度(2026-12-31)
+
+已落(`src/aiproxy.rs`、`src/config.rs`、`src/main.rs`、`docs/03`、`conf/full-example.yaml`):
+
+- `ai_proxy:` 三个字段(`base_url` / `upstream_api_key_env` / `client_api_key_env`),`LocationConfig` 带
+  `deny_unknown_fields`,写错键名是解析错误。
+- `base_url` 严格解析:只收绝对 `http(s)://host[:port][/path]`,拒 userinfo、query、fragment、端口 0、
+  **IP 字面量**(证书要按名字校验,按地址写的上游没有名字可校验)、前缀里带空格/控制字符/`%` 的写法。
+  尾斜杠只算一次,主机转小写。
+- **由构造保证**那几条落在 `synthesize_upstream`:`retries: 0`、`verify_cert: true` + SNI 取 `base_url`
+  主机、没有主动健康检查、`read_timeout` 取 5 分钟(location 上写了仍覆盖它)。
+- 编译成**真的上游组**(名字 `ai#<站点>#<下标>`)并把 location 的 `upstream` 指过去 —— 于是回源 TLS、
+  证书校验、超时、健康状态、`/status`、`orbweb_upstream_*` 指标全部沿用既有那套,新代码只剩第 3、4 步
+  那两件事。名字由站点名 + 下标决定,同一份配置每次同一个名字;改了 `base_url` 主机或挪动 location
+  顺序就换名字,正好和「要正常重启」一致。
+- 互斥与禁配:`upstream`/`return`/`root`/`alias`/`rewrite`/`cache`/`gzip`/`brotli`/`zstd` 与它同处一地
+  都是错误;两个密钥字段只给一个是错误;变量名写成 `${FOO}` 这种是错误(一个不可能存在的名字等于把
+  替换模式永久锁死,而报错只会说「变量没设置」)。
+- 透传模式(两个都不给)是**告警**:它不限制谁能用。
+
+四处与方案原文不同,按实情订正:
+
+1. **缺环境变量在 `check` 是告警,在启动是错误**(方案写「都在 check 阶段拒绝」)。理由和「`check` 不查
+   DNS」是同一条:预检不该依赖进程环境 —— 一台没导出变量的机器也要能把语法验过去。拒绝落在
+   `cmd_run`(`Config::ai_key_env_missing`),继续跑要么退化成匿名转发、要么把客户端密钥原样发给上游,
+   两种都不许起。
+2. **`base_url` 的主机必须是域名**,IP 字面量直接拒(方案只说「严格解析」)。
+3. **回源先走 HTTP/1.1**,`h2` 不默认打开:SSE 在 h1 的分块传输上是确定的,h2 等真机验过再说。
+4. **回源池的 `read_timeout` 取 5 分钟**而不是继承上游默认的 30 秒 —— 推理模型能在第一个字节之前静默
+   一分钟以上,30 秒会把一次正常的长思考判成超时。
+
+验证:macOS `cargo fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 0 lint、
+`cargo test --offline --locked` 411 passed / 0 failed;Linux 容器 `cargo test --offline --locked --bin orbweb`
+414 passed / 0 failed。新增 14 条测试(`src/aiproxy.rs` 8 条:base_url 的正反例、合成池的重试/证书/
+超时、三种密钥模式、变量名语法、内部名稳定;`src/config.rs` 6 条:合成出池并指过去、半套密钥被点名、
+`${FOO}` 被拒、base_url 写坏时不多报「缺动作」、`ai_proxy` 与 `upstream` 同时写被拒、缺变量在 check 是
+告警而启动名单里有它)。**没跑**:第 3 步之前的端到端(现在请求已经会打到 `base_url`,但凭据与路径映射
+还没做,夹具留到第 5 步一起写);部署机真机。

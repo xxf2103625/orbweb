@@ -2987,3 +2987,20 @@ localhost 回环、`.invalid` 失败有消息),`pool` 4 条(域名展开成数�
 - Linux 容器:`cargo build --release` 过,`cargo test --offline --locked --bin orbweb` **400 passed / 0 failed**(386 基线 + 7 条 `dns` + 7 条 `pool`)。
 - 容器端到端(刷新是真跑出来的,不是推断):上游写 `rotating.test:端口`,两个上游分别绑 `127.0.0.1` 与 `127.0.0.2` 同一端口;`/etc/hosts` 先把名字指到 `.1`,请求返回 backend-A;改成 `.2` 后等一个节拍,日志出现 `upstream 'rotating': dns refresh, backends now 127.0.0.2:41199`,同一个请求返回 backend-B —— 全程没有 reload 也没有重启。
 - **没跑**:部署机真机(本轮全部只在开发机 + 容器);解析失败次数 / 地址年龄 / 后端地址数这几项**指标没加**,失败目前只有日志。
+
+## 6.110 `ai_proxy` 字段、校验与由 `base_url` 编译出的回源池(AI 代理第 2 步)
+
+**代码**(`src/aiproxy.rs` 新增、`src/config.rs`、`src/main.rs`、`src/dns.rs`、`docs/03`、`conf/full-example.yaml`):
+- `LocationConfig` 多一个动作键 `ai_proxy:`(`base_url` / `upstream_api_key_env` / `client_api_key_env`)。它和 `upstream`/`return`/`root`|`alias` 是同一个位置上的四种动作,`validate` 与 `validate_features` 两处都按四者互斥处理。
+- `base_url` 严格解析(`aiproxy::parse_base_url`):只收绝对 `http(s)://host[:port][/path]`;拒 userinfo(那是凭据)、query/fragment(属于客户端请求)、端口 0、**IP 字面量**(证书要按名字校验,按地址写的上游没有名字可校验)、前缀里带空格/控制字符/`%`(这一段拼在客户端路径之前,双重编码会静默换端点)。尾斜杠只算一次,主机转小写复用 `dns::normalize_host`。
+- **由构造保证**的几条落在 `synthesize_upstream`:`retries: 0`(一次已计费的请求不能被自动重放)、`verify_cert: true` + SNI 取 `base_url` 主机、无主动健康检查(供应商没有 `/healthz`,探测是在花别人的配额)、`read_timeout` 5 分钟(推理模型能在第一个字节前静默一分钟以上,上游默认 30 s 会误判;location 上写了仍覆盖)。
+- `Config::synthesize_ai_upstreams`(排在 `validate()` 之前,因为校验要看「location 指的上游存不存在」)把每个 `ai_proxy` 编译成一个**真的上游组**,名字 `ai#<站点>#<下标>`,并把 `loc.upstream` 指过去。这样回源 TLS、证书、超时、健康状态、`/status`、`orbweb_upstream_*` 全部沿用既有那套,新代码只剩第 3、4 步的两件事。名字由站点名+下标决定 → 同一份配置每次同一个名字,改 `base_url` 主机或挪 location 顺序就换名字,与「新增/改动 `ai_proxy` 要正常重启」(`Pools::prepare` 拒绝新上游名)一致。
+- 禁配组合是错误而不是「不建议」:`cache` 与三种压缩会毁掉流式;`rewrite` 会改掉 `ai_proxy` 要映射的那段路径;两个密钥字段只给一个是错误(既不是替换也不是透传);变量名写成 `${FOO}` 是错误(不可能存在的名字等于把替换模式锁死,而运行时报错只说「变量没设置」)。透传模式(两个都不给)是告警:它不限制谁能用。
+- **与方案原文的四处偏差**:①缺环境变量在 `check` 是**告警**、在启动(`cmd_run` 走 `Config::ai_key_env_missing`)是**错误** —— 预检不该依赖进程环境,和它不查 DNS 同一条理由;②`base_url` 主机必须写域名;③回源先走 HTTP/1.1(h2 等真机验过再默认开);④回源池 `read_timeout` 取 5 分钟而非继承 30 s。
+- 文档:`docs/03` 的 location 表加一行(生效方式写**正常重启**,不沿用「热加载」)、新增 `### locations[].ai_proxy` 小节、warning 全表补三条原文;`conf/full-example.yaml` 加 `full-ai` 站点(`configdocs` 那条「完整实例覆盖字段全表」的单测逼着两边同步)。`docs/14` 顶部状态改成第 1、2 步已落、第 3 步起未落,并写明现在放公网等于把上游密钥敞开。
+
+**验证**:
+- macOS:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 0 lint;`cargo test --offline --locked` **411 passed / 0 failed**(基线 397 + `aiproxy` 8 + `config` 6)。
+- Linux 容器:`cargo test --offline --locked --bin orbweb` **414 passed / 0 failed**(基线 400 + 14)。
+- 新增测试覆盖:合成出的池指向 `api.example.test:443` 且 `retries == 0`、`verify_cert`、SNI 正确、无主动检查;半套密钥、`${FOO}`、`base_url` 带 query、`ai_proxy` 与 `upstream` 同时写、`cache`+`gzip` 同处 —— 逐个点名;`base_url` 写坏时不多报一条「这个 location 缺动作」;缺环境变量在 `validate()` 是告警且出现在启动拒绝名单里。
+- **没跑**:端到端夹具(第 5 步一起写;此刻请求已经会打到 `base_url`,但凭据替换与去前缀映射还没做);部署机真机。

@@ -110,7 +110,7 @@ pub fn parse_server_addr(raw: &str) -> Result<ServerAddr, String> {
 }
 
 /// 主机名的规范化与小写。域名大小写不敏感,而端口与去重键是字符串比较,不统一会漏掉重复项。
-fn normalize_host(host: &str) -> Result<String, String> {
+pub(crate) fn normalize_host(host: &str) -> Result<String, String> {
     if host.len() > 253 {
         return Err(format!("host `{host}` is longer than 253 characters"));
     }

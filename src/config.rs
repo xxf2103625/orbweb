@@ -833,6 +833,10 @@ pub struct LocationConfig {
     /// Path prefix (or pattern when `match: regex`).
     pub path: String,
     pub upstream: Option<String>,
+    /// 把这个 location 变成 OpenAI 兼容端点的转发:回源主机只来自 `base_url`,上游密钥与客户端
+    /// 密钥都只从环境变量读。它和 `upstream` 是同一个位置上的两种动作,同时写是错误。
+    /// 口径见 [14-ai-api-proxy.md](14-ai-api-proxy.md)。
+    pub ai_proxy: Option<crate::aiproxy::AiProxyConfig>,
     pub r#return: Option<ReturnRule>,
     /// Set (replace) request headers before forwarding.
     pub request_headers: BTreeMap<String, String>,
@@ -922,6 +926,7 @@ impl Default for LocationConfig {
             matching: MatchKind::default(),
             path: "/".into(),
             upstream: None,
+            ai_proxy: None,
             r#return: None,
             request_headers: BTreeMap::new(),
             append_request_headers: BTreeMap::new(),
@@ -1611,6 +1616,11 @@ impl Config {
         // been checked against the manifest and mapped to immutable snapshot copies.
         map(&mut out)?;
 
+        // `ai_proxy` 是一个 location 的动作,但它要的上游组不写在配置里,而是由 `base_url` 编译出来。
+        // 这一步必须排在 `validate()` 前面:校验要看「location 指的上游存不存在」,而那个上游正是
+        // 这里造的。
+        out.synthesize_ai_upstreams(&mut errors, &mut warnings);
+
         // Merge problems (duplicate names) and semantic problems are reported together: one
         // `check` run should surface everything that is wrong.
         let Report {
@@ -2208,6 +2218,74 @@ impl Config {
                          answers by itself, so the value is never spent"
                     ));
                 }
+                if let Some(ai) = &loc.ai_proxy {
+                    let at = format!("{where_id} `ai_proxy`");
+                    match ai.key_mode() {
+                        // 只配一个密钥字段既不是替换也不是透传,而最坏的读法是「以为自己在替换」。
+                        crate::aiproxy::KeyMode::Half => err(format!(
+                            "{at}: `upstream_api_key_env` and `client_api_key_env` must be set \
+                             together or both omitted; one of the two alone is neither credential \
+                             replacement nor passthrough"
+                        )),
+                        crate::aiproxy::KeyMode::Replace => {
+                            for name in ai.env_vars() {
+                                if let Err(problem) = crate::aiproxy::check_env_name(name) {
+                                    err(format!("{at}: {problem}"));
+                                } else if std::env::var(name)
+                                    .ok()
+                                    .filter(|v| !v.trim().is_empty())
+                                    .is_none()
+                                {
+                                    // 这里只报一句,不当错误:预检不该依赖进程环境,和它不查 DNS 是
+                                    // 同一个理由(一台没导出变量的机器也要能把语法验过去)。真正
+                                    // 启动与热加载会拒绝,见 `Config::ai_key_env_missing`。
+                                    warnings.push(format!(
+                                        "{at}: environment variable `{name}` has no value in this \
+                                         process; starting or reloading this configuration refuses \
+                                         until it is set"
+                                    ));
+                                }
+                            }
+                        }
+                        crate::aiproxy::KeyMode::Passthrough => warnings.push(format!(
+                            "{at}: no `client_api_key_env`, so the client's own `Authorization` is \
+                             handed to the upstream and this location does not restrict who may use it"
+                        )),
+                    }
+                    // 会改变字节或改变端点的动作一律不许和它同处一地:SSE 被压缩就要等缓冲,
+                    // `rewrite` 改了路径就没有「去掉本地前缀」这件事可言了。
+                    if loc.r#return.is_some() || loc.root.is_some() || loc.alias.is_some() {
+                        err(format!(
+                            "{at}: `ai_proxy` is itself the location's action; `return` and \
+                             `root`/`alias` cannot be combined with it"
+                        ));
+                    }
+                    if loc.rewrite.is_some() {
+                        err(format!(
+                            "{at}: `rewrite` would rewrite the path `ai_proxy` maps onto the \
+                             upstream's own prefix; pick one"
+                        ));
+                    }
+                    if loc.cache.is_some() {
+                        err(format!(
+                            "{at}: `cache` on an AI endpoint stores generated answers, and a \
+                             streamed response is not a cacheable body"
+                        ));
+                    }
+                    if loc.gzip.is_some() || loc.brotli.is_some() || loc.zstd.is_some() {
+                        err(format!(
+                            "{at}: response compression on an AI endpoint compresses \
+                             `text/event-stream` too, which makes the client wait for a buffer \
+                             instead of reading events as they arrive"
+                        ));
+                    }
+                    if !loc.path.starts_with('/') {
+                        err(format!(
+                            "{at}: `path` must start with `/` — it is the local prefix that gets \
+                             replaced by `base_url`'s path"
+                        ));
+                    }
+                }
                 match (&loc.upstream, &loc.r#return) {
                     (Some(_), Some(_)) => err(format!(
                         "{where_id}: `upstream` and `return` are mutually exclusive"
@@ -2216,7 +2294,10 @@ impl Config {
                     // that only rewrites hands the request to whatever matches the new path.
                     // `validate_features` reports a location with none of them.
                     (None, None)
-                        if loc.root.is_none() && loc.alias.is_none() && loc.rewrite.is_none() =>
+                        if loc.root.is_none()
+                            && loc.alias.is_none()
+                            && loc.rewrite.is_none()
+                            && loc.ai_proxy.is_none() =>
                     {
                         err(format!(
                             "{where_id}: one of `upstream`, `return`, `root`/`alias` or `rewrite` is required"
@@ -2464,10 +2545,16 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             }
             // `rewrite` is not part of the mutually exclusive set: it runs first and then the
             // location's own action serves the rewritten request.
-            let actions = [loc.upstream.is_some(), loc.r#return.is_some(), files]
-                .iter()
-                .filter(|a| **a)
-                .count();
+            // `ai_proxy` 也算一个动作:它编译出的上游组在 `base_url` 写坏时不会被造出来,
+            // 少了这一项就会多报一条「需要一个动作」。
+            let actions = [
+                loc.upstream.is_some() || loc.ai_proxy.is_some(),
+                loc.r#return.is_some(),
+                files,
+            ]
+            .iter()
+            .filter(|a| **a)
+            .count();
             if actions == 0 && loc.rewrite.is_none() {
                 errors.push(format!(
                     "{at}: needs one of `upstream`, `return`, `root`/`alias` or `rewrite`"

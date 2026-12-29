@@ -329,7 +329,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 ## `sites[].locations[]`
 
-一个 location 的全部键(`config.rs::LocationConfig`)。动作键 `upstream` / `return` / `root`|`alias` 三者**互斥且至少有一个**,或者只写 `rewrite`(重写后再匹配)。
+一个 location 的全部键(`config.rs::LocationConfig`)。动作键 `upstream` / `return` / `root`|`alias` / `ai_proxy` 四者**互斥且至少有一个**,或者只写 `rewrite`(重写后再匹配)。
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
@@ -357,10 +357,33 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `access` | 规则列表 | 未配 = 用站点名单 | 校验与站点级同一条(错误信息里带 `location #N`);写了就是**整份替换**站点那份名单,不与它合并 | 热加载 |
 | `basic_auth` | 映射 | 未配 = 用站点那份 | 校验同站点级;`file` 相对配置文件定位 | 热加载 |
 | `limits` | 映射 | 未配 = 用站点那份 | 校验同站点级;自己的 `limits` 用自己的桶(桶名 = `站点名 路径`),不花站点那份预算 | 热加载 |
+| `ai_proxy` | 映射 | 未配 | OpenAI 兼容转发:回源主机只来自 `base_url`,两个密钥只从进程环境读。它自己就是这一 location 的动作,与 `upstream`/`return`/`root`/`alias`/`rewrite`/`cache`/`gzip`/`brotli`/`zstd` 互斥。见下 | **正常重启**(它要的上游组由 `base_url` 编译,`Pools::prepare` 不接受新上游名) |
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
 | `gzip` | `true`/`false` 或映射 | 未配 = 不压缩 | 见下 | 热加载 |
 
 头名的合法定义(`valid_header_name`):`http::HeaderName::from_bytes` 装得下的都算 —— RFC 7230 的 token 字符(字母数字与 `!` `#` `$` `%` `&` `'` `*` `+` `-` `.` `^` `_` `` ` `` `|` `~`,不含空格),长度上限就是类型自己的 65535。`:` 开头被拒不是额外规则:`HeaderName` 把 `:method` 这类伪头放在另一张表里,本来就不当普通字段名收。头值在**建表时**解析成 `HeaderValue`,非法值是 `check`/启动错误而不是运行期丢头。
+
+### `locations[].ai_proxy`
+
+把一个 location 变成 OpenAI 兼容端点的转发:方法、请求体、上游响应按 HTTP 代理语义透传,不改写 `model` 或消息。功能口径与设计理由见 [14-ai-api-proxy.md](14-ai-api-proxy.md)。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `base_url` | 字符串 | 必填 | 绝对 `http(s)://host[:port][/path]`;不得带 userinfo、query、fragment;主机必须写域名(IP 字面量没有可校验的证书名字,直接拒);端口非 0,省略取 443/80;路径前缀的尾斜杠只算一次,不得含空格、控制字符或 `%`。写成 `http` 明文 → warn(凭据在网络上裸跑) | **正常重启** |
+| `upstream_api_key_env` | 字符串 | 未配 | 环境变量名:字母或 `_` 开头,只含 `[A-Za-z0-9_]`。发往上游的 `Authorization: Bearer <值>` 从这里来 | **正常重启** |
+| `client_api_key_env` | 字符串 | 未配 | 同上。校验客户端带来的 `Bearer` | **正常重启** |
+
+两个密钥字段**同给或同不给**:都给是替换模式(先验客户端,再换成上游密钥),都不给是透传模式(客户端自己的 `Authorization` 原样交给固定上游,网关不认证 —— `check` 会警告说这一条不限制谁能用)。只给一个是错误:它既不是替换也不是透传,而最坏的读法是「以为自己在替换」。
+
+值只从**进程环境**读,`Config` 里只存变量名。这不是洁癖:管理口的 `GET /config` 与 `GET /sites/{name}` 回的是配置文件原文,值只要进了 YAML 就等于发给了每一个管理员会话。轮换密钥 = 换好环境再重启进程,进程环境不会自己变。
+
+`check` 只看变量名合不合法、以及当前环境里有没有值(没有值报**警告**并点名)—— 预检不依赖进程环境,和它不查 DNS 是同一个理由;真正启动与热加载会**拒绝**继续,因为缺值继续跑要么退化成匿名转发,要么把客户端密钥原样发给上游。
+
+有几条是这个字段自己保证的,不给操作者配错的机会:回源池 `retries: 0`(一次已经计费的请求不能被自动重放)、`verify_cert: true` 且 SNI 取 `base_url` 的主机、没有主动健康检查(供应商没有 `/healthz`,拿探测去打别人的 API 是在花别人的配额)、`read_timeout` 取 5 分钟(推理模型可以在第一个字节之前静默一分钟以上,location 上写 `read_timeout` 仍然覆盖它)。同处一地的 `cache` 与三种压缩是错误,不是「不建议」。
+
+:::warning 本轮的落地进度
+字段、校验、以及由 `base_url` 编译出的回源池已经生效(请求已经会打到 `base_url`);**客户端 `Bearer` 闸门与凭据替换还没落**(实现方案第 3 步),所以现在替换模式下的请求仍然带着客户端自己的 `Authorization` 出去。在此之前不要把这一版放到公网上。
+:::
 
 ### `locations[].cache`
 
@@ -663,6 +686,9 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `fallback` 一条链一个都不在(根在) | ``site `app` location #1: no `fallback` file exists, every miss here will still 404: /var/www/dist/de/index.html, /var/www/dist/index.html``(链里缺几环是常态,只有全缺才说) |
 | `redirect_https` 的站点没挂明文 listener | ``site `app`: `redirect_https` has nothing to redirect: every listener it names terminates TLS, so no plaintext request ever reaches this site`` |
 | `redirect_https` 的 location 所在站点没挂明文 listener | ``site `app` location #0: `redirect_https` has nothing to redirect: every listener the site names terminates TLS, so no plaintext request ever reaches this location`` |
+| `ai_proxy` 两个密钥字段都不写(透传模式) | ``site `ai` location #0 `ai_proxy`: no `client_api_key_env`, so the client's own `Authorization` is handed to the upstream and this location does not restrict who may use it`` |
+| `ai_proxy` 的密钥环境变量没有值 | ``site `ai` location #0 `ai_proxy`: environment variable `OPENAI_API_KEY` has no value in this process; starting or reloading this configuration refuses until it is set`` |
+| `ai_proxy` 的 `base_url` 是明文 http | ``site `ai` location #0 `ai_proxy`: `base_url` is plaintext http://ai.internal.test/v1/, so the upstream credential crosses the network unencrypted`` |
 
 另外两条与配置有关但只在**运行时**出现(`server.error_log`、`server.user`/`group` 在前景模式下不生效),原文与原因见 [05-operations.md](05-operations.md) 的前台与 daemon。
 

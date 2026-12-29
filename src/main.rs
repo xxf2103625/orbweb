@@ -278,6 +278,14 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         },
     };
 
+    // 替换模式的密钥只从进程环境读,少一个值就不能起:要么退化成匿名转发,要么把客户端密钥原样
+    // 发给上游 —— 两种都是「看起来配好了,凭据走错了方向」。`orbweb check` 对这种情况只报警告
+    // (预检不该依赖进程环境,和它不查 DNS 同一个理由),拒绝发生在这里。
+    let missing_keys = cfg.ai_key_env_missing();
+    if !missing_keys.is_empty() {
+        return fail(missing_keys);
+    }
+
     // The ring behind `GET /logs` and `GET /logs/stream` is the control API's only reader, so with no
     // `server.admin` configured every line that goes into it is a lock and an allocation that nobody
     // can ever read back. Decided once here, because the answer cannot change without a restart.

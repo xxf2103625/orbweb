@@ -237,6 +237,20 @@ sites:
       - path: /
         upstream: full-backend
 
+  # OpenAI 兼容的 AI 转发。回源主机只来自 base_url,绝不由请求决定;两个密钥只从进程环境读值 ——
+  # 管理口回的是配置文件原文,所以值写进 YAML 就等于发给每一个管理员会话。
+  # 生效方式是正常重启:这一 location 要的上游组由 base_url 编译出来,新上游名 reload 不接受。
+  - name: full-ai
+    server_names: [ai.example.com]
+    listen: [web-tls]
+    locations:
+      - path: /v1/
+        read_timeout: 5m                # 等上游下一个字节;推理模型能在第一个字节前静默一分钟以上
+        ai_proxy:
+          base_url: https://api.example.com/v1
+          upstream_api_key_env: ORBWEB_AI_UPSTREAM_KEY  # 发往上游的 Bearer 取它的值
+          client_api_key_env: ORBWEB_AI_CLIENT_KEY      # 校验客户端 Bearer;两个字段同给或同不给
+
   - name: full-catchall
     server_names: []
     default_site: true                  # Host 没匹配上时接住;一个监听口只能有一个
