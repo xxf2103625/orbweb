@@ -71,6 +71,19 @@ RUST_LOG='info,orbweb::proxy=debug' orbweb run -c ...   # 把客户端撤流那�
 换成 `RUST_LOG='info,pingora_core::server=off'` 之后那一路 0 行,其它 21 行一字不少。`PUT /log/level`
 吃同样的 target(`{"level":"off","target":"pingora_core::server"}`),`GET /log/level` 能看回当前阈值。
 
+**stderr 的每一行都带 journald 的优先级前缀。** logger 写 stderr 时按级别打上 `<3>`/`<4>`/`<6>`/`<7>`,systemd
+的 `SyslogLevelPrefix=`(默认开着)把它剥掉并据此定 `PRIORITY`;而且只在 stderr 确实是 journal 时才打 —— 认的是
+systemd 给服务设的 `JOURNAL_STREAM`。终端、重定向进文件、`daemon: true`、以及所有测试里,行仍然从 `[` 开始,
+日志文件与 `tmp/*.sh` 的 grep 一字不变;管理页那个 ring 收到的也是不带前缀的原句(`src/logger.rs::stderr_line`)。
+不打不行:不打时我们自己写的每一行在 journald 里都是 `info`,按优先级告警的监控等于全瞎 —— 部署机实测近 3 小时
+**263 行 warn/error 全是 `PRIORITY=6`**,`journalctl -u orbweb -p warning` 里 orbweb 自己的行 **0 条**(捞到的
+只有 systemd 自己的 start-limit)。现在按优先级筛是准的:
+
+```sh
+journalctl -u orbweb -p warning     # warn 与 error
+journalctl -u orbweb -p err         # 只有 error
+```
+
 **别把全局级别提到 `debug` 还开着日志页:它会播它自己的日志。** `/logs/stream` 播的就是运行日志那个
 ring,而全局 `debug` 之下 pingora 与 h2 是**每块 body 一行**的:transport 层 `Response body: N bytes`
 (`pingora_core::protocols::http::v1::client`)、代理层把整块内容再打一遍(`pingora_proxy::proxy_h1`
@@ -85,7 +98,7 @@ ring**,第三方 target 的 debug 只写 stderr/journal —— 分块追踪本�
 `PUT /log/level {"level":"debug","target":"h2::codec::framed_write"}`(同理,查客户端撤流用
 `{"level":"debug","target":"orbweb::proxy"}`,别动全局)。
 
-**客户端能随便刷的流量,不进系统日志的 warn。** 一条日志值不值得 warn,看的是**服务端有没有做错事**;而「客户端能不能按自己的意愿刷出来」决定的是另一件事:它会不会把真日志挤掉。`GET /logs` 那个 ring 只有 500 条,一次扫描能把真日志全挤出去 —— 所以这一类的口径是:**每事件 `debug`(默认阈值之下,连求值都不求值),每类每分钟一条 `warn` 带上被吞掉的条数**。开窗的键是「发生了什么」(`tls:before`、`tls:after`、`h2`、`header-read`、`admin:login-refused`…),**不是谁干的**:按来源开窗时,分布式扫描仍然是每个来源一条(部署机 24 小时 958 条握手 warn 就是这么来的),按事件开窗时,一万个来源仍然是一分钟一条。机制在 `vendor/pingora-core/src/utils/log_window.rs`(`note(key) -> Option<后缀>`),行尾挂 `(+N more in the last 60s, not written)`。
+**客户端能随便刷的流量,不进系统日志的 warn。** 一条日志值不值得 warn,看的是**服务端有没有做错事**;而「客户端能不能按自己的意愿刷出来」决定的是另一件事:它会不会把真日志挤掉。`GET /logs` 那个 ring 只有 500 条,一次扫描能把真日志全挤出去 —— 所以这一类的口径是:**每事件 `debug`(默认阈值之下,连求值都不求值),每类每分钟一条 `warn` 带上被吞掉的条数**。开窗的键是「发生了什么」(`tls:before`、`tls:after`、`h2`、`header-read:<错误类型>`、`admin:login-refused`…),**不是谁干的**:按来源开窗时,分布式扫描仍然是每个来源一条(部署机 24 小时 958 条握手 warn 就是这么来的),按事件开窗时,一万个来源仍然是一分钟一条。机制在 `vendor/pingora-core/src/utils/log_window.rs`(`note(key) -> Option<后缀>`),行尾挂 `(+N more in the last 60s, not written)`。
 服务端/上游造成的(`Accept() failed`、后端被标记 down、缓存盘读写失败、最终代理错误)级别不动,但同样开窗:故障成立时是**每个请求**一条,而请求量是客户端定的。
 
 部署机实测「客户端刷 60 发,系统日志涨几行」(`tmp/flood.sh`,同一台机器同一个脚本,收口前后各跑一遍):
@@ -114,7 +127,7 @@ while sending response to client`、`client terminated stream 1 with status 5 �
 `shutdown_signal error` 仍是每事件 `ERROR` —— 这不是把整个 target 静音,真故障照打;
 ③ 请求头就没读完的那一路(`Fail to proxy: … while reading request headers`,出自 `vendor/pingora-proxy`
 读请求的那段,`suppress_error_log` 钩子根本收不到它 —— 那时还没有可判断的会话)同样每事件 `debug` + 键
-`header-read` 的窗口:那个分支按构造只可能是客户端侧,头没来、连接断了、流被撤了,服务端还没开始动手。
+`header-read:<错误类型>` 的窗口:那个分支按构造只可能是客户端侧,头没来、连接断了、流被撤了,服务端还没开始动手。
 ④ 同一把窗口还套在这些点上:`Content-Length` 畸形三种(键 `cl:negative`/`cl:invalid`/`cl:encoding`)、
 TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malformed-streams`)、错误应答写不回
 (`error-response`)、上游重试与最终代理错误(`upstream-retry`、`proxy-final:<状态码>`、`proxy-noupstream:<状态码>`)、
@@ -128,11 +141,20 @@ TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malfo
   一遍不写日志 —— 部署机 48 小时里 `audit logging is fail-open` 报了 210 次,期间审计日志什么都没变。去重的粒度
   是**进程**:pingora 会 fork 工作进程,所以启动时主进程与工作进程各说一条(这台机器 2 条),之后 reload 一条
   不加。代价是某条警告修好之后又变坏不会重报,所以**第一条就是要处理的那条**;`check` 每次都是新进程,照旧全说。
+  **但 `check` 与 `reload` 把它说在 stdout,不写日志**(`config.rs::say_warnings_on_stdout`):unit 里
+  `ExecStartPre=orbweb check`、`ExecReload=orbweb reload`,它们的 stderr 也进 journal,于是一次 restart 同一句
+  话落两条 —— 部署机实测一次 `systemctl restart` 写 **2** 条 `audit logging is fail-open`,一天的重启攒出
+  **475** 条。这两个命令本来就是给人看的那一个:stdout 归它们,journal 只留守护进程写的那一份。
 - **客户端能刷的日志按事件开窗**(`vendor/pingora-core/src/utils/log_window.rs`):每个键每分钟第一条照写,
   其余只计数,下一条放行时带上 `(+N more in the last 60s, not written)`;每事件那条改 `debug`,默认阈值之下
   不产生任何写入。键是事件类别而不是来源地址 —— 按来源开窗挡不住分布式扫描(实测一次突发峰值 453 条/分、
   24 小时 958 条),按事件开窗把它压成一分钟一条。要保的不是磁盘,是 `GET /logs` 那个 ring 的 500 条容量。
-  表膨胀也有闸:键数超过 4096 就清掉窗口已过期的那些。
+  表膨胀也有闸:键数超过 4096 就清掉窗口已过期的那些。`header-read` 这一路**按错误类型分键**(`header-read:ReadTimedout`
+  之类):同一个出口既收慢请求头的超时也收扫描器的半路 FIN,共用一键时一分钟只有一条出得去,而那条写的是「谁先开窗」的
+  原文、其余只留 `(+N more)` —— 慢请求头的风暴就可能被记成一次 `unexpected eof`。分键之后每类各有一分钟一条,
+  总量仍是常数。慢请求头本身是被掐的:部署机实测三种节奏(半个请求行后静默、每 3 秒挤 1 字节、每 20 秒挤 1 字节)
+  都在 **30.0 s** 整被服务端关掉(`server.downstream_header_timeout` 是累计值,不因客户端继续喂字节而重置),
+  50 条这种连接挂着时正常请求仍是 200 / 0.026 s。
 
 **`unexpected eof while reading` 是 CDN 在讲话,不是扫描器。** 这一句占握手失败的大头(部署机 24 小时
 5 503 条握手失败里 **5 173 条**是它),按 Cloudflare 公布的 IPv4 段(`https://www.cloudflare.com/ips-v4`,

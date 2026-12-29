@@ -2123,3 +2123,30 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **验证**:`cargo fmt --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 干净;`cargo test --locked --all-features` **365** 条(新增沉降窗口边界一条、门的两条腿一条);`tmp/shutdown_check.sh` **13** 条(新增两例:广播后 30 ms 才发出的请求拿到 200、该轮停机 0.23 s;闲着的 keepalive 仍当场退役,连接还开着停机只有 0.03 s);`tmp/metrics_check.sh` **61** 条(两个计数都必须在 exposition 里);`tmp/socket_activation_check.py` **10** 条(部署机、新二进制);`tmp/logs_check.sh` **105** 条。
 - **夹具本身修了两处坑**:`logs_check.sh` 那发「裸关」原来写成 `exec 9<>/dev/tcp/...`,这台机器的 bash 没编进 `/dev/tcp`,探针根本没发包,断言必挂(实测 `No such file or directory`),换回 python;窗口算术原来只按第一段的 `HS_T0` 硬算,中间那一大段跑过 60 秒就永远挂不上 `+N`,改成在断言前就地重新攒窗口,被吞的条数也跟着从 2 变成 5(夹具自己造的数,写死在断言里)。
 - **没跑的**:重启后管理页重登耗时(仍未实测);崩溃循环下「30 次/60s 之后停手」的实际行为;`static_io` 的 `Cancelled` 计数在真实过载下的形状。
+
+### 6.93 日志该报的没报上、不该重复的重复了:journald 定级、慢客户端的窗口分键、`check` 不再重写一遍警告
+
+- **先做判定,不动代码。** 在部署机对当前二进制打 13 类客户端极端/简单攻击探针(裸连就走、真 ClientHello 后走、443 上发明文、
+  选 h2 不写 preface、请求头发一半、慢速请求头、POST 体发一半、非法方法与非法字符、16 KB 超长头、无 SNI/未知 Host、
+  20 个扫描器路径、50 条 TLS 后挂空、8 MB 请求体),逐类用 journald 游标归因:**合计只写 4 行 WARN,每类不超过 1 行**;
+  扫描路径与非法请求行在访问日志里逐条可见(404/400),错误日志 0 行。24 小时归并 2 549 行 / 85 类,最大的一类
+  (握手 `unexpected eof`)**861 行** —— 60 s 窗口的上限是 1 440 行/天,所以它是窗口级不是事件级,`log_window` 在真机上成立。
+- **慢客户端是被掐的,不是漏网的。** 单条「半个请求行 + 每 3 s 挤 1 字节」的连接,三种节奏(静默 / 每 3 s / 每 20 s)
+  全部在 **30.0 s** 整被服务端关掉(`server.downstream_header_timeout=30s` 是累计值,客户端继续喂字节不重置它,
+  vendored `protocols/http/v1/server.rs` 的 `header_started` 只在进入时置一次);50 条这种连接挂着时正常请求
+  **200 / 0.026 s**,跑完 `ss` 上 443 只剩 1 条。
+- **真正的问题是三条。** ① **journald 定级**:近 3 小时我们自己写的 **263 行 warn/error 全是 `PRIORITY=6`**,
+  `journalctl -u orbweb -p warning` 里 orbweb 自己的行 **0 条**(只有 systemd 自己的 17 条 start-limit)—— 按优先级
+  告警的监控全瞎。② **`header-read` 一键混装**:慢请求头超时与扫描器半路 FIN 走同一个出口、同一个键,一分钟只有一条
+  出得去,那条写的是「谁先开窗」的原文,其余只留 `(+N more)`;实测放行的那条是 `Fail to proxy: Downstream ReadTimedout
+  … (+1 more in the last 60s, not written)`,而同一分钟里 `unexpected eof` 与它互顶。③ **配置警告每次 restart 两条**:
+  `ExecStartPre=orbweb check` 与 `orbweb run` 各写一遍(`first_saying` 只在单进程内去重),实测一次 restart
+  **2 条** `audit logging is fail-open`,24 小时该句 **475** 条。
+- **改动**:① `src/logger.rs` 新增 `journal_priority`/`under_journal`/`stderr_line`,写 stderr 时按级别加
+  `<3>`/`<4>`/`<6>`/`<7>`(systemd `SyslogLevelPrefix=` 默认会剥掉并据此定级),只在 `JOURNAL_STREAM` 存在时加,
+  ring 与日志文件仍是原句;② vendored `pingora-proxy/src/lib.rs` 把窗口键改成 `header-read:<错误类型>`;
+  ③ `src/config.rs` 新增 `say_warnings_on_stdout`,`cmd_check`/`cmd_reload` 调用它,警告改说 stdout、不写日志。
+- **验证**:`cargo fmt --check`、`cargo clippy --locked --all-targets --all-features -- -D warnings` 干净;
+  `cargo test --locked --all-features` **366/366**(新增 `journal_lines_carry_the_syslog_priority`);
+  `tmp/logs_check.sh` **105/105**(窗口算术与 `30 发只写 1 条` 都没被分键改动破坏)、`tmp/metrics_check.sh` **61/61**、
+  `tmp/shutdown_check.sh` **13/13**。部署机上的验证见本节末尾。

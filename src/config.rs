@@ -1616,7 +1616,18 @@ impl Config {
         warnings.extend(semantic_warnings);
         for w in &warnings {
             if first_saying(w) {
-                log::warn!("{w}");
+                // `orbweb check` runs as systemd's `ExecStartPre` and `orbweb reload` as its
+                // `ExecReload`, so their stderr is filed in the journal beside the daemon's own:
+                // logged here, every warning arrived twice per restart (measured on the deploy
+                // machine -- `audit logging is fail-open` in 2 lines per `systemctl restart`, 475
+                // lines of that one sentence in a day of restarts). Those two are the interactive
+                // commands: they say the warnings on stdout, beside the rest of what they report,
+                // and the journal keeps the single copy the daemon writes.
+                if warnings_on_stdout() {
+                    println!("{w}");
+                } else {
+                    log::warn!("{w}");
+                }
             }
         }
         errors.extend(semantic);
@@ -3014,6 +3025,23 @@ fn first_saying(warning: &str) -> bool {
     let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
     // Bounded by the number of distinct sentences this program can produce, which is a constant.
     said.insert(warning.to_string())
+}
+
+/// Set by the CLI commands that take over the terminal: see [`say_warnings_on_stdout`].
+static WARNINGS_ON_STDOUT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Say this process's load-time warnings on stdout instead of the log.
+///
+/// The daemon's stderr *is* the journal under systemd, so a second short-lived process that logs
+/// the same sentences -- `check` before it starts, `reload` beside it -- files a duplicate of
+/// every warning. Those commands have stdout to speak on, so they hand the warnings there and
+/// leave the log to one voice.
+pub fn say_warnings_on_stdout() {
+    let _ = WARNINGS_ON_STDOUT.set(());
+}
+
+fn warnings_on_stdout() -> bool {
+    WARNINGS_ON_STDOUT.get().is_some()
 }
 
 fn or_unknown(s: &str) -> &str {

@@ -136,6 +136,41 @@ fn prefix(target: &str, level: Level) -> String {
     )
 }
 
+/// The `<N>` prefix systemd reads off a service's stderr to file the line under a `PRIORITY`
+/// (`SyslogLevelPrefix=`, on by default). Written without it every line of ours is filed as
+/// `info`: measured on the deploy machine, 263 warning and error lines in three hours, and
+/// `journalctl -u orbweb -p warning` -- the filter alerting is usually built on -- matched none of
+/// them, only systemd's own lines.
+fn journal_priority(level: Level) -> &'static str {
+    match level {
+        Level::Error => "3",
+        Level::Warn => "4",
+        Level::Info => "6",
+        Level::Debug | Level::Trace => "7",
+    }
+}
+
+/// Whether stderr is the journal. systemd sets `JOURNAL_STREAM` (the `dev:inode` of its socket)
+/// for a service whose stdio it collects; nowhere else does anything strip the prefix -- a
+/// terminal, a pipe into a file, `daemon: true`, every test -- so the line keeps starting where
+/// the log files and the greps in the end-to-end scripts expect to find it.
+fn under_journal() -> bool {
+    static JOURNAL: OnceLock<bool> = OnceLock::new();
+    *JOURNAL.get_or_init(|| std::env::var_os("JOURNAL_STREAM").is_some())
+}
+
+/// The line as the OS gets it: prefixed with [`journal_priority`] for the journal, plain
+/// everywhere else. Apart from [`Logger::log`] so the mapping is testable without a journal -- and
+/// apart from the ring, which keeps the plain line too: the log page shows operators the text, not
+/// the transport.
+fn stderr_line(level: Level, line: &str, journal: bool) -> String {
+    if journal {
+        format!("<{}>{line}", journal_priority(level))
+    } else {
+        line.to_string()
+    }
+}
+
 impl log::Log for Logger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         self.levels
@@ -167,9 +202,10 @@ impl log::Log for Logger {
         }
         // The line is the writer's to hand to the OS from here; before `attach` -- and in
         // every test -- there is no writer, and stderr directly is what there always was.
+        let out = stderr_line(record.level(), &line, under_journal());
         match SINK.get() {
-            Some(sink) => sink.write_stderr(line),
-            None => eprintln!("{line}"),
+            Some(sink) => sink.write_stderr(out),
+            None => eprintln!("{out}"),
         }
     }
 
@@ -298,6 +334,19 @@ pub fn report() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_lines_carry_the_syslog_priority() {
+        // RFC 5424's numbers, which is what `SyslogLevelPrefix=` parses.
+        assert_eq!(stderr_line(Level::Error, "x", true), "<3>x");
+        assert_eq!(stderr_line(Level::Warn, "x", true), "<4>x");
+        assert_eq!(stderr_line(Level::Info, "x", true), "<6>x");
+        assert_eq!(stderr_line(Level::Debug, "x", true), "<7>x");
+        assert_eq!(stderr_line(Level::Trace, "x", true), "<7>x");
+        // Off the journal the line starts exactly as it always did: nothing is there to strip a
+        // prefix, and the log files and `tmp/*.sh` greps read the line from its first byte.
+        assert_eq!(stderr_line(Level::Error, "x", false), "x");
+    }
 
     #[test]
     fn every_target_gets_the_one_prefix() {

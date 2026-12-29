@@ -415,7 +415,14 @@ where
                         downstream_session.session_type()
                     );
                     debug!("{line}");
-                    if let Some(note) = pingora_core::utils::log_window::note("header-read") {
+                    // One window per cause, not one for the whole exit: a slow-header storm and a
+                    // scan that drops handshakes both end here, and one key means one line a minute
+                    // for both together -- that line carries the text of whichever cause opened the
+                    // window and a bare `(+N more)` for the rest, so a storm of header timeouts can
+                    // be filed as an `unexpected eof`. Keyed by the error type, each cause keeps a
+                    // line of its own per minute, which is still a constant under any flood.
+                    let key = format!("header-read:{:?}", e.etype);
+                    if let Some(note) = pingora_core::utils::log_window::note(&key) {
                         warn!("{line}{note}");
                     }
                 }

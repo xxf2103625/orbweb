@@ -141,6 +141,7 @@ fn main() -> ExitCode {
 }
 
 fn cmd_check(path: &Path) -> ExitCode {
+    config::say_warnings_on_stdout();
     let cfg = match Config::load(path) {
         Ok(cfg) => cfg,
         Err(errors) => return fail(errors),
@@ -197,6 +198,7 @@ fn cmd_check(path: &Path) -> ExitCode {
 
 /// `orbweb reload`: the running process owns the SIGHUP handling, this only finds its pid.
 fn cmd_reload(path: &Path) -> ExitCode {
+    config::say_warnings_on_stdout();
     let cfg = match Config::load(path) {
         Ok(cfg) => cfg,
         Err(errors) => return fail(errors),
