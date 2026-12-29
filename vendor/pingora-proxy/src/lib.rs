@@ -55,6 +55,10 @@ use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 use tokio::time;
 
+/// How long a connection that has not sent its first request yet gets to produce one after the
+/// service starts shutting down. See [`HttpProxy::await_drop`].
+const FIRST_REQUEST_SETTLE: Duration = Duration::from_millis(250);
+
 use pingora_cache::NoCacheReason;
 use pingora_core::apps::{
     HttpPersistentSettings, HttpServerApp, HttpServerOptions, ReusedHttpStream,
@@ -319,9 +323,30 @@ where
         .await;
     }
 
+    /// Resolves when this connection should be dropped during shutdown.
+    ///
+    /// A connection that has already served a request is being retired: dropping it at the
+    /// broadcast is what stops an idle keepalive pool from holding the grace period open, and the
+    /// client can open a new connection instead.
+    ///
+    /// A connection that has not asked for anything *yet* is a different animal. It was accepted
+    /// while this process was still serving, and its client is a moment away from sending -- a
+    /// browser that has just opened a socket to a host it is about to fetch from, for instance.
+    /// Dropping it at the broadcast loses a request that is ours to serve, so it gets a short
+    /// deadline to produce that request; after that it is dropped like the retired ones.
+    /// `docs/16-restart-semantics.md` §9 of the downstream project measured the loss: 9 of ~50
+    /// in-flight probes per restart, every one of them a connection that had not sent yet.
+    async fn await_drop(&self, first_request: bool) {
+        self.await_shutdown().await;
+        if first_request {
+            tokio::time::sleep(FIRST_REQUEST_SETTLE).await;
+        }
+    }
+
     async fn handle_new_request(
         &self,
         mut downstream_session: Box<HttpSession>,
+        first_request: bool,
     ) -> Option<Box<HttpSession>>
     where
         SV: ProxyHttp + Send + Sync,
@@ -332,7 +357,7 @@ where
         let res = tokio::select! {
             biased; // biased select is cheaper, and we don't want to drop already buffered requests
             res = downstream_session.read_request() => { res }
-            _ = self.await_shutdown() => {
+            _ = self.await_drop(first_request) => {
                 // service shutting down, dropping the connection to stop more req from coming in
                 return None;
             }
@@ -1499,7 +1524,8 @@ where
     ) {
         debug!("starting subrequest");
 
-        let mut session = match self.handle_new_request(session).await {
+        // A subrequest session arrives with its request already buffered, so this read never parks.
+        let mut session = match self.handle_new_request(session, false).await {
             Some(downstream_session) => Session::new(
                 downstream_session,
                 &self.downstream_modules,
@@ -1624,11 +1650,14 @@ where
     ) -> Option<ReusedHttpStream> {
         // Extract user context from the previous request before the session is moved into the Box
         let prev_user_ctx = session.take_connection_user_context();
+        // No context yet means no request has been served on this connection: it is the first one
+        // still arriving, which `handle_new_request` treats more patiently during shutdown.
+        let first_request = prev_user_ctx.is_none();
 
         let session = Box::new(session);
 
         // TODO: keepalive pool, use stack
-        let mut session = match self.handle_new_request(session).await {
+        let mut session = match self.handle_new_request(session, first_request).await {
             Some(downstream_session) => Session::new(
                 downstream_session,
                 &self.downstream_modules,
@@ -1944,6 +1973,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::task::{Context, Poll};
+    use std::time::Instant;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     #[derive(Debug)]
@@ -2658,7 +2688,7 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let proxy = proxy.clone();
-                tokio::spawn(async move { proxy.handle_new_request(pending_session()).await })
+                tokio::spawn(async move { proxy.handle_new_request(pending_session(), true).await })
             })
             .collect();
         // let the tasks park in read_request()
@@ -2681,10 +2711,35 @@ mod tests {
         // wait for a notification that will never come
         let session = time::timeout(
             Duration::from_secs(5),
-            proxy.handle_new_request(pending_session()),
+            // `false`: this is the retired-connection path, which must not wait for anything.
+            proxy.handle_new_request(pending_session(), false),
         )
         .await
         .expect("read_request parked after shutdown");
         assert!(session.is_none());
+    }
+
+    /// The two halves of [`HttpProxy::await_drop`], on the boundary that matters: a connection that
+    /// has already been served is dropped the moment the shutdown flag is set (an idle keepalive
+    /// pool must not hold the grace period open), a connection that has not asked for anything yet
+    /// is held for [`FIRST_REQUEST_SETTLE`] so its first request can still arrive.
+    #[tokio::test]
+    async fn only_a_first_request_outlives_the_shutdown_broadcast() {
+        let proxy = Arc::new(HttpProxy::new(NoopProxy, Arc::new(ServerConf::default())));
+        proxy.http_cleanup().await; // the broadcast has happened
+
+        let started = Instant::now();
+        proxy.await_drop(false).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "服务过请求的连接要立刻丢,不然空闲 keepalive 会把 grace 期占满"
+        );
+
+        let started = Instant::now();
+        proxy.await_drop(true).await;
+        assert!(
+            started.elapsed() >= FIRST_REQUEST_SETTLE,
+            "还没发请求的连接要撑过沉降窗口"
+        );
     }
 }
