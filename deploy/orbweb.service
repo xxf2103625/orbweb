@@ -11,9 +11,10 @@
 # On Linux, `orbweb run -c /etc/orbweb/orbweb.yaml --upgrade` hands listening fds over: the new
 # process signals the old one with SIGQUIT after its receiver is ready. This handover does not
 # authenticate peers; use a service-account-only socket directory and restrict same-account
-# processes. The current version with SIGQUIT handover disabled needs one normal restart before
-# upgrades can hand over; other version compatibility needs operator confirmation. See
-# docs/05-operations.md.
+# processes. What needs one normal restart is migrating *away from a predecessor that was built
+# with SIGQUIT handover disabled*: that process never sends its descriptors, so no handover can be
+# initiated towards it. The build this unit ships does hand over (deploy/ci_e2e.py asserts it);
+# other version pairs need operator confirmation. See docs/05-operations.md.
 #
 # A manually started successor is not supervised by this unit. `systemctl restart` is not a
 # handover. PrivateTmp isolates the default /tmp pid file and upgrade socket from host processes;
