@@ -143,7 +143,7 @@ C2 的部分,本地 `tmp/shutdown_check.sh` 已跑(数字见 §6):
 A 的部分,部署机(数字见 §8):
 
 - ✓ 对 443/80 密探测,`systemctl restart` 全程 **0 次连接失败**(改前 7 次 `ConnectionRefused`)、0 次被硬切;
-- ◐ 「0 次 5xx」没做到:每次 restart 每口仍有 1 次拿到 `503` 或连上无响应 —— 老进程在停接受的最后一瞬把连接接走了又随排空关掉,与端口关不关无关(`src/proxy.rs` 里静态文件那次 `spawn_blocking` 被取消就是那个 503)。要消它得让老进程**先停接受再排空**,是另一件事;
+- ✓ 「0 次 5xx」现在做到了 —— 但先要订正它原来的说法:密探测之下每次 restart 被切的不是「每口 1 次」而是 **9 条已接手的连接**,`ad1dd24` + `65686ff` 之后 10 轮 restart **0 次被切**、访问日志 0 条 5xx。机制、实测与剩下那条口径都在 §9;
 - ✓ 崩溃路径(§5 第 3 条):`kill -9` 主进程 → 0.08 s 消失、**2.16 s** 后 systemd 拉起新进程,新进程照旧从继承 fd 起来(journal 里那句 `socket activation: listening on 2 socket(s)` 在),不试交接、不报 EADDRINUSE,`journalctl -p warning` 0 条。崩溃那 2.1 s 里每 20 ms 探测 12 次:**0 次 `ConnectionRefused`**(没装 socket unit 时这 2 秒全是拒),2 次排队超时、1 次连上无响应(被杀之前已经接走的那条)、9 次 200,最慢成功 0.559 s;
 - ○ 管理口重登:管理口不接 socket unit,重启后仍要重登(现状不变),**未实测**。
 
@@ -171,11 +171,20 @@ A 的部分,部署机(数字见 §8):
 | 80 | 同上一并失败 | 75 次:74×301 + 1 次连上无响应,**0 次被拒** |
 | 空窗里那条连接 | 直接被拒 | 排队,最慢 0.54 s 后正常答 |
 
+**这张表的采样太粗,读它的时候要打折。** 每 20 ms 一条串行探测,一轮在 443 上只采到 4 次:它证明的是「端口不关、连接不被拒」,不能拿来证明「停机窗口里没有连接被切」。换成每 3 ms 一条 + 8 条「连上后停 150 ms 才发请求」的并行探测,同一台机、同一个二进制,每次 restart 有 **9 条**已接手的连接被切。订正与消除见 §9。
+
 同一次改动顺带核对:`systemctl reload`(SIGHUP)不受影响,重启后仍是单进程、`MainPID` 与 pid 文件一致;`journalctl -u orbweb -p warning` 里 orbweb 自己没有新增条目(唯一的两条是 systemd 记那次故意 `kill -9` 的,见 §7 崩溃路径)。
 
-## 9. 残留:停接受那一瞬接走的连接(方案,未实现)
+## 9. 残留:停接受那一瞬接走的连接(已实现,2026-12-29)
 
-§7 那条 ◐ 的完整说法:**每次 restart,每个监听口仍有 1 次探测拿到 `503` 或连上无响应。** 端口不关了之后,这是唯一还能被访客看见的失败,所以单独出方案。
+原来写的是「每次 restart,每个监听口仍有 1 次探测拿到 `503` 或连上无响应」—— **这个基线是错的,错在采样**:每 20 ms 一条串行探测,一轮只采到 4 次,恰好撞得上一条被切的连接而已。换成每 3 ms 一条、外加 8 条「连上 → 做完 TLS → 停 150 ms 才发第一个请求」的并行连接(`tmp/shutdown_race_check.py`),同一台部署机、同一个二进制:
+
+| 量法 | 每次 restart 被切的已接手连接 |
+| --- | --- |
+| 部署机(socket unit 在),10 轮 | **9 次**(10 轮全在 8–9;其中 8 条就是那批「停 150 ms 才发」的,一条不剩) |
+| 本地 macOS(无 socket unit),5 轮 | **8.2 次**(空响应 6–8 + `ConnectionResetError` 0–6) |
+
+端口不关之后,这是访客唯一还能看见的失败,所以单独做了这一节。
 
 ### 9.1 机制(逐段有出处)
 
@@ -215,36 +224,54 @@ sequenceDiagram
 
 **结论:C2 的门没有失职,是它问得太早。** 要修的是「已经接手的连接还没被算进等待对象」这一段,而不是把 grace 调大 —— 调大也没用,门在 0 ms 就答了「无事」。
 
-### 9.2 方案
+不过这一段的**权重**要按实测重排:上面第 3 条写了两条死路,真正吃掉访客的不是 503 那条,是 `read_request()` 输给 `await_shutdown()` 那条。把被切的连接一条条掐时间(相对 `systemctl restart` 起点,`journalctl -o short-precise` 对齐):
 
-**主方案 S = 门认「刚 accept 还没登记」这段时间 + accept 侧先让路 + `static_io` 分因**
+| 事件 | 时刻 |
+| --- | --- |
+| 被切的那批连接建立 | −39 ms … +13 ms |
+| 它们的 TLS 握手完成(握手是老进程做的,连接确实在它手上) | +14 … +53 ms |
+| 它们发出第一个请求 | +150 … +165 ms |
+| 它们拿到 EOF | **+165 … +205 ms** |
+| 老进程 `All runtimes exited, exiting now` | **+329 ms** |
 
-| 项 | 改哪 | 做什么 | 代价 |
-| --- | --- | --- | --- |
-| S1 accept 时间戳 | vendored `listening.rs` accept 分支记 `LAST_ACCEPT`(一个原子毫秒数)+ 一个 getter;orbweb 的门变成 `busy() \|\| LAST_ACCEPT.elapsed() < settle` | 广播后 accept loop 立刻停,`LAST_ACCEPT` 就冻结在广播那一刻,于是「多等」被天然限制在 `settle` 以内,不会随流量漂走 | 每次 accept 一次原子写;`settle` 取 250 ms 时,空闲停机**不受影响**(没有 accept 就不等),仍是 0.06 s |
-| S2 `biased;` | `listening.rs:212` 的 select 加一行 `biased;` | 广播可达之后 shutdown 分支优先,消掉「随机又接一条」 | 无 |
-| S3 `static_io` 分因 | `src/proxy.rs:92-103` 把 `Option<T>` 换成三态:`Done` / `Rejected`(64 格抢不到,仍 503,这是**正确**的过载答复)/ `Cancelled`(blocking 池拒收) | `Cancelled` 时**在当前任务线程上把闭包跑完**(就是 blocking 池本来要做的那点活,数量有限、上限是 grace),不再回 503;顺带加一条计数 `static_io_cancelled`,让两种 `None` 在日志里分得开 | 停机窗口内在 worker 线程上同步读文件 —— 有界,且只发生在停机窗口 |
+关闭发生在 grace 期**之内**、runtime 开始收尾**之前**,所以不可能是「blocking 池拒收 → 503」(那会在访问日志里留下 `503 … rt=0.000`);是每连接自己的那个 select 在广播那一瞬就 `return None`。**门管的是进程活多久,丢连接的是连接自己那个 select** —— 这就是为什么只改门不够(§9.2)。
 
-S1 是根因修法,S3 是兜底(即使某条连接在 `settle` 之后才登记,也不再吐 503),S2 是 1 行的顺带手。三者互不依赖,可以分开提。
+### 9.2 实现:三件里只有第三件真的把数字打到 0
 
-**为什么不用这几条:**
+| 提交 | 改哪 | 做什么 |
+| --- | --- | --- |
+| `ad1dd24` S1 | vendored `services/listening.rs` + `src/onexit.rs` | accept 处记一个原子毫秒戳,暴露 `millis_since_last_accept()`;门从 `busy()` 变成 `drain_busy() = busy() \|\| 距最后一次 accept < 250ms`。策略留在 orbweb 侧,vendored 侧只交时间戳,边界能单测 |
+| `ad1dd24` S2 | 同上 accept loop 的 select | 加 `biased;` 且 **shutdown 分支写在前面**:公平轮询时两个分支同时 ready 是随机挑的,进程会在「已决定不再服务」那一刻还再接一条。`watch::changed()` 没有版本发布时是 Pending,放第一个不花钱,监听侧也饿不死广播 |
+| `ad1dd24` S3′ | `src/proxy.rs`、`src/metrics.rs` | `static_io` 的两种 `None` 分开计数(新增 `orbweb_static_io_cancelled_total`),答复仍是 503。**不做**「`Cancelled` 时在当前任务线程内联读文件」—— §9.4 原来「要定 2」的那件事定下来是不做:静态根在网络盘上时,停机窗口里在 worker 线程同步读文件的上限是 `grace_period`,拿它救一条连接不划算 |
+| `65686ff` | vendored `pingora-proxy/src/lib.rs` | `handle_new_request` 分清两种连接:**已经服务过一次**的连接广播时照旧当场丢;**一条请求都还没发出来**的连接再撑 `FIRST_REQUEST_SETTLE = 250ms`,请求到了就照原样服务。`first_request` 取自 `prev_user_ctx.is_none()`(这条连接上还没跑完过任何请求) |
 
-- **只把 grace 的提前退出改成「连续两次确认」(固定 +100 ms)**:也能盖住实测这一条,但空闲停机从 0.06 s 变成 ~0.14 s,而且对「客户端连上后隔一会儿才发请求」仍然漏。S1 的「按最后一次 accept 计时」是它的精确版,不额外罚空闲。
-- **给每条连接做「setup 计数 + 请求登记时交棒」**:最准,但要跨 crate 传 RAII(pingora-core 里 inc、orbweb 的 `new_ctx` 里 dec),h2 一条连接多个流还得防重复减。S1 用一个时间戳达到同样的效果,没有状态机。收益/风险不划算,除非 S1 实测仍漏再上。
-- **老进程收到 SIGTERM 就关掉自己那份监听 fd**:systemd 持有同一 socket,关自己这份确实不再有新连接进来,但 pingora 的 accept loop 会立刻拿到 `EBADF` 刷 `Accept() failed` 错误。S2 达到同一目的且不改 fd。
-- **`systemctl stop orbweb.socket` 再停服务**:socket unit 一停端口就真关了,正是本轮要消掉的东西。
+**S1+S2 单独不够,这是本轮最贵的一个结论。** 提完 `ad1dd24` 之后部署机密探测仍是 **9 次/restart**(10 轮:9、9、9、9、9、9、9、9、9、7),与基线一字不差。原因见 §9.1 末尾那张时间表:门多留 250 ms 只是让进程活得久一点,连接在广播那一瞬就已经被自己的 select 丢了。
 
-### 9.3 验证(先量基线,再改)
+S1 本身按设计生效了,单独量过(部署机,`systemctl stop`;连接建好之后隔一会儿才 stop):
 
-1. 新夹具 `tmp/shutdown_race_check.py`(不入库,约定同 `tmp/`):**先测基线** —— 每 2 ms 探测,连上就发;再加一路「连上后停 150 ms 再发」的探测,专门打「登记延迟」那条路。停机用 SIGTERM,统计每轮 `5xx` / 空响应 / 排队超时。基线预期:每轮每口约 1 次。
-2. 本地(macOS)就能跑这一半:不涉及 fd 继承,起服务 → 探测 → SIGTERM 即可,便于反复改反复量。
-3. 部署机 20 轮 `systemctl restart`,同一夹具:改前把基线数字记进 `WORKLOG.md`,改后断言 **5xx = 0、空响应 = 0**(排队超时允许,单独报告)。
-4. 回归:`tmp/shutdown_check.sh` 四例必须照旧(尤其**空闲停机 0.06 s** 那条 —— S1 若把空闲也拖慢就是设计失败);`tmp/socket_activation_check.py` 10 条;`cargo test --locked --all-features` 加两条单测:门在「刚 accept 未登记」时不许提前结束、`static_io` 的 `Cancelled` 走内联而 `Rejected` 仍 503。
-5. 口径要一起改的文档:`docs/05` 那张「装之后」的表(残留那行改成 0)、`docs/16` §7 的 ◐ 改成 ✓。
+| 连接建立于 stop 之前 | 20 ms | 100 ms | 200 ms | 空闲(没有连接) |
+| --- | --- | --- | --- | --- |
+| `stop` 用时 | 0.278 s | 0.270 s | 0.168 s | **0.096 s** |
 
-### 9.4 风险与要定的两件事
+「有连接刚接手就多等 ≤250 ms、没连接一分不多等」—— 想要的形状是对的,只是它守的不是被切的那一类。
 
-- **风险 1(小)**:S1 让「等待对象」多了一类 —— 广播前后正在建立的连接。上限是 `settle`,不会拖到 grace;但 `settle` 之内如果有客户端连上不发数据,它会被算成「有事」而让停机多等 ≤`settle`。这是**故意的**:宁可多等 250 ms,也不切一条已经接手的连接。
-- **风险 2(小)**:S3 在停机窗口内同步读文件。若静态根在网络盘上,这一步可能远超 `settle` —— 上限是 `grace_period`,与 C2 的在途请求同性质,文档要写。
-- **要定 1**:`settle` 取多少、要不要做成配置键。倾向**先做成常量 250 ms**,不进配置(配置键要进 `reload.rs` 的结构指纹,为一个停机细节不值当)。
-- **要定 2**:S3 的「停机时在工作线程上把文件读出来」是否接受。不接受的话,`Cancelled` 仍回 503,只是把 503 的次数从「每次 restart 每口 1 次」压到「`settle` 之后才登记的极少数」—— 也就是只靠 S1+S2。
+### 9.3 实测(基线 → 改后)
+
+| 量法 | 基线 | 改后 |
+| --- | --- | --- |
+| 部署机密探测,每轮一次 `systemctl restart`,10 轮 | 每轮 **9 次**被切 | 10 轮 **0 次**(「没有一条已接手的连接被切」) |
+| 本地 macOS 同一夹具,5 轮 | 8.2 次/轮 | **0.40 次/轮**(5 轮共 2 次 `ConnectionResetError`,见 §9.4) |
+| `systemctl stop` + 「SIGTERM 后 30 ms 才发第一个请求」×8 | 8/8 **无响应(连上被关)** | 8/8 **200** |
+| 访问日志里的 5xx | 22:39 那次 restart 每口 1 条 `503 0 … rt=0.000` | 新二进制上线后 23:09–23:20 那几十次 restart:**0 条** |
+
+停机时长没被拖走:本地空闲 **0.07 s**(基线 0.06 s)、需要沉降的那一轮 0.23 s、闲着 keepalive 那一轮 **0.03 s**。回归全绿:`tmp/shutdown_check.sh` 13 条(新增两例就是这两条腿)、`tmp/metrics_check.sh` 61 条、`tmp/socket_activation_check.py` 10 条、`cargo test --locked --all-features` 365 条、`cargo fmt --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 干净。
+
+### 9.4 剩下的口径(是设计,不是 bug)
+
+- **已经服务过一次、正闲着的 keepalive 连接,广播时当场就丢。** 这是 pingora 的原有语义,也是 C2 的门能提前离开的前提:留着它们等,等于让空闲连接池把 `grace_period` 睡满。客户端在这一刻会看到连接被关 —— 幂等请求本就该重试(`docs/05`)。`tmp/shutdown_check.sh` 里「闲着的 keepalive 当场退役」那条钉住它(连接还开着,停机 0.03 s),防的是哪天有人为了第一条请求把等待放宽到所有连接。
+- **本地那一档还剩 0.40 次/轮**(`ConnectionResetError`):没装 socket unit 时,老进程一停接受就关掉自己那份监听口,accept 队列里还没被收走的连接被内核 RST。装了 socket unit 之后 socket 由 systemd 持有、队列活到新进程,这一档在部署机上归零 —— 所以本地数字不能当验收口径。
+- **`static_io` 的 `Cancelled` 仍回 503**,只是单独计成 `orbweb_static_io_cancelled_total`。S1 与沉降都生效之后,部署机的重启测试里这条计数没有再涨过;它留着是为了把「过载拒收」与「正在停机」分开看。
+
+### 9.5 同一批测量里查出来的 unit 缺陷
+
+连串 `systemctl restart` 会把 `orbweb.socket` 自己打进 `failed`(`Failed with result 'service-start-limit-hit'`),systemd 随之**关掉监听 socket**:20 轮密探测里 **2170 次「窗口内端口没人接」**、48 次 `ConnectionResetError` —— socket unit 本来是为了消空窗,结果自己造了一次。根因是服务侧默认的启动频率上限(5 次/10 s)被 restart 撞穿,而 socket unit 的激活作业失败会连坐自己。`Service=` 置空**关不掉**激活(实测回落成同名服务,`systemctl show -p Triggers` 里照旧),所以只能改服务侧:`StartLimitIntervalSec=60` + `StartLimitBurst=30`(`689f433`)。改后同一夹具 20 轮:**0 次被拒、0 次被硬切**,journal 里 0 条 start-limit,socket 与 service 都 `active/success`。排障口径写进 `docs/05`。

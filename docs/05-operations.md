@@ -484,6 +484,8 @@ INFO orbweb] socket activation: listening on 2 socket(s) held by the supervisor:
 
 - **服务停着的时候端口仍然是开的**(systemd 还持有 socket)。这时连接不会被拒,而是排进队列**一直挂着**直到客户端超时。要让端口真的关掉,`systemctl stop orbweb.socket orbweb.service` 一起停;排障时看到 `curl` 卡住而不是 `Connection refused`,先 `systemctl is-active orbweb`。
 - **进程崩了也一样排队**:`kill -9` 主进程之后 systemd 2.16 s 才把它拉起,这 2.1 s 里每 20 ms 探测 443 是 **0 次 `ConnectionRefused`**(改前这 2 秒全是拒),代价是排队的连接最慢等了 0.56 s。所以装了 socket unit 之后「端口没人听」这件事在监控里不再出现,出现的是**延迟** —— 告警要按延迟与超时来设,别再盯 `Connection refused`。
+- **连串 restart 会把 socket unit 自己打进 `failed`,那等于端口真关了。** 服务侧默认的启动频率上限是 5 次/10 s,20 次连串 `systemctl restart`(约 25 s)就会撞穿;socket unit 的激活作业随之失败(`Failed with result 'service-start-limit-hit'`),systemd 关掉它持有的监听 socket —— 同一时段密探测量到 **2170 次「端口没人接」**、48 次被硬切。仓库 unit 已把上限放宽成 `StartLimitIntervalSec=60` + `StartLimitBurst=30`(改后同一量法 0 次被拒、0 条 start-limit,journal 里干净)。注意两点:`Service=` 置空**关不掉**按流量激活(systemd 回落成同名服务),别指望用它绕开;排障时先 `systemctl is-failed orbweb.socket`,看到 failed 就是这条路。
+
 - 端口不再由 orbweb 绑之后,unit 里的 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` / `AmbientCapabilities=` 理论上可以一并去掉(低端口由 systemd 绑)。仓库 unit 仍留着:一旦有人停掉 socket unit 让 orbweb 自己绑,少了这两个能力就是起不来,不是降级。
 
 实测(x86 测试机,`tmp/socket_activation_check.py` 用父进程持有监听口演 systemd,10 条全过;线上再量一次 `systemctl restart`,每 20 ms 探测):
@@ -495,7 +497,9 @@ INFO orbweb] socket activation: listening on 2 socket(s) held by the supervisor:
 | 80 探测 | 同上一并失败 | 75 次里 74×301,0 次被拒 |
 | 空窗里那条连接的代价 | 直接被拒 | 排队,最慢一次 0.54 s 后正常答 |
 
-残留:每次 restart 每口仍有 **1 次**探测拿到 `503` 或连上无响应 —— 那是老进程在停接受的最后一瞬把连接接走了又随排空关掉(静态文件在 blocking 池里被取消就是那个 503),与端口关不关无关,记在 [docs/16](16-restart-semantics.md) §7。
+**这张表的采样太粗,残留也被它写小了。** 每 20 ms 一条串行探测,一轮在 443 上只采到 4 次,所以「每口 1 次」其实只是「至少 1 次」。换成每 3 ms 一条、再加 8 条「连上 → 做完 TLS → 停 150 ms 才发第一个请求」的并行连接,同一个二进制每次 restart 有 **9 条**已接手的连接被切。
+
+这一条现在**已经消掉**(2026-12-29,`ad1dd24` + `65686ff`,机制与实测见 [docs/16](16-restart-semantics.md) §9):部署机密探测 10 轮 restart **0 条被切**、访问日志 0 条 5xx;「SIGTERM 之后 30 ms 才发出的第一个请求」8 次全是 200。留一条给排障用口径:**已经服务过一次、此刻正闲着的 keepalive 连接,在收到停机信号那一瞬就被关掉**(不这样空闲连接池会把 `grace_period` 占满)—— 客户端看到的是「连接关了而没收到任何答复」,幂等请求重试即可,`curl` 与浏览器都会自己重试。
 
 ## Docker
 
