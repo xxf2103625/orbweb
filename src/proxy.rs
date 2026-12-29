@@ -1205,8 +1205,18 @@ impl ProxyHttp for Orbweb {
     /// stream, and a browser that navigates away mid-download does the same to a content request.
     /// Those requests already got their bytes -- the access log holds the `200` -- yet with an admin
     /// page open somewhere the ERROR stream fills up with successes and buries the upstream faults
-    /// that need reading. Downstream-sourced errors are re-logged here at WARN with the same text
+    /// that need reading. Downstream-sourced errors are re-logged here at `debug` with the same text
     /// and the same request; upstream and internal faults keep their `ERROR`.
+    ///
+    /// `debug` and not WARN, because nothing is lost by going that far: the access line for the same
+    /// request already carries `err=` with this same error and the status it ended on, and the site's
+    /// counters have it too. Deployed numbers (WORKLOG 6.82): a quiet five-minute window held five of
+    /// these, each one facing a *successful* access line -- the page's own SSE stream, and two
+    /// WebSocket joins that ran 135s and 125s with `ut == rt` while the visitor simply left. The
+    /// commonest text is `Client closed H2, reason: stream no longer needed`, which is the client's
+    /// RST_STREAM(CANCEL) read back off `read_body_or_idle`: the request was over, the peer let go.
+    /// `RUST_LOG='info,orbweb::proxy=debug'` or `PUT /log/level` brings the line back when a client
+    /// behaviour does need looking at.
     fn suppress_error_log(&self, session: &Session, _ctx: &Self::CTX, e: &Error) -> bool {
         if matches!(e.etype(), HTTPStatus(code) if (400..500).contains(code))
             && *e.esource() != ErrorSource::Upstream
@@ -1222,7 +1232,7 @@ impl ProxyHttp for Orbweb {
             .get(header::HOST)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("-");
-        log::warn!(
+        log::debug!(
             "Fail to proxy (client side): {e}, {} {} Host: {host}, client: {:?}",
             request.method.as_str(),
             request.uri,

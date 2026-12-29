@@ -1489,20 +1489,25 @@ mod tests {
     // ---- What a peer that never finishes the handshake leaves in the log -------------------
     //
     // `WARN pingora_core::services::listening] Downstream handshake error from <addr>:
-    // TLSHandshakeFailure context: TLS accept() failed: error:0A000126:SSL routines::unexpected
-    // eof while reading:ssl/record/rec_layer_s3.c:697:` is the loudest line a public TLS listener
-    // writes. The probes below say exactly what it can and cannot mean, measured against the
-    // acceptor orbweb really runs.
+    // TLSHandshakeFailure context: TLS accept() failed before|after the certificate callback:
+    // error:0A000126:SSL routines::unexpected eof while reading:ssl/record/rec_layer_s3.c:697:` is
+    // the loudest line a public TLS listener writes. The probes below measure, against the acceptor
+    // orbweb really runs, what the two halves of that line mean -- and they check the phase the line
+    // claims against whether the certificate callback actually ran, rather than trusting it.
 
     use openssl::ssl::{SslAcceptor, SslContext, SslMethod, SslVerifyMode};
     use std::io::Read as _;
     use std::net::SocketAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// The line as it stands in the log, minus the `ssl/record/rec_layer_s3.c:<line>` tail: that
-    /// line number belongs to the openssl build, and the deploy host's is not this machine's.
-    const EOF_LINE: &str = "TLSHandshakeFailure context: TLS accept() failed: error:0A000126:SSL \
-                            routines::unexpected eof while reading";
+    /// The two lines as they stand in the log, minus the `ssl/record/rec_layer_s3.c:<line>` tail:
+    /// that line number belongs to the openssl build, and the deploy host's is not this machine's.
+    /// `before` = openssl never reached the certificate callback, so no ClientHello was acted on;
+    /// `after` = the callback ran, a name was looked up, and the peer walked away from the answer.
+    const EOF_BEFORE: &str = "TLSHandshakeFailure context: TLS accept() failed before the certificate \
+                              callback: error:0A000126:SSL routines::unexpected eof while reading";
+    const EOF_AFTER: &str = "TLSHandshakeFailure context: TLS accept() failed after the certificate \
+                             callback: error:0A000126:SSL routines::unexpected eof while reading";
 
     /// The two things `main.rs` hands pingora for a TLS listener: a mozilla-intermediate acceptor
     /// with **no certificate baked in**, and [`SniSelector`] to install one per handshake. Same
@@ -1523,10 +1528,10 @@ mod tests {
         (acceptor, selector)
     }
 
-    /// Says whether openssl got as far as asking for a certificate. That question is worth asking
-    /// because the two answers look identical in the log: the certificate callback only runs once a
-    /// ClientHello has been parsed, so an empty list here means the peer closed without ever
-    /// starting to speak TLS.
+    /// Ground truth for the phase the log line claims: the certificate callback only runs once a
+    /// ClientHello has been parsed, so an empty list here means the peer closed without ever handing
+    /// over one. The tests below read it against the `before`/`after` in the message, so the phase
+    /// the line states is checked rather than assumed.
     struct PhaseProbe {
         inner: Arc<SniSelector>,
         hello: Mutex<Vec<Option<String>>>,
@@ -1767,22 +1772,22 @@ mod tests {
         }
     }
 
-    /// The reproduction: four peers at four stages of a handshake, one identical line of log.
+    /// The reproduction: four peers at four stages of a handshake, sorted into the two lines.
     ///
     /// `unexpected eof while reading` is openssl's words for "this TCP connection ended before the
-    /// handshake was done", and it says nothing about *how far* the handshake got. The peers below
-    /// get further and further in -- nothing at all, half a ClientHello, a whole ClientHello, a whole
-    /// ClientHello plus the server's own flight read back -- and all four are reported with the same
-    /// text, the text that fills the log on a public listener.
+    /// handshake was done"; on its own it says nothing about *how far* the handshake got. The peers
+    /// below get further and further in -- nothing at all, half a ClientHello, a whole ClientHello, a
+    /// whole ClientHello plus the server's own flight read back -- and the two that never handed over
+    /// a hello are reported `before the certificate callback`, the two that did `after` it. Each
+    /// pair is byte-identical inside, so the phase is the whole of the difference the line carries.
     ///
-    /// What separates them is the certificate callback: it only runs once a ClientHello has been
-    /// parsed, and it is the first thing in the handshake that ever sees a name. So the callback is
-    /// what these assertions read, and that is also the whole of what the line cannot say: it cannot
-    /// tell a port probe that never spoke from a client that gave up after reading our certificate.
+    /// The phase is asserted against the certificate callback itself, not against the message: the
+    /// callback is the first thing in the handshake that sees a name, so an empty `hello` list is
+    /// independent evidence that no ClientHello was acted on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn four_peers_at_four_stages_one_line() {
+    async fn early_closes_split_at_the_certificate_callback() {
         let mut lines: Vec<(&str, String)> = Vec::new();
-        for (peer, name, hello_seen) in [
+        for (peer, name, after) in [
             (Peer::SilentFin, "connect, close, no byte at all", false),
             (Peer::HalfHello, "half a ClientHello, then close", false),
             (Peer::HelloThenFin, "ClientHello, then close", true),
@@ -1793,21 +1798,22 @@ mod tests {
             ),
         ] {
             let out = accept_once(peer).await;
+            let want = if after { EOF_AFTER } else { EOF_BEFORE };
             assert!(
-                out.said.trim_start().starts_with(EOF_LINE),
-                "{name} should read as the production line, got {:?}",
+                out.said.trim_start().starts_with(want),
+                "{name} should read as {want:?}, got {:?}",
                 out.said
             );
-            if hello_seen {
+            if after {
                 assert_eq!(
                     out.hello,
                     vec![Some("eof.test".to_string())],
-                    "{name}: the callback ran, so a ClientHello really was in hand"
+                    "{name}: the line says after, so the callback must really have run"
                 );
             } else {
                 assert!(
                     out.hello.is_empty(),
-                    "{name} never reached the certificate callback, saw {:?}",
+                    "{name}: the line says before, but the callback ran: {:?}",
                     out.hello
                 );
             }
@@ -1822,10 +1828,11 @@ mod tests {
             lines.push((name, out.said));
         }
 
-        assert!(
-            lines.windows(2).all(|pair| pair[1].1 == pair[0].1),
-            "the four stages should be reported identically, got {lines:?}"
-        );
+        // Inside each half there is nothing left to tell apart: the port probe that never spoke and
+        // the half-sent hello are one sentence, as are the two peers that did send one.
+        assert_eq!(lines[0].1, lines[1].1, "the two `before` peers: {lines:?}");
+        assert_eq!(lines[2].1, lines[3].1, "the two `after` peers: {lines:?}");
+        assert_ne!(lines[0].1, lines[2].1, "the halves must differ: {lines:?}");
     }
 
     /// The four peers that do *not* read as the eof line: they say what the line is not.

@@ -52,10 +52,27 @@ pub async fn handshake_with_callback<S: IO>(
     callbacks: &(dyn TlsAccept + Send + Sync),
 ) -> Result<SslStream<S>> {
     let mut tls_stream = prepare_tls_stream(ssl_acceptor, io)?;
+    // Name the phase the handshake died in, because the two phases are two different faults.
+    //
+    // `start_accept` fails before openssl reaches the certificate callback: the peer never handed
+    // over a ClientHello it could act on. `resume_accept` fails after the callback ran, which means
+    // a ClientHello *was* parsed and [`TlsAccept`] already chose (or refused) a certificate -- so
+    // whatever the error is, the peer walked away from an answer we had already made. The line that
+    // makes this worth having is `error:0A000126 … unexpected eof while reading`: a peer that hangs
+    // up mid-handshake. Without the split, the probe that never spoke and the client that read our
+    // certificate and left are one and the same sentence, and on a public listener that sentence is
+    // the loudest one in the log.
+    //
+    // That the callback did or did not run is knowable rather than guessable:
+    // `suspend_when_need_ssl_cert` makes `accept()` return the moment the callback is due, so
+    // "start_accept returned `Ok(false)`" and "the callback is about to run" are the same fact --
+    // and an acceptor with no certificate on it is due for one on every handshake.
     let done = Pin::new(&mut tls_stream)
         .start_accept()
         .await
-        .explain_err(TLSHandshakeFailure, |e| format!("TLS accept() failed: {e}"))?;
+        .explain_err(TLSHandshakeFailure, |e| {
+            format!("TLS accept() failed before the certificate callback: {e}")
+        })?;
     if !done {
         // safety: we do hold a mut ref of tls_stream
         let ssl_mut = unsafe { ext::ssl_mut(tls_stream.ssl()) };
@@ -63,7 +80,9 @@ pub async fn handshake_with_callback<S: IO>(
         Pin::new(&mut tls_stream)
             .resume_accept()
             .await
-            .explain_err(TLSHandshakeFailure, |e| format!("TLS accept() failed: {e}"))?;
+            .explain_err(TLSHandshakeFailure, |e| {
+                format!("TLS accept() failed after the certificate callback: {e}")
+            })?;
     }
     {
         let ssl = tls_stream.ssl();

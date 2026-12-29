@@ -64,7 +64,7 @@ orbweb run    -c /etc/orbweb/orbweb.yaml --test     # 再加证书解析 + 端�
 RUST_LOG=warn  orbweb run -c ...   # 只剩运行日志,访问日志(信息级)一起被关掉
 RUST_LOG=warn,access=info orbweb run -c ...   # 只放开访问日志
 RUST_LOG=debug orbweb run -c ...   # 加上限速桶回收、日志文件数等 debug 细节
-RUST_LOG='info,pingora_proxy=off' orbweb run -c ...   # 连撤流那一路 WARN 也不打
+RUST_LOG='info,orbweb::proxy=debug' orbweb run -c ...   # 把客户端撤流那一路再捞回来(默认 debug 不打)
 ```
 
 实测(2026-12-25,`tmp/m2.yaml`,一次启停):默认级别下 `pingora_core::server` 51 行、其它 21 行;
@@ -76,16 +76,17 @@ RUST_LOG='info,pingora_proxy=off' orbweb run -c ...   # 连撤流那一路 WARN 
 while sending response to client`、`client terminated stream 1 with status 5 …` 全是 `[info]`),默认阈值
 `error` 之下那些行根本不落盘;留在 `[error]` 的是 `connect() failed … while connecting to upstream` 这类
 服务端能动手的事。orbweb 对应两处:① 代理最终错误由 `src/proxy.rs` 的 `suppress_error_log` 按 `ErrorSource`
-分流,`Downstream`(客户端撤流)降 `WARN` 并加 `(client side)` 前缀,`Upstream`/`Internal` 留 `ERROR`;
+分流,`Downstream`(客户端撤流)降 `debug` 并加 `(client side)` 前缀 —— 同一件事在访问行的 `err=` 那一格里本来
+就有,状态码也在,所以这一路默认不打;`Upstream`/`Internal` 留 `ERROR`;
 ② 监听阶段的握手失败在 `vendor/pingora-core` 的调用点就是 `warn!`(`services::listening` 的
 `Downstream handshake error` / `Downstream handshake timeout`、`apps` 的 `H2 handshake error`),同一段里的
 `Accept() failed`、`shutdown_signal error` 仍是 `ERROR` —— 所以这不是把整个 target 静音,真故障照打;
 ③ 请求头就没读完的那一路(`Fail to proxy: … while reading request headers`,出自 `vendor/pingora-proxy`
 读请求的那段,`suppress_error_log` 钩子根本收不到它 —— 那时还没有可判断的会话)也在调用点改成 `warn!`:
 那个分支按构造只可能是客户端侧,头没来、连接断了、流被撤了,服务端还没开始动手。
-公开端口上这两路是量最大的一类(部署机 48 小时里 4726 条同一句 `unexpected eof while reading`,一次分布式
-扫描的六分钟里 2400+ 条),降到 `warn` 之后 `GET /logs`、`/logs/stream` 与页面的等级筛选就能把它们整段滤掉,
-不必再动 `RUST_LOG`。
+公开端口上握手那一路是量最大的一类(部署机 48 小时里 4726 条同一句 `unexpected eof while reading`,一次突发
+的六分钟里 2400+ 条,来源见下面那一节),握手停在 `warn` 之后 `GET /logs`、`/logs/stream` 与页面的等级筛选就
+能把它们整段滤掉,不必再动 `RUST_LOG`。
 
 **同一句话不重复说,同一件事不重复写。** 两处:
 
@@ -108,14 +109,24 @@ algorithm` 75 条里 CDN 占 31(那是 SNI 名没有证,见 [docs/08](08-tls-acm
 六秒除了握手行什么都没有(没有 reload、没有 fork),监听队列 4096 而 `TcpExtListenOverflows` = **0** ——
 不是接不过来。CDN 边缘把 TCP 建好、握手做一半就丢,正是回源连接池预热/回收的样子:后面没有请求要用它。
 
-这句话的准确含义钉在 `src/tls.rs` 的 `tls::tests::four_peers_at_four_stages_one_line`:openssl 3 在「TLS
-握手没做完而 TCP 先到尽头」时就是这一句,而且**不区分走到哪一步** —— 一个字节都没发、半个 ClientHello、
-整个 ClientHello、把服务端那一趟(ServerHello/证书/Finished)读回去之后再关,四条**一模一样**。能分开的
-只有相邻三句:对端 RST 是 `Connection reset by peer (os error …)`(不带 openssl 错误码),对端发
-`close_notify` 是 `unexpected message`,对端讲明文是 `tls_validate_record_header:http request`。所以这一句
-只说两件事:**对端自己干净地关了连接(FIN,不是 RST),而且关在握手完成之前**。看到它先问「这个源地址是
-谁」,不要去查证书 —— 证书给不出是 `no suitable signature algorithm`,客户端不认它是 `tls alert bad
-certificate`,都不是这一句。今天的行里读不出「对端到底发没发过 ClientHello」,要读出来见 TODO 第 6 节。
+openssl 3 在「TLS 握手没做完而 TCP 先到尽头」时就是这一句,它本身**不区分走到哪一步**:一个字节都没发、半个
+ClientHello、整个 ClientHello、把服务端那一趟(ServerHello/证书/Finished)读回去之后再关 —— 这四种在 openssl
+的话里是同一句。分出它们的是**我们走到哪一步才断的**,`vendor/pingora-core` 的
+`protocols::tls::boringssl_openssl::server::handshake_with_callback` 于是把两处失败分开措辞:
+
+- `TLS accept() failed **before** the certificate callback: …` —— openssl 还没走到要证那一步,也就是**没拿到能用的
+  ClientHello**。裸连就关的探针、半个 hello、`no shared cipher`/`unsupported protocol`/`version too low` 这类
+  hello 内容被拒,都在这一侧。
+- `TLS accept() failed **after** the certificate callback: …` —— ClientHello 已解析、`SniSelector` 已经跑过
+  (按名字挑了证,或者判定该名字没证),**对端是看着我们的答复走开的**。
+
+两半各自内部一字不差(`src/tls.rs` 的 `tls::tests::early_closes_split_at_the_certificate_callback` 拿四种对端
+行为钉:前两种落在 before、后两种落在 after,并且断言行里说的相位与「证书回调到底跑没跑」对上 —— 相位不是
+自报自话)。相邻三句也钉住了,它们是这一句**不是**的东西:对端 RST 是 `Connection reset by peer (os error …)`
+(不带 openssl 错误码),对端发 `close_notify` 是 `unexpected message`,对端讲明文是
+`tls_validate_record_header:http request`。所以这一句只说两件事:**对端自己干净地关了连接(FIN,不是 RST),
+而且关在握手完成之前**。看到它先问「这个源地址是谁、哪一侧断的」,不要去查证书 —— 证书给不出是
+`no suitable signature algorithm`(它在 after 一侧),客户端不认它是 `tls alert bad certificate`,都不是这一句。
 
 级别存在一个原子里,每条日志读它,所以**运行中就能调**、不需要重启也不需要 `RUST_LOG` 重来一遍:
 
@@ -410,7 +421,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | reload 被拒 `cannot write <入口文件>.probe: Read-only file system` 或 `Permission denied` | 配置目录对服务用户不可写:`ProtectSystem=strict` 把 `/etc` 挂成只读,或者目录属主是 root 而进程跑在 `User=orbweb` 下 | 把配置目录加进 `ReadWritePaths` 并让它对服务账号可写(见 systemd 一节)。`check`、启动日志与 `orbweb reload` 的退出码现在都会说出这件事,但测的是**跑这条命令的那个用户**:root 手跑通过,不代表 `User=orbweb` 的服务写得进去 |
 | 静态站点全 404,`root` 指向 `/home/...` | unit 的 `ProtectHome=true` 给服务看到的是空的 `/home` | 改 `ProtectHome=read-only`;`check` 会先 warn(见 systemd 一节),确认方式是 `systemctl edit` 加一行 `ProtectHome=false` 再请求一次 |
 | 带 `.`/`..` 段的路径 404,而 nginx 回 200 | orbweb 不规范化点段,逐段拼接时直接拒绝 | 让客户端或前面那层代理先规范化;复现方式 `curl --path-as-is`,见 [04-features.md](04-features.md) 的静态文件 |
-| journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器、CDN 回源连接与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话,或握手做一半就丢连接。pingora 把这些报成 ERROR。`unexpected eof while reading` 那一类实测九成来自 CDN 的回源网段,不是扫描器(见上面「`unexpected eof while reading` 是 CDN 在讲话」)| 客户端侧行为,与业务无关。**默认就已经清静**(见上面「客户端造成的失败不打 ERROR」),要再压一层才用 target 阈值:`RUST_LOG='info,pingora_proxy=off'`;`H2 handshake error` 在 `pingora_core::apps`、`Downstream handshake error` 在 `pingora_core::services::listening`,写法同理。运行中也能关:`PUT /log/level {"level":"off","target":"pingora_proxy"}`(不写回配置,重启失效)。别调全局级别,那会连真错误一起丢。**客户端侧那一路已经不用关了**:代理最终错误里来源是下游的(浏览器提前撤流、响应写进已断的连接、请求头没来)由 orbweb 降成 `WARN`,行首改成 `Fail to proxy (client side)`;上游与内部错误照旧 `ERROR`。管理页日志页每次切标签页留下的那条 `Client closed H2` 属于前者。请求头都没读完的那种(`while reading request headers`)出自 pingora 读请求那一段,不经过这个钩子,现在也在调用点降成 `WARN`(整类都是客户端侧)。握手失败那一整类还按来源限流:每个地址每分钟只写第一条,其余计数附在下一条上 |
+| journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器、CDN 回源连接与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话,或握手做一半就丢连接。pingora 把这些报成 ERROR。`unexpected eof while reading` 那一类实测九成来自 CDN 的回源网段,不是扫描器(见上面「`unexpected eof while reading` 是 CDN 在讲话」)| 客户端侧行为,与业务无关。**默认就已经清静**(见上面「客户端造成的失败不打 ERROR」:客户端撤流默认 `debug` 不打,握手失败停在 `warn` 并按源限流),要再压一层才用 target 阈值:`RUST_LOG='info,pingora_core::services::listening=error'`;`H2 handshake error` 在 `pingora_core::apps`、`Downstream handshake error` 在 `pingora_core::services::listening`,写法同理。运行中也能关:`PUT /log/level {"level":"off","target":"pingora_proxy"}`(不写回配置,重启失效)。别调全局级别,那会连真错误一起丢。**客户端侧那一路已经不用关了**:代理最终错误里来源是下游的(浏览器提前撤流、响应写进已断的连接、请求头没来)由 orbweb 降成 `debug`,行首改成 `Fail to proxy (client side)`;上游与内部错误照旧 `ERROR`。管理页日志页每次切标签页留下的那条 `Client closed H2` 属于前者。请求头都没读完的那种(`while reading request headers`)出自 pingora 读请求那一段,不经过这个钩子,现在也在调用点降成 `WARN`(整类都是客户端侧)。握手失败那一整类还按来源限流:每个地址每分钟只写第一条,其余计数附在下一条上 |
 | `cargo` 打印 `failed to auto-clean cache data … Permission denied` | 全局 registry 里有 root 属主的旧目录挡住 cargo 的缓存 GC | 与 orbweb 运行无关,只是构建期告警。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。 |
 | 启动就一条 `server.error_log only takes effect …` | 前景模式跑,配了 `error_log` | 预期告警。systemd 下让 journald/stderr 收日志,或改 `daemon: true`。 |
 | 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |
