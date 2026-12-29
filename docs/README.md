@@ -39,7 +39,7 @@ RUST_LOG=info target/release/orbweb run -c conf/orbweb.yaml
 ./tmp/m2_check.sh
 ```
 
-另外几套端到端:响应缓存 `./tmp/cache_check.sh`(173 项)、Admin API 与浏览器登录 `./tmp/m3_check.sh`(353 项)、配置 watcher `./tmp/watch_check.sh`(31 项)、指标 `./tmp/metrics_check.sh`(61 项)、WebSocket 隧道 `./tmp/ws_check.sh`(45 项)、停机窗口 `./tmp/shutdown_check.sh`(13 项)、socket activation `./tmp/socket_activation_check.py`(10 项,只能 Linux)、后端 HTTP/2 `./tmp/h2_check.sh`(20 项)、ACME `./tmp/acme_check.sh`(66 项)与 `./tmp/dns01_check.sh`(32 项)。管理页面本身在浏览器里走查,`cargo test`(366 项,2026-12-30 实测,Linux 上多一条)之外还有 `cd web && pnpm test`(214 项),见 [09-web-ui.md](09-web-ui.md)。
+另外几套端到端:响应缓存 `./tmp/cache_check.sh`(173 项)、Admin API 与浏览器登录 `./tmp/m3_check.sh`(353 项)、配置 watcher `./tmp/watch_check.sh`(31 项)、指标 `./tmp/metrics_check.sh`(61 项)、WebSocket 隧道 `./tmp/ws_check.sh`(45 项)、停机窗口 `./tmp/shutdown_check.sh`(13 项)、socket activation `./tmp/socket_activation_check.py`(10 项,只能 Linux)、后端 HTTP/2 `./tmp/h2_check.sh`(20 项)、ACME `./tmp/acme_check.sh`(66 项)与 `./tmp/dns01_check.sh`(32 项)。管理页面本身在浏览器里走查,`cargo test`(382 项,2026-12-30 实测,Linux 上 385)之外还有 `cd web && pnpm test`(245 项 / 19 个文件),见 [09-web-ui.md](09-web-ui.md)。
 
 ## 配置最短路径
 
