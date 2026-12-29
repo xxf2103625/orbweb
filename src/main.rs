@@ -1080,6 +1080,53 @@ mod upgrade_launch_tests {
 }
 
 #[cfg(test)]
+mod tls_listener_tests {
+    use super::*;
+
+    /// The knob above has to survive every refactor of this function: a rebuilt `TlsSettings` that
+    /// forgets it hands out tickets again, and the failure it prevents is invisible in the access
+    /// log (the request never exists) -- it only shows up as a visitor needing three tries at the
+    /// login form after a deploy.
+    #[test]
+    fn a_tls_listener_issues_no_session_tickets() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("orbweb-tickets-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the probe directory");
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let params =
+            rcgen::CertificateParams::new(vec!["tickets.test".to_string()]).expect("params");
+        let cert = params.self_signed(&key).expect("a self-signed certificate");
+        std::fs::write(dir.join("cert.pem"), cert.pem()).expect("the certificate");
+        std::fs::write(dir.join("key.pem"), key.serialize_pem()).expect("the key");
+
+        let settings = tls_listener(
+            "web",
+            &TlsConfig {
+                cert: dir.join("cert.pem"),
+                key: dir.join("key.pem"),
+                h2: true,
+            },
+            Arc::new(CertStore::empty()),
+            Arc::new(tlsalpn::Answers::default()),
+        )
+        .expect("the listener's TLS settings");
+
+        // The getter sits on `SslContextRef`, which `TlsSettings` does not deref to, so the count is
+        // read off the context itself.
+        let left = unsafe { openssl_sys::SSL_CTX_get_num_tickets(settings.as_ptr()) };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            left, 0,
+            "tickets off means the context offers none, got {left}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod transport_timeout_tests {
     use std::time::Duration;
 
