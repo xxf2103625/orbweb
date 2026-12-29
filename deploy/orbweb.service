@@ -30,6 +30,15 @@ Description=orbweb reverse proxy
 Documentation=https://crates.io/crates/orbweb
 After=network-online.target
 Wants=network-online.target
+# Why the start rate limit is raised (measured, 2026-12-29): the default (5 starts per 10 s) is
+# tripped by 20 `systemctl restart` in ~25 s. With deploy/orbweb.socket installed that is worse
+# than it looks: the socket unit's activation job then fails (`Failed with result
+# 'service-start-limit-hit'`), the socket unit goes to `failed`, and systemd **closes the listening
+# sockets** -- 2170 refused probes in that window, the exact outage the socket unit exists to
+# prevent. Restarting in quick succession is an operator or test action; a crash loop is still
+# stopped, after 30 tries a minute instead of 5 in ten seconds.
+StartLimitIntervalSec=60
+StartLimitBurst=30
 
 [Service]
 Type=simple
