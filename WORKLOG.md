@@ -2773,3 +2773,84 @@ git grep -InE '192\.168\.|10\.0\.[0-9]+\.[0-9]+|/Users/|/home/[a-z]|ssh [a-z0-9-
 **没跑**:部署机真机;`tmp/upgrade_check.sh` 打流 —— 交接口落点改了,下次在 Linux 上跑升级验证要顺带确认
 `/var/lib/orbweb/orbweb.sock` 这一路;慢盘上的静态 A/B(6.104 那条 P1 定方案的前置测量);基准的 h2 四格
 (夹具还缺可读的证书键)。
+
+### 6.106 静态 I/O 改成按实测延迟选路:快盘 3.3 倍,慢盘不塌
+
+6.104 那条 P1(静态热路径每请求一次 `spawn_blocking`,静态格 25 759 RPS 对 nginx 117 640)卡在
+「定方案之前先补一个慢盘 A/B」。这次把那个 A/B 补上了,结论是**两头都不能静态选**,于是改成按实测
+读耗时选路。
+
+#### 前置 A/B:同一台 10 核容器、同一份 `ab -n 20000 -c 50 -k -H "Host: a.test"` 口径,两种文件系统
+
+先用 python 量一次 `open+close` 定性质:容器层 `/work/bench2/www/bench.html` **1.6 µs/op**,
+宿主机 bind 挂载 `/src/conf/mime.types` **112.4 µs/op**(70 倍,相当于网络盘的量级)。
+
+| 静态根 | 走阻塞池(64 槽) | 内联在 worker | 16 槽 | 8 槽 |
+|---|---|---|---|---|
+| 容器层(快) | 33 615 / 108 线程 / 0 failed | **108 973** / 15 / 0 | 31 715 / 76 / **130 failed** | 54 113 / 58 / **9 292 failed** |
+| bind 挂载(慢) | **11 306** / 104 / 0 | 7 743 / 15 / 0 | 41 813 / 48 / **16 019 failed** | 38 484 / 33 / **16 963 failed** |
+
+三点读法:
+
+- 快盘上「进池」这一跳本身要付一次任务交接,并且线程随 I/O 长(108 个 `Pingora HTTP Pr`),
+  内联赢 **3.2 倍**;慢盘上正好反过来,池把慢 open 重叠掉,内联把 worker 按每次 open 的时长 parked,
+  池赢 **46%**。所以「小文件留在 worker」这种按大小切的静态规则会输掉另一头。
+- **收窄闸门不是免费旋钮**:16/8 槽那四格的 RPS 是拿 `503` 换的(`try_acquire` 失败即 503,`ab` 记为
+  failed),最多一臂 16 963 条失败请求。RPS 好看但可用性塌了,不能这么调。
+- 两臂都 0 failed 的只有 64 槽与内联两列,所以真正的选择只有「进池 / 不进池」。
+
+#### 做法:`src/proxy.rs` 按 EWMA 选路,带滞回带
+
+`route_static_io(prev_us, inline, sample_us) -> (ewma_us, inline)` 是纯函数:EWMA 取 α = 1/8
+(`(prev*7 + sample)/8`),**EWMA ≤ 25 µs 就地做,≥ 250 µs 走 64 槽门禁,落在带里保持原值**。
+冷启动 `STATIC_IO_EWMA_US = u64::MAX`,第一个样本前走阻塞池 —— 没量过的文件系统取安全侧。
+两条路径都在任务内部计时(`spawn_blocking` 那一支把耗时随值一起返回),所以选路不会因为换道而失去观测。
+状态经 `orbweb_static_io_mode`(0/1)与 `orbweb_static_io_read_microseconds`(EWMA,首次读之前不导出)
+暴露,`docs/10` 两行。同时删掉实验期用过的 `ORBWEB_INLINE_STATIC_IO` / `ORBWEB_STATIC_IO_SLOTS`
+两个环境变量开关 —— 定完标就不留后门。
+
+单测 `proxy::tests::static_io_routing_walks_to_the_worker_and_back_without_chattering` 钉住:冷样本
+各自定调、带内保持原值(这是不 chattering 的全部内容)、连续 4 µs 样本走到内联、一次 40 ms 立刻翻回
+池、之后连续快样本能翻回来(池不是一扇门)。
+
+#### 定标:阈值 60 → 25 µs
+
+| 阈值(就地做 ≤) | 快盘两轮 | 慢盘两轮 |
+|---|---|---|
+| 60 µs | 113 294 / 105 589 | 10 074 / 10 335 |
+| **25 µs(采用)** | 108 690 / 108 992 | **10 549 / 10 686** |
+
+快盘两侧持平,慢盘 +4%,离纯池基线 11 306 还差约 6%(偶发快读把 EWMA 拉回就地做那一侧),这一条
+记在 `TODO.md`「已知未修的小问题」。
+
+#### 选路状态实测(`/metrics` 直接读)
+
+| 静态根 | RPS | 线程 | `orbweb_static_io_mode` | `orbweb_static_io_read_microseconds` |
+|---|---|---|---|---|
+| 容器层(快) | 104 229 | 39 | **1**(就地做) | **10 µs** |
+| bind 挂载(慢) | 10 233 | 108 | **0**(阻塞池) | **1 077 µs** |
+
+两种根在路由器眼里差两个数量级,25/250 这条带落在正中间 —— 阈值不是贴着数据画的。
+尾延迟(同一批 `ab`):快盘 50/95/99 = **0/1/1 ms**,慢盘 5/8/14 ms。
+
+#### 官方夹具(`tmp/bench_linux.sh`,`THREADS=8`,`JOBS=static`,3 轮取中位)
+
+| 轮 | orbweb static h1 | nginx static h1 | 线程 |
+|---|---|---|---|
+| 修复前(6.104) | 25 759 / 26 016 | 117 640 | 133 |
+| 本轮第一跑 | 66 037 | 178 164 | 63 |
+| 本轮第二跑 | 96 120 | 154 222 | 69 |
+
+**2.6–3.7 倍**于修复前,但夹具两轮之间 66k–96k 的方差比单站夹具(104k–113k)大:夹具同时起三个监听口、
+nginx 同机常驻,还夹一轮 TLS/h2。这一格没再往下追,单站夹具与指标读数已经说明选路本身是对的。
+
+顺带记两件夹具外的事:站点级关访问日志的写法是 `access_log: false`,写成 `off` 会被
+`AccessLogSetting` 拒绝;配置被拒时入口会退回 `<配置>.last-good` 那个**快照目录**(不是文件),
+上一份能启动的配置照常服务 —— 这次它把一个配置写错伪装成了「性能变差」,读日志才看出来。
+
+**验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -D warnings`
+0 lint;`cargo test --offline --locked` **384 passed / 0 failed**(macOS 开发机);容器
+`cargo test --offline --locked --bin orbweb` **387 passed / 0 failed**;容器 `cargo build --release --bin orbweb`
+过(表里所有数字都出自这个 release 二进制)。新单测在 macOS 与容器都跑。
+**没跑**:部署机真机;NFS / 慢 SSD / 冷页缓存上的定标(只有一对文件系统,阈值带是这一对上定的);
+基准的 h2 四格(夹具还缺可读的证书键)。

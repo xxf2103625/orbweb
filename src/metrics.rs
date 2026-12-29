@@ -683,6 +683,34 @@ pub fn render(snapshot: &Snapshot) -> String {
 
     family(
         &mut out,
+        "orbweb_static_io_mode",
+        "gauge",
+        "Where static file reads run now: 1 on the worker (recent reads are fast), 0 through the blocking pool.",
+    );
+    sample(
+        &mut out,
+        "orbweb_static_io_mode",
+        "",
+        f64::from(u8::from(crate::proxy::static_io_inline())),
+    );
+
+    family(
+        &mut out,
+        "orbweb_static_io_read_microseconds",
+        "gauge",
+        "EWMA (alpha 1/8) of recent static file read duration in microseconds; absent until the first read.",
+    );
+    if let Some(us) = crate::proxy::static_io_average_us() {
+        sample(
+            &mut out,
+            "orbweb_static_io_read_microseconds",
+            "",
+            us as f64,
+        );
+    }
+
+    family(
+        &mut out,
         "orbweb_rate_limit_keys",
         "gauge",
         "Distinct keys the rate-limit table is tracking.",

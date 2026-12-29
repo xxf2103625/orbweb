@@ -28,6 +28,8 @@
 | `orbweb_rate_limit_keys` | gauge | — | `RateTable::len()` |
 | `orbweb_static_io_rejected_total` | counter | — | 静态文件阻塞任务槽已满而被拒绝的次数(答复 503;这是「过载」) |
 | `orbweb_static_io_cancelled_total` | counter | — | 进程已在退出、阻塞任务被丢弃的次数(答复同样是 503;这是「正在停机」。两条分开数才能把过载与停机区分开,见 [16-restart-semantics.md](16-restart-semantics.md) §9) |
+| `orbweb_static_io_mode` | gauge | — | 静态读现在跑在哪一头:`1` = 就在 worker 上(近期读很快),`0` = 走 64 槽阻塞池。判据是下面那个 EWMA,选路规则见 [04-features.md](04-features.md) 的静态一节 |
+| `orbweb_static_io_read_microseconds` | gauge | — | 近期静态读用时的 EWMA(µs,α = 1/8);第一次静态读之前**不导出这一行** |
 | `orbweb_cert_expiry_days` | gauge | `domain` | 证书仓库里每张证书的 `seconds_left/86400`,可为负 |
 | `orbweb_config_version` | gauge | — | 正在服务的配置版本号(= Admin API 的 `ETag`) |
 | `orbweb_config_last_apply_success` | gauge 0/1 | — | 上一次应用配置是否成功 |

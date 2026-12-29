@@ -203,7 +203,7 @@ A 的部分,部署机(数字见 §8):
 1. **广播本身要 9 ms**(`.017299` → `.026247`)。这 9 ms 里 accept loop 一切照常:`vendor/pingora-core/src/services/listening.rs:211-231` 的 `tokio::select!` 没有 `biased;`,两个分支同时 ready 时**随机挑**,所以 `shutdown` 已经可达也照样可能又接一条;接进来就在 `:234` `current_handle().spawn()` 里走 handshake → 解析 → 处理。
 2. **门查得太早。** `vendor/pingora-core/src/server/mod.rs:852-867` 的 grace 轮询在**进入循环的第一次**就问门。而 C2 的在途格是 `new_ctx` 里占的(`src/proxy.rs` `Ctx::drain`),`new_ctx` 在 `vendor/pingora-proxy/src/lib.rs:1645` —— 也就是**请求解析完之后**。刚 accept 的那条连接此刻还没占格,门回答「无事」,grace 就在同一毫秒结束(上面那六行同一毫秒就是这件事)。
 3. **runtime 一开始收尾,这条连接就两条死路:**
-   - 已经跑到静态文件的:`src/proxy.rs:92-103` 的 `static_io()` 用 `spawn_blocking`,而 tokio 的 blocking 池在 runtime 开始收尾后**拒收新任务**,`.await` 返回 `Err(Cancelled)` → `static_io` 返回 `None` → 三个调用点(`:2094`、`:2142`、`:2478`)一律 `respond_error(session, 503)`。上面那条 `503 0 … rt=0.000` 就是它。
+   - 已经跑到静态文件的:`src/proxy.rs` 的 `static_io()`(走阻塞池那一支)用 `spawn_blocking`,而 tokio 的 blocking 池在 runtime 开始收尾后**拒收新任务**,`.await` 返回 `Err(Cancelled)` → `static_io` 返回 `None` → 三个调用点(`:2094`、`:2142`、`:2478`)一律 `respond_error(session, 503)`。上面那条 `503 0 … rt=0.000` 就是它。
    - 还没把请求行读完的:`vendor/pingora-proxy/src/lib.rs:333-341` 在 `read_request()` 与 `await_shutdown()` 之间 select,后者赢就 `return None` —— **连接直接丢掉,一个字节都不写**,客户端看到的就是「连上、无响应」。`http_cleanup()`(`:1658-1662`)在 runtime 收尾时置 `shutdown_flag` 并 `notify_waiters()`,正是它的触发点。
 
 ```mermaid

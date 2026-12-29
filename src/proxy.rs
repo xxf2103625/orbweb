@@ -90,6 +90,62 @@ static STATIC_IO_CANCELLED: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 static STATIC_IO_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(64)));
 
+/// How long recent static-file reads took, in microseconds: an EWMA with alpha = 1/8.
+/// [`u64::MAX`] until the first sample lands, which routes cold reads through the blocking pool --
+/// the safe side for a filesystem nobody has measured yet.
+static STATIC_IO_EWMA_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+/// Whether the next static read runs on the worker that asked for it.
+static STATIC_IO_INLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The band [`route_static_io`] flips on. The gap between the two edges is the point: a single
+/// threshold would flip the answer on every request in the middle of a warm-up burst.
+const STATIC_IO_INLINE_BELOW_US: u64 = 25;
+const STATIC_IO_POOL_ABOVE_US: u64 = 250;
+
+/// Where the next static read runs, given the running average and this sample.
+///
+/// Both answers lose something and which one loses depends on the *filesystem*, not on the file,
+/// so neither choice can be made once at build time. Measured on one 10-core container, one
+/// fixture, `ab -n 20000 -c 50 -k`, 4 KiB file, 200 OK with 0 failed:
+///
+/// | static root | through the blocking pool | inline on the worker |
+/// | --- | --- | --- |
+/// | container layer (one open+close ~1.6 us) | 33 615 RPS, ~108 threads | **108 973 RPS**, 15 threads |
+/// | host bind mount (one open+close ~112 us) | **11 306 RPS**, ~104 threads | 7 743 RPS, 15 threads |
+///
+/// On a warm local filesystem the pool hop costs a task handoff per request and grows the pool to
+/// ~100 threads; on a slow mount the pool is what overlaps slow opens, and running inline parks a
+/// worker for the duration of each. Narrowing the gate instead of choosing is not free either: at
+/// 16 slots the same fast cell answers 31 715 RPS with 130 `503`s, and at 8 slots 54 113 RPS with
+/// 9 292 -- throughput bought with availability, which is not a trade to make silently.
+fn route_static_io(prev_us: u64, inline: bool, sample_us: u64) -> (u64, bool) {
+    let ewma = if prev_us == u64::MAX {
+        sample_us
+    } else {
+        (prev_us.saturating_mul(7) + sample_us) / 8
+    };
+    if ewma >= STATIC_IO_POOL_ABOVE_US {
+        (ewma, false)
+    } else if ewma <= STATIC_IO_INLINE_BELOW_US {
+        (ewma, true)
+    } else {
+        (ewma, inline)
+    }
+}
+
+/// Fold one measured read into the routing state.
+fn note_static_io(took: std::time::Duration) {
+    let sample = took.as_micros().min(u64::MAX as u128) as u64;
+    let (ewma, inline) = route_static_io(
+        STATIC_IO_EWMA_US.load(std::sync::atomic::Ordering::Relaxed),
+        STATIC_IO_INLINE.load(std::sync::atomic::Ordering::Relaxed),
+        sample,
+    );
+    STATIC_IO_EWMA_US.store(ewma, std::sync::atomic::Ordering::Relaxed);
+    STATIC_IO_INLINE.store(inline, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn static_io_rejected() -> u64 {
     STATIC_IO_REJECTED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -98,18 +154,43 @@ pub fn static_io_cancelled() -> u64 {
     STATIC_IO_CANCELLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The EWMA in microseconds, or `None` while nothing has been measured yet.
+pub fn static_io_average_us() -> Option<u64> {
+    match STATIC_IO_EWMA_US.load(std::sync::atomic::Ordering::Relaxed) {
+        u64::MAX => None,
+        us => Some(us),
+    }
+}
+
+/// Whether static reads are currently running on the worker instead of the blocking pool.
+pub fn static_io_inline() -> bool {
+    STATIC_IO_INLINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 async fn static_io<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    // The fast filesystem answer, and the one a warm local root wants every time: no handoff.
+    if STATIC_IO_INLINE.load(std::sync::atomic::Ordering::Relaxed) {
+        let started = Instant::now();
+        let value = task();
+        note_static_io(started.elapsed());
+        return Some(value);
+    }
     let Ok(permit) = STATIC_IO_SLOTS.clone().try_acquire_owned() else {
         STATIC_IO_REJECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        task()
+        let started = Instant::now();
+        let value = task();
+        (value, started.elapsed())
     })
     .await
     {
-        Ok(value) => Some(value),
+        Ok((value, took)) => {
+            note_static_io(took);
+            Some(value)
+        }
         Err(_) => {
             STATIC_IO_CANCELLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             None
@@ -2702,6 +2783,41 @@ async fn serve_file(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn static_io_routing_walks_to_the_worker_and_back_without_chattering() {
+        // Cold: the first sample decides, and a slow first read keeps the blocking pool.
+        assert_eq!(super::route_static_io(u64::MAX, false, 900), (900, false));
+        assert_eq!(super::route_static_io(u64::MAX, false, 3), (3, true));
+        // Inside the band the previous answer stands: that is what stops a warm-up burst from
+        // flipping the routing on every request.
+        assert_eq!(
+            super::route_static_io(100, true, 100),
+            (100, true),
+            "a middling sample keeps an inline decision"
+        );
+        assert_eq!(
+            super::route_static_io(100, false, 100),
+            (100, false),
+            "and a pooled one"
+        );
+        // A warm local root walks down to the worker and stays there.
+        let mut state = (u64::MAX, false);
+        for _ in 0..64 {
+            state = super::route_static_io(state.0, state.1, 4);
+        }
+        assert!(state.1, "a warm local root runs inline: {} us", state.0);
+        // One genuinely slow read flips to the pool at once -- the mount got slower, or this file
+        // lives somewhere else than the last one did.
+        let state = super::route_static_io(state.0, state.1, 40_000);
+        assert!(!state.1, "a 40ms read routes away from the worker");
+        // And the decay brings it back once the reads are quick again.
+        let mut state = (state.0, state.1);
+        for _ in 0..200 {
+            state = super::route_static_io(state.0, state.1, 4);
+        }
+        assert!(state.1, "the pool is not a one-way door: {} us", state.0);
+    }
+
     #[test]
     fn only_an_event_stream_is_a_lifetime_rather_than_a_latency() {
         let ct = |v: &str| http::HeaderValue::from_str(v).ok();
