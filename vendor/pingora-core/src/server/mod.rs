@@ -402,6 +402,19 @@ impl Server {
         self.bootstrap.lock().get_fds()
     }
 
+    /// Seed a listening descriptor that the supervisor already opened and bound -- systemd
+    /// socket activation is what this exists for. A service listener whose bind address matches
+    /// reuses the descriptor instead of binding, so the port is never closed across a restart:
+    /// connections that arrive while the old process drains and the new one starts queue on that
+    /// socket instead of being refused.
+    ///
+    /// Registering an address no listener asks for is not an error -- [`Self::run`] prunes
+    /// unclaimed descriptors once it knows what the services want.
+    #[cfg(unix)]
+    pub fn add_inherited_listen_fd(&self, bind: &str, fd: std::os::unix::io::RawFd) {
+        self.bootstrap.lock().add_listen_fd(bind, fd)
+    }
+
     /// Collect the listening bind addresses across all registered services.
     #[cfg(unix)]
     fn collect_listen_addresses(&self) -> Option<std::collections::HashSet<String>> {

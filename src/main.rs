@@ -23,6 +23,7 @@ mod proxy;
 mod reload;
 mod router;
 mod session;
+mod socket_activation;
 mod staticfile;
 mod tls;
 mod tlsalpn;
@@ -287,6 +288,14 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
         Err(errors) => return fail(errors),
     };
     let mut server = Server::new_with_opt_and_conf(Some(launch.opt), launch.conf);
+    // A supervisor that holds the listening sockets for us (systemd's socket unit) changes what
+    // "restart" costs: the port stays open while the old process drains, so the gap the new
+    // process would otherwise leave is absorbed by the kernel's accept queue instead of turning
+    // into refused connections. Taking the handed-over descriptors has to happen before
+    // `bootstrap()`, and before pingora prunes the addresses no service claims.
+    if let Some(conflict) = seed_inherited_listeners(&mut server, &cfg, upgrade) {
+        return fail(vec![conflict]);
+    }
     // Serialize the receiver until bootstrap has consumed the inherited descriptors.
     let handover_lock = launch.handover_lock;
     if let Some(pid) = launch.previous {
@@ -1053,6 +1062,73 @@ fn tls_listener(
         store.insert(name, Arc::clone(&pair));
     }
     Ok(settings)
+}
+
+/// Register the listening descriptors the supervisor opened on our behalf.
+///
+/// Returns a fatal message when the two ways of getting a socket overlap: `--upgrade` receives
+/// descriptors from a *predecessor process*, which contradicts a supervisor that already holds
+/// them -- binding would fail with `EADDRINUSE` against the supervisor's own socket, so the
+/// combination has to be refused rather than guessed at.
+fn seed_inherited_listeners(server: &mut Server, cfg: &Config, upgrade: bool) -> Option<String> {
+    let inherited = socket_activation::collect();
+    if inherited.is_empty() {
+        return None;
+    }
+    if upgrade {
+        return Some(
+            "--upgrade receives listening sockets from the process being replaced, but the \
+             supervisor already passed this process its own: restart the service instead (with a \
+             socket unit the ports do not close during a restart)."
+                .to_string(),
+        );
+    }
+    // Reusing an inherited descriptor is pingora's `--upgrade` machinery (`from_raw_fd` + a
+    // second `listen()` on a socket that is already listening), and that machinery is supported
+    // on Linux only -- the same reason `--upgrade` is refused elsewhere in this file. Off Linux
+    // the descriptor is accepted by the kernel but never yields an accept, so refusing beats
+    // starting a server that quietly never answers.
+    if !cfg!(target_os = "linux") {
+        return Some(format!(
+            "{} listening socket(s) were inherited from the supervisor, which pingora can reuse \
+             on Linux only",
+            inherited.len()
+        ));
+    }
+    let addrs: Vec<String> = cfg.listen.iter().map(|l| l.addr.clone()).collect();
+    let matched = socket_activation::match_addrs(&inherited, &addrs);
+    for (addr, fd) in &matched.used {
+        server.add_inherited_listen_fd(addr, *fd);
+    }
+    if !matched.used.is_empty() {
+        let taken: Vec<String> = matched
+            .used
+            .iter()
+            .map(|(addr, fd)| format!("{addr} (fd {fd})"))
+            .collect();
+        log::info!(
+            "socket activation: listening on {} socket(s) held by the supervisor: {}",
+            matched.used.len(),
+            taken.join(", ")
+        );
+    }
+    // An inherited socket nobody claimed must be closed here: it keeps the port occupied, so the
+    // next start could not bind it, and pingora never sees it (it only prunes what is registered).
+    for extra in &matched.extra {
+        let name = extra.name.as_deref().unwrap_or("unnamed");
+        log::warn!(
+            "socket activation: closing inherited socket {name} ({}), which no listen[] entry claims",
+            extra.addr
+        );
+        unsafe { libc::close(extra.fd) };
+    }
+    for addr in &matched.missing {
+        log::warn!(
+            "socket activation: no inherited socket for {addr}; binding it ourselves \
+             (add a matching ListenStream= to the socket unit, or stop it first)"
+        );
+    }
+    None
 }
 
 fn fail(errors: Vec<String>) -> ExitCode {

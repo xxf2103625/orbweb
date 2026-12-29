@@ -273,6 +273,14 @@ impl Bootstrap {
     pub fn get_fds(&self) -> ListenFds {
         self.listen_fds.clone()
     }
+
+    /// Register a descriptor the supervisor opened for us, under the bind address a service will
+    /// ask for. See [`Server::add_inherited_listen_fd`](super::Server::add_inherited_listen_fd).
+    #[cfg(unix)]
+    pub fn add_listen_fd(&self, bind: &str, fd: std::os::unix::io::RawFd) {
+        // Mutate through the Arc so the clones already handed to services see the entry.
+        self.listen_fds.lock().add(bind.to_string(), fd);
+    }
 }
 
 #[async_trait]
