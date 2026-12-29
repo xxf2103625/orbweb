@@ -2027,3 +2027,20 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   - 代价按预期落地:每次连接都是全握手,h2 不受影响(`https://…/healthz` 仍 `200 (h2)`,`http://127.0.0.1/` 404、`127.0.0.1:18080/healthz` 200 都照旧)。
   - 401 正文实报:`missing or wrong credentials: send "Authorization: Bearer <password>", or POST /login for a session cookie`;`POST /login` 错密码仍是自己那句 `that is not the admin password`;登录 → `/whoami`(`via:session`)→ `/status` 全 200。
 - **还没治的**:会话在进程内存里,换进程仍要重登一次(6.84 记的那一半);管理口在旧进程放手前的 3–6 秒空窗也还在。手上还留着老票的客户端会各撞一次,用完就没有了(`docs/05` 已写明)。
+
+### 6.87 客户端能随便刷的流量不再进系统日志 warn:按事件开窗的日志闸(已实现,已部署)
+
+**结论:全局收口一遍日志过滤 —— 客户端造成的每事件降 `debug`,每类每分钟只放行一条 `warn`;开窗的键是「发生了什么」而不是「谁干的」。顺带把 `PUT /log/level` 的留痕从 error 降 info(用户口径:那是运维动作的记录,不是故障)。**
+
+- **为什么按事件而不是按来源**:6.81 的按源限流挡不住分布式扫描 —— 部署机 24 小时里握手 warn 仍有 **958** 条(每个来源各一条),一次突发实测峰值 453 条/分;而 `GET /logs` 的环形缓冲只有 500 条,洪流挤掉的是真日志。按事件开窗后,一万个来源仍然是一分钟一条。
+- **机制**:新增 `vendor/pingora-core/src/utils/log_window.rs`,`note(key) -> Option<后缀>`:每键 60 秒放行一条,被吞的条数挂在下一条行尾 `(+N more in the last 60s, not written)`;键数超 4096 剪掉过期窗口。原来的 `services::listening::handshake_log_note`(按源)删除,单测搬到新模块(3 条:窗口与计数、键互不共享、洪水剪枝)。
+- **客户端造成的 → 每事件 debug + 窗口 warn**:TLS 握手失败按相位分键(`tls:before`/`tls:after`/`tls:timeout`)、`H2 handshake error`(`h2`)、请求头读一半(`header-read`,旧口径 60 发就是 60 条 warn 的那一句)、`Content-Length` 畸形三种(`cl:negative`/`cl:invalid`/`cl:encoding`)、TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malformed-streams`)、错误应答写不回(`error-response`)、缓存路径下游撤流(`cache-downstream-gone`)、管理口凭据失败(`admin:throttled`/`admin:bearer-refused`/`admin:login-refused`)、规范化路径不可用(纯降 debug)。
+- **服务端/上游造成的:级别不动,同样开窗**(故障成立时是每请求一条,而请求量由客户端定):上游重试(`upstream-retry`)、最终代理错误(`proxy-final:<状态码>`)、无上游可选(`proxy-noupstream:<状态码>`)、后端 marked down(`pool:down:<后端>`)、rewrite 链不收散(`rewrite:<站点>`)、缓存盘与 meta 读写(`cache:*`)、上游体写失败(`upstream-body-send`)。
+- **`PUT /log/level` 的留痕**:从 `error` 降 `info`,并改在**阈值移动之前**写 —— 原来钉 error 的理由是「调到 off/error 之后这一行会被自己滤掉」,先写再改就把「谁把日志关掉的」留在了当时生效的阈值之下。另记一个坑进 docs/07:带 `target` 的覆盖不会被 `{"level":…}` 清掉(`src/logger.rs::set` 的无 target 分支只动全局);本轮线上取证时就踩到了 —— 用 `{"level":"info"}` 复位后 `pingora_proxy=debug` 还在生效,3 分钟刷了 205 条 DEBUG。
+- **本地检查**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 干净;`cargo test --locked --all-features` **354** 全过;vendor 侧 `pingora-core` 的 lib 测试编译通过并跑过 `log_window` 3 条;`tmp/logs_check.sh` **100 → 105** 条全过(新增 5 条洪水断言:30 发半截请求头只涨 1 条 warn、提到 debug 才逐条写进 error log、日志页只留窗口那条、20 次错口令 `login refused` 与 `throttled` 各 ≤1 条)。握手相位那一轮的断言同时改了两处:不钉那句 io 错(对端 FIN/RST 先到哪头是运气,实测 `error:0A000126` 与 `Connection reset by peer` 都出现过),`(+N more…)` 改由下一窗口的 before 那一相带出。
+- **线上**(新二进制 `b61bd493…`,旧镜像备份 `orbweb.prev-20261229-2030` = `dd665ee7…`;两步交接后 `pgrep -xc orbweb` = 1、`MainPID` = pid 文件 = 3397591、80/443/18080 三口都在、drop-in 已删):
+  - `tmp/flood.sh` 同一张表复测(每类 60 发):请求头发一半断开 **+60 → +2**、带体 POST(上游 401 抢答)**+60 → 0**、裸连 1、TLS1.0 1、假 SNI 0 → 1(口径从按源换成按相位,同一来源不再互相顶掉)、其余 0;最吵的两类各自只有 2 条。
+  - `PUT /log/level` 的留痕实报 `INFO orbweb::admin] log level for pingora_proxy set to info over the Admin API`。
+  - 打开 `pingora_proxy=debug` 后刷 10 发半截请求头:journald **10** 条 DEBUG(逐条可见),日志页 **0** 条(`ring_worthy` 不收第三方 debug),日志页里同类 warn 只有窗口放行那几条。
+  - 复位要连 target 一起按:`{"level":"info"}` + `{"level":"info","target":"pingora_proxy"}` 之后 6 秒 DEBUG **0** 条。
+- **没做的**:`protocols/tls/rustls/server.rs` 里同一句 `TLS shutdown failed` 没开窗(当前只编 `openssl` feature,该路径不编译);`slow` 阈值仍会把 `/logs/stream` 这类长连接记成慢请求(用户批的下一项);管理口那几条需要凭据才会到的 `refused`(写配置被拒)没开窗 —— 它们要凭据,刷不出来。
