@@ -21,6 +21,7 @@ export const ROUTE_META: Record<string, RouteMeta> = {
   "/listeners": { title: "监听口" },
   "/certs": { title: "证书" },
   "/config": { title: "配置" },
+  "/config-docs": { title: "配置说明" },
   "/logs": { title: "日志" },
   "/metrics": { title: "指标" },
 };

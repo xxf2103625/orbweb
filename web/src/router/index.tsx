@@ -18,6 +18,7 @@ const Upstreams = lazy(() => import("../pages/Upstreams"));
 const Listeners = lazy(() => import("../pages/Listeners"));
 const Certs = lazy(() => import("../pages/Certs"));
 const ConfigPage = lazy(() => import("../pages/Config"));
+const ConfigDocs = lazy(() => import("../pages/ConfigDocs"));
 const Logs = lazy(() => import("../pages/Logs"));
 const Metrics = lazy(() => import("../pages/Metrics"));
 
@@ -50,6 +51,7 @@ export const router = createBrowserRouter(
         { path: "listeners", element: page(<Listeners />) },
         { path: "certs", element: page(<Certs />) },
         { path: "config", element: page(<ConfigPage />) },
+        { path: "config-docs", element: page(<ConfigDocs />) },
         { path: "logs", element: page(<Logs />) },
         { path: "metrics", element: page(<Metrics />) },
         { path: "*", element: <NotFound /> },

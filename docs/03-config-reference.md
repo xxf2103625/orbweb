@@ -2,6 +2,10 @@
 
 本文是字段全表:每个字段的类型、默认值、校验与取值范围、生效方式。功能语义(匹配规则、状态码、响应头、日志字段)见 [04-features.md](04-features.md),调优建议与热加载/升级的操作步骤见 [05-operations.md](05-operations.md)。`orbweb check -c <file>` 会做本文「校验」列写到的全部检查,一次列出所有错误再退出 1。
 
+管理页的「配置说明」渲染的是本文的**表格**:`src/configdocs.rs` 把字段表按小节归并后交给页面,
+散文与边界讨论不进那一页。那一页上半的短指南是 [17-config-guide.md](17-config-guide.md),
+中间的完整实例是 `conf/full-example.yaml`(每个字段一行注释)。
+
 所有字段名、默认值、报错原文都取自 `src/config.rs`(以及 `src/router.rs`、`src/main.rs` 里 `check` 会跑到的那两段),不是从别处推的。
 
 **生效方式只有三种**,判定依据是 `src/reload.rs::structural_parts` 与 `src/pool.rs::Pools::apply` 实际覆盖的字段:
@@ -663,188 +667,26 @@ sites:
 
 ### 带注释的完整示例
 
-每个块都出现一次。相对路径(`include`、`tls` 的 `cert`/`key`、`basic_auth.file`、`root`/`alias`)一律按**所在文件**解析,所以下面假定本文件与 `conf.d/`、`certs/`、`htpasswd`、`htdocs` 同级。
+每个可配字段出现一次、每行一句注释的那份在仓库里:`conf/full-example.yaml`。它由测试盯着两件事
+—— `Config::load`、建表、站点证书读取全部通过,以及本文的每个键都在里面出现过一次。管理页
+「配置说明」中间那节渲染的就是它,`GET /docs/config.example.yaml` 可以直接取原文。
 
-```yaml
-server:
-  threads: 8
-  daemon: false
-  pid_file: /run/orbweb.pid
-  upgrade_sock: /run/orbweb.sock
-  error_log: /var/log/orbweb/error.log
-  grace_period: 30s
-  shutdown_drain: 2s
-  max_retries: 3
-  upstream_keepalive_pool_size: 256
-  watch_config: 5s
-
-  access_log:
-    enabled: true
-    format: text
-    file: /var/log/orbweb/access.log
-    slow: 500ms
-
-  cache:
-    max_bytes: 512m
-    max_object_size: 8m
-
-  admin:
-    listen: 127.0.0.1:8088
-    # 账号名与密码都写在这里,别处没有第二份:
-    #   account:  deploy-bot      # 不写就是 orbweb;登录只输密码,这个名字是启动行/审计/顶栏怎么称呼它
-    #   password: "……"            # 不写就是启动时生成一个 24 位、打到 console,只活到这个进程重启
-    # 要固定密码就写 password —— 否则每次重启(含 --upgrade)都是另一个,页面会重新要一次。
-    audit_log: /var/log/orbweb/audit.jsonl
-
-include:
-  - conf.d
-
-listen:
-  - id: web
-    addr: "0.0.0.0:80"
-
-  - id: web-tls
-    addr: "0.0.0.0:443"
-    tls:
-      cert: certs/example.crt
-      key: certs/example.key
-      h2: true
-
-upstreams:
-  app:
-    servers:
-      - "10.0.0.11:8080"
-      - addr: "10.0.0.12:8080"
-        weight: 3
-    algorithm: round_robin
-    connect_timeout: 3s
-    read_timeout: 30s
-    write_timeout: 30s
-    retries: 2
-    next_upstream:
-      statuses: [500, 502, 503, 504]
-      non_idempotent: false
-    health_check:
-      enabled: true
-      type: http
-      path: /healthz
-      host: app.example.com
-      interval: 5s
-      fall: 2
-      rise: 1
-    passive:
-      enabled: true
-      fall: 3
-      fail_timeout: 10s
-
-  legacy:
-    servers: ["10.0.0.21:8080", "10.0.0.22:8080"]
-    algorithm: ip_hash
-    tls: true
-    sni: legacy.internal
-    verify_cert: true
-    h2: false
-    retries: 0
-    health_check:
-      type: tcp
-      interval: 10s
-
-sites:
-  - name: app
-    server_names: ["app.example.com", "*.app.example.com", "~^api\\."]
-    listen: [web, web-tls]
-    access:
-      - allow: 10.0.0.0/8
-      - allow: ::1
-      - deny: all
-    basic_auth:
-      realm: app
-      file: htpasswd
-    limits:
-      rate: 50
-      burst: 100
-      key: client_ip
-      concurrent: 64
-      status: 429
-      retry_after: 2s
-    max_body_size: 10m
-    access_log:
-      format: json
-      slow: 1s
-    locations:
-      - match: exact
-        path: /healthz
-        return:
-          status: 200
-          body: "ok\n"
-          content_type: text/plain
-
-      - match: prefix_stop
-        path: /api
-        upstream: app
-        proxy_headers: true
-        host_rewrite: app.internal
-        request_headers:
-          X-Orbweb: "1"
-        append_request_headers:
-          X-Trace: appended
-        clear_request_headers: [Postman-Token]
-        response_headers:
-          X-Served-By: orbweb
-        clear_response_headers: [Server]
-        cache:
-          default_ttl: 10m
-          max_ttl: 1h
-          stale_while_revalidate: 30s
-
-      - match: regex
-        path: "^/v[0-9]+/"
-        upstream: legacy
-        max_body_size: 1m
-
-      - match: prefix
-        path: /old/
-        rewrite:
-          to: https://$host/
-          status: 301
-
-      - path: /legacy/
-        rewrite: /healthz
-
-      - path: /assets/
-        root: htdocs
-        index: [index.html, index.htm]
-        autoindex: false
-        response_headers:
-          Cache-Control: "public, max-age=86400"
-
-      - path: /files/
-        alias: htdocs
-        autoindex: true
-
-  - name: catchall
-    server_names: []
-    default_site: true
-    listen: [web, web-tls]
-    access_log: false
-    locations:
-      - path: /
-        return:
-          status: 503
-          body: "no virtual host configured for this Host\n"
-```
-
-它的 `check` 输出(0 error、0 warning):
+它的 `check` 输出(在仓库根目录跑,0 error;warning 是那两份实例共有的三条):
 
 ```text
-listen web  0.0.0.0:80  plain
-listen web-tls  0.0.0.0:443  tls
-upstream app  2 server(s)  RoundRobin  health check Http
-upstream legacy  2 server(s)  IpHash  health check Tcp
-listener web routes 2 site(s)
-listener web-tls routes 2 site(s)
-mime types  compiled into the binary  (127 extension(s))
-2 site(s), 2 upstream(s), 2 listener(s): configuration is valid
+listen web  127.0.0.1:8080  plain
+listen web-tls  127.0.0.1:8443  tls
+upstream app-a  2 server(s)  RoundRobin  health check Http
+upstream app-b  1 server(s)  RoundRobin  health check Tcp
+upstream full-backend  2 server(s)  RoundRobin  health check Http
+upstream full-legacy  2 server(s)  IpHash  passive only
+upstream uploads  1 server(s)  RoundRobin  passive only
+listener web routes 3 site(s)
+listener web-tls routes 3 site(s)
+mime types  conf/mime.types  (127 extension(s))
+5 site(s), 5 upstream(s), 2 listener(s): configuration is valid
 ```
 
-仓库自带的 `conf/orbweb.yaml` + `conf/conf.d/example.yaml` 是同一套字段的可跑实例,后端指向 `127.0.0.1:9001/9002`。
+仓库自带的两份实例:`conf/orbweb.yaml` + `conf/conf.d/example.yaml` 是可跑的那套(后端指向
+`127.0.0.1:9001/9002`);`conf/full-example.yaml` 是**每个可配字段都出现一次**、每行一句注释的
+参考件,在仓库根目录 `orbweb check -c conf/full-example.yaml` 跑通(有一测试盯着它覆盖字段全表)。

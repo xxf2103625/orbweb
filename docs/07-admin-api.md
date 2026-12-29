@@ -112,6 +112,11 @@ API 操作的审计主体始终是已认证的 `server.admin.account`(默认 `or
 | GET | `/metrics` | — | `200` Prometheus 文本,见 [10-metrics.md](10-metrics.md) |
 | GET | `/logs` | `?kind=access\|error\|both`(默认 `access`;页面上 `error` 那一档叫**系统日志** —— 键名不动,因为那条流装的是 `logger.rs` 收下的全部日志而不只是 error 级)、`?tail=N`(每种多少行,默认 100,1..500)、`?level=error\|warn\|info\|debug\|all`(默认 `all`,**阈值**:选 `warn` 就只回 error 与 warn;只作用于系统日志那些行;访问日志的行**任何阈值都不动它们** —— 站点没配 `access_log.file` 时那些行是经 logger 送进环的,前缀里确实有个 `INFO access`,但那是传输留下的痕迹而不是请求的等级,配了 `file` 的同一行又没有前缀,按文本排级会让同一个请求因一处配置细节被筛掉) | `200 {"kinds":[…],"level":"…","capacity":500,"held":{"access":N,"error":N},"lines":[{"seq","kind","text"}]}`(按 `seq` 升序);`kind` 或 `level` 认不出来 `400` 并点名可写的值。系统日志的等级从行首读:自己写的行是 `[时间 级别 target]`,再打一份的行(慢请求那一行)只有 `[级别 target]`,两种都认。读不出级别的行(折行、依赖自己写 stderr 的行)**任何阈值都留着** —— 筛掉一个它认不出的真错误比留下噪音贵。`tail` 是筛完再截的 |
 | GET | `/logs/stream` | 同上,再加 `?follow=0` 与 `?level=`;重连带 `Last-Event-ID: <generation>:<seq>`(等级跟着这次请求走,不是服务端记住的状态) | `hello` 包含进程代际与生效的 `level`;旧格式、无效或其他进程游标先发 `gap`(`reason=generation`)并从当前缓冲区重放;缓冲溢出发 `gap`(`reason=overflow`);日志事件名为 `access`/`error`,id 为代际和序号;空闲 15s 发 ping |
+| GET | `/docs/config` | — | `200` JSON:管理页「配置说明」的一整页数据 —— `guide`(把 `docs/17-config-guide.md` 拆成的章节)、`groups`(把 `docs/03-config-reference.md` 的字段表按小节归并,每行带算好的 `anchor`)、`example`(`conf/full-example.yaml` 原文)。内容是编译期编进二进制的,改文档要重新构建 |
+| GET | `/docs/guide.md` | — | `200` `text/markdown`:那篇指南的原文 |
+| GET | `/docs/config.md` | — | `200` `text/markdown`:`docs/03-config-reference.md` 的原文(字段全表与校验原文) |
+| GET | `/docs/config.example.yaml` | — | `200` `text/yaml`:`conf/full-example.yaml` 的原文,每个字段一行注释;`orbweb check -c conf/full-example.yaml` 在仓库根目录跑通 |
+| POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}`
 | POST | `/cache/purge` | `{"url":"https://one.test/img/logo.png"}`、`{"prefix":"https://one.test/img/"}`、`{"site":"one"}` 或 `{"all":true}` | `200 {"ok":true,"purged":N,"bytes_freed":B,"entries_left":N,"bytes_held":B}`;没开缓存 `409`;四个键给多于一或都不给、URL 不像键、站点名没人应答、`all` 写的是 `false` → `422` |
 
 `GET /certs` 的两个时间量是同一个来源:`not_after` 是 unix 秒(不是 RFC3339 串),`seconds_left` 是它减现在;`planned[].renewing` 是「为什么要续期」那句话,没在续期就是 `null`。页面把 `renewing` 当布尔用会丢掉这台机器唯一说得出口的续期理由。

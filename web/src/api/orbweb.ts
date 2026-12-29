@@ -3,6 +3,7 @@ import type {
   ApplyResult,
   CertsStatus,
   Certificate,
+  ConfigDocPage,
   LogLevel,
   PurgeResult,
   SitesList,
@@ -30,6 +31,10 @@ export const getConfig = () => api.getText("/config");
 export const getSite = (name: string): Promise<RawText> => api.getText(`/sites/${seg(name)}`);
 export const getCerts = () => api.get<CertsStatus>("/certs");
 export const getLogLevel = () => api.get<LogLevel>("/log/level");
+
+/** 配置说明:指南(`docs/17`)+ 按小节归并好的字段表(`docs/03` 的表格)。一次拉整份,
+ *  react-query 缓存住,搜索与跳转都在本地做。 */
+export const getConfigDocs = () => api.get<ConfigDocPage>("/docs/config");
 
 /** 全文校验:通过就是 `{"ok":true}`,不通过 422 + `{"errors":[…]}`(由调用方列在表单下) */
 export const checkConfig = (text: string) => api.post<{ ok: true }>("/check", text, { silent: true });

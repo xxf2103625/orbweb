@@ -19,6 +19,7 @@ import {
   LineChartOutlined,
   MenuOutlined,
   ProfileOutlined,
+  ReadOutlined,
   SettingOutlined,
   WifiOutlined,
 } from "@ant-design/icons";
@@ -88,6 +89,7 @@ const MENU: MenuProps["items"] = [
   { key: "/listeners", icon: <WifiOutlined />, label: "监听口" },
   { key: "/certs", icon: <KeyOutlined />, label: "证书" },
   { key: "/config", icon: <SettingOutlined />, label: "配置" },
+  { key: "/config-docs", icon: <ReadOutlined />, label: "配置说明" },
   { key: "/logs", icon: <FileSearchOutlined />, label: "日志" },
   { key: "/metrics", icon: <LineChartOutlined />, label: "指标" },
 ];

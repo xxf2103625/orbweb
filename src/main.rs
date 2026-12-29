@@ -8,6 +8,7 @@ mod acme;
 mod admin;
 mod cache;
 mod config;
+mod configdocs;
 mod edit;
 mod filecache;
 mod fswatch;

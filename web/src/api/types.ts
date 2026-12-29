@@ -209,3 +209,59 @@ export interface PurgeResult {
   entries_left: number;
   bytes_held: number;
 }
+
+/**
+ * GET /docs/config 的正文(后端 `src/configdocs.rs`):上面那篇指南来自
+ * `docs/17-config-guide.md`,下面的字段表是 `docs/03-config-reference.md` 的表格按小节归并
+ * 的结果。页面上的字与仓库里那两份是同一份字节,这里只是形状,不是第二份说明。
+ */
+export type DocBlock =
+  | { kind: "paragraph"; text: string }
+  | { kind: "list"; items: string[] }
+  | { kind: "code"; lang: string; text: string }
+  | { kind: "table"; headers: string[]; rows: string[][] };
+
+export interface DocSection {
+  /** 稳定锚点 `s<序号>`,索引跳过来用的就是它 */
+  id: string;
+  title: string;
+  level: number;
+  blocks: DocBlock[];
+}
+
+/** 字段表的一行:五列固定,缺的列是空串。 */
+export interface ConfigField {
+  /** 小节补出来的完整路径:`server.grace_period` */
+  path: string;
+  /** 键名本身:`grace_period` */
+  key: string;
+  kind: string;
+  default: string;
+  /** 取值与校验 */
+  check: string;
+  /** 热加载 / 正常重启 / 启动 */
+  effect: string;
+  /** 这一行在页面里的 DOM id,由后端算好,索引与表格共用它 */
+  anchor: string;
+}
+
+export interface ConfigFieldGroup {
+  id: string;
+  /** 小节标题原文(带反引号) */
+  title: string;
+  /** 去掉反引号的标题,目录与表头显示它 */
+  label: string;
+  rows: ConfigField[];
+}
+
+export interface ConfigDocPage {
+  /** 指南渲染成的章节 */
+  guide: DocSection[];
+  groups: ConfigFieldGroup[];
+  fields: number;
+  reference_lines: number;
+  reference_bytes: number;
+  /** `conf/full-example.yaml` 的原文与路径 */
+  example: string;
+  example_path: string;
+}

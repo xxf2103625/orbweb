@@ -39,6 +39,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::account;
 use crate::acme::{Acme, IssueError};
 use crate::config::{AdminConfig, Config, ServerEntry};
+use crate::configdocs;
 use crate::edit;
 use crate::limits::Limiters;
 use crate::live;
@@ -415,6 +416,14 @@ fn router(state: Arc<AdminState>) -> Router {
         // as they are written. A read, so whoever holds the password can watch a deploy.
         .route("/logs", get(logs))
         .route("/logs/stream", get(logs_stream))
+        // 配置说明:`docs/17-config-guide.md`(怎么用)+ `docs/03-config-reference.md` 的字段表,
+        // 编进二进制后交给页面渲染,所以页面上的字与仓库里那两份是同一份字节。读的是文档不是运行
+        // 状态,但默认值与取值范围不值得对公网敞开,照样在口令后面。
+        .route("/docs/config", get(config_docs))
+        .route("/docs/config.md", get(config_docs_raw))
+        .route("/docs/guide.md", get(config_guide_raw))
+        // 完整实例:页面上列的那份代码块与 `conf/full-example.yaml` 是同一份字节。
+        .route("/docs/config.example.yaml", get(config_example_raw))
         // A scrape is a monitor too, but one that reads which sites and backends exist, so it is
         // not open the way `/healthz` is: metrics should not face the public internet.
         .route("/metrics", get(scrape))

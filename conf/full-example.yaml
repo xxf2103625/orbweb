@@ -1,0 +1,250 @@
+# orbweb 完整实例:每个可配字段都出现一次,注释只说这个字段管什么。
+#
+# 校验:`orbweb check -c conf/full-example.yaml`(证书用仓库自带的 conf/certs/example.crt)。
+# 取值范围与校验原文:docs/03-config-reference.md;管理页「配置说明」渲染的就是那一份的表格。
+# 这份是参考件,不是可跑实例:后端地址用的是文档段地址,日志与缓存目录要自己换成能写的路径。
+#
+# 路径有两种基准:`include`、`root`/`alias`/`index`/`fallback`、`basic_auth.file`、
+# `upstreams.*.ca_file`、`server.mime_types`、`listen[].tls.*` 按**所在文件**的目录解析;
+# `sites[].tls.*`、日志、缓存目录、`pid_file` 这些按**进程的当前目录**解析。
+# 所以本文件假定在仓库根目录跑 check。
+
+include: [conf.d]                       # 分片目录或文件,按写出的顺序合并;同名顶层键后者覆盖前者
+
+server:
+  threads: 8                            # 全部监听口加起来的工作线程预算
+  daemon: false                         # true = 脱离终端后台运行
+  pid_file: /run/orbweb.pid             # 进程号写到哪
+  upgrade_sock: /run/orbweb.sock        # 升级时交接监听 fd 的套接字
+  mime_types: mime.types                # 扩展名 → Content-Type(按所在文件解析);不写用内置那份
+  error_log: /var/log/orbweb/error.log  # 系统日志;不写就是 stderr
+  user: nobody                          # 绑完端口后降到的用户(只有 root 启动时有意义)
+  group: nobody                         # 降组
+  grace_period: 30s                     # 停止时先停止收新连接,留多久给在途请求
+  shutdown_drain: 2s                    # 宽限期之后再留给排空多久
+  max_retries: 3                        # 一个请求最多换几个后端
+  upstream_keepalive_pool_size: 256     # 每个后端保留多少条空闲连接
+  upstream_connect_offload:             # 连后端放到独立线程池;不写就由工作线程自己连
+    pools: 2                            # 池的个数,彼此独立,一个堵不影响另一个
+    threads: 4                          # 每个池多少线程,总数 = pools × threads
+  downstream_tls_offload:               # 客户端 TLS 握手同样放到独立线程池
+    pools: 2
+    threads: 4
+  downstream_header_timeout: 15s        # 读完请求头的上限
+  downstream_body_timeout: 60s          # 读完请求体的上限
+  downstream_write_timeout: 30s         # 往客户端写的上限
+  downstream_idle_timeout: 65s          # 保活连接空闲多久关掉
+  keepalive_requests: 1000              # 一条保活连接最多服务多少个请求
+  keepalive_time: 1h                    # 一条保活连接最长活多久
+  watch_config: 5s                      # 配置文件与 include 目录变了自动 reload;0 = 关
+  log_flush: 5s                         # 日志落盘的最长间隔
+
+  access_log:                           # 全站访问日志
+    enabled: true                       # 关掉就一行都不写
+    format: text                        # text | json
+    file: /var/log/orbweb/access.log    # 不写 = stderr
+    slow: 500ms                         # 比这慢的请求另记一条 slow
+
+  cache:                                # 响应缓存(给 cache 命中的 location 用)
+    max_bytes: 512m                     # 占用上限,超了按 LRU 淘汰
+    max_object_size: 8m                 # 单个响应超过这个大小不存
+    dir: /var/cache/orbweb/responses    # 存储目录
+
+  file_cache: 64m                       # 静态文件字节缓存的预算;不写或 0 = 每次都读盘
+
+  admin:                                # 管理口:页面与 Admin API
+    listen: 127.0.0.1:18080             # IP:port,或 unix:/path;不写就没有管理口
+    account: orbweb                     # 账号名,只影响显示与审计
+    password: "REPLACE-ME-with-a-passphrase"  # 至少 12 字符;不写就每次启动随机生成
+    allow: ["127.0.0.1", "::1"]         # 谁能连;不写 = 任何地址(非回环还必须有口令)
+    metrics_token: "metrics-read-only"  # /metrics 抓取用的独立口令;不写就用 admin.password
+    ready_upstreams: [full-backend]     # 哪些后端不健康就让 /readyz 报 503
+    real_ip_from: []                    # 管理口前面有反向代理时,信任谁转发的 XFF
+    audit_log: /var/log/orbweb/audit.jsonl  # 配置改动记一行;不写 = 不记
+    ui: true                            # false = 只提供 API,不内嵌管理页
+
+  auto_tls:                             # 自动签发与续期(ACME)
+    ca: letsencrypt                     # letsencrypt | letsencrypt-staging | ACME 目录 URL
+    contact: ["mailto:ops@example.com"] # 注册给 CA 的联系方式
+    dir: /var/lib/orbweb/acme           # 账号与已签发证书的状态目录
+    renew_before: 30d                   # 到期前多久开始续
+    ca_root: null                       # 自定义 CA 的根证书;用系统信任库就留空
+    challenge: dns01                    # http01 | dns01 | alpn01(通配符只能 dns01)
+    dns_command: /bin/sh                # dns01 时调用的脚本:绝对路径且可执行;脚本样例见 conf/acme-dns-hook.sh
+    dns_propagate: 60s                  # 写完 TXT 后等待生效的时长
+    dns_cleanup: false                  # 验证后是否让脚本删记录
+
+listen:
+  - id: web                             # 站点用这个名字引用这个监听口
+    addr: "127.0.0.1:8080"              # IP:port
+    threads: 2                          # 这个口占多少线程;不写就按比例摊
+    real_ip_from: ["192.0.2.0/28"]      # 前面有代理时,信任这些地址转发的 XFF
+    connection_read_buffer: 16k         # 每条连接的读缓冲
+
+  - id: web-tls
+    addr: "127.0.0.1:8443"
+    tls:
+      cert: certs/example.crt           # 这个口的证书链(按所在文件解析)
+      key: certs/example.key            # 私钥
+      h2: true                          # 是否协商 HTTP/2
+
+upstreams:
+  full-backend:
+    servers:                            # 后端列表:字符串 = 地址,映射 = 带权重
+      - "192.0.2.11:8080"
+      - addr: "192.0.2.12:8080"
+        weight: 3
+    algorithm: round_robin              # round_robin | random | ip_hash
+    tls: true                           # 用 TLS 连后端
+    sni: backend.internal               # 握手时发的 SNI;不写用地址
+    verify_cert: true                   # 校验后端证书
+    ca_file: certs/example.crt          # 校验用的 CA bundle;要求 tls 与 verify_cert 都开
+    h2: false                           # 是否用 HTTP/2 连后端
+    connect_timeout: 3s                 # 连后端的上限
+    read_timeout: 30s                   # 等后端响应的上限
+    write_timeout: 30s                  # 发给后端的上限
+    retries: 2                          # 这个池里最多换几次后端
+    health_check:                       # 主动探针
+      enabled: true
+      type: http                        # tcp | http
+      path: /healthz                    # http 探针请求哪个路径
+      host: health.example.com          # 探针带的 Host 头
+      interval: 5s                      # 探测间隔
+      fall: 2                           # 连错几次算不可用
+      rise: 1                           # 连对几次算恢复
+      tls: false                        # 探针自己用不用 TLS
+      sni: null                         # 探针的 SNI
+      port: 9000                        # 探针打到哪个口;不写用后端自己的口
+    passive:                            # 被动摘除:真实请求失败也算一次错
+      enabled: true
+      fall: 3
+      fail_timeout: 10s
+    next_upstream:                      # 什么情况下换下一个后端
+      statuses: [500, 502, 503, 504]
+      non_idempotent: false             # true = POST/PATCH 也重试
+
+  full-legacy:
+    servers: ["192.0.2.21:8080", "192.0.2.22:8080"]
+    algorithm: ip_hash                  # 同一客户端 IP 固定打到同一台
+
+sites:
+  - name: full-app                      # 站点名,日志与审计里用它
+    server_names:                       # 匹配 Host:精确、*.、~正则;空 = 只当兜底站
+      - app.example.com
+      - "*.app.example.com"
+      - "~^api\\."
+    listen: [web, web-tls]              # 挂在哪些监听口上
+    default_site: false                 # true = 这个口的 Host 没匹配上时用它
+    enabled: true                       # false = 整站不生效
+    auto_tls: true                      # 这些名字交给 server.auto_tls 去签发(与 tls 互斥)
+    redirect_https: true                # 明文请求一律 301 到 https
+    access_log:                         # 覆盖 server.access_log
+      enabled: true
+      format: json
+      file: /var/log/orbweb/app.log
+      slow: 1s
+    access:                             # 进站准入,按顺序第一条命中生效
+      - allow: 192.0.2.0/24
+      - deny: all
+    basic_auth:
+      realm: app                        # 浏览器弹窗上显示的名字
+      file: conf.d/htpasswd             # htpasswd 文件
+    limits:                             # 整站限流
+      rate: 50                          # 每秒补多少令牌
+      burst: 100                        # 桶容量
+      key: client_ip                    # 按什么分桶:client_ip | server_name | path
+      concurrent: 64                    # 同时在跑的连接上限
+      status: 429                       # 超了返回什么码
+      retry_after: 2s                   # 顺便告诉客户端等多久
+    max_body_size: 10m                  # 请求体上限
+    locations:                          # 按最长前缀/精确/正则挑一条,顺序不参与匹配
+      - match: exact                    # exact | prefix | prefix_stop | regex
+        path: /healthz
+        return:
+          status: 200                   # 直接回一个响应,不找后端
+          body: "ok\n"
+          content_type: text/plain
+
+      - match: prefix_stop              # 命中就定下来,不再试更短的
+        path: /api
+        upstream: full-backend
+        proxy_headers: true             # 转发 X-Forwarded-* 与 Via
+        host_rewrite: app.internal      # 改写发给后端的 Host
+        request_headers:                # 覆盖同名请求头
+          X-Scheme: "$scheme"
+        append_request_headers:         # 追加,不覆盖
+          X-Trace: appended
+        clear_request_headers: [Postman-Token]   # 删掉这些请求头
+        response_headers:               # 覆盖同名响应头
+          X-Served-By: orbweb
+        clear_response_headers: [Server]
+        connect_timeout: 2s             # 覆盖后端的连接超时
+        read_timeout: 15s               # 覆盖后端的读超时
+        write_timeout: 15s              # 覆盖后端的写超时
+        max_body_size: 2m               # 覆盖站点的请求体上限
+        access:                         # 覆盖站点的准入
+          - allow: all
+        basic_auth: null                # 显式不启用基本认证
+        limits:                         # 覆盖站点的限流
+          rate: 200
+          burst: 400
+          key: server_name
+        cache:                          # 缓存这个 location 的响应
+          default_ttl: 10m              # 源站没说新鲜度时存多久
+          max_ttl: 1h                   # 存多久就必须回源
+          stale_while_revalidate: 30s   # 过期后先给旧体、后台刷新的窗口
+          stale_if_error: 1m            # 回源失败时还能给多旧的体
+          vary: [Accept-Encoding]       # 这些请求头的不同值各存一份
+        gzip:
+          level: 6                      # gzip 压缩级别
+        brotli:
+          level: 4                      # brotli 压缩级别
+        zstd:
+          level: 3                      # zstd 压缩级别
+
+      - match: regex
+        path: "^/v[0-9]+/"
+        upstream: full-legacy
+
+      - path: /old/                     # 不写 match 就是 prefix
+        rewrite:
+          to: https://$host/new/        # 改写成什么(可整条 URL)
+          status: 301                   # 用哪个状态码回
+
+      - path: /legacy/
+        rewrite: /healthz               # 只改路径的简写
+
+      - path: /assets/
+        root: conf.d/htdocs             # 文件在磁盘上的根:root + URI
+        index: [index.html, index.htm]  # 目录请求依次试这些文件
+        autoindex: false                # 都没有时是否列目录
+        fallback: /index.html           # 找不到文件时改发这个(要真实存在)
+        response_headers:
+          Cache-Control: "public, max-age=86400"
+
+      - path: /files/
+        alias: conf.d/htdocs            # 与 root 的区别:替换掉 location 前缀
+        autoindex: true
+
+  - name: full-tls
+    server_names: [demo.local]          # 名字要落在证书里
+    listen: [web-tls]
+    tls:
+      # 站点证书的相对路径按进程当前目录解析(与上面监听口那条不同,已知不一致),
+      # 所以这里写成从仓库根目录能读到的路径;不写 tls 就用监听口那张。
+      cert: conf/certs/example.crt
+      key: conf/certs/example.key
+    locations:
+      - path: /
+        upstream: full-backend
+
+  - name: full-catchall
+    server_names: []
+    default_site: true                  # Host 没匹配上时接住;一个监听口只能有一个
+    listen: [web-tls]                   # 这个口的兜底站(conf.d 那份分片占了 web 的兜底位)
+    access_log: false                   # 这个站不写访问日志
+    locations:
+      - path: /
+        return:
+          status: 503
+          body: "no virtual host configured for this Host\n"
