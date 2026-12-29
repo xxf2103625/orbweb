@@ -1485,4 +1485,386 @@ mod tests {
         server.join().expect("the handshake thread");
         FIRED.lock().unwrap().clone()
     }
+
+    // ---- What a peer that never finishes the handshake leaves in the log -------------------
+    //
+    // `WARN pingora_core::services::listening] Downstream handshake error from <addr>:
+    // TLSHandshakeFailure context: TLS accept() failed: error:0A000126:SSL routines::unexpected
+    // eof while reading:ssl/record/rec_layer_s3.c:697:` is the loudest line a public TLS listener
+    // writes. The probes below say exactly what it can and cannot mean, measured against the
+    // acceptor orbweb really runs.
+
+    use openssl::ssl::{SslAcceptor, SslContext, SslMethod, SslVerifyMode};
+    use std::io::Read as _;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// The line as it stands in the log, minus the `ssl/record/rec_layer_s3.c:<line>` tail: that
+    /// line number belongs to the openssl build, and the deploy host's is not this machine's.
+    const EOF_LINE: &str = "TLSHandshakeFailure context: TLS accept() failed: error:0A000126:SSL \
+                            routines::unexpected eof while reading";
+
+    /// The two things `main.rs` hands pingora for a TLS listener: a mozilla-intermediate acceptor
+    /// with **no certificate baked in**, and [`SniSelector`] to install one per handshake. Same
+    /// shape, so the errors here are the errors in the log.
+    fn production_acceptor() -> (SslAcceptor, Arc<SniSelector>) {
+        let store = Arc::new(CertStore::empty());
+        let own = Arc::new(pair("eof.test", 30));
+        store.insert("eof.test", Arc::clone(&own));
+        let selector = Arc::new(SniSelector::new(
+            "probe-tls".to_string(),
+            store,
+            own,
+            Arc::new(Answers::default()),
+        ));
+        let acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())
+            .expect("mozilla intermediate")
+            .build();
+        (acceptor, selector)
+    }
+
+    /// Says whether openssl got as far as asking for a certificate. That question is worth asking
+    /// because the two answers look identical in the log: the certificate callback only runs once a
+    /// ClientHello has been parsed, so an empty list here means the peer closed without ever
+    /// starting to speak TLS.
+    struct PhaseProbe {
+        inner: Arc<SniSelector>,
+        hello: Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl TlsAccept for PhaseProbe {
+        async fn certificate_callback(&self, ssl: &mut TlsRef) {
+            self.hello
+                .lock()
+                .expect("the probe")
+                .push(ssl.servername(NameType::HOST_NAME).map(str::to_string));
+            self.inner.certificate_callback(ssl).await;
+        }
+    }
+
+    /// One peer behavior, as it would come off a wire.
+    #[derive(Clone, Copy)]
+    enum Peer {
+        /// Open the connection and close the write half: not one TLS byte sent.
+        SilentFin,
+        /// Open it and close hard (`SO_LINGER` 0), which is an RST rather than a FIN.
+        Reset,
+        /// Send a real ClientHello, then close without waiting for the answer.
+        HelloThenFin,
+        /// Send a real ClientHello, read the server's answer back, then close.
+        HelloReadThenFin,
+        /// Send the first half of a ClientHello, then close.
+        HalfHello,
+        /// Send one bare `close_notify` alert, then close.
+        CloseNotify,
+        /// Speak plaintext at the TLS port.
+        Plaintext,
+        /// A client that finishes the handshake.
+        Finished,
+    }
+
+    /// A genuine ClientHello, recorded from the openssl this binary links rather than hand-assembled,
+    /// so the probes below cannot be accused of testing a made-up record.
+    static CLIENT_HELLO: LazyLock<Vec<u8>> = LazyLock::new(record_client_hello);
+
+    fn record_client_hello() -> Vec<u8> {
+        let sink = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let addr = sink.local_addr().expect("its address");
+        let recorded = std::thread::spawn(move || {
+            let (mut socket, _) = sink.accept().expect("one connection");
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("a read deadline");
+            // Stop at the end of the first record: that is the ClientHello, whatever the
+            // segmentation looks like on loopback.
+            let mut kept = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match socket.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        kept.extend_from_slice(&chunk[..n]);
+                        let want = if kept.len() >= 5 {
+                            5 + ((kept[3] as usize) << 8 | kept[4] as usize)
+                        } else {
+                            5
+                        };
+                        if kept.len() >= want {
+                            break;
+                        }
+                    }
+                }
+            }
+            kept
+        });
+        let mut ctx = SslContext::builder(SslMethod::tls()).expect("a client context");
+        ctx.set_verify(SslVerifyMode::NONE);
+        let mut ssl = Ssl::new(&ctx.build()).expect("a client connection");
+        ssl.set_hostname("eof.test").expect("an SNI");
+        // The sink never answers, so this call ends in an error: the bytes the client wrote are
+        // the whole point of the exercise.
+        let _ = ssl.connect(std::net::TcpStream::connect(addr).expect("the sink"));
+        let hello = recorded.join().expect("the sink thread");
+        assert!(
+            hello.len() > 100 && hello[0] == 0x16 && hello[5] == 0x01,
+            "expected a handshake record carrying a ClientHello, got {hello:?}"
+        );
+        hello
+    }
+
+    /// The peer side of one probe; returns how many bytes the peer read back from the server.
+    async fn run_peer(peer: Peer, addr: SocketAddr) -> usize {
+        match peer {
+            Peer::SilentFin => {
+                let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                let _ = socket.shutdown().await;
+                // Hold the read half open until the server has seen the FIN.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                drop(socket);
+                0
+            }
+            Peer::Reset => {
+                use std::os::unix::io::AsRawFd;
+                let socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                let linger = libc::linger {
+                    l_onoff: 1,
+                    l_linger: 0,
+                };
+                unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_LINGER,
+                        &linger as *const _ as *const libc::c_void,
+                        std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                    )
+                };
+                drop(socket);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                0
+            }
+            Peer::HelloThenFin => {
+                let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                let hello = CLIENT_HELLO.clone();
+                socket.write_all(&hello).await.expect("the ClientHello");
+                let _ = socket.shutdown().await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                0
+            }
+            Peer::HelloReadThenFin => {
+                let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                let hello = CLIENT_HELLO.clone();
+                socket.write_all(&hello).await.expect("the ClientHello");
+                // Take the server's flight before closing: this peer has seen the certificate.
+                let mut answer = vec![0u8; 16 * 1024];
+                let got = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    socket.read(&mut answer),
+                )
+                .await
+                .ok()
+                .and_then(|read| read.ok())
+                .unwrap_or(0);
+                let _ = socket.shutdown().await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                got
+            }
+            Peer::HalfHello => {
+                let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                let half = &CLIENT_HELLO[..CLIENT_HELLO.len() / 2];
+                socket.write_all(half).await.expect("half a hello");
+                let _ = socket.shutdown().await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                0
+            }
+            Peer::CloseNotify => {
+                let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                socket
+                    .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00])
+                    .await
+                    .expect("the alert");
+                let _ = socket.shutdown().await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                0
+            }
+            Peer::Plaintext => {
+                let mut socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
+                socket
+                    .write_all(b"GET / HTTP/1.1\r\nHost: eof.test\r\n\r\n")
+                    .await
+                    .expect("the request");
+                let _ = socket.shutdown().await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                0
+            }
+            Peer::Finished => {
+                tokio::task::spawn_blocking(move || {
+                    let mut ctx = SslContext::builder(SslMethod::tls()).expect("a client context");
+                    ctx.set_verify(SslVerifyMode::NONE);
+                    let mut ssl = Ssl::new(&ctx.build()).expect("a client connection");
+                    ssl.set_hostname("eof.test").expect("an SNI");
+                    let stream = ssl
+                        .connect(std::net::TcpStream::connect(addr).expect("the server"))
+                        .expect("a finished handshake");
+                    // Let the server's accept() return before the connection goes away.
+                    drop(stream);
+                })
+                .await
+                .expect("the client thread");
+                0
+            }
+        }
+    }
+
+    /// What one probe measured.
+    struct Outcome {
+        /// What the handshake said, or `ok`.
+        said: String,
+        /// The names the certificate callback was asked about -- empty means the ClientHello never
+        /// got parsed, because that callback is the first thing that ever looks at a name.
+        hello: Vec<Option<String>>,
+        /// Bytes the peer read back from the server: non-zero means the server really did answer.
+        peer_read: usize,
+    }
+
+    /// One accept attempt against the production acceptor, driven by one [`Peer`].
+    async fn accept_once(peer: Peer) -> Outcome {
+        let (acceptor, selector) = production_acceptor();
+        let probe = Arc::new(PhaseProbe {
+            inner: selector,
+            hello: Mutex::new(Vec::new()),
+        });
+        let seen = Arc::clone(&probe);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let addr = listener.local_addr().expect("its address");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("one connection");
+            let io = pingora::protocols::l4::stream::Stream::from(socket);
+            let attempt = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                pingora::protocols::tls::server::handshake_with_callback(
+                    &acceptor,
+                    io,
+                    probe.as_ref(),
+                ),
+            )
+            .await;
+            match attempt {
+                Err(_) => "timed out".to_string(),
+                Ok(Ok(_stream)) => "ok".to_string(),
+                Ok(Err(e)) => format!("{e}"),
+            }
+        });
+        let peer_read = run_peer(peer, addr).await;
+        let said = server.await.expect("the accept task");
+        Outcome {
+            said,
+            hello: seen.hello.lock().expect("the probe").clone(),
+            peer_read,
+        }
+    }
+
+    /// The reproduction: four peers at four stages of a handshake, one identical line of log.
+    ///
+    /// `unexpected eof while reading` is openssl's words for "this TCP connection ended before the
+    /// handshake was done", and it says nothing about *how far* the handshake got. The peers below
+    /// get further and further in -- nothing at all, half a ClientHello, a whole ClientHello, a whole
+    /// ClientHello plus the server's own flight read back -- and all four are reported with the same
+    /// text, the text that fills the log on a public listener.
+    ///
+    /// What separates them is the certificate callback: it only runs once a ClientHello has been
+    /// parsed, and it is the first thing in the handshake that ever sees a name. So the callback is
+    /// what these assertions read, and that is also the whole of what the line cannot say: it cannot
+    /// tell a port probe that never spoke from a client that gave up after reading our certificate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn four_peers_at_four_stages_one_line() {
+        let mut lines: Vec<(&str, String)> = Vec::new();
+        for (peer, name, hello_seen) in [
+            (Peer::SilentFin, "connect, close, no byte at all", false),
+            (Peer::HalfHello, "half a ClientHello, then close", false),
+            (Peer::HelloThenFin, "ClientHello, then close", true),
+            (
+                Peer::HelloReadThenFin,
+                "ClientHello, the answer read back, then close",
+                true,
+            ),
+        ] {
+            let out = accept_once(peer).await;
+            assert!(
+                out.said.trim_start().starts_with(EOF_LINE),
+                "{name} should read as the production line, got {:?}",
+                out.said
+            );
+            if hello_seen {
+                assert_eq!(
+                    out.hello,
+                    vec![Some("eof.test".to_string())],
+                    "{name}: the callback ran, so a ClientHello really was in hand"
+                );
+            } else {
+                assert!(
+                    out.hello.is_empty(),
+                    "{name} never reached the certificate callback, saw {:?}",
+                    out.hello
+                );
+            }
+            if matches!(peer, Peer::HelloReadThenFin) {
+                // The server did answer this one: the certificate was chosen and written out, and
+                // the peer read it and still closed. Nothing on our side is missing here.
+                assert!(
+                    out.peer_read > 0,
+                    "the server's flight should reach the peer"
+                );
+            }
+            lines.push((name, out.said));
+        }
+
+        assert!(
+            lines.windows(2).all(|pair| pair[1].1 == pair[0].1),
+            "the four stages should be reported identically, got {lines:?}"
+        );
+    }
+
+    /// The four peers that do *not* read as the eof line: they say what the line is not.
+    ///
+    /// An RST is a bare OS error with no openssl code in it, and a `close_notify` is an
+    /// `unexpected message` -- so the eof line means an orderly FIN: the peer closed a socket it
+    /// still owned, rather than dying (RST) or saying goodbye inside TLS (`close_notify`). Plaintext
+    /// at a TLS port is the other big family (the
+    /// `http request` line). And the finished handshake is the control: the acceptor is empty and
+    /// the callback fills it, exactly as on a listener, so every failure above is the peer's doing
+    /// and not the certificate setup's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_an_early_close_is_not() {
+        let out = accept_once(Peer::Reset).await;
+        assert!(
+            out.said.contains("Connection reset by peer")
+                && !out.said.contains("unexpected eof while reading"),
+            "an RST is its own line, got {:?}",
+            out.said
+        );
+        assert!(out.hello.is_empty(), "an RST carries no ClientHello");
+
+        let out = accept_once(Peer::CloseNotify).await;
+        assert!(
+            out.said.contains("unexpected message")
+                && !out.said.contains("unexpected eof while reading"),
+            "a close_notify is not an eof, got {:?}",
+            out.said
+        );
+
+        let out = accept_once(Peer::Plaintext).await;
+        assert!(
+            out.said.contains("http request"),
+            "plaintext at a TLS port is the other family, got {:?}",
+            out.said
+        );
+
+        let out = accept_once(Peer::Finished).await;
+        assert_eq!(out.said, "ok", "the acceptor and the selector do work");
+        assert_eq!(out.hello, vec![Some("eof.test".to_string())]);
+    }
 }
