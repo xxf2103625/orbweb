@@ -844,6 +844,83 @@ impl Pools {
         }
     }
 
+    /// 重新解析所有含域名的池;后端集合真的变了才重新发布。
+    ///
+    /// 解析放在 `spawn_blocking` 里(getaddrinfo 是阻塞调用,不许占 worker),失败时**照旧用上一批
+    /// 地址**并记下年龄:摘掉还能用的地址会把一次 DNS 抖动变成整站不可用,所以这里只告警不止损。
+    /// 超过 [`DNS_STALE_WARN`] 还在失败就按窗升级成 error。
+    pub async fn refresh_dns(&self) {
+        let mut changed = false;
+        for group in self.groups.values() {
+            let sources = group.sources.load_full();
+            if !sources.iter().any(|(a, _)| a.is_name()) {
+                continue;
+            }
+            let owned = (*sources).clone();
+            let name = group.name.clone();
+            let resolved =
+                tokio::task::spawn_blocking(move || expand_from_sources(&name, &owned)).await;
+            let backends = match resolved {
+                Ok(Ok(backends)) => backends,
+                Ok(Err(errors)) => {
+                    self.report_dns_failure(group, &errors.join("; "));
+                    continue;
+                }
+                Err(e) => {
+                    self.report_dns_failure(group, &format!("resolver task: {e}"));
+                    continue;
+                }
+            };
+            group.dns_ok_at.store(Arc::new(std::time::Instant::now()));
+            if *group.backends.membership() != backends {
+                let addrs: Vec<String> = backends.iter().map(|b| b.addr.to_string()).collect();
+                log::info!(
+                    "upstream `{}`: dns refresh, backends now {}",
+                    group.name,
+                    addrs.join(", ")
+                );
+                group.backends.set(backends);
+                group.balancer.update(&group.name).await;
+                changed = true;
+            }
+        }
+        if changed {
+            self.republish_pools();
+        }
+    }
+
+    fn report_dns_failure(&self, group: &UpstreamGroup, reason: &str) {
+        let age = group.dns_ok_at.load().elapsed();
+        let line = format!("upstream `{}`: dns refresh failed: {reason}", group.name);
+        if age >= DNS_STALE_WARN {
+            if let Some(note) = pingora::utils::log_window::note(&format!("dns:{}", group.name)) {
+                log::error!(
+                    "{line}{note}; the addresses in use are {} s old",
+                    age.as_secs()
+                );
+            }
+        } else {
+            log::warn!(
+                "{line}; keeping the addresses in use, {} s old",
+                age.as_secs()
+            );
+        }
+    }
+
+    /// 把当前后端集合发布成新的 runtime 快照 —— 只换 `pools`,`sites` 与证书原样带着走。
+    /// 请求各自钉在旧快照上跑完,新请求看到新后端,所以这一步不需要等任何连接。
+    fn republish_pools(&self) {
+        let Some(runtime) = self.runtime.get() else {
+            return;
+        };
+        let current = runtime.load_full();
+        runtime.store(Arc::new(crate::reload::RuntimeGeneration {
+            tables: current.tables.clone(),
+            pools: self.generation(),
+            certs: current.certs.clone(),
+        }));
+    }
+
     /// Snapshot of every pool: which backends are in it and which are marked down.
     pub fn status(&self) -> Vec<UpstreamStatus> {
         if let Some(runtime) = self.runtime.get() {
