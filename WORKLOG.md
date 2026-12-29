@@ -2178,4 +2178,23 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   `timeout` 到点被杀(退出码 **124**),`No incoming socket transfer` 与 `Bootstrap failed` 都是 **0 行** ——
   旧二进制(`orbweb.prev-20261230-0045`)同样 0 行,所以与这次降级无关。结论:`MAX_RETRY=5` 那道闸在这个场景里
   轮不到;真会走 `EAGAIN` 的是「前手活着、应答了 notify、但递 fd 慢过 1 s」的升级,那要一次真交接才攒得出来,
-  本轮没有制造它。撞出来的那条记进 TODO 的未修小问题:**前手被冻住时 `--upgrade` 是挂住而不是超时失败**。
+  本轮没有制造它。
+- **订正(同日,探针重跑一遍就翻了案)。** 上面那句「挂住」与「`MAX_RETRY` 轮不到」都不成立:探针写成后台跑 +
+  读 `/proc` 重跑一遍,同一场景(前手被 `SIGSTOP` 冻住)**6 秒就自己退了**,退出码 1,日志到
+  `ERROR … Bootstrap failed on error: EAGAIN, exiting.` 为止。收 fd 的监听 fd 是用
+  `SOCK_NONBLOCK` 建的(`get_fds_from`),`accept4` 立刻返回 `EAGAIN`,5 次重试的闸一直是好的;先前那次
+  「25 s 不退」是探针自己的 `timeout`/管道算错了时间,不是进程的行为。**真正的问题只是那句报错没信息量**
+  —— 一个光秃秃的 `EAGAIN`,不说是谁在等什么。见 6.95。
+  顺带这一次把 6.94 本体也验成了:默认阈值下 `No incoming socket transfer` **0 行**(等满 6 秒一行不写),
+  终态仍是 ERROR。
+
+### 6.95 拿不到 fd 的那次失败要说清是谁在不等了
+
+- **改**(`vendor/pingora-core/src/server/transfer_fd/mod.rs` 的 `get_fds_from`):等之前一条
+  `info!("Waiting up to 6s for the listening fds from the previous process on <路径>")` —— 一次交接一条,
+  不是每重试一条,让「`Bootstrap starting` 之后那几秒的沉默」有个归属;拿不到 fd 时补一条 `error!`,写明
+  前手**活着但没递**:被 `SIGSTOP`/`SIGTSTP` 冻住(它把收到的 SIGQUIT 排在队列里而不是跑处理函数)、还在排空、
+  或者被 SIGQUIT 以外的信号打发走;并且说明**前手继续服务、这个进程不会启动**。原来只有
+  `Bootstrap failed on error: EAGAIN` 一个裸 errno。每重试那条仍是 `debug`(见 6.94)。
+- **验证**:`cargo fmt --check` 与 `cargo clippy --locked --all-targets --all-features -- -D warnings` 干净;
+  `cargo test --locked --all-features` **366/366**。部署机上的复验(冻住的前手 + 真交接夹具)见下条。

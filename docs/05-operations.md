@@ -149,7 +149,11 @@ TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malfo
 - **`--upgrade` 等 fd 的那几秒不写 ERROR**(`transfer_fd::accept_with_retry_timeout`):`EAGAIN` 就是「老进程还没
   递过来」,是等待本身的形状,而它**每重试一次写一条** —— 一次**成功**的升级也要写满 5 条 error(部署机 24 小时
   16 条,而那些升级全都成功了)。现在每重试一条是 `debug`;要看的终态失败一条没少:放弃时返回 `Err`,`load_fds`
-  的调用方写 `Bootstrap failed on error: …, exiting.` 再 `exit(1)`(`bootstrap_services.rs`)。
+  的调用方写 `Bootstrap failed on error: …, exiting.` 再 `exit(1)`(`bootstrap_services.rs`)。等之前另有**一条**
+  `info!` 说清在等什么、最多等多久(实测上限 6 s),让那几秒的沉默有个归属;真拿不到 fd 时再补一条 `error!`,
+  写明前手**活着但没递**的三种可能 —— 被 `SIGSTOP`/`SIGTSTP` 冻住(它把收到的 `SIGQUIT` 排在队列里而不是跑处理
+  函数)、还在排空、或被打发走用的不是 `SIGQUIT` —— 以及「前手继续服务、这个进程不会启动」。以前这里只有一个
+  裸的 `Bootstrap failed on error: EAGAIN`,不说是谁在等什么(实测:冻住前手,新进程等满 6 s 退 1)。
 - **客户端能刷的日志按事件开窗**(`vendor/pingora-core/src/utils/log_window.rs`):每个键每分钟第一条照写,
   其余只计数,下一条放行时带上 `(+N more in the last 60s, not written)`;每事件那条改 `debug`,默认阈值之下
   不产生任何写入。键是事件类别而不是来源地址 —— 按来源开窗挡不住分布式扫描(实测一次突发峰值 453 条/分、

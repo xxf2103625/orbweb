@@ -13,7 +13,7 @@
 // limitations under the License.
 
 #[cfg(target_os = "linux")]
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use nix::errno::Errno;
 #[cfg(target_os = "linux")]
 use nix::sys::socket::{self, AddressFamily, Backlog, SockFlag, SockType, UnixAddr};
@@ -206,7 +206,28 @@ where
             Backlog::new(8).expect("8 is well within SOMAXCONN"),
         )?;
 
-        let fd = accept_with_retry_timeout(listen_fd.as_raw_fd(), max_retry)?;
+        // One line for the wait itself, so the seconds of silence between `Bootstrap starting` and
+        // the outcome belong to something: the retry line inside the loop is `debug` (a successful
+        // upgrade waits here too), and without this the operator sees nothing at all while the
+        // predecessor is being waited for.
+        let budget = RETRY_INTERVAL * (max_retry as u32 + 1);
+        info!("Waiting up to {budget:?} for the listening fds from the previous process on {path}");
+        let fd = accept_with_retry_timeout(listen_fd.as_raw_fd(), max_retry).map_err(|e| {
+            // `Bootstrap failed on error: EAGAIN` was the whole story: an errno that names neither
+            // who failed nor doing what. The predecessor *is* alive -- orbweb's own preflight read
+            // the pid file and sent it SIGQUIT -- and it sent nothing. A stopped process (SIGSTOP
+            // or SIGTSTP) queues that SIGQUIT instead of running its handler, a predecessor still
+            // draining sends late, and one told to leave by any signal other than SIGQUIT never
+            // sends at all. All three look like this from here, and all three keep serving traffic
+            // while this process refuses to start -- which is the fact to say out loud, once.
+            error!(
+                "No listening fd arrived on {path} within {budget:?} of waiting: {e} -- the \
+                 previous process is alive but is not sending: stopped (SIGSTOP/SIGTSTP queues the \
+                 SIGQUIT it was sent), still draining, or told to leave with a signal other than \
+                 SIGQUIT. It keeps serving meanwhile; this process will not start."
+            );
+            e
+        })?;
         // SAFETY: accept returned a new descriptor with no other owner.
         let conn = unsafe { OwnedFd::from_raw_fd(fd) };
 
