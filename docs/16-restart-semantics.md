@@ -172,3 +172,79 @@ A 的部分,部署机(数字见 §8):
 | 空窗里那条连接 | 直接被拒 | 排队,最慢 0.54 s 后正常答 |
 
 同一次改动顺带核对:`systemctl reload`(SIGHUP)不受影响,重启后仍是单进程、`MainPID` 与 pid 文件一致;`journalctl -u orbweb -p warning` 里 orbweb 自己没有新增条目(唯一的两条是 systemd 记那次故意 `kill -9` 的,见 §7 崩溃路径)。
+
+## 9. 残留:停接受那一瞬接走的连接(方案,未实现)
+
+§7 那条 ◐ 的完整说法:**每次 restart,每个监听口仍有 1 次探测拿到 `503` 或连上无响应。** 端口不关了之后,这是唯一还能被访客看见的失败,所以单独出方案。
+
+### 9.1 机制(逐段有出处)
+
+部署机 22:39 那次 restart 的形迹(journald `short-precise`,访问行同一秒):
+
+```text
+22:39:38.017299 SIGTERM received, gracefully exiting / Broadcasting graceful shutdown
+22:39:38.026247 Broadcast graceful shutdown complete
+22:39:38.026247 Graceful shutdown: grace period 5s starts
+22:39:38.026247 Grace period ends early: the drain gate reports nothing outstanding
+22:39:38.026247 Graceful shutdown: grace period ends
+22:39:38.026247 Shutting down 0.0.0.0:80
+访问行        22:39:38 127.0.0.1:47042 "GET / HTTP/1.1" 503 0 … listener=web-tls site=rust-doc location=/ rt=0.000
+```
+
+1. **广播本身要 9 ms**(`.017299` → `.026247`)。这 9 ms 里 accept loop 一切照常:`vendor/pingora-core/src/services/listening.rs:211-231` 的 `tokio::select!` 没有 `biased;`,两个分支同时 ready 时**随机挑**,所以 `shutdown` 已经可达也照样可能又接一条;接进来就在 `:234` `current_handle().spawn()` 里走 handshake → 解析 → 处理。
+2. **门查得太早。** `vendor/pingora-core/src/server/mod.rs:852-867` 的 grace 轮询在**进入循环的第一次**就问门。而 C2 的在途格是 `new_ctx` 里占的(`src/proxy.rs` `Ctx::drain`),`new_ctx` 在 `vendor/pingora-proxy/src/lib.rs:1645` —— 也就是**请求解析完之后**。刚 accept 的那条连接此刻还没占格,门回答「无事」,grace 就在同一毫秒结束(上面那六行同一毫秒就是这件事)。
+3. **runtime 一开始收尾,这条连接就两条死路:**
+   - 已经跑到静态文件的:`src/proxy.rs:92-103` 的 `static_io()` 用 `spawn_blocking`,而 tokio 的 blocking 池在 runtime 开始收尾后**拒收新任务**,`.await` 返回 `Err(Cancelled)` → `static_io` 返回 `None` → 三个调用点(`:2094`、`:2142`、`:2478`)一律 `respond_error(session, 503)`。上面那条 `503 0 … rt=0.000` 就是它。
+   - 还没把请求行读完的:`vendor/pingora-proxy/src/lib.rs:333-341` 在 `read_request()` 与 `await_shutdown()` 之间 select,后者赢就 `return None` —— **连接直接丢掉,一个字节都不写**,客户端看到的就是「连上、无响应」。`http_cleanup()`(`:1658-1662`)在 runtime 收尾时置 `shutdown_flag` 并 `notify_waiters()`,正是它的触发点。
+
+```mermaid
+sequenceDiagram
+    participant P as 探测(每 20 ms)
+    participant A as accept loop
+    participant G as 主线程 grace 轮询
+    participant R as 这条连接的请求任务
+    P->>A: connect
+    Note over A: t=0 SIGTERM,开始广播(耗时 9 ms)
+    A->>R: select 随机挑中 accept,spawn 处理
+    Note over G: 广播完成,第一次查门
+    R-->>G: 还没跑到 new_ctx,门是空的
+    G->>R: grace 提前结束 → runtime 开始收尾
+    R->>R: blocking 池已拒收 → 503
+    Note over R: 或 read_request 未回 → 连接被丢,客户端只见 EOF
+```
+
+**结论:C2 的门没有失职,是它问得太早。** 要修的是「已经接手的连接还没被算进等待对象」这一段,而不是把 grace 调大 —— 调大也没用,门在 0 ms 就答了「无事」。
+
+### 9.2 方案
+
+**主方案 S = 门认「刚 accept 还没登记」这段时间 + accept 侧先让路 + `static_io` 分因**
+
+| 项 | 改哪 | 做什么 | 代价 |
+| --- | --- | --- | --- |
+| S1 accept 时间戳 | vendored `listening.rs` accept 分支记 `LAST_ACCEPT`(一个原子毫秒数)+ 一个 getter;orbweb 的门变成 `busy() \|\| LAST_ACCEPT.elapsed() < settle` | 广播后 accept loop 立刻停,`LAST_ACCEPT` 就冻结在广播那一刻,于是「多等」被天然限制在 `settle` 以内,不会随流量漂走 | 每次 accept 一次原子写;`settle` 取 250 ms 时,空闲停机**不受影响**(没有 accept 就不等),仍是 0.06 s |
+| S2 `biased;` | `listening.rs:212` 的 select 加一行 `biased;` | 广播可达之后 shutdown 分支优先,消掉「随机又接一条」 | 无 |
+| S3 `static_io` 分因 | `src/proxy.rs:92-103` 把 `Option<T>` 换成三态:`Done` / `Rejected`(64 格抢不到,仍 503,这是**正确**的过载答复)/ `Cancelled`(blocking 池拒收) | `Cancelled` 时**在当前任务线程上把闭包跑完**(就是 blocking 池本来要做的那点活,数量有限、上限是 grace),不再回 503;顺带加一条计数 `static_io_cancelled`,让两种 `None` 在日志里分得开 | 停机窗口内在 worker 线程上同步读文件 —— 有界,且只发生在停机窗口 |
+
+S1 是根因修法,S3 是兜底(即使某条连接在 `settle` 之后才登记,也不再吐 503),S2 是 1 行的顺带手。三者互不依赖,可以分开提。
+
+**为什么不用这几条:**
+
+- **只把 grace 的提前退出改成「连续两次确认」(固定 +100 ms)**:也能盖住实测这一条,但空闲停机从 0.06 s 变成 ~0.14 s,而且对「客户端连上后隔一会儿才发请求」仍然漏。S1 的「按最后一次 accept 计时」是它的精确版,不额外罚空闲。
+- **给每条连接做「setup 计数 + 请求登记时交棒」**:最准,但要跨 crate 传 RAII(pingora-core 里 inc、orbweb 的 `new_ctx` 里 dec),h2 一条连接多个流还得防重复减。S1 用一个时间戳达到同样的效果,没有状态机。收益/风险不划算,除非 S1 实测仍漏再上。
+- **老进程收到 SIGTERM 就关掉自己那份监听 fd**:systemd 持有同一 socket,关自己这份确实不再有新连接进来,但 pingora 的 accept loop 会立刻拿到 `EBADF` 刷 `Accept() failed` 错误。S2 达到同一目的且不改 fd。
+- **`systemctl stop orbweb.socket` 再停服务**:socket unit 一停端口就真关了,正是本轮要消掉的东西。
+
+### 9.3 验证(先量基线,再改)
+
+1. 新夹具 `tmp/shutdown_race_check.py`(不入库,约定同 `tmp/`):**先测基线** —— 每 2 ms 探测,连上就发;再加一路「连上后停 150 ms 再发」的探测,专门打「登记延迟」那条路。停机用 SIGTERM,统计每轮 `5xx` / 空响应 / 排队超时。基线预期:每轮每口约 1 次。
+2. 本地(macOS)就能跑这一半:不涉及 fd 继承,起服务 → 探测 → SIGTERM 即可,便于反复改反复量。
+3. 部署机 20 轮 `systemctl restart`,同一夹具:改前把基线数字记进 `WORKLOG.md`,改后断言 **5xx = 0、空响应 = 0**(排队超时允许,单独报告)。
+4. 回归:`tmp/shutdown_check.sh` 四例必须照旧(尤其**空闲停机 0.06 s** 那条 —— S1 若把空闲也拖慢就是设计失败);`tmp/socket_activation_check.py` 10 条;`cargo test --locked --all-features` 加两条单测:门在「刚 accept 未登记」时不许提前结束、`static_io` 的 `Cancelled` 走内联而 `Rejected` 仍 503。
+5. 口径要一起改的文档:`docs/05` 那张「装之后」的表(残留那行改成 0)、`docs/16` §7 的 ◐ 改成 ✓。
+
+### 9.4 风险与要定的两件事
+
+- **风险 1(小)**:S1 让「等待对象」多了一类 —— 广播前后正在建立的连接。上限是 `settle`,不会拖到 grace;但 `settle` 之内如果有客户端连上不发数据,它会被算成「有事」而让停机多等 ≤`settle`。这是**故意的**:宁可多等 250 ms,也不切一条已经接手的连接。
+- **风险 2(小)**:S3 在停机窗口内同步读文件。若静态根在网络盘上,这一步可能远超 `settle` —— 上限是 `grace_period`,与 C2 的在途请求同性质,文档要写。
+- **要定 1**:`settle` 取多少、要不要做成配置键。倾向**先做成常量 250 ms**,不进配置(配置键要进 `reload.rs` 的结构指纹,为一个停机细节不值当)。
+- **要定 2**:S3 的「停机时在工作线程上把文件读出来」是否接受。不接受的话,`Cancelled` 仍回 503,只是把 503 的次数从「每次 restart 每口 1 次」压到「`settle` 之后才登记的极少数」—— 也就是只靠 S1+S2。
