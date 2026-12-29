@@ -1090,14 +1090,17 @@ pub(crate) async fn send_body_to1(
                                 debug!("Write {} bytes body to upstream", n);
                             }
                             None => {
-                                // orbweb: not a warning. An h1 upstream session whose request body
-                                // is already written answers `None` to every further chunk, and a
-                                // request that carries a body reaches that state before its last
-                                // chunk is handed over -- measured on a live box: one line per
-                                // request with a body proxied to an h1 upstream, over HTTP/2 or
-                                // HTTP/1.1 alike, every one of them answered by the backend. The
-                                // `Some(n)` arm above is `debug`, so this is too. A body write that
-                                // really fails comes back as `Err` below and is still reported.
+                                // orbweb: not a warning. It is the end-of-stream marker arriving
+                                // after the body was already complete: a backend that answers
+                                // before it has read the request body -- a 401 or a 415 reject --
+                                // lets pingora read the downstream body in two steps, `Read 10
+                                // bytes` then `Read 0 bytes` with the stream end, and the h1
+                                // session, having written exactly Content-Length bytes, considers
+                                // the body finished by then. The trailing chunk has nowhere to go.
+                                // Seen once per such request on a live box (HTTP/2 and HTTP/1.1
+                                // downstream alike), every one of them answered by the backend, so
+                                // it belongs beside the `debug` line above; a write that really
+                                // fails comes back as `Err` and is still reported.
                                 debug!("Upstream body is already finished. Nothing to write");
                             }
                         },
