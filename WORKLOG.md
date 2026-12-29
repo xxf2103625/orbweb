@@ -2196,5 +2196,20 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   前手**活着但没递**:被 `SIGSTOP`/`SIGTSTP` 冻住(它把收到的 SIGQUIT 排在队列里而不是跑处理函数)、还在排空、
   或者被 SIGQUIT 以外的信号打发走;并且说明**前手继续服务、这个进程不会启动**。原来只有
   `Bootstrap failed on error: EAGAIN` 一个裸 errno。每重试那条仍是 `debug`(见 6.94)。
-- **验证**:`cargo fmt --check` 与 `cargo clippy --locked --all-targets --all-features -- -D warnings` 干净;
-  `cargo test --locked --all-features` **366/366**。部署机上的复验(冻住的前手 + 真交接夹具)见下条。
+- **验证(本地)**:`cargo fmt --check` 与 `cargo clippy --locked --all-targets --all-features -- -D warnings` 干净;
+  `cargo test --locked --all-features` **366/366**。
+- **上线与机上复验**:二进制 `a6a3fb5ba425855d` → **`b25757d19634dfc5`**(备份 `orbweb.prev-20261230-0112`),
+  `service=active`、单进程、`www 200` / `ws80 301`。同一场景(前手被 `SIGSTOP` 冻住)新旧各跑一遍:
+  **旧二进制 6 行** `No incoming socket transfer`(ERROR)+ 裸 `Bootstrap failed on error: EAGAIN`;
+  **新二进制 2 行** —— `Waiting up to 6s for the listening fds from the previous process on <路径>`(info)与
+  `No listening fd arrived …: EAGAIN: Try again -- the previous process is alive but is not sending: …`(error)。
+  两次都是 **6 s 退 1**;`RUST_LOG=debug` 下那 6 行每重试的照写(降的是级别,不是删了)。真交接夹具
+  `deploy/ci_e2e.py`(即 `tmp/upgrade_check.sh`)在部署机上跑过,**退出码 0**,其中两条正是
+  `Linux upgrade drains the old process while both listeners and in-flight requests continue` 与
+  `cold --upgrade binds fresh; --test --upgrade leaves the running process alone`。
+- **A/B 的坑,记下来别再踩**:对照用的旧二进制**必须也叫 `orbweb`**。`reload.rs::same_program` 比的是
+  `/proc/<pid>/exe` 的**文件名**,`orbweb.prev-…` 这种备份名会被判「not an orbweb」,于是 `--upgrade` 告警一句
+  就**冷启动去绑端口**;前手还占着端口时,就撞上 TODO 基线里那条「端口重复 = 延迟 30 s 的 panic」
+  (`services/listening.rs:361` `Failed to build listeners`)。**先前两次「升级进程 25 s 不退」的错判就是这么来的**:
+  副本名不对 → 冷启动 → 30 s 绑定重试(还把 pid 文件改成了自己,于是后面几次也一起冷启动)。把副本
+  `cp` 成 `/tmp/oldbin/orbweb` 之后 A/B 立刻干净。

@@ -406,6 +406,12 @@ orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
 
 管理 API 的 TCP/Unix 监听不在 pingora 的 fd 交接名单中,新进程需等待旧进程释放后重新绑定,可能有短暂空窗;检查新进程日志和 `/status`。交接过程中的服务与连接应由部署方监控。旧版 Linux 测试曾记录容器中 `grace_period: 5s` 时 Bootstrap 0ms、BootstrapComplete 1005ms、Running 1071ms、admin_api 5085ms;另一次从 `SIGQUIT` 到旧进程退出约 40 秒,均为历史数据,不代表本次验证。
 
+**接棒进程的二进制必须与运行中那个同名。** `--upgrade` 先认「pid 文件里那个进程是不是同一个 orbweb」,判据是
+`/proc/<pid>/exe` 的**文件名**(`reload.rs::same_program`)。用备份名(如 `orbweb.prev-20261230-0112`)启动接棒进程,
+它会告警 `… is not an orbweb: nothing to upgrade from`,然后**按冷启动去绑端口** —— 旧进程还占着端口时就是
+30 秒绑定重试再 `Failed to build listeners` panic(TODO 基线表里那条「端口重复 = 延迟 30 s 的 panic」),而且它会把
+pid 文件改成自己,后面几次一起跟着冷启动。要做新旧版本的对照实验,先把旧版本 `cp` 成一个叫 `orbweb` 的路径。
+
 ### systemd 监管下的二次交接
 
 手工起的接棒进程不归原 unit 监管。要在 Linux 交接后重新由 systemd 管理,可进行两次交接;仅在旧版本确实支持交接且已接受上述身份风险时使用:
