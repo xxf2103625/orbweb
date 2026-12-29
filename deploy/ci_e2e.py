@@ -63,6 +63,19 @@ def stop(process):
             process.kill()
             process.wait()
 
+def stranger_connects(path):
+    """Can a process of another account connect? Only ever called in a forked child."""
+    try:
+        os.setgid(65534)
+        os.setuid(65534)
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(2)
+        probe.connect(path)
+        probe.close()
+        return True
+    except OSError:
+        return False
+
 
 class Origin(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -334,6 +347,71 @@ sites:
                 assert (run / "orbweb.pid").read_text().strip() == str(upgraded.pid)
                 wait_http(admin, "/healthz")
                 print("Linux upgrade drains the old process while both listeners and in-flight requests continue")
+
+                # A peer that connects to the transfer socket and says nothing used to stall the
+                # handover forever: the receiving end accepted a *blocking* socket and read the
+                # descriptors off it, so whoever connected first owned the handover -- and the
+                # socket was 0666, so that anyone could be whoever connected first. Now the mode is
+                # 0600, the peer's identity is read from the kernel, and a silent peer costs one
+                # bounded attempt while the listener keeps waiting for the real predecessor.
+                transfer = run / "orbweb.sock"
+                before = transfer.stat().st_ino if transfer.exists() else None
+                noisy = launch(True)
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    if transfer.exists() and (before is None or transfer.stat().st_ino != before):
+                        break
+                    assert noisy.poll() is None, "the successor died before binding the transfer socket"
+                    time.sleep(0.001)
+                else:
+                    raise AssertionError("the successor never bound the transfer socket")
+                mode = transfer.stat().st_mode & 0o777
+                assert mode == 0o600, f"the transfer socket is reachable by others: {oct(mode)}"
+
+                # Now open the name on purpose, so what gets tested is the credential check and not
+                # the file mode: SO_PEERCRED has to work even when the path stops being private.
+                os.chmod(run, 0o711)
+                os.chmod(transfer, 0o666)
+                silent = None
+                if os.geteuid() == 0:
+                    GOT_IN = 3
+                    stranger = os.fork()
+                    if stranger == 0:
+                        os._exit(GOT_IN if stranger_connects(str(transfer)) else 0)
+                    _, stranger_status = os.waitpid(stranger, 0)
+                    assert os.waitstatus_to_exitcode(stranger_status) == GOT_IN, \
+                        "the fixture never got a foreign peer onto the socket to be refused"
+                else:
+                    # No second account to switch to: hold the socket with a silent peer of our own,
+                    # which the receiver has to give up on rather than give up the upgrade over.
+                    silent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    silent.connect(str(transfer))
+
+                assert upgraded.wait(timeout=40) == 0, \
+                    "the predecessor failed to hand over with a foreign peer in the way"
+                assert noisy.poll() is None, "the successor exited"
+                wait_http(admin, "/healthz")
+                for port, expected in ((web_a, b"origin-a"), (web_b, b"origin-b")):
+                    status, _, body = request(port, "/same", headers=headers)
+                    assert (status, body) == (200, expected), (port, status, body)
+                if silent is not None:
+                    silent.close()
+                for handle in (logs[-1], logs[-2]):
+                    handle.flush()
+                successor_log = Path(logs[-1].name).read_text(errors="replace")
+                predecessor_log = Path(logs[-2].name).read_text(errors="replace")
+                assert "listener sockets sent" in predecessor_log, \
+                    "the predecessor never got its descriptors through"
+                if os.geteuid() == 0:
+                    assert "Refusing a handover connection" in successor_log, \
+                        "the successor took a descriptor send from another account"
+                else:
+                    assert "Refusing a handover connection" not in successor_log, \
+                        "the successor turned its own predecessor away"
+                    print("a silent peer costs one attempt and the handover still completes")
+                if os.geteuid() == 0:
+                    print("a peer of another account is refused by SO_PEERCRED and the handover continues")
+                stop(noisy)
 
                 stop(upgraded)
                 cold = launch(True)

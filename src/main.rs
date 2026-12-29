@@ -71,7 +71,7 @@ use crate::proxy::Orbweb;
 use crate::reload::{
     Applier, ConfigWatcher, ReloadService, ReloadableTable, check_upgrade_sock, handover_begins,
     handover_phase, signal_reload, sock_inode, upgrade_lock, upgrade_receiver_ready,
-    upgrade_source,
+    upgrade_sock_exposure, upgrade_source,
 };
 use crate::router::SiteTable;
 use crate::tls::{AlpnPicker, CertPair, CertStore, Origin, SniSelector, install_site_certs};
@@ -176,6 +176,9 @@ fn cmd_check(path: &Path) -> ExitCode {
     // one; ports are left alone because a running instance already holds them.
     if let Err(errors) = preflight(&cfg, false) {
         return fail(errors);
+    }
+    if let Some(warning) = upgrade_sock_exposure(Path::new(&upgrade_sock_path(&cfg))) {
+        println!("{warning}");
     }
     // 类型表也是配置的一部分,而且它不在 YAML 里,是最容易「改了却没生效」的一片:`check` 直接说清
     // 现在用的是哪个文件、里面有多少个扩展名,改文件的人不必猜。
@@ -286,6 +289,12 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     let daemon = cfg.server.daemon || daemon;
     warn_daemon_only(&cfg, daemon);
 
+    // Where the handover socket sits is a security property of the environment, not of the
+    // configuration text, so it is said here -- where the process is about to use it -- rather than
+    // from `Config::validate`, which every unit test and every reload also runs through.
+    if let Some(warning) = upgrade_sock_exposure(Path::new(&upgrade_sock_path(&cfg))) {
+        log::warn!("{warning}");
+    }
     let launch = match plan_launch(&cfg, daemon, upgrade, test) {
         Ok(launch) => launch,
         Err(errors) => return fail(errors),
@@ -415,6 +424,16 @@ struct Launch {
     handover_lock: Option<std::fs::File>,
 }
 
+/// The handover socket this configuration will use: the configured path, or the default. Both ends
+/// of a handover have to name the same path, so the default lives in one place rather than being
+/// spelled out at each use.
+fn upgrade_sock_path(cfg: &Config) -> String {
+    cfg.server
+        .upgrade_sock
+        .clone()
+        .unwrap_or_else(|| DEFAULT_UPGRADE_SOCK.to_string())
+}
+
 fn plan_launch(
     cfg: &Config,
     daemon: bool,
@@ -426,11 +445,7 @@ fn plan_launch(
         .pid_file
         .clone()
         .unwrap_or_else(|| DEFAULT_PID_FILE.to_string());
-    let upgrade_sock = cfg
-        .server
-        .upgrade_sock
-        .clone()
-        .unwrap_or_else(|| DEFAULT_UPGRADE_SOCK.to_string());
+    let upgrade_sock = upgrade_sock_path(cfg);
     let conf = ServerConf {
         threads: cfg.server.threads.max(1),
         daemon,

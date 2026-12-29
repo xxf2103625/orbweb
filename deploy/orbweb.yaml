@@ -4,7 +4,9 @@ server:
   threads: 2
   daemon: false
   pid_file: /tmp/orbweb.pid
-  upgrade_sock: /tmp/orbweb.sock
+  # /run is writable by root only, so nobody else can create this name and `check` has nothing to
+  # warn about; /tmp would warn on every start.
+  upgrade_sock: /run/orbweb.sock
   grace_period: 2s
 
 listen:

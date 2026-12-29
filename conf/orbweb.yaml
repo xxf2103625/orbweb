@@ -12,8 +12,10 @@ server:
   threads: 4
   daemon: false
   pid_file: /tmp/orbweb.pid
-  # Linux --upgrade hands listeners over through this socket. The handover does not authenticate
-  # peers: use a service-account-only directory and restrict same-account processes as well.
+  # Linux --upgrade hands listeners over through this socket. Both ends check the peer's account
+  # (SO_PEERCRED) and the receiving end is 0600, so a stranger cannot take the listeners away -- but
+  # a name someone else created first makes this upgrade *fail*. `check` warns when the directory
+  # lets any account create that name, and /tmp does; a service-account-only directory silences it.
   upgrade_sock: /tmp/orbweb.sock
   # Extension -> Content-Type table for static files, in nginx's `mime.types` format. When that
   # file is not there the binary's own copy (compiled in from conf/mime.types) answers, so nothing

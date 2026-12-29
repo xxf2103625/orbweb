@@ -34,6 +34,119 @@ use std::{thread, time};
 
 const MAX_TRANSFER_FDS: usize = 32;
 
+/// Who the kernel says is on the other end of a connected `AF_UNIX` stream.
+///
+/// `SO_PEERCRED` is filled in by the kernel at `connect()` time, so no process can claim another
+/// account's uid here. That is the only identity available to us: the handover happens *between two
+/// different binaries* (replacing the binary is the whole point of `--upgrade`), so "same file as
+/// me" cannot be the test, and a shared secret would be readable by exactly the accounts the socket
+/// already lets connect.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerId {
+    pid: u32,
+    uid: u32,
+    gid: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn peer_id(fd: RawFd) -> Result<PeerId, Error> {
+    // SAFETY: a zeroed ucred is a valid value to hand to getsockopt(2) as an out-parameter, and
+    // `len` declares the size of the struct behind the pointer.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are live and correctly sized for the duration of the call.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(cred).cast(),
+            std::ptr::addr_of_mut!(len),
+        )
+    };
+    if rc != 0 {
+        return Err(Errno::last());
+    }
+    Ok(PeerId {
+        pid: cred.pid.max(0) as u32,
+        uid: cred.uid,
+        gid: cred.gid,
+    })
+}
+
+/// Would we take listening sockets *from* this peer?
+///
+/// Same account, or root: a root peer could read the socket file and take the descriptors by other
+/// means anyway, so refusing it protects nothing.
+///
+/// Note what is deliberately absent: no "we happen to be root" arm. That arm would switch this
+/// check off in exactly the case it exists for -- a transfer name that stopped being private, where
+/// the file mode has stopped being a gate and the kernel's word is all that is left.
+///
+/// What neither rule does is tell two processes of the same account apart. An account that can
+/// connect can also read the configuration -- the admin credential and every private key in it --
+/// so it has already won; pretending otherwise would be a knob that only ever says "trusted".
+#[cfg(target_os = "linux")]
+fn peer_may_send(peer: PeerId) -> bool {
+    // SAFETY: geteuid(2) takes nothing and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    peer.uid == euid || peer.uid == 0
+}
+
+/// Would we hand our own listeners *to* this peer?
+///
+/// The extra `euid == 0` arm is for one legitimate shape and one only: an operator running
+/// `sudo orbweb run --upgrade` while the service runs as its own account. The file mode cannot
+/// express that handover either way (the successor's `0600` socket would refuse the service user's
+/// `connect()`), and root is already privileged over every descriptor that account holds, so
+/// vouching for it on the sending side costs nothing the mode does not already allow.
+#[cfg(target_os = "linux")]
+fn peer_may_receive(peer: PeerId) -> bool {
+    // SAFETY: geteuid(2) takes nothing and always succeeds.
+    peer_may_send(peer) || unsafe { libc::geteuid() } == 0
+}
+
+/// Is `fd` readable by `until`? `false` means "still nothing", which is the answer a waiting
+/// receiver needs; the caller decides whether that is a retry or a failure.
+#[cfg(target_os = "linux")]
+fn wait_readable(fd: RawFd, until: time::Instant) -> Result<bool, Error> {
+    loop {
+        let now = time::Instant::now();
+        if now >= until {
+            return Ok(false);
+        }
+        let ms = (until - now).as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLPRI,
+            revents: 0,
+        };
+        // SAFETY: one pollfd we own, valid for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc == 0 {
+            return Ok(false);
+        }
+        if rc < 0 {
+            let e = Errno::last();
+            if e == Errno::EINTR {
+                continue;
+            }
+            return Err(e);
+        }
+        // POLLHUP is "readable" too: the peer hung up, and recvmsg will say so.
+        return Ok(pfd.revents
+            & (libc::POLLIN | libc::POLLPRI | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+            != 0);
+    }
+}
+
+/// How long a peer that has already connected gets to hand the descriptors over. Kept well under
+/// the total waiting budget so that one peer which connects and stays silent -- a probe, or someone
+/// testing whether this socket is up -- costs one attempt instead of the whole handover.
+#[cfg(target_os = "linux")]
+const TRANSFER_ATTEMPT: time::Duration = time::Duration::from_secs(2);
+
 /// Container for open file descriptors and their associated bind addresses.
 pub struct Fds {
     map: HashMap<String, RawFd>,
@@ -192,12 +305,16 @@ where
 
     // Once bound, remove the socket on every outcome, not only after a successful receive.
     let result = (|| {
-        /* sock is created before we change user, need to give permission */
+        // `0600`, not the `0666` pingora uses here. That mode predates any check on the peer: this
+        // socket accepts one connection and reads the descriptors off it, so before, any account on
+        // the host could `connect()` to a receiving end and occupy the handover it was not part of.
+        // The peer must be the same account (or root) twice over: by the file's permission, and by
+        // the kernel's own word about who connected (see `peer_may_send`).
         stat::fchmodat(
             // SAFETY: AT_FDCWD is the POSIX current-directory sentinel, not an owned fd.
             unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) },
             path,
-            stat::Mode::from_bits_truncate(0o666),
+            stat::Mode::from_bits_truncate(0o600),
             stat::FchmodatFlags::FollowSymlink,
         )?;
 
@@ -211,27 +328,93 @@ where
         // upgrade waits here too), and without this the operator sees nothing at all while the
         // predecessor is being waited for.
         let budget = RETRY_INTERVAL * (max_retry as u32 + 1);
+        let deadline = time::Instant::now() + budget;
         info!("Waiting up to {budget:?} for the listening fds from the previous process on {path}");
-        let fd = accept_with_retry_timeout(listen_fd.as_raw_fd(), max_retry).map_err(|e| {
-            // `Bootstrap failed on error: EAGAIN` was the whole story: an errno that names neither
-            // who failed nor doing what. The predecessor *is* alive -- orbweb's own preflight read
-            // the pid file and sent it SIGQUIT -- and it sent nothing. A stopped process (SIGSTOP
-            // or SIGTSTP) queues that SIGQUIT instead of running its handler, a predecessor still
-            // draining sends late, and one told to leave by any signal other than SIGQUIT never
-            // sends at all. All three look like this from here, and all three keep serving traffic
-            // while this process refuses to start -- which is the fact to say out loud, once.
-            error!(
-                "No listening fd arrived on {path} within {budget:?} of waiting: {e} -- the \
-                 previous process is alive but is not sending: stopped (SIGSTOP/SIGTSTP queues the \
-                 SIGQUIT it was sent), still draining, or told to leave with a signal other than \
-                 SIGQUIT. It keeps serving meanwhile; this process will not start."
-            );
-            e
-        })?;
-        // SAFETY: accept returned a new descriptor with no other owner.
-        let conn = unsafe { OwnedFd::from_raw_fd(fd) };
 
-        receive_rights(conn.as_raw_fd(), payload)
+        // SAFETY: geteuid(2) takes nothing and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        let mut last_error: Option<Error> = None;
+        loop {
+            let conn = match accept_transfer(listen_fd.as_raw_fd(), deadline) {
+                Ok(Some(conn)) => conn,
+                Ok(None) => break,
+                Err(e) => {
+                    last_error = Some(e);
+                    break;
+                }
+            };
+
+            // Identity first: a peer we would not hand sockets to is turned away before it is asked
+            // for anything, and before any descriptor it sent is taken ownership of.
+            let peer = match peer_id(conn.as_raw_fd()) {
+                Ok(peer) => peer,
+                Err(e) => {
+                    warn!("Cannot read the peer credentials of a connection to {path}: {e}; refusing it");
+                    last_error = Some(e);
+                    continue;
+                }
+            };
+            if !peer_may_send(peer) {
+                error!(
+                    "Refusing a handover connection on {path} from pid {} uid {}: this process is \
+                     uid {euid}, and listening sockets only move between processes of the same \
+                     account (or root). That peer is not this orbweb's successor; still waiting for \
+                     the one that is.",
+                    peer.pid, peer.uid
+                );
+                last_error = Some(Errno::EACCES);
+                continue;
+            }
+
+            // A peer that connects and stays silent gets one bounded attempt, then the listener
+            // keeps listening: the real predecessor may well be the next connection.
+            let attempt_deadline = deadline.min(time::Instant::now() + TRANSFER_ATTEMPT);
+            let outcome = match wait_readable(conn.as_raw_fd(), attempt_deadline) {
+                Ok(true) => receive_rights(conn.as_raw_fd(), payload),
+                Ok(false) => Err(Errno::ETIMEDOUT),
+                Err(e) => Err(e),
+            };
+            match outcome {
+                Ok((fds, bytes)) if fds.is_empty() && bytes == 0 => {
+                    warn!(
+                        "pid {} uid {} connected to {path} and hung up without sending descriptors",
+                        peer.pid, peer.uid
+                    );
+                    last_error = Some(Errno::ECONNRESET);
+                }
+                Ok(ok) => return Ok(ok),
+                Err(e) => {
+                    warn!(
+                        "Handover attempt from pid {} uid {} on {path} failed: {e}; still waiting \
+                         for the previous process",
+                        peer.pid, peer.uid
+                    );
+                    last_error = Some(e);
+                }
+            }
+        }
+
+        // `Bootstrap failed on error: EAGAIN` was the whole story: an errno that names neither
+        // who failed nor doing what. The predecessor *is* alive -- orbweb's own preflight read
+        // the pid file and sent it SIGQUIT -- and it sent nothing. A stopped process (SIGSTOP
+        // or SIGTSTP) queues that SIGQUIT instead of running its handler, a predecessor still
+        // draining sends late, and one told to leave by any signal other than SIGQUIT never
+        // sends at all. All three look like this from here, and all three keep serving traffic
+        // while this process refuses to start -- which is the fact to say out loud, once.
+        let e = match last_error {
+            Some(e) => {
+                error!("The last handover attempt on {path} failed: {e}");
+                e
+            }
+            None => Errno::EAGAIN,
+        };
+        error!(
+            "No listening fd arrived on {path} within {budget:?} of waiting: {e} -- the \
+             previous process is alive but is not sending: stopped (SIGSTOP/SIGTSTP queues the \
+             SIGQUIT it was sent), still draining, or told to leave with a signal other than \
+             SIGQUIT. It keeps serving meanwhile; this process will not start."
+        );
+        Err(e)
     })();
     drop(listen_fd);
     if let Err(e) = nix::unistd::unlink(path) {
@@ -321,41 +504,74 @@ const MAX_RETRY: usize = 5;
 #[cfg(target_os = "linux")]
 const RETRY_INTERVAL: time::Duration = time::Duration::from_secs(1);
 
+/// The next connection on the transfer listener, or `None` once `deadline` has passed.
+///
+/// The accepted socket is `SOCK_NONBLOCK`: everything read from it afterwards is bounded by a
+/// deadline, so a peer that connects and never sends holds nothing open. The old code accepted a
+/// blocking socket and called a blocking `recvmsg` on it, which meant one `connect()` from any
+/// account the `0666` socket let in was enough to stall an upgrade indefinitely.
 #[cfg(target_os = "linux")]
-fn accept_with_retry_timeout(listen_fd: i32, max_retry: usize) -> Result<i32, Error> {
-    let mut retried = 0;
+fn accept_transfer(listen_fd: RawFd, deadline: time::Instant) -> Result<Option<OwnedFd>, Error> {
+    let mut said_waiting = false;
     loop {
-        match socket::accept4(listen_fd, SockFlag::SOCK_CLOEXEC) {
-            Ok(fd) => return Ok(fd),
+        match socket::accept4(listen_fd, SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK) {
+            // SAFETY: accept returned a new descriptor with no other owner.
+            Ok(fd) => return Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
+            Err(e) if e == Errno::EAGAIN || e == Errno::EWOULDBLOCK => {
+                if time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                if !said_waiting {
+                    // The normal state of this listener while the old process has not handed over
+                    // yet: `--upgrade` binds and accepts before the predecessor is told to send, so
+                    // "nothing has arrived" is what waiting looks like, and a successful upgrade
+                    // waits here too. The failure an operator needs is the terminal one, and it is
+                    // not lost: `None` ends the wait, which `load_fds`' caller writes as
+                    // `Bootstrap failed on error: …, exiting.` before `exit(1)`
+                    // (`bootstrap_services.rs`). Measured: 16 of these in 24 hours on a host whose
+                    // upgrades all succeeded.
+                    debug!("No incoming socket transfer, waiting for the previous process to connect");
+                    said_waiting = true;
+                }
+                thread::sleep(time::Duration::from_millis(100));
+            }
             Err(e) => {
-                if retried > max_retry {
-                    return Err(e);
-                }
-                match e {
-                    Errno::EAGAIN => {
-                        // The normal state of this listener while the old process has not handed
-                        // over yet: `--upgrade` binds and accepts before the predecessor is told to
-                        // send, so "nothing arrived this second" is what waiting looks like, and it
-                        // is said once per second for five seconds on every successful upgrade. The
-                        // failure an operator needs is the terminal one, and it is not lost: giving
-                        // up returns `Err`, which `load_fds`' caller writes as
-                        // `Bootstrap failed on error: …, exiting.` before `exit(1)`
-                        // (`bootstrap_services.rs`). Measured: 16 of these in 24 hours on a host
-                        // whose upgrades all succeeded.
-                        debug!("No incoming socket transfer, sleep {RETRY_INTERVAL:?} and try again");
-                        retried += 1;
-                        thread::sleep(RETRY_INTERVAL);
-                    }
-                    _ => {
-                        // A real error on the handover socket, and this attempt is the last one
-                        // this arm will make: `Err` goes to `load_fds`, which reports and exits.
-                        error!("Error accepting socket transfer: {e}");
-                        return Err(e);
-                    }
-                }
+                // A real error on the handover socket. `load_fds` reports it and the process exits.
+                error!("Error accepting socket transfer: {e}");
+                return Err(e);
             }
         }
     }
+}
+
+/// Refuse to hand listening sockets to whoever happens to hold the transfer name.
+///
+/// The name is only a path: between the successor's preflight and this `connect()` it can have been
+/// taken by another process, and a predecessor that hands its listeners to that process has just put
+/// a stranger in front of its clients. `SO_PEERCRED` is the kernel's answer to who is actually on the
+/// other end, so it is asked after `connect()` succeeds and before a single descriptor is sent.
+///
+/// Refusing is the safe half: the caller keeps serving, the successor waits out its own budget and
+/// exits non-zero, and the operator gets two messages that name the peer instead of a silent swap
+/// onto an endpoint that cannot terminate their TLS.
+#[cfg(target_os = "linux")]
+fn trust_connected_peer<P>(conn: RawFd, path: &P) -> Result<PeerId, Error>
+where
+    P: ?Sized + std::fmt::Display,
+{
+    let peer = peer_id(conn)?;
+    if peer_may_receive(peer) {
+        return Ok(peer);
+    }
+    // SAFETY: geteuid(2) takes nothing and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    error!(
+        "Refusing to send listening fds to the process holding {path} (pid {} uid {}): this process \
+         is uid {euid}, and sockets only move between processes of the same account (or root). That \
+         name was taken by someone else; nothing was sent and this process keeps serving.",
+        peer.pid, peer.uid
+    );
+    Err(Errno::EACCES)
 }
 
 #[cfg(target_os = "linux")]
@@ -423,6 +639,10 @@ where
 
     let result = match conn_result {
         Ok(_) => {
+            if let Err(e) = trust_connected_peer(send_fd.as_raw_fd(), path) {
+                drop(send_fd);
+                return Err(e);
+            }
             let io_vec = [IoSlice::new(payload); 1];
             let scm = socket::ControlMessage::ScmRights(fds.as_slice());
             let cmsg = [scm; 1];
@@ -839,6 +1059,164 @@ mod tests {
             "Expected less than 4 seconds, got {:?}",
             elapsed
         );
+    }
+
+    /// The rule the two ends apply to each other, without needing a second process to hide behind.
+    #[test]
+    fn the_identity_policy_names_the_same_account_and_root() {
+        init_log();
+        // SAFETY: geteuid(2) and getegid(2) take nothing and always succeed.
+        let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let me = PeerId {
+            pid: std::process::id(),
+            uid: euid,
+            gid: egid,
+        };
+        let root = PeerId { uid: 0, ..me };
+        let other = PeerId {
+            uid: euid + 1,
+            ..me
+        };
+        assert!(
+            peer_may_send(me) && peer_may_receive(me),
+            "the handover is between two processes of this account"
+        );
+        assert!(
+            peer_may_send(root) && peer_may_receive(root),
+            "a root peer could take the descriptors by other means already"
+        );
+        assert!(
+            !peer_may_send(other),
+            "another account is a stranger, whatever it claims to be running"
+        );
+        // The one asymmetry: a root process may still hand its listeners to a successor it cannot
+        // otherwise vouch for, because root is already privileged over that successor's descriptors.
+        assert_eq!(
+            peer_may_receive(other),
+            euid == 0,
+            "only a root sender may hand over across accounts"
+        );
+    }
+
+    #[test]
+    fn a_connected_pair_reports_the_peers_identity() {
+        init_log();
+        use std::os::unix::net::UnixStream;
+
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let peer = peer_id(mine.as_raw_fd()).expect("SO_PEERCRED on a connected unix stream");
+        // SAFETY: geteuid(2) takes nothing and always succeeds.
+        assert_eq!(peer.uid, unsafe { libc::geteuid() });
+        assert_eq!(peer.pid, std::process::id());
+        assert!(peer_may_send(peer));
+        drop(theirs);
+    }
+
+    /// A peer that connects and stays silent used to be enough to stall an upgrade forever: the
+    /// accepted socket was blocking and the `recvmsg` on it never returned. It now costs one
+    /// attempt, and the real predecessor still gets through.
+    #[test]
+    fn a_silent_peer_costs_one_attempt_and_the_real_sender_still_arrives() {
+        init_log();
+        use std::os::unix::net::UnixStream;
+
+        const SOCK: &str = "/tmp/pingora_fds_silent.sock";
+        let dumb_fd = socket::socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::empty(),
+            None,
+        )
+        .unwrap();
+
+        let receiver = thread::spawn(|| {
+            let mut buf: [u8; 32] = [0; 32];
+            get_fds_from(SOCK, &mut buf, Some(4)).map(|(fds, bytes)| (fds.len(), bytes))
+        });
+        wait_for_socket(SOCK);
+
+        // Occupy the first accept with a peer that says nothing at all, then play the predecessor.
+        let junk = UnixStream::connect(SOCK).expect("the receiving end takes the probe");
+        let buf: [u8; 32] = [7; 32];
+        let sent = send_fds_to(vec![dumb_fd.as_raw_fd()], &buf, SOCK, Some(6));
+        assert!(
+            sent.is_ok(),
+            "the predecessor must not be refused by a probe in the way: {sent:?}"
+        );
+
+        let got = receiver
+            .join()
+            .unwrap()
+            .expect("the descriptors arrive once the silent peer is given up on");
+        assert_eq!(got, (1, 32));
+        drop(junk);
+    }
+
+    /// A peer that connects and hangs up is the same story: the wait continues, and the budget still
+    /// ends it rather than hanging.
+    #[test]
+    fn a_peer_that_hangs_up_does_not_end_the_wait() {
+        init_log();
+        use std::os::unix::net::UnixStream;
+
+        const SOCK: &str = "/tmp/pingora_fds_hangup.sock";
+        let dumb_fd = socket::socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::empty(),
+            None,
+        )
+        .unwrap();
+
+        let receiver = thread::spawn(|| {
+            let mut buf: [u8; 32] = [0; 32];
+            get_fds_from(SOCK, &mut buf, Some(4)).map(|(fds, _)| fds.len())
+        });
+        wait_for_socket(SOCK);
+        drop(
+            UnixStream::connect(SOCK).expect("the receiving end takes the probe and we say nothing"),
+        );
+
+        let buf: [u8; 32] = [9; 32];
+        send_fds_to(vec![dumb_fd.as_raw_fd()], &buf, SOCK, Some(6)).unwrap();
+        assert_eq!(receiver.join().unwrap().unwrap(), 1);
+    }
+
+    /// With nothing but silent peers, the wait still ends: bounded by the same budget as before.
+    #[test]
+    fn silent_peers_alone_still_give_up_within_the_budget() {
+        init_log();
+        use std::os::unix::net::UnixStream;
+
+        const SOCK: &str = "/tmp/pingora_fds_silent_only.sock";
+        let receiver = thread::spawn(|| {
+            let mut buf: [u8; 8] = [0; 8];
+            get_fds_from(SOCK, &mut buf, Some(1)).is_err()
+        });
+        wait_for_socket(SOCK);
+        let junk = UnixStream::connect(SOCK).unwrap();
+
+        let start = time::Instant::now();
+        assert!(receiver.join().unwrap(), "a silent peer is not a handover");
+        assert!(
+            start.elapsed() < time::Duration::from_secs(4),
+            "the wait outlived its budget: {:?}",
+            start.elapsed()
+        );
+        drop(junk);
+    }
+
+    /// The receiving end unlinks the path and binds it, so "the file is back" is the signal that
+    /// waiting for a connection means anything at all yet.
+    fn wait_for_socket(path: &str) {
+        let start = time::Instant::now();
+        while !std::path::Path::new(path).exists() {
+            assert!(
+                start.elapsed() < time::Duration::from_secs(5),
+                "the receiving end never bound {path}"
+            );
+            thread::sleep(time::Duration::from_millis(20));
+        }
     }
 }
 

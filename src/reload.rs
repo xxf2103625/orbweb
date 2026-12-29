@@ -2415,6 +2415,36 @@ pub fn check_upgrade_sock(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Is the handover socket sitting somewhere any account on the host may create files?
+///
+/// The successor unlinks the path and binds it, so the window is on the sending side: between the
+/// predecessor deciding to hand over and its `connect()`, whoever can create files in that directory
+/// can own the name. The transfer now asks the kernel who is on the other end of the connection and
+/// refuses a peer from another account, so taking the name no longer buys a stranger the listening
+/// sockets -- it buys a *failed* upgrade, which is the other half of why the directory matters: a
+/// handover that fails on a name collision is an outage the operator has to notice and retry.
+///
+/// `0o002` is the whole test; the sticky bit does not help here, since it protects existing files
+/// from being removed by others, not new ones from being created.
+pub fn upgrade_sock_exposure(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let mode = std::fs::metadata(dir).ok()?.mode();
+    if mode & 0o002 == 0 {
+        return None;
+    }
+    Some(format!(
+        "server.upgrade_sock: {} sits in {}, which any account may write to (mode {:o}): another \
+         account can take that name first, and the handover is then refused rather than hijacked, so \
+         the upgrade fails and must be retried; put the socket in a directory only the service \
+         account writes to",
+        path.display(),
+        dir.display(),
+        mode & 0o7777
+    ))
+}
+
 /// The lock that keeps two handovers apart: the socket path with `.lock` next to it.
 pub fn upgrade_lock_path(sock: &Path) -> PathBuf {
     let mut name = sock.as_os_str().to_os_string();
@@ -2607,6 +2637,99 @@ mod tests {
             check_upgrade_sock(&long).is_err(),
             "a path that cannot fit in a sockaddr_un is refused"
         );
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    #[test]
+    fn a_handover_socket_anyone_can_create_is_said_out_loud() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("orbweb-upgrade-exposure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let sock = dir.join("orbweb.sock");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private dir");
+        assert_eq!(
+            upgrade_sock_exposure(&sock),
+            None,
+            "a directory only the service account writes to is the shape we ask for"
+        );
+
+        // `/tmp`-shaped: any account may create the name here, so any account can be the one the
+        // predecessor connects to. That is now refused rather than fatal, but it still costs an
+        // upgrade, and this is the sentence that tells the operator to move the socket.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777))
+            .expect("world-writable dir");
+        let warning =
+            upgrade_sock_exposure(&sock).expect("a world-writable directory is a warning");
+        assert!(
+            warning.contains("any account may write to") && warning.contains("1777"),
+            "the warning has to name the directory and its mode: {warning}"
+        );
+
+        // A bare name has no directory of its own to judge.
+        assert!(upgrade_sock_exposure(Path::new("orbweb.sock")).is_none());
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// The receiving end used to take one connection and then block reading descriptors off it, and
+    /// it set the socket to `0666` while doing so -- so any local process that merely *connected*
+    /// owned the handover, and the real predecessor got nothing. A silent peer now costs one bounded
+    /// attempt and the descriptors still arrive.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_silent_peer_does_not_own_the_handover() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        let dir = std::env::temp_dir().join(format!("orbweb-silent-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("orbweb.sock").to_string_lossy().into_owned();
+
+        let (_keep_peer, keep) = UnixStream::pair().expect("socketpair to hand over");
+        let held = keep.as_raw_fd();
+        let receive_path = path.clone();
+        let receiver = std::thread::spawn(move || {
+            let mut fds = pingora::server::Fds::new();
+            let arrived = fds.get_from_sock(receive_path.as_str()).is_ok();
+            (arrived, fds)
+        });
+
+        let started = std::time::Instant::now();
+        while !std::path::Path::new(&path).exists() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the receiving end never bound the socket"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777,
+            0o600,
+            "the transfer socket must not be reachable by other accounts"
+        );
+
+        // The peer that says nothing, then the predecessor that has the descriptors.
+        let silent = UnixStream::connect(&path).expect("connect a silent peer");
+        let mut out = pingora::server::Fds::new();
+        out.add("127.0.0.1:80".to_string(), held);
+        out.send_to_sock(path.as_str())
+            .expect("the send is not refused by a probe in the way");
+
+        let (arrived, fds) = receiver.join().expect("the receiving end finished");
+        assert!(
+            arrived,
+            "a peer that connects and stays silent must not end the handover"
+        );
+        let received = *fds.get("127.0.0.1:80").expect("the descriptor arrived");
+        // `Fds` does not close on drop, and the descriptor is ours to return.
+        drop(unsafe { OwnedFd::from_raw_fd(received) });
+        drop(silent);
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 

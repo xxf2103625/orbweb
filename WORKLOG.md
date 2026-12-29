@@ -2353,3 +2353,89 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   `9 site(s), 4 upstream(s), 2 listener(s): configuration is valid`(与改前同一组数);只动注释与空行,
   语义没变,所以不 reload。`service=active`,`443(book) 200`、`80(book) 301`、`443(admin /ui/) 200`。
   编辑前把三份文件抄进一个 700 权限的目录,`check` 过了才删那份抄本。
+
+---
+
+### 6.100 fd 交接终于看清对面是谁:两端 `SO_PEERCRED`、接收口 0600、哑对端占不住交接
+
+- **起因**:`docs/11` 的已知限制里挂着「fd 交接缺少可信对端认证」已经好几轮。动手前先核了一遍历史:
+  `git log -S 'SO_PEERCRED' --all` 只命中 `docs/11`、`WORKLOG.md` 与整改文档 —— **代码里从来没有过对端
+  认证**,`transfer_fd/mod.rs` 的变更史(`1e904ee` 引入补丁、`b8d50fb`、`4048eef`、`6dbeb16`)也没有。
+  顺带查到 `3e7e9bb`(12-28 23:54)把整改清单里那一条连方案带验收一起删了,提交说明只有
+  "remove excluded handover remediation item",没写理由;删掉的条目在仓库里已无踪影,所以本轮只把
+  事做掉,不去复原那张表。
+- **原来的洞有多大**(读代码得到,不是猜):
+  1. 接收口 bind 之后 `fchmodat(..., 0o666)` —— 本机**任何账号**都能 `connect()` 上来;
+  2. accept 出来的是**阻塞** fd,直接 `receive_rights()` 读 fd —— 一个连上来不发一个比特的进程就把这次
+     交接**永久占住**,前手的监听 fd 排在 accept 队列里永远进不来;
+  3. 于是「谁先连上谁拿到全部监听 fd」,而接收端只 accept 一次。
+  三条合起来不需要任何凭据:抢在接棒者之前 connect 的那个进程拿到 80/443 的监听 fd,或者干脆让这次
+  升级永远完不成。
+- **改了什么**(四处,前四处都在 `vendor/pingora-core/src/server/transfer_fd/mod.rs`,这个文件本来就是
+  本项目打过补丁的 vendor 文件):
+  1. `peer_id(fd)` = `getsockopt(SOL_SOCKET, SO_PEERCRED)`(内核在 `connect()` 时填的,冒充不了)+
+     两条策略:`peer_may_send`(对端 uid == 自己或为 0)、`peer_may_receive`(再加一条「我自己是 root」)。
+  2. 接收端 `0666` → `0600`;accept 改 `accept4(SOCK_CLOEXEC|SOCK_NONBLOCK)`,每个对端一次
+     `TRANSFER_ATTEMPT = 2s` 的有期限读(`wait_readable`,`poll` 遇 `EINTR` 续跑),**拒绝与超时都回到
+     accept** 等下一个;总预算仍是 `RETRY_INTERVAL * (max_retry + 1)` = 6 s,终态那句
+     `No listening fd arrived on …` 原文不动(WORKLOG 6.95 与运维口径引用它),只在它前面补一条点名
+     最后一次尝试的 `error!`。空体挂断记成 `ECONNRESET` 继续等,不再当成致命错误。
+  3. 发送端新增 `trust_connected_peer`,在 `sendmsg` **之前**看对面是谁:账号不对就一个 fd 都不发、
+     返回 `EACCES`。pingora 的调用方(`server/mod.rs:314`)拿到错误打
+     `Unable to send listener sockets to new process …; continuing to serve` 回到 Running —— 旧进程继续
+     服务,新进程等满预算退非零,失败方向是安全的。
+  4. `reload::upgrade_sock_exposure(path)`:父目录 `mode & 0o002 != 0` 时给一句话(含八进制 mode),
+     `cmd_check` 打印、`cmd_run` 记 `warn`。**不放 `Config::validate`**:那条路每个单测和每次 reload 都走,
+     默认 `/tmp` 是 `01777` 必然触发,会打破 `src/router.rs:1354,1368,1382,1427` 四条
+     `assert_eq!(warnings.len(), 1)`,而且每次 reload 重复一遍。
+- **为什么不加口令、不比 exe、不加开关**:交接天生发生在**两个不同的二进制**之间(`--upgrade` 的意义就是
+  换二进制),所以「和我是同一个文件」不能当判据;共享口令对同账号攻击者毫无作用(同账号本来就读得到入口
+  配置里的管理口令与全部私钥),对不同账号又不如内核 uid 可靠。`peer_may_send` 只证明「同账号或 root」,
+  同账号里的两个进程区分不了 —— 这一条写进 `docs/11` 的已知限制,不当已解决卖。
+- **一个值得单独记的坑**:策略最初写成 `peer.uid == euid || peer.uid == 0 || euid == 0`。第三条在
+  **接收侧**正好把检查关掉 —— 容器里接收端就是 root,uid 65534 的邻居照样被放行,夹具那条断言就是这么
+  挂出来的。现在收发拆开:接收侧**没有** `euid == 0` 臂(名字不再私有时,它是唯一还剩的闸,加上这条臂
+  等于把检查用在它唯一管用的场合关掉);发送侧保留(服务账号在跑、操作者 `sudo orbweb run --upgrade`
+  这一种合法形状,文件权限本来就表达不了 —— 后继的 0600 口会把服务账号的 `connect()` 挡在外面)。
+- **混合版本仍能交接**:新接收端只要求同 uid(老发送端满足),新发送端只要求同 uid(老接收端满足)。
+  这可以回答 `docs/05` 那句「其他版本的交接协议与兼容边界仍须由集成方确认」里「认证」这一半。
+- **验证**(数字都来自实跑输出):
+  - macOS:`cargo fmt --check` 过;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings`
+    过;`cargo test --offline --locked` **379 passed / 0 failed**(改前基线 378,新增
+    `reload::tests::a_handover_socket_anyone_can_create_is_said_out_loud`)。
+  - Linux 容器(arm64,10 核,`CARGO_TARGET_DIR` 指数据卷)里先 `rustup component add clippy` —— 镜像没装,
+    而 `cfg(target_os = "linux")` 的代码**只有在这台机器上才编得到**,macOS 那遍 clippy 根本看不见这些行。
+    `cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 过(它抓到新单测里一个多余的
+    `mut`);`cargo test --offline --locked --bin orbweb` **382 passed / 0 failed**,含新增
+    `reload::tests::a_silent_peer_does_not_own_the_handover` —— 起接收端、断言那个名字是 `0600`、连上去一个
+    字节不发、真发送方 `send_to_sock`、断言 fd 真的到达。
+  - vendor 那 19 条测试跑不了是工具限制不是代码问题:`cargo test -p pingora-core` 被 cargo 拒
+    ("requires dev-dependencies and is not a package of this workspace"),dev-deps 里 criterion/hyper/h2/
+    env_logger 也不在离线缓存。所以把这个模块(它不引 `crate::` 任何东西,自包含)在容器里抽成临时 crate
+    跑:**19 passed / 0 failed**,其中本轮新写的 5 条是
+    `the_identity_policy_names_the_same_account_and_root`、`a_connected_pair_reports_the_peers_identity`、
+    `a_silent_peer_costs_one_attempt_and_the_real_sender_still_arrives`、
+    `a_peer_that_hangs_up_does_not_end_the_wait`、`silent_peers_alone_still_give_up_within_the_budget`。
+    跑的是同一份源码的副本,唯一改动是把 `init_log()` 里那行 `env_logger::builder()…try_init()` 注释掉
+    (离线缓存里没有 env_logger),断言不读日志。跑完删掉临时 crate。同一份副本上再跑 clippy:本轮自己写的
+    5 处 `Errno::X.into()` 是空转换(`nix::Error` 就是 `Errno` 的别名),而这个文件原本 19 处错误全直接写
+    `Err(Errno::EINVAL)`,所以那 5 处已改成同一种写法;改完剩两条警告都在没动过的上游代码上
+    (`Fds::new` 缺 `Default`、一处 `%` 可以写成 `.is_multiple_of()`)。工作区的 clippy 不吹 vendor
+    (path 依赖不是 workspace 成员),所以这几条平时看不见。
+  - `deploy/ci_e2e.py` 十行全绿,新增那行 `a peer of another account is refused by SO_PEERCRED and the
+    handover continues`:先断言交接 socket 是 `0600`,再**故意** `chmod` 成 `0666`、目录 `0711`(让被测的
+    是凭据而不是文件权限),fork 一个 `setgid/setuid(65534)` 的子进程连上去(连不上算夹具自己失败),
+    断言后继日志里出现 `Refusing a handover connection`、前手日志里出现 `listener sockets sent`、两代交接
+    照常完成、两个业务口仍 `200 origin-a/origin-b`。非 root 环境走另一支:同账号哑对端占不住交接,且
+    **不该**出现拒绝行(别把合法前手挡掉)。
+  - 夹具返工两轮,教训记一下:第一轮断言方向写反(子进程 0 = 邻居被拒 = 好事,却断成要求非 0);第二轮
+    跑的是**没重编**的旧二进制(还带着 `euid == 0` 那一臂),于是「没拒绝」被测成了「拒绝」。`cargo test
+    --bin orbweb` 产出的是测试二进制,`ci_e2e.py` 用的 `target/debug/orbweb` 要单独 `cargo build`。
+- **没跑**:部署机真机交接(本轮只在 Linux 容器);`tmp/upgrade_check.sh` 那套交接期间打流没跑 —— 本轮动的
+  是身份与阻塞,不是打流路径,那 55 项的历史数字仍按历史算。
+- **口径同步**:`docs/01`(能力表那行)、`docs/02` §升级与重启、`docs/03` `upgrade_sock` 行、
+  `docs/05` 安全须知 + 升级一节 + `upgrade_sock` 说明、`docs/06` 端到端表、`docs/11`(M2 行、验证方案
+  「升级」行、已知限制两条)、`conf/orbweb.yaml` 与 `deploy/orbweb.yaml` 的注释。`conf/orbweb.yaml` 仍指
+  `/tmp/orbweb.sock`(开发机上非 root 建不了 `/run`),所以开发机每次 `check`/启动会看到那条警告 —— 这是
+  故意的:`/tmp` 里名字确实可能被别人先建走;`deploy/orbweb.yaml` 改指 `/run/orbweb.sock`(容器里 root,
+  `/run` 只有 root 可写,不警告)。
