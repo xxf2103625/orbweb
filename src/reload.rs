@@ -1473,9 +1473,12 @@ impl Applier {
             PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let written = write_probe(&probe, text).map_err(|e| {
+            // Not `<entry>.probe`: the real name carries this pid and a sequence number, and by the
+            // time anybody reads the error the file is deleted either way. What failed is writing
+            // *next to* the entry file, so name the file the operator has and say what is missing.
             vec![format!(
-                "cannot write {}: {e}",
-                self.path.with_extension("probe").display()
+                "cannot write a validation probe next to {}: {e}",
+                self.path.display()
             )]
         });
         let parsed = match written {
@@ -3772,6 +3775,32 @@ sites:
         assert!(
             !applier.config_changed(),
             "so validating a configuration is not a pending change"
+        );
+    }
+
+    /// 写不下去 probe 时,报错要点名运维手上那个入口文件 —— 真实的 probe 名字带着 pid 和序号,而且
+    /// 报错读到时早删了,让人去 `ls` 一个不存在的文件只是白费时间。
+    #[test]
+    fn a_probe_that_cannot_be_written_names_the_entry_file() {
+        // SAFETY: geteuid(2) takes nothing and always succeeds.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root 不看目录权限,这里根本写不失败
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Dir::new("probefail");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).expect("write");
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o500))
+            .expect("read-only dir");
+        let errors = applier(&path).check_text(&body("cannot be validated"));
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))
+            .expect("writable again");
+        let text = errors.join("; ");
+        assert!(
+            text.contains("validation probe")
+                && text.contains("orbweb.yaml")
+                && !text.contains(".probe"),
+            "the error has to name the file the operator has: {text}"
         );
     }
 

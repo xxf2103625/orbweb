@@ -5,9 +5,9 @@
 # 这份是参考件,不是可跑实例:后端地址用的是文档段地址,日志与缓存目录要自己换成能写的路径。
 #
 # 路径有两种基准:`include`、`root`/`alias`/`index`/`fallback`、`basic_auth.file`、
-# `upstreams.*.ca_file`、`server.mime_types`、`listen[].tls.*` 按**所在文件**的目录解析;
-# `sites[].tls.*`、日志、缓存目录、`pid_file` 这些按**进程的当前目录**解析。
-# 所以本文件假定在仓库根目录跑 check。
+# `upstreams.*.ca_file`、`server.mime_types`、`listen[].tls.*`、`sites[].tls.*` 按**所在文件**的目录
+# 解析;日志与缓存目录、`pid_file`、`upgrade_sock` 按**进程的当前目录**解析(本文件里这些都写绝对路径,
+# 所以从哪个目录跑 check 都一样)。
 
 include: [conf.d]                       # 分片目录或文件,按写出的顺序合并;同名顶层键后者覆盖前者
 
@@ -230,10 +230,9 @@ sites:
     server_names: [demo.local]          # 名字要落在证书里
     listen: [web-tls]
     tls:
-      # 站点证书的相对路径按进程当前目录解析(与上面监听口那条不同,已知不一致),
-      # 所以这里写成从仓库根目录能读到的路径;不写 tls 就用监听口那张。
-      cert: conf/certs/example.crt
-      key: conf/certs/example.key
+      # 站点证书的相对路径与上面监听口那条同一条规则:按所在文件解析;不写 tls 就用监听口那张。
+      cert: certs/example.crt
+      key: certs/example.key
     locations:
       - path: /
         upstream: full-backend

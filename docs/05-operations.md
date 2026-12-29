@@ -291,7 +291,7 @@ server:
 
 ```text
 [ERROR orbweb::reload] reload failed, keeping the running configuration:
-  cannot write /etc/orbweb/orbweb.probe: Read-only file system (os error 30)
+  cannot write a validation probe next to /etc/orbweb/orbweb.yaml: Read-only file system (os error 30)
 ```
 
 这条依赖在三个地方都会说话,不必等第一次 reload 失败才知道:`check` 与启动都会 warn `<入口文件>: cannot be written (…)`,后面跟着「reload 与 `PUT /config` 都会被拒」;`orbweb reload` 在发信号**之前**自己试写一次,写不进去就退 1(它原来的退出码只表示信号送达,注定被拒的一次也不例外)。Admin API 的 `PUT /config` 要写的是配置文件本身,同一个目录,所以「控制口能改配置」也依赖这一条。`check` 为了这条会写一个 `.orbweb-writable.<pid>` 再删掉,其余只读。
@@ -594,7 +594,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | 证书快到期了却没续上,`GET /certs` 的 `pending.error` 是 `… the CA did not answer within 1m` | CA 连上了却不回话:DNS 切过去被黑洞的地址、吞掉 socket 的出口代理、被压垮的私有 CA。每一次 CA 请求都有期限(单发 60s,两个轮询调用 240s) | 超时算一次失败,进退避(60s 起、封顶 6h),旧证继续服务,`pending.retry_in_secs` 说下一轮什么时候试。要查的是出口网络与 `ca` / `ca_root`,不是配置写法,见 [08-tls-acme.md](08-tls-acme.md) |
 | 启动就报 `listen <id>: bind <addr>: Address already in use` 然后退非零 | 端口被别的进程占着。orbweb 在绑口之前自己逐个试绑,所以不等 pingora 那 30×1s 的重试就报错;`--test`、`--upgrade` 谈不成交接、普通启动三条路都是这一句。`check` 不绑端口,查不出这个 | 停掉占端口的那个进程,或把这一份的 `listen[].addr` 挪开。`--upgrade` 那一支还要确认接棒的二进制与运行中那个**同名**,否则 fd 交接不成(见交接一节)。极窄的竞态(两个实例同一瞬间启动)探针挡不住:输的一方留一行 `Failed to build listeners, exiting:` 后退 1,不会留下占着 pid 文件的僵尸 |
 | `check` 通过但起不来 | 端口占用、证书文件权限、`pid_file` 目录不可写 | 用 `--test`;`ProtectSystem=strict` 下确认路径在 `ReadWritePaths` 里。 |
-| reload 被拒 `cannot write <入口文件>.probe: Read-only file system` 或 `Permission denied` | 配置目录对服务用户不可写:`ProtectSystem=strict` 把 `/etc` 挂成只读,或者目录属主是 root 而进程跑在 `User=orbweb` 下 | 把配置目录加进 `ReadWritePaths` 并让它对服务账号可写(见 systemd 一节)。`check`、启动日志与 `orbweb reload` 的退出码现在都会说出这件事,但测的是**跑这条命令的那个用户**:root 手跑通过,不代表 `User=orbweb` 的服务写得进去 |
+| reload 被拒 `cannot write a validation probe next to <入口文件>: Read-only file system` 或 `Permission denied` | 配置目录对服务用户不可写:`ProtectSystem=strict` 把 `/etc` 挂成只读,或者目录属主是 root 而进程跑在 `User=orbweb` 下 | 把配置目录加进 `ReadWritePaths` 并让它对服务账号可写(见 systemd 一节)。`check`、启动日志与 `orbweb reload` 的退出码现在都会说出这件事,但测的是**跑这条命令的那个用户**:root 手跑通过,不代表 `User=orbweb` 的服务写得进去 |
 | 静态站点全 404,`root` 指向 `/home/...` | unit 的 `ProtectHome=true` 给服务看到的是空的 `/home` | 改 `ProtectHome=read-only`;`check` 会先 warn(见 systemd 一节),确认方式是 `systemctl edit` 加一行 `ProtectHome=false` 再请求一次 |
 | 带 `.`/`..` 段的路径 404,而 nginx 回 200 | orbweb 不规范化点段,逐段拼接时直接拒绝 | 让客户端或前面那层代理先规范化;复现方式 `curl --path-as-is`,见 [04-features.md](04-features.md) 的静态文件 |
 | journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器、CDN 回源连接与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话,或握手做一半就丢连接。pingora 把这些报成 ERROR。`unexpected eof while reading` 那一类实测九成来自 CDN 的回源网段,不是扫描器(见上面「`unexpected eof while reading` 是 CDN 在讲话」)| 客户端侧行为,与业务无关。**默认就已经清静**(见上面「客户端造成的失败不打 ERROR」:客户端撤流默认 `debug` 不打,握手失败停在 `warn` 并按源限流),要再压一层才用 target 阈值:`RUST_LOG='info,pingora_core::services::listening=error'`;`H2 handshake error` 在 `pingora_core::apps`、`Downstream handshake error` 在 `pingora_core::services::listening`,写法同理。运行中也能关:`PUT /log/level {"level":"off","target":"pingora_proxy"}`(不写回配置,重启失效)。别调全局级别,那会连真错误一起丢。**客户端侧那一路已经不用关了**:代理最终错误里来源是下游的(浏览器提前撤流、响应写进已断的连接、请求头没来)由 orbweb 降成 `debug`,行首改成 `Fail to proxy (client side)`;上游与内部错误照旧 `ERROR`。管理页日志页每次切标签页留下的那条 `Client closed H2` 属于前者。请求头都没读完的那种(`while reading request headers`)出自 pingora 读请求那一段,不经过这个钩子,现在也在调用点降成 `WARN`(整类都是客户端侧)。握手失败那一整类还按来源限流:每个地址每分钟只写第一条,其余计数附在下一条上 |

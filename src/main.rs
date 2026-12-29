@@ -248,6 +248,10 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     // `/status` all say that the file on disk is not what is running.
     let (cfg, fell_back) = match Config::load(path) {
         Ok(cfg) => (Arc::new(cfg), None),
+        // `--test` promises one thing: parse the TLS material, bind every listener, exit. Consulting
+        // the snapshot directory is not part of that, and on a broken entry file it buried the parse
+        // error the operator came to read under a second complaint about a missing snapshot.
+        Err(errors) if test => return fail(errors),
         Err(errors) => match reload::load_last_good(path) {
             Ok(good) => {
                 let dir = reload::last_good_dir(path);

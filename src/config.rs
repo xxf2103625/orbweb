@@ -1491,6 +1491,10 @@ impl Config {
             }
             for mut s in parsed.sites {
                 // Filesystem paths in a site resolve against the file that names them.
+                if let Some(tls) = &mut s.tls {
+                    tls.cert = absolutize(&tls.cert, Some(&dir));
+                    tls.key = absolutize(&tls.key, Some(&dir));
+                }
                 if let Some(auth) = &mut s.basic_auth {
                     auth.file = absolutize(&auth.file, Some(&dir));
                 }
@@ -3296,6 +3300,49 @@ sites:\n  - name: site\n    listen: [web]\n    server_names: [example.test]\n   
         ] {
             assert!(!valid_tls_name(invalid), "{invalid}");
         }
+    }
+
+    /// 站点证书的相对路径要和 `listen[].tls` 一样,按「写它的那个文件」解析。以前只有监听口那一侧
+    /// 被 absolutize,站点那一侧按进程当前目录解析 —— 同一份配置里两种基准,生产上证书都写绝对路径
+    /// 所以看不出来,但 `conf/full-example.yaml` 里同一张文件的两种写法就能差出一个 CWD。
+    #[test]
+    fn a_site_certificate_resolves_against_the_file_that_names_it() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("orbweb-site-tls-{nonce}"));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let entry = dir.join("orbweb.yaml");
+        fs::write(
+            &entry,
+            "listen:
+  - id: web
+    addr: 127.0.0.1:18080
+sites:
+  - name: t
+    listen: [web]
+    server_names: [t.test]
+    tls:
+      cert: certs/t.test.crt
+      key: certs/t.test.key
+    locations:
+      - path: /
+        return:
+          status: 200
+",
+        )
+        .expect("write entry file");
+        let cfg = Config::load(&entry).expect("the site loads");
+        let tls = cfg.sites[0].tls.as_ref().expect("the site has tls");
+        assert_eq!(
+            tls.cert,
+            dir.join("certs/t.test.crt"),
+            "the cert resolves against the file that names it: {}",
+            tls.cert.display()
+        );
+        assert_eq!(tls.key, dir.join("certs/t.test.key"));
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 
     /// 类型表最容易被改坏,而它不在 YAML 里:这一条把「指了哪张表、表写坏了、路径写错了、写了空串」

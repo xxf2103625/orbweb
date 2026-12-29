@@ -8,9 +8,10 @@
 - 入口文件就是启动行 `-c` 给的那个,部署机上通常是 `/etc/orbweb/orbweb.yaml`。
 - 入口里的 `include:` 列目录或文件,按写出的顺序合并;同名顶层键后面的覆盖前面的。
 - 相对路径有两种基准。按**所在文件**解析:`include`、`root`/`alias`/`index`/`fallback`、
-  `basic_auth.file`、`upstreams.*.ca_file`、`server.mime_types`、`listen[].tls.cert`/`key`。
-  按**进程当前目录**解析:`sites[].tls.cert`/`key`、日志与缓存目录、`pid_file`、`upgrade_sock`。
-  拿不准就写绝对路径。
+  `basic_auth.file`、`upstreams.*.ca_file`、`server.mime_types`,以及两张证书 ——
+  `listen[].tls.cert`/`key` 与 `sites[].tls.cert`/`key`(2026-12-30 之前站点那一张漏了,按 CWD 解析,
+  同一份配置里两种基准;现在两边同一条规则,见 WORKLOG 6.102)。
+  按**进程当前目录**解析:日志与缓存目录、`pid_file`、`upgrade_sock`。拿不准就写绝对路径。
 - 顶层只有五个键:`server`、`listen`、`upstreams`、`sites`、`limits`,外加 `include`。
 
 ## 怎么改

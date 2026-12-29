@@ -2494,3 +2494,50 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
     两个坑记一下:`stop()` 之后不能再拿那个 Popen 发信号(Python 对已退进程是静默 no-op,于是「前手」根本
     没被冻住,后继直接冷启动、压根不绑交接口);`SIGSTOP` 住的进程收不到信号,`stop()` 的 SIGTERM 会一直排队,
     所以收尾要先 `SIGCONT`。
+
+### 6.102 三件小修:站点证书改按所在文件解析、校验探针的报错不再点名一个不存在的文件、`--test` 不碰快照目录
+
+三件都是之前几轮核查时记下的小口子(在 `TODO.md`「已知未修的小问题」里躺着),形状都是「口径不一致」或
+「报错把人往错的地方指」,单独都不值得一次提交,凑一次一起收掉。
+
+- **站点证书的相对路径按所在文件解析**(`src/config.rs` 的站点循环)。原来 `absolutize` 覆盖了 `include`、
+  `root`/`alias`、`basic_auth.file`、`upstreams.*.ca_file`、`server.mime_types`、`listen[].tls.cert/key`,
+  唯独漏了 `sites[].tls.cert/key` —— 站点那两条按**进程当前目录**解析。于是同一份配置里两种基准:
+  `conf/full-example.yaml` 里监听口那条写 `certs/example.crt` 读得到,站点那条得写 `conf/certs/example.crt`
+  (这条不一致就是写那份实例时实测出来的)。改成站点也 `absolutize`,两边同一条规则。
+  - 这是**行为变化**,不是纯整理:靠 CWD 解析站点相对证书的配置(开发机上从仓库根跑会碰巧对),升级后要
+    按配置文件所在目录重算路径。生产里站点证书都写绝对路径,所以线上无感。
+  - 连带:`conf/full-example.yaml` 站点那两条从 `conf/certs/…` 改回 `certs/…`,那份实例现在整套路径要么
+    绝对要么按所在文件,从哪个目录跑 `check` 都一样(文件头的基准注释照这个改);`docs/03` 站点 `tls` 那格
+    补上基准;`docs/17`「相对路径有两种基准」那张表把两张证书并到一起。
+  - 单测 `config::tests::a_site_certificate_resolves_against_the_file_that_names_it`:临时目录里写一份站点
+    带相对 `tls.cert/key` 的配置,断言 `Config::load` 之后两个路径等于 `临时目录/certs/…`。
+- **校验探针的报错点名运维手上有的文件**(`src/reload.rs::parse_text`)。校验把待解析的文本写到
+  `<入口>.probe.<pid>.<序号>`,报错却说 `cannot write <入口>.probe` —— 那个名字从来不存在,而且报错读到时
+  真探针也早删了,照着 `ls` 只是白费时间。改成 `cannot write a validation probe next to <入口>: <原因>`:
+  真正失败的是「在那个目录里建文件」,所以点名入口文件本身。`docs/05` 两处引用这句报错的地方一起改了。
+  - 单测 `reload::tests::a_probe_that_cannot_be_written_names_the_entry_file`:把配置目录 chmod 0500,
+    `check_text` 的报错里必须有入口文件名、不能有 `.probe`。root 下目录权限挡不住写,这一条自己跳过
+    (容器里就是这一支)。
+- **`--test` 不再读 last-good**(`src/main.rs::cmd_run`)。`--test` 的口径是「解析 TLS 材料、bind 每个监听口,
+  然后退出」,可入口文件解析失败时它还会去翻快照目录,于是运维真正要看的那行解析错误下面跟着一行
+  `<config>.last-good: no complete snapshot: No such file or directory`。加一个 `Err(errors) if test` 的分支
+  直接拿入口文件的报错退非零。写侧本来就不发生(`write_last_good_checked` 在 `bootstrap()` 之后,pingora 对
+  `--test` 直接 `exit(0)`),这次收的是读侧。
+
+**验证**:
+- macOS:`cargo fmt --check` 过;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings`
+  过;`cargo test --offline --locked` **382 passed / 0 failed**(改前 380,新增两条)。
+- `--test` 那一支按 CLI 实跑:`printf 'server: {threads: not a number}' > bad.yaml` 之后
+  `./target/debug/orbweb run -c bad.yaml --test` 只打一行
+  `orbweb: bad.yaml: server.threads: invalid type: string "not a number", expected usize at line 1 column 19`,
+  `exit=1`,配置目录里除了 `bad.yaml` 什么都没留(没有 `bad.last-good/`)。
+- 完整实例那条测试(`configdocs::tests::完整实例通过校验`)第一轮**红了**:`site full-tls: tls:
+  conf/conf/certs/example.crt: No such file` —— 正是这次基准统一的直接证据(实例里站点那两条按旧基准写的),
+  按新基准改回 `certs/…` 之后转绿。
+- Linux 容器:clippy `--all-targets --all-features -- -D warnings` 过;`cargo test --offline --locked --bin orbweb`
+  **385 passed / 0 failed**(改前 383;新增两条里,`a_probe_that_cannot_be_written_names_the_entry_file` 在容器里
+  以 root 跑,自己跳过 —— 目录权限挡不住 root 写)。
+
+**没跑**:部署机真机;`tmp/*_check.sh` 那几套端到端夹具本轮没跑(三处改动都不在它们覆盖的路径上,
+`ci_e2e.py` 用的是绝对路径证书,不受基准统一影响)。

@@ -346,16 +346,14 @@
 
 ### 已知未修的小问题
 
-- `orbweb run --test` 在**入口配置解析失败**时仍会去读 last-good 快照并多打一行 `<config>.last-good: no complete snapshot: No such file or directory`(实测)。`--test` 的口径是「解析 TLS 材料、bind 每个监听口,然后退出」,不该碰配置目录。写侧已经不发生了:
-  `write_last_good_checked` 在 `bootstrap()` 之后,而 pingora 对 `--test` 在 `bootstrap_services.rs:207-209` 直接
-  `exit(0)`,所以配置有效时既不读也不写(2026-12-30 核)。
+- ~~`orbweb run --test` 在入口配置解析失败时还去读 last-good 快照,多打一行 `<config>.last-good: no complete snapshot`~~ —— **已修**(2026-12-30,见 [WORKLOG.md](WORKLOG.md) 6.102):`cmd_run` 在 `test` 时直接用入口文件自己的报错退非零,不再碰快照目录。写侧本来就不发生:`write_last_good_checked` 在 `bootstrap()` 之后,而 pingora 对 `--test` 在 `bootstrap_services.rs:207-209` 直接 `exit(0)`(2026-12-30 核)。
 - `vendor/pingora-core/src/protocols/tls/rustls/server.rs:104` 那句同名 `TLS shutdown failed` 没开日志窗:当前只编 `openssl` feature,该路径不编译,所以先不动。
 - 管理口那几条**需要凭据才会到**的 `refused`(写配置被拒)没开窗:刷不出来,优先级低。
 - 管理口不参与 fd 交接:旧进程排空到一半才放手,交接期间有 3–6 秒登录本身就失败(`src/main.rs:868-870` 等的是 `grace_period + shutdown_drain + 5s` —— 排空改成两段之后公式多了一项,`src/onexit.rs` 的注释同步订正)。socket activation 也**没有**把管理口接进去(`deploy/orbweb.socket` 只管 80/443),普通 restart 之后仍要重登,只是空窗从 3–6 s 缩到 restart 本身那 0.2 s 量级。
 - 管理会话在进程内存里,任何新进程都要重登一次。跨进程会话(共享介质)是独立议题,未排期。
-- 相对路径的基准不一致:`listen[].tls.cert`/`key` 与 `server.mime_types`、`root`/`alias`、`basic_auth.file`、`upstreams.*.ca_file` 一样按**所在文件**解析,但 `sites[].tls.cert`/`key` 按**进程当前目录**解析(2026-12-30 写 `conf/full-example.yaml` 时实测:同一份文件里 `certs/example.crt` 在监听口那条能读到,在站点那条报 `No such file`)。生产里站点证书都写绝对路径所以看不出来,但同一份配置里两种基准会让人写错。要么统一到所在文件,要么在 `check` 里对站点证书也按所在文件解析并给一条 warning。docs/17 与实例的注释目前按实测口径写。
+- ~~相对路径的基准不一致:`sites[].tls.cert`/`key` 按**进程当前目录**解析,而 `listen[].tls.*` 按所在文件~~ —— **已修**(2026-12-30,见 [WORKLOG.md](WORKLOG.md) 6.102):统一到**所在文件**,站点那一侧也走 `absolutize`,与 `include`/`root`/`basic_auth.file`/`listen[].tls` 同一条规则。生产里站点证书都写绝对路径,行为不变;`conf/full-example.yaml` 里站点那两条因此从 `conf/certs/…` 改回 `certs/…`,docs/03 与 docs/17 的基准表同步。**注意**这是行为变化:谁要是靠 CWD 解析站点相对证书(开发机上从仓库根跑),升级后要改成按配置文件算。
 
-- 校验探针的报错与磁盘上的文件名不一致:`reload.rs:1372` 那句把探针说成 `<入口文件>.probe`,实际写出去的是 `<入口文件>.probe.<pid>.<序号>`(`reload.rs:1364`)。排障时照着报错去找那个文件会找不到。docs/05 忠实引用了这句报错,所以改代码时要连它一起改。
+- ~~校验探针的报错与磁盘上的文件名不一致(报错说 `<入口文件>.probe`,实际写的是 `<入口文件>.probe.<pid>.<序号>`)~~ —— **已修**(2026-12-30,见 [WORKLOG.md](WORKLOG.md) 6.102):报错不再报一个具体探针文件名(那名字带 pid 与序号,而且报错读到时已删),改成 `cannot write a validation probe next to <入口文件>: <原因>` —— 失败的原因是那个**目录**不可写,所以点名运维手上有的那个文件。docs/05 引用的两处一起改了,并加一条单测(目录 0500 时断言报错里出现入口文件名、不出现 `.probe`;root 下目录权限挡不住写,那条测试自己跳过)。
 - 已推历史里那几行 `WORKLOG.md` 的本地私有信息(主机别名、公网 IP、`/home/…` 路径):**GitHub 侧已于 2026-12-29 清理,不再追**(2026-12-30 定的口径)。往后只守新行 —— 落笔之后按 AGENTS.md 规则 10 扫一遍。`src/access.rs:543` 里那个 RFC1918 文档段的测试地址会命中扫描正则,属误报。
 - ~~前手被冻住时 `--upgrade` 挂住~~ —— **订正**(2026-12-30 重跑探针):没挂。前手被 `SIGSTOP` 冻住时新进程等满 6 秒自己退非零(退出码 1,`Bootstrap failed on error: EAGAIN, exiting.`),`MAX_RETRY` 那道闸正常生效(收 fd 的监听 fd 带 `SOCK_NONBLOCK`)。真正的问题是那句报错没信息量,已修:等之前一条 `info!` 说在等什么、等多久,失败时一条 `error!` 说清前手活着但没递的三种可能(被冻住 → SIGQUIT 排在队列里 / 还在排空 / 用了 SIGQUIT 以外的信号)以及「前手继续服务、新进程不启动」,见 WORKLOG 6.95。
 - ~~last-good 旧代不回收~~ —— **已修**(2026-12-30,见 [WORKLOG.md](WORKLOG.md) 6.101):快照目录只留**当前代与前一代**,更早的在指针切换之后自动删;目录名里的 pid 还活着的代(别人正在填)不删;写失败那一支自己删掉半成品,不再留一个永远不会被 publish 的目录。`docs/13` C04 的剩下半段(旧格式不自动迁移)照旧 —— 升级后先用有效配置正常启动一次,确认新快照写成功再依赖回退。
