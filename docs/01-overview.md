@@ -29,7 +29,7 @@
 | `/metrics` | 已实现 | Prometheus 文本 + `/healthz`、`/readyz`、运行期调日志级别,见 [10-metrics.md](10-metrics.md) |
 | 响应压缩 | 已实现 | location 级 `gzip` / `brotli` / `zstd` 流式压缩;按客户端 `Accept-Encoding` 协商,静态文件支持 `.gz`、`.br`、`.zst` 预压缩替身。缓存按实际编码隔离,见 [04-features.md](04-features.md) 的响应压缩 |
 | HTTP/3 (QUIC) | 预留 | 首版 HTTP/1.1 + H2 + WebSocket |
-| gRPC(h2 上游) | h2 已验证,gRPC 未验证 | `tmp/h2_check.sh` 覆盖回源 h2,不等于验证了真实 gRPC 的 streaming、取消、deadline 和 trailers;在真实 gRPC 端到端验收之前不作兼容性承诺 |
+| gRPC(h2 上游) | **已验收,但只在 TLS 回源这一条路上** | `tmp/grpc_check.sh`(真 gRPC 帧:长度前缀消息 + trailer 里的 `grpc-status`)九项全绿,并且与「直连后端」的同一套结果逐格相同:unary、服务端流(消息按 120 ms 间隔散开到达,代理不缓冲)、客户端流、双向流锁步、`grpc-status: 5` 与 `grpc-message` 原样透传、`grpc-timeout` 透传、4 MiB 消息、客户端挂断以后端记成被 reset、`retries: 2` 不会把一次调用重放成两次。**两个前提**:回源必须 `tls: true` + `h2: true`(明文后端即使写了 `h2: true` 也还是 h1,gRPC 到明文后端不通);`h2: false` 是静默损坏而不是报错(body 到、`grpc-status` 丢)。下行侧明文口不讲 h2c,客户端要讲 h2 必须走 TLS 口 |
 | OpenAI 兼容 AI API 代理 | 规划,未实现 | 简洁配置 Base URL、凭据和流式转发;配置草案与兼容范围见 [14-ai-api-proxy.md](14-ai-api-proxy.md) |
 
 ## 明确不做的

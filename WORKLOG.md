@@ -2541,3 +2541,54 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 
 **没跑**:部署机真机;`tmp/*_check.sh` 那几套端到端夹具本轮没跑(三处改动都不在它们覆盖的路径上,
 `ci_e2e.py` 用的是绝对路径证书,不受基准统一影响)。
+
+### 6.103 gRPC 真端到端:九项与直连逐格相同,顺带量清三条 h2 边界
+
+`docs/13` 的 D06 挂着「上游 gRPC 未充分验证」,`docs/01` 的能力矩阵因此不敢承诺。这轮补一个真 gRPC
+夹具把它验穿,顺手把 `upstreams.*.h2` 的两条边界量到能写进文档。
+
+**夹具的形状**(`tmp/grpc_check.sh` + `tmp/grpc/backend.mjs` + `tmp/grpc/client.mjs`,零依赖 node):
+gRPC 在线上的全部要求是 HTTP/2 + `content-type: application/grpc` + 5 字节长度前缀的消息 + **trailer
+里的 `grpc-status`**,`node:http2` 三样都做,所以不用引 grpc 库,断言说的就是这一跳本身。后端
+`createSecureServer({allowHTTP1: false})` —— **请求能到达就等于这一跳是 h2**,没有别的解释(照搬
+`tmp/h2_check.sh` 那个「只有回源那一跳会说 h2」的招法)。同一套九项分别打「直连后端」和「经 orbweb」,
+两边结果必须逐格相同,直连那一遍不绿就是夹具自己坏了。
+
+**结果:三轮全绿,每轮 9 条断言,经代理与直连逐格相同。**
+
+- unary:`status=200 echo=hello-grpc trailers={"grpc-status":"0"}` —— trailer 活着穿过了代理。
+- 服务端流:五条消息 120 ms 一条,经代理的到达跨度 `spread_ms=485`,与直连**同一个数** —— 代理不缓冲
+  响应体,不是「最后一起吐出来」。
+- 客户端流:发 5 条,后端数到 5。
+- 双向流**锁步**:客户端发一条、等到回显才发下一条。请求体只要被缓冲就死锁,能过就说明请求体是流式
+  转发的。
+- 后端 `grpc-status: 5` + `grpc-message: not found here` 原样到达,HTTP 侧仍是 200(代理没把应用错误
+  改写成 HTTP 错误)。
+- `grpc-timeout: 5S` 原样到后端(后端把它回读出来)。
+- 4 MiB 消息(gRPC 默认上限那一格)字节数一致。
+- 取消:客户端收到第一条就 `RST_STREAM`,后端日志落下 `"method":"Slow"…"reset":true` —— 挂断传到了
+  上游那一跳,不是只断了下行。
+- **重试不会重放调用**:配置里 `retries: 2` 原样留着,套件共 3 次 unary,后端计数增量正好 3。gRPC 的
+  应用失败也是 HTTP 200,HTTP 层重试会静默把方法执行两遍,所以这一条要单独钉。
+
+**三条边界(都是实测,不是推断)**
+
+1. **明文后端写 `h2: true` 还是 h1**。回源协议是按协商到的 ALPN 选的
+   (`vendor/pingora-proxy/src/lib.rs:512` 的 `is_none_or(|alpn| alpn.get_min_http_version() == 1)`),
+   没有 TLS 就没有 ALPN。h2-only 的明文后端收到 h1 请求行,回一个 SETTINGS 帧,orbweb 侧
+   `Upstream InvalidHTTPHeader … invalid HTTP version`,九项全 502。**gRPC 到明文后端目前不通**,
+   要做得动 vendor 的回源协议选择(对明文对端做 h2 prior knowledge),不是加配置键。
+2. **`h2: false` 是静默损坏,不是报错**。h1 的 trailer pingora 不读(`proxy_cache.rs:757` 自己写着
+   "h1 trailer is not supported yet")。为了把这一条和「TLS 握手被拒」区分开,负向对照指向第三个后端
+   (`--dual`,TLS 上 h1/h2 都接):经它的一元调用 `status=200 echo=null trailers=null` —— 响应和 body
+   都到,只有 `grpc-status` 没了,客户端分不清成功失败。
+3. **明文监听口不收 h2c**。pingora 有 `HttpServerOptions.h2c`,`src/main.rs:760` 那份 options 从默认值
+   填起没动它;把 h2 连接前缀原样发到明文口,回来的是 `HTTP/1.1 400 Bad Request`。`docs/03` 原来那句
+   「明文口…h1 与 h2c 都收」是错的,已订正成只讲 h1。开不开是产品决定,先记 TODO。
+
+**验证**:`./tmp/grpc_check.sh` 连跑三轮 `9 passed, 0 failed`(夹具本身第一轮红了两次:配置文件里的
+相对路径要按配置文件目录写、`res.writeHead` 不能再塞 `:status`,都是夹具的错,不是 orbweb)。
+本轮**没有改 orbweb 的代码**,只改文档口径:`docs/01` 能力矩阵 gRPC 行、`docs/03` 的 `tls.h2` 与
+`upstreams.*.h2` 两格、`docs/06` 端到端表新增一行、`docs/11` 已知限制、`docs/13` D06 结果段、TODO 三条。
+**没跑**:部署机真机(夹具要 node,开发机上跑的);Linux 容器里没 node,这条夹具在容器里跑不了 ——
+要在 CI 化的机器上跑得先装 node 或把后端换成 Go 交叉编译的静态件。

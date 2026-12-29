@@ -166,7 +166,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `tls` | 映射 | 未配 = 明文 | 见下 | 正常重启 |
 | `tls.cert` | 路径 | 未配 = error | 相对所在文件解析;必须存在;`check` 还会用 `TlsSettings::intermediate` 真解析一次。它只回答**不带 SNI** 的连接和它自己 SAN 里的名字,不再替这个 listener 上任何「名字没有证书」的连接兜底 | 正常重启 |
 | `tls.key` | 路径 | 未配 = error | 同上 | 正常重启 |
-| `tls.h2` | bool | `true` | 这个 TLS 口在 ALPN 里给不给 `h2`。给了而客户端不接,自己退回 `http/1.1`;关掉就是只报 `http/1.1`。ALPN 在 ClientHello 里就定了,早于按 SNI 找站点,所以它只能是口上的属性:同一个口上所有站点共用一次协商结果,想让某个站点只走 h1 就给它一个自己的 `tls.h2: false` 的口。明文口没有这个键(没有 ALPN 可谈,h1 与 h2c 都收)。监听口页的「协议」列与「改协议」按钮写的就是它 | 正常重启 |
+| `tls.h2` | bool | `true` | 这个 TLS 口在 ALPN 里给不给 `h2`。给了而客户端不接,自己退回 `http/1.1`;关掉就是只报 `http/1.1`。ALPN 在 ClientHello 里就定了,早于按 SNI 找站点,所以它只能是口上的属性:同一个口上所有站点共用一次协商结果,想让某个站点只走 h1 就给它一个自己的 `tls.h2: false` 的口。明文口没有这个键,而且**明文口只讲 h1**:pingora 的 `HttpServerOptions.h2c`(明文上的 h2 prior knowledge)orbweb 没开,实测把 h2 连接前缀发到明文口得到的是 `HTTP/1.1 400 Bad Request`(`tmp/grpc_check.sh` 把这条钉住了)。要在下行讲 h2 就得给这个口配证书。监听口页的「协议」列与「改协议」按钮写的就是它 | 正常重启 |
 | `threads` | 整数 | 未配 = 摊 `server.threads` | `>= 1`,`0` → error。这个口自己的 worker 线程数:显式值**先从 `server.threads` 的预算里扣掉**,剩下的才摊给没写这个键的口(每人最少 1,所以显式值能把总数顶到预算之上,`check` 会按真实总数比 CPU 配额)。每个口的线程只服务自己那个口的 accept、握手与请求处理,不跨口漂移,所以按活分就对了:`:80` 只做 `redirect_https` 给 1,`:443` 拿剩下全部。监听口页的「线程」列显示的就是它(取 `GET /status`,报在跑的数),「改线程」按钮写的也是它,见 [09-web-ui.md](09-web-ui.md) | 正常重启 |
 | `real_ip_from` | 字符串列表 | 未配 = 谁都不信 | IP、CIDR 或 `all`;无效 → error。列出的对端可以提供 `X-Forwarded-For`。**宽窄不评判,`all` 也不提醒**:谁算代理、信任面铺到多大是运维的决定,`check` 只管能不能解析。后果(按 IP 的 `access:` 与 `key: client_ip` 限速只和这个头一样诚实)写在下面,不每次 reload 复述。见 [04-features.md](04-features.md) 的「客户端地址」 | 热加载 |
 | `connection_read_buffer` | 字节数 | `16k` | 写法同 `parse_byte_size`(`16k`/`64k`/`1m`);`< 1024` 字节 → error;TLS 口上 `< 16k` → warn(一个 TLS 记录就是 16 KiB,比它小就把每条记录拆成几次读)。这是**每条连接**的读缓冲,连接一被 accept 就分配、空闲也占着:pingora 自己的默认 64 KiB 在这里量出来是每条空闲连接 91.3 KiB,16 KiB 是 43.2 KiB,而静态 keepalive 的吞吐在噪声里没动(见 [WORKLOG.md](../WORKLOG.md) 的 6.17)。请求头特别大(几 KiB 的 cookie)或者嫌大缓冲碍事的,都可以在这儿改 | 正常重启 |
@@ -185,7 +185,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `sni` | 字符串 | 未配 | TLS 校验启用时须显式配置有效 DNS 名称;明文连接配置它会告警 | 热加载 |
 | `verify_cert` | bool | `true` | TLS 默认验证证书链与名称;校验启用时须显式配置 `sni`。显式关闭校验不安全,会产生警告 | 热加载 |
 | `ca_file` | 路径 | 未配 = 系统信任根 | 可选的上游 TLS 私有 CA PEM;路径相对声明它的配置文件解析,不可用或无效时拒绝配置 | 热加载 |
-| `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`)。ALPN 只在 TLS 上存在,所以 `tls: false` 时这个开关只是不改行为(`tmp/h2_check.sh` 两种都断言了);后端页的「协议」列会把这种组合标黄,「改协议」按钮写的就是它 | 热加载 |
+| `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`)。ALPN 只在 TLS 上存在,所以 `tls: false` 时这个开关只是不改行为 —— **不是**「明文上讲 h2」:回源协议是按协商到的 ALPN 选的,没有 TLS 就一定是 h1(实测 `tmp/grpc_check.sh`:h2-only 的明文后端收到的是 h1 请求行,回 `invalid HTTP version`)。要 gRPC 就必须给这个后端配 `tls: true`。另一半的坑在 `h2: false`:h1 的 trailer pingora 不读(`proxy_cache.rs:757` 自己写着 "h1 trailer is not supported yet"),而后端的响应**照样 200、body 照样到**,只有 `grpc-status` 静悄悄没了 —— 客户端分不清成功失败。后端页的「协议」列会把这种组合标黄,「改协议」按钮写的就是它 | 热加载 |
 | `connect_timeout` | 时长 | `3s` | `0s` → error | 热加载 |
 | `read_timeout` | 时长 | `30s` | `0s` → error;`Upgrade` 隧道也受它管(空闲超过就断),WebSocket 站点必须设得大于客户端 ping 间隔,见 [04-features.md](04-features.md) 的隧道一节 | 热加载 |
 | `write_timeout` | 时长 | `30s` | `0s` → error | 热加载 |
