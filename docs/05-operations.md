@@ -309,6 +309,23 @@ curl -s --unix-socket /var/run/orbweb-admin.sock -H "$H" \
 - 除管理密码外,可配置独立 `metrics_token` 供抓取器只读 GET/HEAD `/metrics`;它不能访问管理配置。
 - `/cache/purge` 清的是响应缓存,不是配置:不要求 `If-Match`、不产生新版本、不进审计日志,只回 `{"purged":N,"bytes_freed":B,…}`。正文里的 URL 必须和当初存它时那次请求的 `scheme://host/path?query` 完全一致,`?v=1` 清不掉 `?v=2` 的条目;`server.cache.max_bytes: 0` 时没有存储,返回 409。
 
+### 换进程之后为什么要重新登录
+
+管理页的会话只在进程内存里(`src/session.rs`),而管理口 `127.0.0.1:18080` **不参与 fd 交接**(pingora 只搬自己的监听口):旧进程排空到一半才放手,新进程每 100ms 重试一轮、最多等 `grace_period + 5` 秒。实测一次交接的时间线(一个每 0.3 秒读 `/status`、遇到 401 就自动重登的客户端):
+
+```
+18:14:32 登录 200
+18:14:45 SIGQUIT(交接第 1 步)
+18:14:48 连接失败 → 18:14:51 401 → 立刻重登 200   ← 登进正在退休的那一代
+18:15:12 systemd 二次接管 → 18:15:18 又 401 → 再登 200 → 之后 173 次全 200
+```
+
+- **每换一代进程必然重登一次**,这是会话不落盘的定价(`src/session.rs` 顶部写了理由:不想存一个自己还需要轮换计划的密钥)。
+- 用「drop-in + 手工接棒 + `systemctl start` 二次接管」这套两步交接(见 systemd 一节)会造出三代进程,**于是一次部署要重登两次**;第一次常常登进正在退休的那一代,几秒后又变 401 —— 这就是「要输好几次密码」。
+- 空窗实测 3–6 秒(`still held` 那行到 `admin api on http://…` 之间)。这几秒里管理页的 API 请求会失败(443 那一跳没人可转发),登录请求本身就上不去。开着 SSE 日志流不延长空窗:axum 收到停机信号就释放监听口。
+- 页面没有多此一举:只有 401 才清会话弹表单(`web/src/api/http.ts`),5xx 与网络错误只报错。
+- 要消掉空窗,要么让旧进程在收到停机/交接信号的第一时间释放管理口,要么把管理口也接进 fd 交接;要连那一次必要重登也省掉,得让会话跨进程存活,那就先要回答密钥放哪、怎么轮换。
+
 ### 密码与账号名从哪来,怎么换
 
 两个都只写在配置里,盘上没有第二份凭据文件:
@@ -436,6 +453,7 @@ UI feature 要求非空 `web/dist/index.html` 和 JS 资源;镜像构建负责�
 | 静态站点全 404,`root` 指向 `/home/...` | unit 的 `ProtectHome=true` 给服务看到的是空的 `/home` | 改 `ProtectHome=read-only`;`check` 会先 warn(见 systemd 一节),确认方式是 `systemctl edit` 加一行 `ProtectHome=false` 再请求一次 |
 | 带 `.`/`..` 段的路径 404,而 nginx 回 200 | orbweb 不规范化点段,逐段拼接时直接拒绝 | 让客户端或前面那层代理先规范化;复现方式 `curl --path-as-is`,见 [04-features.md](04-features.md) 的静态文件 |
 | journald 里成串 `Fail to proxy: Downstream ConnectionClosed … while reading request headers`、`H2 handshake error`、`Downstream handshake error … TLSHandshake` | 公网扫描器、CDN 回源连接与半开连接:客户端在请求头读完之前就断开,或对着 443 讲非 TLS 的话,或握手做一半就丢连接。pingora 把这些报成 ERROR。`unexpected eof while reading` 那一类实测九成来自 CDN 的回源网段,不是扫描器(见上面「`unexpected eof while reading` 是 CDN 在讲话」)| 客户端侧行为,与业务无关。**默认就已经清静**(见上面「客户端造成的失败不打 ERROR」:客户端撤流默认 `debug` 不打,握手失败停在 `warn` 并按源限流),要再压一层才用 target 阈值:`RUST_LOG='info,pingora_core::services::listening=error'`;`H2 handshake error` 在 `pingora_core::apps`、`Downstream handshake error` 在 `pingora_core::services::listening`,写法同理。运行中也能关:`PUT /log/level {"level":"off","target":"pingora_proxy"}`(不写回配置,重启失效)。别调全局级别,那会连真错误一起丢。**客户端侧那一路已经不用关了**:代理最终错误里来源是下游的(浏览器提前撤流、响应写进已断的连接、请求头没来)由 orbweb 降成 `debug`,行首改成 `Fail to proxy (client side)`;上游与内部错误照旧 `ERROR`。管理页日志页每次切标签页留下的那条 `Client closed H2` 属于前者。请求头都没读完的那种(`while reading request headers`)出自 pingora 读请求那一段,不经过这个钩子,现在也在调用点降成 `WARN`(整类都是客户端侧)。握手失败那一整类还按来源限流:每个地址每分钟只写第一条,其余计数附在下一条上 |
+| 管理页要输好几次密码才进得去 | 正好赶上换进程:会话在进程内存里,新进程一启就全作废;管理口又不参与 fd 交接,旧进程排空到一半才放手(实测 3–6 秒),这几秒里登录请求本身就失败 | 等几秒再登一次就稳。两步交接(手工接棒 + `systemctl start`)多造一代,于是要登两次 —— 见「换进程之后为什么要重新登录」 |
 | `cargo` 打印 `failed to auto-clean cache data … Permission denied` | 全局 registry 里有 root 属主的旧目录挡住 cargo 的缓存 GC | 与 orbweb 运行无关,只是构建期告警。彻底消掉:`sudo chown -R "$(whoami)" ~/.cargo/registry/src`。 |
 | 启动就一条 `server.error_log only takes effect …` | 前景模式跑,配了 `error_log` | 预期告警。systemd 下让 journald/stderr 收日志,或改 `daemon: true`。 |
 | 启动就一条 `server.user/server.group only take effect …` | 前景模式配了降权 | 预期告警。改用 unit 的 `User=`/`Group=`。 |

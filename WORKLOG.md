@@ -1985,7 +1985,7 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **端到端补了一条**:`tmp/logs_check.sh` 原来只钉 `Downstream handshake error` 这个前缀,现在钉住行里的 `error:0A000126:SSL routines::unexpected eof while reading`,把「裸关探针 = 线上刷屏那一句」钉死。
 - **口径落进 `docs/05`**:新增「`unexpected eof while reading` 是 CDN 在讲话」一节(怎么对源地址、这句话不区分什么、看到它先问源地址而不是查证书),排障表那一行的成因从「公网扫描器与半开连接」改成「公网扫描器、CDN 回源连接与半开连接」,并指到新节。
 
-### 6.84 客户端撤流降到 debug、握手失败分相位,顺带查出日志页在全局 debug 下自己播自己(已实现,前者已部署)
+### 6.84 客户端撤流降到 debug、握手失败分相位,顺带查出日志页在全局 debug 下自己播自己(已部署)
 
 **结论:两条口径一起落地 —— 客户端撤流那一路从 `warn` 降到 `debug`(默认不打),监听阶段的握手失败按「证书回调前/后」分开措辞。换进程之后在部署机上验:默认级别下公网 h2 撤流留不下任何一条 `Fail to proxy`,两个相位在真流量上各落到一侧。验的过程中撞出一个真问题:全局 `debug` 之下管理页的日志流会播它自己的日志,两秒 10.4 MB、journald 抑制 167 631 行,收口在 ring 的入口。**
 
@@ -1998,4 +1998,6 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   - **不是本轮加的日志**:那次提交新增的 `log::` 调用只有一个(`suppress_error_log` 里的 `log::debug!`,每个失败请求一次),洪峰里的 target 全是 pingora 与 h2 自己的。
 - **收口在 ring 的入口**(`src/logger.rs::ring_worthy`):`debug`/`trace` 只有 `orbweb*`、`access`、`slow` 进 ring,第三方 target 的 debug 只写 stderr/journal —— 分块追踪本来就该跟字节一起看(`journalctl`),ring 是运维要读的那几屏。这样日志页不再自喂,ring 的 500 条容量也不会被每块一行的噪音清空。
 - **复验**:本地 `fmt --check` 与 `clippy --all-targets --all-features -D warnings` 干净,单测 350 → 351(新增 ring 入口那条,正反两向都钉),`tmp/logs_check.sh` 95 → 97(新增:ring 里没有 `h2::codec::framed_write`、没有 `upstream event`)。部署机换进程两轮交接(手工 3370648 → systemd 3370811),探针 `SAMPLES=300`:p80host 299/300(1 个 `000`)、p80ip 300/300、p443 300/300、pui 300/300、p18080 300/300;新二进制 `aacec6eb…`,旧那份备份成 `orbweb.prev-20261229-0830`(`b54684b1…`)。
-- **没跑完的**:两类握手各占多少要跑够时间才有数,服务在验完降级之后按要求停掉了(systemd `inactive`,80/443/18080 空着),等它再起来统计;`proxy_h1` 那两个站点的重复措辞是 pingora 自己的,没动。
+- **ring 那两笔也上线了(同日)**:`a3effde4…` 编译 4m57s,旧镜像备份 `orbweb.prev-20261229-1746`,两轮交接后 `MainPID` = 3379465、80/443/18080 同一个进程,探针 `SAMPLES=300` 五个入口全 **300/300**。真流量上验 ring 收口:同一句 `?kind=both&tail=1` 开两秒 **10 443 121 B → 4 237 B**,窗口 journald 516 行、`Suppressed` **0**(之前 ≥10 001 行、抑制 167 631 行),ring 里 `framed_write`/`upstream event` 0 条,而 `orbweb::proxy` 的 debug 照旧在。
+- **相位计数还太小,不敢下结论**:17:15:50–18:21 这 63 分钟里 `before` **3** 条(全是 `0A00006E tls_parse_ctos_psk`,CDN 段 0/3)、`after` **3** 条(2× `0A000076 tls_choose_sigalg`、1× `0A000126` 来自 CDN 段地址 `104.22.24.138`)。同期 `Downstream handshake` 总共只有 3 行,而昨天 24 小时是 5 465 行 —— 正好是低谷。方向与 6.83 一致(刷屏那句 eof 落在 after,before 一侧一条 CDN 都没有),但 n=3。采集器每小时把累计数写进部署机的 `/tmp/phase-stats.log`(按 tmp 的口径不入库)。
+- **顺带查清「管理页要登录好几次」**:一次两步交接要重登**两次**,因为会话在进程内存里、而管理口不参与 fd 交接(实测空窗 3–6 秒,期间登录请求本身失败)。复现是一个每 0.3 秒读 `/status`、遇 401 自动重登的 curl:18:14:32 登录 → 18:14:45 SIGQUIT → 18:14:51 401 → 重登(登进正在退休的那一代)→ 18:15:12 二次接管 → 18:15:18 又 401 → 再登 → 之后 173 次全 200。口径写进 `docs/05` 新增的「换进程之后为什么要重新登录」与排障表。另外 401 的正文 `missing or wrong bearer token` 对 cookie 调用方是误导,还没改。
