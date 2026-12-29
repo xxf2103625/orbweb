@@ -1971,10 +1971,9 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
   `[WARN pingora_proxy] Fail to proxy: Downstream ReadTimedout context: reading request header timed out, downstream session type: …` —— 同一路以前是 ERROR。注意「连上就断」造不出这一条:干净 EOF 走的是 `Ok(false)` 正常关闭,不进错误分支;必须让头读**超时**才进。
 - 探针 5 个端点各 60/60。
 
+### 6.83 `unexpected eof while reading` 查清:九成来自 CDN 的回源网段,本地按握手阶段复现(已实现)
 
-### 6.83 `unexpected eof while reading` 查清:九成是 CDN 回源预热,本地按握手阶段复现(已实现)
-
-**结论:这一句不是证书问题,也不是 6.75 猜的「分布式扫描」,是 CDN 边缘回源连接池的预热/回收 —— TCP 建好、握手做一半就丢,因为后面没有请求要用这条连接。① 定性:部署机 24 小时 5 503 条握手失败里 **5 173 条**是这一句,按 Cloudflare 公布的 15 个 IPv4 段(`https://www.cloudflare.com/ips-v4`)对源地址,**4 797 条(93%)在 CDN 段**;其余每一类几乎都不是 CDN。② 突发:12-29 13:55:44–13:55:49 **六秒 841 个不同源地址各来一次**(808 个 CDN 段),那分钟访问日志 **0 行**,journald 那六秒除了握手行什么都没有,监听队列 4096 而 `TcpExtListenOverflows` = **0**。③ 语义:本地复现证明这句话**不区分握手走到哪一步**。验证:`cargo fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 干净、Rust **350/350**(新增 2 项)、`tmp/logs_check.sh` **91/91**(新增 1 项)。**
+**结论:这一句不是证书问题,也不是 6.75 猜的「分布式扫描」:来源九成是 CDN 的回源网段(实测),形状是 CDN 把 TCP 建好、握手做一半就丢。为什么丢是推断 —— 部署机上没有抓包工具,今天的日志也读不出对端发没发过 ClientHello,最合理的一条是回源连接池的预热/回收(后面没有请求要用这条连接),要坐实见 TODO 第 6 节。① 定性:部署机 24 小时 5 503 条握手失败里 **5 173 条**是这一句,按 Cloudflare 公布的 15 个 IPv4 段(`https://www.cloudflare.com/ips-v4`)对源地址,**4 797 条(93%)在 CDN 段**;其余每一类几乎都不是 CDN。② 突发:12-29 13:55:44–13:55:49 **六秒 841 个不同源地址各来一次**(808 个 CDN 段),那分钟访问日志 **0 行**,journald 那六秒除了握手行什么都没有,监听队列 4096 而 `TcpExtListenOverflows` = **0**。③ 语义:本地复现证明这句话**不区分握手走到哪一步**。验证:`cargo fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 干净、Rust **350/350**(新增 2 项)、`tmp/logs_check.sh` **91/91**(新增 1 项)。**
 
 - **复现照着生产那条路径搭**(`src/tls.rs` 测试模块的 `four_peers_at_four_stages_one_line` / `what_an_early_close_is_not`):acceptor 用 `SslAcceptor::mozilla_intermediate_v5` 且**一张证都不装**,回调就是真的 `SniSelector`,握手调 pingora 的 `protocols::tls::server::handshake_with_callback` —— 与 `main.rs` 交给监听口的两样东西一字不差,所以错误文本就是日志里那句(只有尾部的 `ssl/record/rec_layer_s3.c:<行号>` 随 openssl 构建变:本机 702,部署机 697)。
 - **ClientHello 不是手搓的**:先开一个「只收不回」的 sink 监听口,把本机 openssl 发出的 ClientHello 录下来(按记录头取满一整条记录),再回放到被测口 —— 免得被指「测的是一个编造的报文」。四个阶段:一个字节都不发就 FIN、发半个 ClientHello 再 FIN、发完整的再 FIN、发完整的**并把服务端那一趟读回来**再 FIN(最后这个断言 `peer_read > 0`,证明证书已选好、已写出,我们这头什么都没缺)。
@@ -1984,4 +1983,4 @@ h2 那一格是用户追问的:chunked 是 h1 的框架,h2 上「没声明长度
 - **不是我们接不过来**:突发那六秒 `TcpExtListenOverflows` = 0(`TcpExtListenDrops` 120 是开机累计),监听口 backlog 与 `net.core.somaxconn` 都是 4096;那分钟没有任何请求,也没有 reload/fork;而且慢客户端会走 `Downstream handshake timeout`(那六秒只有 1 条),不会报成 EOF。
 - **七天分布**(每天条数,限流之后):12 / 239 / 229 / 292 / 4 434 / 899 —— 平时每天两三百条散在几十分钟里,突发日整段抬起来。突发时刻:12-26 13:21(104)、12-28 14:11(88)、12-28 17:32–17:44(约 3 900)、12-29 13:55(841)。
 - **端到端补了一条**:`tmp/logs_check.sh` 原来只钉 `Downstream handshake error` 这个前缀,现在钉住行里的 `error:0A000126:SSL routines::unexpected eof while reading`,把「裸关探针 = 线上刷屏那一句」钉死。
-- **口径落进 `docs/05`**:新增「`unexpected eof while reading` 是 CDN 在讲话」一节(怎么对源地址、这句话不区分什么、看到它先问源地址而不是查证书),排障表那一行的成因从「公网扫描器与半开连接」改成「公网扫描器、CDN 回源预热与半开连接」。
+- **口径落进 `docs/05`**:新增「`unexpected eof while reading` 是 CDN 在讲话」一节(怎么对源地址、这句话不区分什么、看到它先问源地址而不是查证书),排障表那一行的成因从「公网扫描器与半开连接」改成「公网扫描器、CDN 回源连接与半开连接」,并指到新节。
