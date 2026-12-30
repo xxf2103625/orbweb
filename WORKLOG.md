@@ -3409,9 +3409,14 @@ ALPN -> 按 h1 回 200)。
 3. **h1 pipeline 只回第一条**:一条连接连发三个请求,实测 `sent=3 responses=1 codes=200` 然后对端
    关连接,访问行只有一条 —— 代理一轮只读一条请求,既不乱序也不合并,ERROR 0。
 
-**顺手量出来的一个缺口**(已进 TODO):请求头没有大小上限 —— 单值 9 KB、60 KB 都正常回;300 KB、1 MB
-原样转发给源站,源站(python `http.server` 自己 128 KB 上限)断连报 `reason=head_too_large`,客户端拿到
-**502**(不是 500)。
+**顺手量出来的一个缺口**(已进 TODO):请求头没有**可配的**上限。上限本身存在,但写死在 vendored pingora
+里,两侧还不一样:h1 `MAX_HEADER_SIZE = 1048575`(1 MiB−1)与 `MAX_HEADERS = 256`
+(`vendor/pingora-core/src/protocols/http/v1/common.rs:27,30`),h2 `DEFAULT_MAX_HEADER_LIST_SIZE = 64 * 1024`
+(`v2/server.rs:57`,`HttpServerOptions` 没暴露)。实测三档:9 KB / 60 KB 正常回;**128 KB ~ 1 MiB 这一档最坏**
+—— 边缘收下并原样转发,源站(python `http.server` 自己 128 KB 上限)断连报 `reason=head_too_large`,客户端
+拿到 **502**(不是 500);超过上限的反而是干净的 —— h1 回 `HTTP/1.1 400`、h2c 带 100 KB 头连状态行都没有
+(curl `000`),但两种都**不留访问行**(头没解析成请求,走 `InvalidHTTPHeader` 那条 debug),等于悄悄拒。
+夹具第 10 条现在把这三档一起钉住(5 条断言)。
 
 **一条被实测推翻的推断**(记下来免得再犯):我先前写「回源写超时只有 WARN,默认阈值下不可见」。
 单独跑那一发(`clientsim/harness.sh 09`)看到的是 **WARN 与 ERROR 都有**
