@@ -7,3 +7,8 @@
 # log, generated fixture and last-good copy a run leaves behind. docs/06 lists the harness
 # commands, but the directory does not ship with the repository -- copy it to a new machine.
 /tmp/*
+
+# The client simulator stays local, same policy as tmp/: the harness, the raw protocol clients,
+# the cases, and everything they generate (CA and leaf certs, access and process logs, the run
+# config). docs/06 lists how to run it; copy the directory to a new machine.
+/clientsim/*

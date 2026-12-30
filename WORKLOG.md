@@ -3368,3 +3368,86 @@ a member of the workspace`),单独在 `vendor/pingora-core` 里 `cargo test --of
 `logs_check` 105/0、`metrics_check` 61/0、`ai_check` 36/0。
 
 **没跑**:vendor 全量测试(只跑了 `protocols::http` 那 476 条);部署机(生产机,只读)。
+
+## 6.126 客户端模拟器落到 `clientsim/`:裸 h1/h2 客户端、可控源站、自签证书与 hosts 映射
+
+**为什么**:6.124/6.125 那两轮要靠 `tmp/` 里现写的探针(`statusrepro.sh`、`goneprobe.sh`、
+`cancelprobe.sh`、`flushprobe.sh`、`h2uprobe.sh`、`h2chain.sh`)才能看到「客户端中途跑路 / 黑洞读端 /
+源站半途断」这些形状的真实结果。`tmp/` 整套不入库(口径见 AGENTS.md 第 9 条),这些形状就一直没有
+能回归的地方;h2 的帧层(未知帧、HPACK 错误、双流撤一条、明文口的 h2 预置)更是 `curl` 根本发不出来的。
+
+**目录**(按用户口径 `clientsim/*` 也进 `.gitignore` 第 14 行,不推 GitHub):
+
+```
+clientsim/
+├── README.md            方案、用法、用例表、与外部工具的分工
+├── harness.sh           起源站 + 起 orbweb + 跑用例 + 收尾;`harness.sh 05 17` 只跑子集
+├── lib.sh               断言与取值:ok/bad、access/afield/wait_access、errors/warns、curl_*/h1raw/h2raw
+├── certs.sh             自签 CA + 按域名签(演示 CA 是能验的,不是随手自签)
+├── hosts.txt            demo.local / h2.demo.local / h2c.demo.local / bad-sni.demo.local
+├── hosts_install.sh     写 /etc/hosts 的那条路(要 root);免 root 走 curl --resolve
+├── sim/origin.py        可控源站:/echo /big /drip /stall /stall-read /close-after-headers
+│                        /upload /early-413 /slow-body,并自己报告何时察觉对端没了
+├── sim/h1raw.py         裸 h1:abort-after / blackhole / slow-read / send / pipeline / upload-abort / upgrade
+└── sim/h2raw.py         自己拼帧的 h2:22 个 scenario,发规矩客户端发不出的东西
+```
+
+**19 条用例、59 条断言,macOS 全绿**(`clientsim/harness.sh` → `59 passed, 0 failed`,39.5 s)。
+每条用例都同时钉三件事:客户端真收到的东西、访问行的状态与 `err=`、日志级别(客户端方向不许刷
+ERROR,真故障必须留)。
+
+**用例改写了三处原先写错或没核实的口径**:
+
+1. **h2 未知帧类型必须被忽略**(RFC 7540 §4.2)。用例原先断言「GOAWAY 或断连」,拿 node 的严格
+   h2 服务端一比就是错的:合规服务端照常把 GET 回完。orbweb 实测是 `conn_closed=yes`(自己收口),
+   两种都算过,唯一不许的是把它记成服务端故障刷 ERROR(实测 0 行)。
+2. **明文口不收 h2c**:`PRI * HTTP/2.0` 打到明文口回的是干净的 `HTTP/1.1 400 Bad Request`
+   (pingora 的 `h2c` 默认关,orbweb 从未打开),`docs/04` 的协商表原先写「明文收 h2c」,已订正。
+3. **h1 pipeline 只回第一条**:一条连接连发三个请求,实测 `sent=3 responses=1 codes=200` 然后对端
+   关连接,访问行只有一条 —— 代理一轮只读一条请求,既不乱序也不合并,ERROR 0。
+
+**顺手量出来的一个缺口**(已进 TODO):请求头没有大小上限 —— 单值 9 KB、60 KB 都正常回;300 KB、1 MB
+原样转发给源站,源站(python `http.server` 自己 128 KB 上限)断连报 `reason=head_too_large`,客户端拿到
+**502**(不是 500)。
+
+**一条被实测推翻的推断**(记下来免得再犯):我先前写「回源写超时只有 WARN,默认阈值下不可见」。
+单独跑那一发(`clientsim/harness.sh 09`)看到的是 **WARN 与 ERROR 都有**
+(`WARN pingora_proxy::proxy_h1] send error, draining read buf: Upstream WriteTimedout …` 之后 3 秒,
+`ERROR pingora_proxy] Fail to proxy: Upstream WriteTimedout … status: 504`)。整套跑起来看不到 ERROR
+是因为**同一状态码的 ERROR 一个窗口只打一行**(`vendor/pingora-proxy/src/lib.rs` 的 `log_window`,
+`proxy-final:<status>`,计数搭在下一行)—— 前面用例 07 那个 504 已经把窗口占掉了。原推断把「窗口合并」
+误读成了「这一路不打 ERROR」。
+
+**开源调研**(结论:外部工具做一致性与滥用压力,`clientsim/` 做本项目语义的回归,不重造):
+
+| 项目 | 口径 |
+|---|---|
+| [`h2spec`](https://github.com/summerwind/h2spec) | RFC 7540/7541 一致性,~146 用例,当外部门禁跑 |
+| [`h2check`](https://github.com/fitzee/h2check) | 裸 TCP 打开 h2 服务,发对抗流量并记录服务端反应 |
+| [`slowhttptest`](https://github.com/shekyan/slowhttptest) | Slowloris / slow POST / slow read 低带宽滥用 |
+| [`http2fuzz`](https://github.com/c0nrad/http2fuzz)、[`icing/h2fuzz`](https://github.com/icing/h2fuzz) | h2 帧级模糊(前者 Go,后者针对 mod_http2) |
+| [`h3i`](https://docs.rs/h3i/latest/h3i/) | aioquic 的「可违反 RFC」HTTP/3 客户端,将来 h3 再考虑 |
+| H2Fuzz(RAID 2025) | h2→h1 转换差异的黑盒差分模糊,对反向代理最贴题:<https://www.computer.org/csdl/proceedings-article/raid/2025/660300a920/2dHmi7IGM92> |
+
+**夹具本身踩的四个坑**(记下来,不然下次还踩):
+
+1. **访问行是会话结束才写的**:客户端先走的那一类要等下一次写失败才结束会话,固定 `sleep 0.8`
+   会时好时坏 → `lib.sh` 加了 `wait_access <path> [秒]` 轮询。
+2. **响应小于 socket buffer 就测不到写失败**:`/big?n=262144` 一次就写完,客户端怎么断都碰不到写
+   失败那一路(`rt=0.001`、无 `err=`)→ 撤流用例改打滴流端点(`/drip?n=200&ms=150&size=8192`)。
+   这与 6.124 里 `tmp/logs_check.sh` 的坑同源。
+3. **curl 在响应被半途掐断时照样先打 `-w` 再退非零**:`curl … || echo "000"` 会拼成 `200000`
+   → 取到就算数,空了才补 `000`。
+4. **BSD sed 的 BRE 不认 `+`**:`sed -E 's/^.*"[A-Z]+ /\1 /'` 在 macOS 上报 `\1 not defined in the RE`,
+   失败时打印访问行这件事本身就会崩 → 改成只剥时间戳与前缀。
+5. **ERROR 按状态码合并**(上面那条推断就是被它骗的):逐发断言「这一发必须有 ERROR」是错的,
+   `lib.sh` 因此有 `err_class_seen <状态码>` —— 问的是这一类整场上没上过 ERROR。
+6. **端口被占会让整套假绿**:手工排查留下的实例占着 188xx,夹具自己那份 bind 失败退出,而
+   `wait_up` 探到端口有人应答就当起来了 —— 于是每一发打在旧实例上,它写的日志在别的文件里。
+   `harness.sh` 现在起手预检四个端口,并在端口通了但自家进程已退出时直接报错。
+
+**跑了什么**:`clientsim/harness.sh` 全量两边都绿 —— macOS(debug 二进制)**59 passed / 0 failed**
+(39.5 s),Linux 容器 release 二进制 **59 passed / 0 failed**(41.1 s)。每条用例都同时钉客户端收到的
+东西、访问行的状态与 `err=`、日志级别。
+
+**没跑**:`tmp/` 那套既有夹具本轮未重跑(没有改 Rust 代码,只改了夹具与文档);部署机(生产机,只读)。
