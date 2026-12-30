@@ -82,12 +82,15 @@ pub struct ServerConfig {
     /// 停机时**等有界在途请求**的上限。pingora 到点就拆 runtime,超时的请求被切。
     /// 注意形状:当前实现是**固定睡满**这个时长,不看有没有请求在跑(`docs/16-restart-semantics.md`);
     /// 空闲停机真正需要的收尾时间由 `shutdown_drain` 管。
+    /// 交给 pingora 的是**整秒**,亚秒值向上取整生效(`500ms` → 1 秒):截断会把「等一会儿」写成
+    /// 「不等」,而 `0` 才是表达「不等」的写法。
     #[serde(with = "humantime_serde")]
     pub grace_period: Option<Duration>,
     /// 停机时**系统侧收尾**的预算:退出排空(`src/onexit.rs`:日志队列把字节交给内核、审计落盘)
     /// 的最长时间,pingora 拆每个 runtime 的等待也用它。与 `grace_period` 是两件事 —— 那个等请求,
     /// 这个等自己的活儿干完;实测空闲时这段只要约 57 ms,所以默认给 2 秒而不是跟着 grace_period 走。
     /// `0` 是合法值:排空任务在第一次轮询就被判超时,缓冲里没落盘的访问行可能丢。
+    /// 与 `grace_period` 同样按整秒向上取整生效;不写时是 2 秒。
     #[serde(with = "humantime_serde")]
     pub shutdown_drain: Option<Duration>,
     pub max_retries: usize,

@@ -433,6 +433,17 @@ fn collect_entries(
     let default_col = column(&["默认"]);
     let check_col = column(&["校验", "取值"]);
     let effect_col = column(&["生效"]);
+    // 一列都认不出来,这就不是字段表。docs/03 的「`0` 与「不写」」是「同一个键的两种写法怎么读」,
+    // 列是「不写 / `0`」两栏;收进来会给每个键加一行四列全空的条目,左侧索引也就多出一个跳到空行的
+    // 入口 —— 表名以「字段」开头不代表它在描述字段。
+    if kind_col
+        .or(default_col)
+        .or(check_col)
+        .or(effect_col)
+        .is_none()
+    {
+        return;
+    }
     let at = |col: Option<usize>, row: &[String]| {
         col.and_then(|c| row.get(c)).cloned().unwrap_or_default()
     };
@@ -526,6 +537,19 @@ mod tests {
             page_data().fields > 120,
             "只解析出 {} 个字段",
             page_data().fields
+        );
+        // 「`0` 与「不写」」那张表的列是「不写 / `0`」——一列字段属性都认不出来,收进来就是每个键多
+        // 一行四列全空的条目,左侧索引多一个跳到空行的入口。首列写得像键名,所以 `is_keyish` 拦不住。
+        assert!(
+            page_data()
+                .groups
+                .iter()
+                .flat_map(|g| &g.rows)
+                .all(|r| !(r.kind.is_empty()
+                    && r.default.is_empty()
+                    && r.check.is_empty()
+                    && r.effect.is_empty())),
+            "字段索引里出现了四列全空的条目:有一张不是字段表的表被收进来了"
         );
     }
 

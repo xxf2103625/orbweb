@@ -201,6 +201,12 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
                         s.downstream_write_timeout,
                         s.downstream_idle_timeout,
                     ),
+                    // Both header caps are read when the proxy services are built and then live in
+                    // each listener's transport (`src/main.rs:761`, `:796`): a 4 MiB -> 64 KiB edit
+                    // that reports "no structural change" hands the old socket — and the old cap —
+                    // to the new configuration, which is the one shape where a reload silently
+                    // serves the value the operator just removed.
+                    (&s.max_request_header_size, s.max_request_headers),
                 ),
                 // The watcher's interval is read when its service is built, so editing it is a
                 // restart, not a reload: refuse it by name instead of reporting a success that
@@ -1514,6 +1520,11 @@ impl Applier {
         if let Err(found) = crate::tls::prepare_site_certs(cfg) {
             errors.extend(found);
         }
+        // The same env rule `src/main.rs` applies before it binds anything
+        // (`Config::ai_key_env_missing`): an `ai_proxy` site whose `api_key_env` is unset comes up
+        // as a site that answers every request 502. A preflight that waves it through lets the
+        // operator stop the running worker for a configuration that cannot serve anything.
+        errors.extend(cfg.ai_key_env_missing());
         errors
     }
 
@@ -1936,6 +1947,10 @@ impl Applier {
                 .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
             crate::tls::prepare_site_certs(&cfg)
                 .map_err(|errors| self.rejected(Reject::Invalid(errors), &source))?;
+            let missing_keys = cfg.ai_key_env_missing();
+            if !missing_keys.is_empty() {
+                return Err(self.rejected(Reject::Invalid(missing_keys), &source));
+            }
             return self.staged_write(&mut text, &cfg, &source, actor, changed, note);
         }
         let built = match SiteTable::build_all(&cfg) {
@@ -1954,7 +1969,14 @@ impl Applier {
             ));
         }
 
-        // All fallible preparation precedes both disk writes and live pool/certificate mutation.
+        // All fallible preparation precedes both disk writes and live pool/certificate mutation --
+        // including the env rule `src/main.rs` applies before it binds anything: an `ai_proxy` site
+        // whose `api_key_env` is unset serves nothing but 502s, and a reload that accepted one would
+        // also rewrite the disk to ask for it.
+        let missing_keys = cfg.ai_key_env_missing();
+        if !missing_keys.is_empty() {
+            return Err(self.rejected(Reject::Invalid(missing_keys), &source));
+        }
         let prepared_pools = self
             .pools
             .prepare(&cfg)

@@ -177,9 +177,10 @@ pub(crate) fn parse_base_url(raw: &str) -> Result<AiEndpoint, String> {
 /// 内部上游组的名字。手写的 YAML 里 `#` 是注释起点,所以这个形状不会被无意写出来;真撞上了
 /// `Config::validate` 会报错。
 ///
-/// 名字由「站点名 + location 下标」决定,所以同一份配置每次得到同一个名字 —— 而改了 `base_url`
-/// 主机或挪动 location 顺序都会换名字,这正好和「新增或改动 `ai_proxy` 要正常重启」一致
-/// (`Pools::prepare` 对新上游名一律拒绝,`src/pool.rs`)。
+/// 名字由「站点名 + location 下标」决定,所以同一份配置每次得到同一个名字。换 `base_url` 的**主机**
+/// 会换名(scheme 与端口不换:它们进的是 `AiEndpoint` 与上游 TLS,不换上游组),挪动 location 顺序
+/// 也会换名 —— 这正好和「新增或改动 `ai_proxy` 要正常重启」一致(`Pools::prepare` 对新上游名一律
+/// 拒绝,`src/pool.rs`)。
 pub(crate) fn ai_upstream_name(site: &str, index: usize) -> String {
     format!("ai#{site}#{index}")
 }

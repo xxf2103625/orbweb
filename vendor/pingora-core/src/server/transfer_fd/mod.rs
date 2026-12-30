@@ -103,10 +103,12 @@ fn peer_may_send(peer: PeerId) -> bool {
 /// successor's `0600` socket regardless of its mode, so vouching costs nothing the mode does not
 /// already allow.
 ///
-/// The reverse -- a root successor, a service-account predecessor -- is *not* this arm. It is
-/// refused by `peer_may_send`'s `peer.uid == 0` test, and it never reaches here at all: that
-/// successor's `0600` socket refuses the service user's `connect()`, which the retry loop reports
-/// as "server is not ready" rather than as a refused handover.
+/// The reverse -- a root successor, a service-account predecessor -- is *not* this arm, and it is
+/// not stopped by any uid test either: `peer_may_send` *passes* `peer.uid == 0`, so a receiver
+/// running as root would take the fd gladly. What stops it is the file mode -- that successor's
+/// `0600` socket refuses the service user's `connect()`, which the retry loop reports as "server is
+/// not ready" rather than as a refused handover. Nobody has to add a refusal for it; adding one
+/// would only break the root -> service-account handover this arm exists for.
 #[cfg(target_os = "linux")]
 fn peer_may_receive(peer: PeerId) -> bool {
     // SAFETY: geteuid(2) takes nothing and always succeeds.

@@ -449,6 +449,20 @@ fn upgrade_sock_path(cfg: &Config) -> String {
         .unwrap_or_else(|| DEFAULT_UPGRADE_SOCK.to_string())
 }
 
+/// Pingora takes both shutdown budgets in **whole seconds**, and the direction of the rounding is
+/// the whole point: truncating `500ms` gives `0`, which to pingora means "skip the wait entirely" --
+/// the same value an operator writes to say "do not wait at all". A sub-second setting would then
+/// switch off the mechanism it exists to configure. Rounding up keeps `0` the only way to ask for no
+/// wait, and never waits more than a second longer than written.
+fn whole_seconds(d: Duration) -> u64 {
+    let whole = d.as_secs();
+    if d.subsec_nanos() == 0 {
+        whole
+    } else {
+        whole + 1
+    }
+}
+
 fn plan_launch(
     cfg: &Config,
     daemon: bool,
@@ -469,16 +483,13 @@ fn plan_launch(
         error_log: cfg.server.error_log.clone(),
         user: cfg.server.user.clone(),
         group: cfg.server.group.clone(),
-        grace_period_seconds: cfg.server.grace_period.map(|d| d.as_secs()),
+        grace_period_seconds: cfg.server.grace_period.map(whole_seconds),
         // The runtime teardown wait is the exit drain's budget, not the request drain's: pingora
         // defaults it to 5 s, which would outlast `onexit` (or be outlasted by it, depending on the
         // day) and abort the log flush mid-write. One number for both, from `shutdown_drain`.
-        graceful_shutdown_timeout_seconds: Some(
-            cfg.server
-                .shutdown_drain
-                .unwrap_or(Duration::from_secs(2))
-                .as_secs(),
-        ),
+        graceful_shutdown_timeout_seconds: Some(whole_seconds(
+            cfg.server.shutdown_drain.unwrap_or(Duration::from_secs(2)),
+        )),
         // 0 would make pingora skip the upstream entirely; validate() rejects it, this keeps
         // a hand-built ServerConf from doing the same.
         max_retries: cfg.server.max_retries.max(1),
@@ -801,6 +812,14 @@ fn build_listeners(
         // Same ceiling on the h2 side, where the equivalent knob is the decoded header-list limit:
         // left at pingora's 64 KiB, an h2 client whose headers pass the configured limit would be
         // reset by the protocol layer before any status could be written.
+        //
+        // What that buys and costs, since h2 has no slot array to bound: h2 accounts each field as
+        // `name + value + 32` bytes, so this byte ceiling *is* h2's field-count ceiling -- with the
+        // default 1 MiB policy about 34 000 fields, against h1's 320 parser slots. `request_filter`
+        // still answers `431` at the configured count on both protocols, but on h2 it runs after the
+        // map exists, so a peer can make us build a long list before we refuse it; the bound on that
+        // is this ceiling times `max_concurrent_streams` (100). Raising the byte policy raises both,
+        // which is why `server.max_request_header_size` is the number to think about, not the count.
         let mut h2 = default_h2_options();
         h2.max_header_list_size(parse_cap as u32);
         app.h2_options = Some(h2);
@@ -1230,6 +1249,26 @@ fn fail(errors: Vec<String>) -> ExitCode {
         eprintln!("orbweb: {e}");
     }
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod shutdown_budget_tests {
+    use super::whole_seconds;
+    use std::time::Duration;
+
+    /// 亚秒的停机预算不许变成「不等」:pingora 收的单位是整秒,截断会把 `500ms` 写成 `0`,而 `0`
+    /// 在它那里是「跳过等待」—— 跟运维明确写 `0` 是同一个值。于是「等半秒」这个设置把自己关掉了。
+    #[test]
+    fn a_sub_second_shutdown_budget_still_waits() {
+        assert_eq!(whole_seconds(Duration::ZERO), 0, "0 仍是「不等」的唯一写法");
+        assert_eq!(whole_seconds(Duration::from_millis(500)), 1);
+        assert_eq!(
+            whole_seconds(Duration::from_millis(5_000)),
+            5,
+            "整秒不许被拉长"
+        );
+        assert_eq!(whole_seconds(Duration::from_millis(5_001)), 6);
+    }
 }
 
 #[cfg(test)]

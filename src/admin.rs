@@ -882,6 +882,44 @@ fn stream_cursor(value: Option<&str>, generation: &str, current: u64) -> (Option
     (after, cursor.is_some() && after.is_none())
 }
 
+/// The newest `want` lines **of each kind** in `read` that pass `level`, oldest first.
+///
+/// Two rules, both learned the hard way:
+///
+/// Filter first, trim second -- `tail=200` promises 200 lines of what was asked for, not whatever
+/// few of the newest 200 happened to survive the filter. The stream used to trim before filtering,
+/// which opened the log page on "WARN and up" with two lines out of a ring holding dozens, silently
+/// (`dropped` was 0, so not even a `gap` said the answer had been cut short).
+///
+/// And `want` counts *per kind*: `kind=both&tail=5` asks for five of each, so a busy error log must
+/// not answer with five error lines and no access line at all. `logs` reads one kind at a time,
+/// where the two rules are the same thing; the stream merges both kinds under one atomic snapshot,
+/// where they are not.
+fn kept_lines(read: Vec<Arc<live::Line>>, level: Level, want: usize) -> Vec<Arc<live::Line>> {
+    let kept: Vec<_> = read
+        .into_iter()
+        .filter(|line| level.keeps(line.kind, &line.text))
+        .collect();
+    // Walk back from the newest, keeping the first `want` seen of each kind.
+    let mut seen: Vec<(&'static str, usize)> = Vec::new();
+    let mut out: Vec<Arc<live::Line>> = Vec::with_capacity(kept.len());
+    for line in kept.into_iter().rev() {
+        let held = match seen.iter_mut().find(|(kind, _)| *kind == line.kind) {
+            Some(entry) => entry,
+            None => {
+                seen.push((line.kind, 0));
+                seen.last_mut().unwrap()
+            }
+        };
+        if held.1 < want {
+            held.1 += 1;
+            out.push(line);
+        }
+    }
+    out.reverse();
+    out
+}
+
 /// `GET /logs` — the newest lines this process still holds, oldest first.
 ///
 /// The file is the history; this is what the process remembers, which is also the only answer
@@ -894,20 +932,14 @@ async fn logs(Query(query): Query<LogQuery>) -> Result<Response, ApiError> {
     let want = query.tail.unwrap_or(100).clamp(1, live::CAPACITY);
     let mut lines = Vec::new();
     for kind in kinds {
-        // The filter runs before the truncation: `tail=200` promises 200 lines of what was asked
-        // for, not whatever few of the newest 200 happened to survive it.
-        let mut kept = if level == Level::All {
+        // A threshold means reading the whole ring, not the tail the client asked for; see
+        // [`kept_lines`] for why the order matters.
+        let read = if level == Level::All {
             live::tail(kind, want)
         } else {
             live::tail(kind, live::CAPACITY)
-                .into_iter()
-                .filter(|line| level.keeps(line.kind, &line.text))
-                .collect::<Vec<_>>()
         };
-        if kept.len() > want {
-            kept.drain(..kept.len() - want);
-        }
-        lines.extend(kept);
+        lines.extend(kept_lines(read, level, want));
     }
     lines.sort_by_key(|line| line.seq);
     let body = json!({
@@ -947,7 +979,16 @@ async fn logs_stream(
     );
     // Subscribe before one atomic multi-kind snapshot so the replay/live seam cannot lose lines.
     let mut receiver = live::subscribe();
-    let snapshot = live::snapshot(kinds, after, if reset { live::CAPACITY } else { want });
+    // A threshold widens the read exactly like `logs` reads it: filtering the newest `want` lines is
+    // not "the newest `want` lines above the threshold". Reading only `want` here would open the log
+    // page on "WARN and up" and show three lines because the newest 200 happened to hold three, with
+    // `dropped` at 0 so not even a `gap` says the answer was cut short.
+    let replay_want = if reset || level != Level::All {
+        live::CAPACITY
+    } else {
+        want
+    };
+    let snapshot = live::snapshot(kinds, after, replay_want);
     let replay = snapshot.lines;
     let dropped = snapshot.dropped;
     let (sender, body) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
@@ -982,16 +1023,13 @@ async fn logs_stream(
                 return;
             }
         }
-        for line in replay {
+        for line in kept_lines(replay, level, want) {
             if line.seq <= last {
                 continue;
             }
             // The cursor advances over filtered lines too: the client's `Last-Event-ID` is a
             // sequence, and a replay that skipped over 200 INFO lines still read 200 lines.
             last = line.seq;
-            if !level.keeps(line.kind, &line.text) {
-                continue;
-            }
             if sender.send(Ok(line_event(&line))).await.is_err() {
                 return;
             }
@@ -3104,11 +3142,12 @@ async fn reload(
 mod tests {
     use super::{ApiError, Level, chosen_coding, line_level, log_level};
     use super::{
-        Note, actor, bind_waiting, bind_waiting_unix, client_address, inject_principal,
-        matches_token, note_text, served_over_https, stream_cursor,
+        Note, actor, bind_waiting, bind_waiting_unix, client_address, inject_principal, kept_lines,
+        live, matches_token, note_text, served_over_https, stream_cursor,
     };
     use axum::extract::Request;
     use axum::extract::connect_info::ConnectInfo;
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// A browser sends a cookie, a script sends a header: the 401 has to name both, or the cookie
@@ -3178,6 +3217,70 @@ mod tests {
         assert!(Level::Error.keeps("access", access));
         assert!(Level::Error.keeps("access", access_carried));
         assert!(!Level::Error.keeps("error", info), "an INFO system line is");
+    }
+
+    /// 阈值作用在读到的整段上,裁在筛之后:先裁后筛的形状是「最新 20 行里只剩 2 条 ERROR,首屏就只给
+    /// 2 行」,而环里明明还留着别的、`dropped` 也是 0,页面看着就像「这台机器只出过 2 条错」。
+    #[test]
+    fn the_level_threshold_acts_before_the_tail_is_trimmed() {
+        let read: Vec<Arc<live::Line>> = (0..40)
+            .map(|i| {
+                let rank = if i % 10 == 0 { "ERROR" } else { "INFO" };
+                Arc::new(live::Line {
+                    seq: i + 1,
+                    kind: live::ERROR,
+                    text: format!("[2026-01-01 00:00:00 {rank} orbweb::x] line {i}"),
+                })
+            })
+            .collect();
+        // 整段里 4 条 ERROR(seq 1、11、21、31)。读满再筛,四条都在,顺序不变。
+        let seqs: Vec<u64> = kept_lines(read.clone(), Level::Error, 20)
+            .iter()
+            .map(|line| line.seq)
+            .collect();
+        assert_eq!(seqs, vec![1, 11, 21, 31]);
+        // `want` 仍然封顶:要 3 条给最新的 3 条。
+        let capped: Vec<u64> = kept_lines(read.clone(), Level::Error, 3)
+            .iter()
+            .map(|line| line.seq)
+            .collect();
+        assert_eq!(capped, vec![11, 21, 31]);
+        // 反过来,把读窗先裁到 20 再筛就只剩两条 —— 那正是 handler 不能再做的事。
+        let trimmed_first: Vec<u64> = kept_lines(read[20..].to_vec(), Level::Error, 20)
+            .iter()
+            .map(|line| line.seq)
+            .collect();
+        assert_eq!(trimmed_first, vec![21, 31], "读窗裁在筛前面就会少给");
+    }
+
+    /// `kind=both` 的 `tail` 是**每种各这么多**:错误日志忙的时候,合并后一刀切会把访问行整批挤掉
+    /// (`tmp/logs_check.sh` 的 `kind=both&tail=5` 就是这么先失败的)。
+    #[test]
+    fn the_stream_tail_counts_each_kind_on_its_own() {
+        let line = |seq: u64, kind: &'static str| {
+            Arc::new(live::Line {
+                seq,
+                kind,
+                text: String::from("[2026-01-01 00:00:00 INFO orbweb::x] line"),
+            })
+        };
+        let mixed: Vec<Arc<live::Line>> = (0..6)
+            .flat_map(|i| [line(i * 2 + 1, live::ERROR), line(i * 2 + 2, live::ACCESS)])
+            .collect();
+        let kept: Vec<(u64, &str)> = kept_lines(mixed, Level::All, 2)
+            .iter()
+            .map(|line| (line.seq, line.kind))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (9, live::ERROR),
+                (10, live::ACCESS),
+                (11, live::ERROR),
+                (12, live::ACCESS)
+            ],
+            "每种各留最新 2 条,顺序不变"
+        );
     }
 
     #[test]

@@ -73,7 +73,11 @@ server:
     renew_before: 30d                   # 到期前多久开始续
     ca_root: null                       # 自定义 CA 的根证书;用系统信任库就留空
     challenge: dns01                    # http01 | dns01 | alpn01(通配符只能 dns01)
-    dns_command: /bin/sh                # dns01 时调用的脚本:绝对路径且可执行;脚本样例见 conf/acme-dns-hook.sh
+    # 绝对路径且可执行,`conf/full-example.yaml` 自己也要能通过校验,所以这里只能填一个本机真实存在的
+    # 程序 —— `/bin/sh` 是「占位、什么都不做」的意思:拿它当钩子写不出 TXT 记录,dns01 会一直等到
+    # `dns_propagate` 超时后失败。真要签发,把 conf/acme-dns-hook.sh(参数:$1 记录名、$2 记录值,
+    # 删记录时多给一个 $3=delete)改成你的 DNS API 再装到某个绝对路径上。
+    dns_command: /bin/sh                # dns01 时调用的脚本
     dns_propagate: 60s                  # 写完 TXT 后等待生效的时长
     dns_cleanup: false                  # 验证后是否让脚本删记录
 

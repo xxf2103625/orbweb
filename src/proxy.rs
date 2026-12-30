@@ -1567,13 +1567,21 @@ impl ProxyHttp for Orbweb {
                     // 0),不是 400:400 读起来像「我们判定请求不合法并回了响应」,而这里没人听见。
                     // 真的 h2 帧违规在 `err=` 里仍是 `H2Error` + 原因,没被这个 0 抹掉。
                     | pingora::prelude::H2Error => 0,
-                    pingora::prelude::ReadTimedout => 408,
+                    // 读超时与**写**超时是同一档:对端还在,只是慢或者不读了。写超时原先落到
+                    // `_ => 400`,而 400 读起来是「我们判定这个请求不合法并回了响应」—— 正是上面
+                    // 那段注释拒绝的形状:响应头的写超时(`vendor/pingora-core` 的
+                    // `v1/server.rs:759` 把它 `into_down()`)里,请求没有任何不对的地方。
+                    pingora::prelude::ReadTimedout | pingora::prelude::WriteTimedout => 408,
                     _ => 400,
                 },
                 ErrorSource::Internal | ErrorSource::Unset => 500,
             },
         };
-        if code > 0 {
+        // 「408 要真发出去」的前提是对端还在收 —— 那对读超时成立,对写超时不成立:它刚证明自己不读,
+        // 再写一条响应只会对着同一个黑洞把写超时再耗满一遍,连接与任务被占两倍时间。状态照记,字不写。
+        let client_not_reading = *e.esource() == ErrorSource::Downstream
+            && matches!(e.etype(), pingora::prelude::WriteTimedout);
+        if code > 0 && !client_not_reading {
             respond_error(session, code, ctx.rid)
                 .await
                 .unwrap_or_else(|e| log::debug!("downstream gone before error response: {e}"));

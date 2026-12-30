@@ -3854,3 +3854,56 @@ Linux 容器(release 二进制)`cargo test --locked --release` **438 passed / 0 
 **149 passed / 0 failed**。
 
 **没跑**:部署机(生产,只读)—— 升级之后要在现网确认兜底行里出现 `host=` 与 `rid=`。
+
+## 6.139 评审整改:流式日志的阈值先筛后裁、停机预算向上取整、reload 认得头上限与 ai 密钥
+
+两路评审(配置口径一路、传输与 vendored pingora 一路)对着提交区间逐条核下来,能落地的九条一起落地。
+
+**`/logs/stream` 的 `level=` 先按 `tail` 裁再筛**(`src/admin.rs`):首屏只给「最新 `tail` 行里恰好剩下的那几条」,
+而 `dropped` 是 0,连 `gap` 都不发 —— 页面看着就像「这台机器只出过 2 条 warn」。改成走 `GET /logs` 早已采用的
+同一条路径:有阈值就读满环(`live::CAPACITY`)、先筛、再裁。裁是**按 kind 各 `tail` 条** —— 这一条是
+`tmp/logs_check.sh` 逼出来的:合并后一刀切会让 `kind=both&tail=5` 被繁忙的错误日志挤成零条访问行。两处共用
+`kept_lines`,顺序与 per-kind 都只有一份写法。
+
+**亚秒的停机预算以前会把自己关掉**(`src/main.rs`):pingora 收的单位是整秒,`grace_period: 500ms` 与
+`shutdown_drain: 500ms` 经 `.as_secs()` 截断成 `0`,而 `0` 在 pingora 是「跳过等待」—— 跟运维明确写 `0`
+是同一个值,于是「等半秒」这个设置把自己关掉了。改 `whole_seconds` 向上取整(`0` 仍是「不等」的唯一写法,
+整秒不拉长),两条 rustdoc 补上「按整秒向上取整生效」。
+
+**两个头上限不在结构指纹里**(`src/reload.rs` 的 `structural_parts`):`server.max_request_header_size` 与
+`max_request_headers` 是建服务时读进每个监听口的(`src/main.rs:761`、`:796`),改它却报「无结构变化」而走优雅
+路径 —— 旧监听口带着旧上限继续服务新配置,4 MiB 改成 64 KiB 等于没改。补进那个「建服务时读一次」的嵌套元组。
+
+**`ai_proxy` 缺 `api_key_env` 的配置能过预检**:启动时 `src/main.rs:286` 会拒,`POST /check` 的 `check_candidate`
+与实际 reload 的 `apply_candidate_locked` 两条路都不查 —— 预检点头之后老 worker 被停掉,站点从此每发请求 502。
+三处一起查同一条 `Config::ai_key_env_missing`。
+
+**下游写超时记 400 并且再写一次**(`src/proxy.rs` 的 `fail_to_proxy`):`vendor/pingora-core` 的
+`v1/server.rs:759` 把响应头的写超时 `into_down()`,它落到下游分支的 `_ => 400` —— 请求本身没有任何不对,400
+还计进站点的 4xx 桶;而 `code > 0` 那次补发会对着刚证明不读的对端把写超时再耗满一遍。改成与读超时同档 408,
+写超时不补发(状态照记,字不写)。
+
+**h2 的头列表上限连带抬高了字段数上限**(`src/main.rs:825`,本轮只把口径写进注释,不改行为):h2 每字段记账
+`name + value + 32`,所以 `max_header_list_size(parse_cap)` 同时就是 h2 的**字段数**上限 —— 默认策略下约 3.4 万,
+对 h1 的 320 个解析槽位;`request_filter` 的 431 在 h2 是「先把 map 建好再拒」。要收紧就调
+`server.max_request_header_size`(字节),它同时管住两件事。
+
+**`configdocs` 收了非字段表**(`src/configdocs.rs` 的 `collect_entries`):docs/03 的「`0` 与「不写」」首列写得
+像键名,列却是「不写 / `0`」,类型/默认/校验/生效四列一个都认不出来 → 每个键多一行四列全空的条目,左侧索引
+多一个跳到空行的入口。四列全认不出来就跳过这张表;索引测试加断言「不许出现四列全空的条目」(实测把门去掉
+它就失败)。
+
+**注释与示例的三处假话**:vendor `peer_may_receive` 的安全论证说 `peer_may_send` 会拒 uid 0(实际那一格是**放行**,
+拦它的是 0600 文件权限 —— 照注释去「补」这道拒绝就会弄坏 root → 服务账号的交接);`ai_upstream_name` 说改
+`base_url` 就换名(只有**主机**换,scheme 与端口不换上游组);`conf/full-example.yaml` 的 `dns_command: /bin/sh`
+说清它是「占位、什么都不做」—— 换成别的绝对路径会被「实例自身要过校验」那条测试拒掉,所以这里只能填本机
+真实存在的程序。
+
+**验证**:`cargo fmt --check` 干净;`cargo test --offline --locked` **437 passed / 0 failed**(新增 3 条:阈值
+先筛后裁、per-kind tail、亚秒预算向上取整);`cargo clippy --all-targets --all-features -- -D warnings`
+0 warning。夹具(macOS):`tmp/logs_check.sh` **105 passed / 0 failed**(改前 104/1 —— per-kind 那条就是它逼
+出来的)、`tmp/shutdown_check.sh` **13 passed / 0 failed**、`tmp/watch_check.sh` **32 passed / 0 failed**。
+`tmp/watch_check.sh` 里「未声明的 host 是 404」原本期望空正文,那是 6.138 之前的写法(现在 404 的正文点名
+送来的 host),已改成量状态码 + 量正文两句 —— 夹具在 `tmp/`,不入库。
+
+**没跑**:`tmp/` 其余夹具与真机(部署机、x86 测试机)。
