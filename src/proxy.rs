@@ -809,6 +809,16 @@ impl ProxyHttp for Orbweb {
             }
         }
 
+        // nginx `limit_rate` 的口径:限的是**平均投递速率**,不是单次写的时长。黑洞读端能把一条链路
+        // (连后端一起)吊到客户端自己放弃,是因为只要响应塞得进内核发送缓冲,每一次写都算「没超时」,
+        // `downstream_write_timeout` 于是永不触发 —— 本机实测 12.5s 才切,Linux 上 25s 都没切。按速率
+        // 收口才有期限:累计「写不出去」的时间不得超过 `已发字节/速率`。追得上的客户端 stall≈0,不受
+        // 影响。h2 那边 pingora 不实现(noop),但 h2 有流控,写立刻停住,`downstream_write_timeout`
+        // 本身就构成期限(实测 2.04s),不需要这一条。放在静态文件分支之前,静态响应也归它管。
+        session
+            .as_downstream_mut()
+            .set_min_send_rate(location.min_send_rate.filter(|r| *r > 0));
+
         if location.static_site.is_some() {
             if !cache::identity_allowed(&session.req_header().headers)
                 && coding_for(location, session.req_header()).is_none()

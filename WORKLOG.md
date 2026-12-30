@@ -3649,3 +3649,43 @@ Linux 容器 release 构建 + `cargo test --offline --locked --release --bin orb
 Linux 容器 `cargo test --offline --locked --release --bin orbweb -- --test-threads=1` **428 passed**。
 容器里第一次跑夹具用的是**没重编的旧 release 二进制**,6 条失败全是它造成的 —— 跑夹具前先 `cargo build --release`。
 **没跑**:部署机(生产机,只读)。
+
+## 6.133 `location.min_send_rate`:往客户端写的宽限,以及「不做响应投递总期限」
+
+6.131 留下的那一格(黑洞读端)要护栏。先按 nginx `limit_rate` 的口径找办法,读完实现之后**口径改了**:
+键名留着,语义按 pingora 的实际行为写文档,并**决定不做总期限**。
+
+实现三处:`LocationConfig.min_send_rate`(`src/config.rs:909`,字节大小,`0` = 不限)→
+`router::Location.min_send_rate`(`src/router.rs:53` 解析,`usize::try_from(..).unwrap_or(usize::MAX)`)→
+`request_filter` 每请求下发 `session.as_downstream_mut().set_min_send_rate(..)`(`src/proxy.rs:812`,
+放在静态分支之前,静态响应也归它管)。h1 的会话对象每次 keepalive 复用都是新建的
+(`vendor/pingora-core/src/apps/mod.rs` 的 `new_stream` 循环里 `ServerSession::new_http1(stream)`),
+所以这个每请求下发不会把上一条请求的速率漏到下一条。**vendor 零改动。**
+
+**它不是 nginx 的 `limit_rate`。** pingora 的 `write_timeout(buf_len)` 算的是
+`max(buf_len, rate)/rate` 秒(下限 1s),而 `IdleWriter` 在每一次有进展的写之后 `progress()` →
+`restart(limit)` 把预算整个重置(`protocols/http/idle_write.rs`)—— 于是它是「单次写最多卡这么久」,
+不是 nginx 那种按整条响应累计 `已发字节/速率` 的期限。h2 那边 `set_min_send_rate` 是 noop,但 h2 有
+流控,写立刻停住(6.131 实测 2.04 s),本来就不需要。
+
+实测(夹具新增第 24 条:`/driprate` 位置配 `min_send_rate: 256k`,6.4 MB 滴流 + 黑洞读端 `--hold 40`):
+
+| 平台 | 会话 rt | 源站 | 说明 |
+| --- | --- | --- | --- |
+| macOS 本机 | 2.612 s | 2.63 s 被掐 | 回环缓冲 ~536 KB 很快填满,之后卡写 1s 就断 |
+| Linux 容器 | 8.884 s | 8.89 s 被掐 | 4 MB 发送缓冲先吃掉 ~4 MB(滴流 ~400 KB/s ≈ 8s),再卡写 1s |
+
+对照第 22 条(同一黑洞形状、1.6 MB、**没**限速):macOS 12.53 s、Linux 25.005 s(客户端自己 close 才断)。
+两边都是代理自己收场,源站同时终止 —— 但要看清它管不到的那一半:**响应塞得进发送缓冲时一次写都不卡住,
+任何「卡写」期限都不会触发**,那一段的期限只剩客户端自己的耐心。
+
+**已定:不做 `downstream_response_deadline`(响应投递总期限)。** 它能把黑洞压成一个确定的数,
+代价是同样砍掉「慢但合法」的大下载,nginx 刻意只有 per-write `send_timeout` 与 `limit_rate`。真要收紧:
+调小 `server.downstream_write_timeout`,或把大文件挂在设了 `min_send_rate` 的 location 上。口径写进
+docs/04 的「往客户端写:慢客户端与黑洞读端」,docs/03 的键表写明它与 nginx 不同名同义的风险,TODO 记下
+这个决定;夹具第 22 条(无护栏的现状)与第 24 条(护栏管得到的那一段)一起钉住,以后谁改了口径会红。
+
+**验证**:`cargo fmt --check` 干净;`cargo test --offline --locked` **425 passed**(新增
+`router::tests::a_locations_send_rate_is_parsed_as_bytes_per_second`:解析 `256k`、缺省与 `0` 都是不限、
+坏值报出 location 与键名);`cargo clippy --offline --locked --all-targets --all-features -- -D warnings`
+0 warning;夹具 macOS 与 Linux 容器全量各一遍(数字见下条提交说明)。**没跑**:部署机(生产机,只读)。

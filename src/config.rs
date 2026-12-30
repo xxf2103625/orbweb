@@ -906,6 +906,15 @@ pub struct LocationConfig {
     pub rewrite: Option<RewriteRule>,
     /// Per-location request body cap, overrides the site value; `0` means no cap.
     pub max_body_size: Option<String>,
+    /// How fast this location may deliver a response, in bytes per second -- nginx's `limit_rate`:
+    /// `min_send_rate: 256k`. The bound is an *average*, not a per-write clock: the time spent
+    /// blocked on a client that is not reading may not exceed `bytes already sent / rate`. That is
+    /// the only clock that reaches a client which neither reads nor closes -- while the response
+    /// fits in the kernel's send buffer every write "succeeds", so `downstream_write_timeout` never
+    /// fires and the chain (backend included) is held until the client gives up by itself. A client
+    /// that keeps up stalls ~0 and is not touched. `0` means no cap. HTTP/2 ignores it: h2 flow
+    /// control stops the write at once, so `downstream_write_timeout` already bounds it there.
+    pub min_send_rate: Option<String>,
     /// Waiting for the backend to accept the connection, for this location only. Absent means the
     /// `upstreams:` value. See [`LocationConfig::read_timeout`] for why these live here at all.
     #[serde(with = "humantime_serde")]
@@ -957,6 +966,7 @@ impl Default for LocationConfig {
         LocationConfig {
             matching: MatchKind::default(),
             path: "/".into(),
+            min_send_rate: None,
             upstream: None,
             ai_proxy: None,
             r#return: None,

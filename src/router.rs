@@ -50,6 +50,9 @@ pub struct Location {
     pub redirect_https: bool,
     /// Parsed `max_body_size`; `None` falls back to the site value, `Some(0)` means no cap.
     pub max_body_size: Option<u64>,
+    /// Parsed `min_send_rate` in bytes/s; `None` or `Some(0)` means no cap. Copied onto the
+    /// downstream session per request -- HTTP/1 only, see [`LocationConfig::min_send_rate`].
+    pub min_send_rate: Option<usize>,
     /// Per-location overrides of the upstream's timeouts; `None` each means "use the upstream's".
     /// They are copied onto the peer for every request that reaches this location.
     pub connect_timeout: Option<Duration>,
@@ -505,6 +508,14 @@ fn build_location(
             .max_body_size
             .as_deref()
             .map(|raw| byte_size(&format!("location `{}`", lc.path), "max_body_size", raw))
+            .transpose()?,
+        min_send_rate: lc
+            .min_send_rate
+            .as_deref()
+            .map(|raw| {
+                byte_size(&format!("location `{}`", lc.path), "min_send_rate", raw)
+                    .map(|v| usize::try_from(v).unwrap_or(usize::MAX))
+            })
             .transpose()?,
         connect_timeout: lc.connect_timeout,
         read_timeout: lc.read_timeout,

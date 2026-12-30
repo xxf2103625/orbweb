@@ -490,6 +490,19 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 
 **为什么「上限」比「超时」更值**:慢客户端真正消耗的是内存与 fd,不是 CPU。每条空闲连接 43.2 KiB,而一条正在慢慢发头的连接最坏能把解析缓冲涨到 1 MiB(pingora 的注释写明第一次大读放行、第二次读才拦)—— 1 万条这样的连接就是 GB 级。所以把 1 MiB 变成可配、把连接数封顶,比加四个定时器更直接:超时是拿时间换资源,上限是直接把资源圈住。
 
+### 往客户端写:慢客户端与黑洞读端
+
+`server.downstream_write_timeout`(默认 60s)是**单次写**的期限,而「写成功」只意味着字节进了内核发送缓冲 —— 客户端一个字节都不读、连接又不关时,只要响应塞得进那块缓冲,就没有任何一次写会卡住,期限根本不触发。实测(夹具第 22 条:1.6 MB 滴流 + 黑洞读端,夹具把该项设成 2s):
+
+| 平台 | 会话 rt | 谁收的口 |
+| --- | --- | --- |
+| macOS 本机 | 12.53 s | 回环缓冲 ~536 KB 填满后写才卡住,再等满 `downstream_write_timeout` |
+| Linux 容器 | 25.005 s | 客户端自己 close —— `tcp_wmem` 上限 4 MB,1.6 MB 全塞得下,25s 里一次写都没卡住 |
+
+`location.min_send_rate` 压的是「卡住写」那一段:单次写的期限变成 `max(本次字节, 速率)/速率` 秒(下限 1s)。它借了 nginx `limit_rate` 的键名,**口径不是 nginx 那个** —— nginx 按整条响应累计 `已发字节/速率`,而 pingora 的 `IdleWriter` 在每一次有进展的写之后把预算重置(`vendor/pingora-core/src/protocols/http/idle_write.rs` 的 `progress()` → `restart(limit)`),所以它是「单次写最多卡这么久」。实测(夹具第 24 条:6.4 MB 响应 + `min_send_rate: 256k` + 黑洞读端):macOS **2.612 s**、Linux **8.884 s** 由代理自己收场,源站同时被掐。也就是说它只在**响应大于发送缓冲**时看得见效果;缓冲吃得下的那一段,它和 `downstream_write_timeout` 都切不动。
+
+**已定:不做「响应投递总期限」。** 一个总时长上限能把黑洞压成一个确定的数,代价是同样砍掉「慢但合法」的大下载(2 MB 的慢链路下载在 10s 期限下必死),而 nginx 刻意只有 per-write `send_timeout` 与 `limit_rate`,没有这个口径。所以黑洞的期限就是客户端自己的耐心:要收紧就调小 `downstream_write_timeout`(它管卡写那一段),或把大文件挂在设了 `min_send_rate` 的 location 上。h2 不需要这一套 —— 流控让写立刻停住,实测通告窗口=1 之后 **2.04 s** 就掐断源站(同一夹具的 2s 口径)。
+
 ### 哪些 nginx 的洞与我们无关
 
 - **HTTP/3 与 QUIC 那一整批**(CVE-2024-24989/24990、2024-31079/32760/34161/35200、CVE-2026-42530/90439/141135/121810,以及 CVE-2026-95101「未知帧被当成请求体,绕过 `client_max_body_size`」、CVE-2026-40460「连接迁移的地址验证」)——没有 QUIC(`grep -c quinn Cargo.lock` = 0)。将来上 H3 时,`quic_retry` 那类地址验证要默认开,别照 nginx 的 `quic_retry off` 抄。

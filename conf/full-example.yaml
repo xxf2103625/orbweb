@@ -183,6 +183,7 @@ sites:
         read_timeout: 15s               # 覆盖后端的读超时
         write_timeout: 15s              # 覆盖后端的写超时
         max_body_size: 2m               # 覆盖站点的请求体上限
+        min_send_rate: null             # 往客户端写的宽限(256k 之类);不是 nginx limit_rate 的口径,见 docs/04
         access:                         # 覆盖站点的准入
           - allow: all
         basic_auth: null                # 显式不启用基本认证

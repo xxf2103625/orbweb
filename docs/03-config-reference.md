@@ -352,6 +352,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `fallback` | 路径或列表 | 未配 | 静态 location 的 `try_files`:请求没有落上任何文件时改发这个入口文件(深链 `/deep/route` 拿到 SPA 外壳)。也可以给一个列表,按写下的顺序逐级试,第一个存在的文件答复(`[/en/index.html, /index.html]`)。每一项都必须以 `/` 开头、相对 `root`/`alias`、不含 `.`/`..` 或空段(否则 error,报错点名是哪一项);没有 `root`/`alias` → error;空列表 → error;根在而**一个都不在** → warn。顺序 `index` → `autoindex` → `fallback`,整条链只走一遍,不递归 | 热加载 |
 | `rewrite` | 字符串 或 映射 | 未配 | 字符串 = 内部重写;映射 = `{to, status}` 跳转。目标非空且 `/` 开头或含 `://`;内部重写含 `://` → error;`status` 只能 301/302/303/307/308;相对目标 → warn | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 用站点值 | `parse_byte_size`;`0` = 解除站点上限;查法同站点级 | 热加载 |
+| `min_send_rate` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限。**键名借自 nginx `limit_rate`,口径不是它**:它把「单次往客户端写」的期限算成 `max(本次字节, 速率)/速率` 秒(下限 1s),而每一次有进展的写之后预算重置 —— 压的是「卡住写」那一段,不是整条响应按 `已发字节/速率` 结算。**响应塞得进内核发送缓冲时一次都不卡写,它就不触发。**只作用于 HTTP/1:h2 那边 pingora 不实现,但 h2 有流控,写立刻停住,`server.downstream_write_timeout` 已构成期限。口径与实测见 [04-features.md](04-features.md) 的「往客户端写:慢客户端与黑洞读端」 | 热加载 |
 | `connect_timeout` | 时长 | 未配 = 用 upstream 值 | `humantime_serde`(`300ms`、`5s`);`0s` → error;本条 location 不接后端(是 `return`/静态)→ warn(写了也不会被花掉) | 热加载 |
 | `read_timeout` | 时长 | 未配 = 用 upstream 值 | 同上。等后端下一个字节 —— WebSocket 隧道上「空闲」就是一次不来的读,所以这一项对隧道要大于 ping 间隔 | 热加载 |
 | `write_timeout` | 时长 | 未配 = 用 upstream 值 | 同上。等把请求交给后端 | 热加载 |
