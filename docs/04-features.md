@@ -485,6 +485,8 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 | 后端 `connect/read/write_timeout` | 3s / 30s / 30s | 是 | `proxy_*_timeout` |
 | 主动健康检查 | 未配 = 没有(warn) | 是 | `health_check` |
 
+两条上限(个数与字节)的 `431` 都发生在 `request_filter`,选站之前:访问行落在**全局** `access.log`,`site=- location=- upstream=- attempts=0`(部署机实测:个数超限与 1.1 MB 单头各留一行,站点自己的 `access_log.file` 里 `431` 是 0 条)。找这类请求要在监听口的日志里找,别在站点日志里找。
+
 下游 header/body/write/idle 期限分别默认 30s、60s、60s、60s,是启动期配置。TLS 握手、HTTP/1 请求头和 HTTP/2 不完整头帧受绝对期限约束;请求体与下游写入按无进展计时,HTTP/2 共享 socket 写入也受限。公网部署仍应配置可信前置代理与连接限额。
 
 **已定:默认不限速。** `limits` 未配就是没有 per-IP 速率与并发限制,不给它塞一个默认值。三条理由:①它是行为变化而不是补漏 —— 默认值会误伤合法的重客户端(打包机、健康检查打点、爬虫白名单),而误伤的表现是 503,比被攻击更难查;②nginx 的 `limit_req`/`limit_conn` 默认也是关,写配置的人预期如此;③实现早就在(`src/limits.rs`,64 分片、一次短锁),要限按站点或 location 显式配一句就够,不需要一个全局默认。所以「默认配置下没有任何 per-IP 防御」是**选择**,不是漏 —— 上线对外站点时按站点配。

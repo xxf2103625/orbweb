@@ -3739,3 +3739,30 @@ release 构建 + `cargo test --offline --locked --release --bin orbweb -- --test
 **没有一条 000,没有一条 5xx**;`p443` 与 `pui` 在交接那一秒各有一条采样超过 1 s(那一格没出数,不
 是失败)。重启后 journald 里 warn 以上只有已知的 `audit logging is fail-open` 一条加 4 条公网 TLS
 握手失败(扫描噪声);访问行照常落盘,字段是新的 `listener= site= location= upstream=`。
+
+## 6.136 现网配上两个新限制:`max_request_headers: 128`、静态 location `min_send_rate: 32k`
+
+两个键都做成配置之后,部署机上的现网配置也配上了。定值靠的是这台机自己的历史访问行,不是拍的:
+
+- **`min_send_rate: 32k` 的依据**:全部日志(含轮转掉的 `.gz`)17,010 条响应里,≥256 KiB 的有 **309 条**
+  (最大 10.85 MiB —— `book` 站 262 条、管理页 30 条、`manju` 14 条、`rust-ws` 3 条),这一档的有效速率
+  p1 = 206 KiB/s、单条最慢 **137 KiB/s**(475 KiB / 3.463 s),**低于 32 KiB/s 的一条都没有**。所以 32k 在
+  整段历史里误伤 0 条,而真卡住的写 1 s 就断,不用等 `downstream_write_timeout` 的 60 s。
+- **贴在哪**:5 个静态 location(`rust-doc` / `book` / `manju` / `rust-ws` / `backrun` 的 `path: /`)。反代
+  location(`manju /v1/`、`rust-ws /api/*`、`orbweb-ui /`)不贴:那几条走 WS 与小帧长响应,单次写下限
+  有 1 s 的地板,给管理面加失败模式不值。
+- **`max_request_headers: 128` 的依据弱一档,写清**:字段个数拿不到真实样本 —— 明文口 tcpdump 75 s 抓到
+  **0 条**请求,访问行的 `recv=` 对 GET/HEAD 是 0,数不出头块大小。所以按口径留余量:两个业务域名在
+  Cloudflare 后面(前置会追加约 10 格),浏览器带扩展最坏约 50 格,128 是它的 2.5 倍,同时正好是解析器
+  槽位数 256 的一半。
+- **生效与回滚**:`max_request_headers` 要正常重启,就和 `min_send_rate` 一起一次重启收口。改前
+  `orbweb check` valid(9 站点 / 4 upstream / 2 监听口),配置备份成 `*.pre-limits-<时间戳>`。
+
+**现网实测**:字段总数 128 → `200`,129 → **`431`**,133 与 188 → `431`(护栏 128+64=192),193 起 →
+`400`;大文件照常 —— 2,501,887 字节的 `searchindex.js` 用 0.164 s 发完(15.3 MB/s,`200`),32k 没碰它;
+重启期间公网探针 5 条各 260 次采样全在期望码(301/404/200/200/000),0 条 000、0 条 5xx。
+顺带量到一条口径并补进 docs/03 与 docs/04:**两条上限的 431 访问行落全局 `access.log`**
+(`site=- location=- upstream=- attempts=0`),站点自己的日志里 `431` 是 0 条 —— 拒发生在选站之前。
+
+**没跑**:被 `min_send_rate` 真掐断那一发没在现网复现(现网没有慢读端的大响应可打);黑洞读端与慢读端
+的行为在夹具第 02 / 03 条里钉着。
