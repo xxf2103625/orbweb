@@ -3189,3 +3189,18 @@ curl -sS -m 2 -H 'Host: one.test' "$BASE/" >/dev/null 2>&1 && break
 **夹具侧**:`tmp/watch_check.sh` 原来还有一处 `tmp/watch.d/` 目录不存在就在第 22 行的 heredoc 上失败(开发机上目录是上一次跑留下的,换机器就露馅),补了 `mkdir -p`。
 
 **没跑**:部署机真机(inotify 那条路只有 Linux 有,容器已覆盖;真机上 `watch_config` 的实际周期由部署配置决定)。
+
+## 6.121 ai_proxy 回源的两处默认值:提议 h2(谈不成回退 h1)、路径只在 `base_url` 写了前缀时才改写
+
+**代码**(`src/aiproxy.rs`、`src/proxy.rs`)。两处都是默认值,不是新机制 —— 回源本来就走通用反代路径,`ai_proxy` 只是把 `base_url` 写成一条普通 `UpstreamConfig`。
+
+- **h2。** `synthesize_upstream` 原来固定 `h2: false`,理由写的是「SSE 在 h1 上确定,h2 等真机验过再说」。现在写 `h2: endpoint.tls`:池里 `h2: true` 映射成 `ALPN::H2H1`(`src/pool.rs:510`),选不选 h2 由 TLS 握手决定 —— 回退是谈出来的,不是赌上游支持什么。明文 `base_url` 连 ALPN 都没有,永远 h1。
+- **路径。** `ai_mapped_path` 原来无条件剥掉命中的 location 前缀再换上 `base_url` 的前缀。挂在 `/v1/` 上、上游就是 OpenAI 的 `/v1` 是最常见的形状(OpenAI SDK 的 `basePath` 就是 `/v1`),剥掉命中的前缀等于把上游要的那段前缀弄丢,上游只会 404。现在 `base_url` 不带路径前缀就一个字节都不改;要换前缀必须在 `base_url` 里把目标前缀写出来,改写永远是显式的。
+
+**新夹具 `tmp/aih2_check.sh`(10 项)**:客户端 → orbweb(`ai_proxy`)→ 源站 orbweb(TLS)→ 流式上游;两个源站监听口只差 `h2`(有证书的监听口默认开,第二个显式关掉)。「这一跳谈成了什么」由**源站的访问日志**作证:`POST /v1/chat/completions HTTP/2.0` 与 `HTTP/1.1` 各一条。两跳都断言 SSE 完整且第一个事件 <2 s 到达(上游第二个事件前睡 3 s)。证书自签,而合成池固定验证书、`ai_proxy` 没有 `ca_file` 可写,所以夹具用 OpenSSL 的默认信任路径(`SSL_CERT_FILE`)把证书喂进去 —— **这暴露了一个真缺口:私有 CA 或自签的 AI 网关,`ai_proxy` 连不上**(必须验证书又没有指定 CA 的字段),要补就是 `ai_proxy.ca_file` 一个字段。
+
+**验证**:macOS `fmt --check` 干净、`clippy -D warnings` 0、`cargo test` **419 passed**;Linux 容器 `cargo test --bin orbweb -- --test-threads=1` **423 passed**;`tmp/aih2_check.sh` macOS **10/0**、Linux 容器 **10/0**;`tmp/ai_check.sh` 加了两条断言(挂在 `/v1`、`base_url` 不带前缀 → 上游收到 `/v1/embeddings?y=2`)后 macOS **36 ok / 0 bad**、Linux 容器 **36 ok / 0 bad**。
+
+**改测试而非改口径**:`the_ai_prefix_swaps_once_and_never_twice` 里「空前缀就剥掉本地前缀」那条断言是旧口径的钉子,按新口径改成原样转发,并补了 SDK 默认形状那条。
+
+**没跑**:部署机真机;真供应商网关的 h2(夹具里的「网关」是另一个 orbweb 实例,不是 openai.com)。
