@@ -196,7 +196,7 @@ data: p2"
 want "回退那一跳也没有攒完再转发" "$(python3 -c "print('early' if float('$H1_T') < 2.0 else 'late $H1_T')")" "early"
 has "源站的访问日志说回退那一跳是 HTTP/1.1" "$(log_line 'chat/completions')" "POST /v1/chat/completions HTTP/1.1"
 
-want "前面没有报回源错误" "$(grep -c "upstream error\|502 Bad Gateway" "$RUN/front.log")" "0"
+want "前面没有报回源错误" "$(grep -cE "upstream error|502 Bad Gateway" "$RUN/front.log")" "0"
 
 echo
 if [ "${#fails[@]}" -eq 0 ]; then

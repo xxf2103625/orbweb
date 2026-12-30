@@ -1340,3 +1340,22 @@ Linux 容器(release 二进制)`cargo test --locked --release` **438 passed / 0 
 - **实测**:重启期间每 20 ms 一发 `/healthz`,**400 发全 200**,最慢一发 0.560 s(排队不是被拒),`systemctl restart` 0.30 s;不重启连打 60 发也全 200;公网五条探针各 200 发全中,`pui` 从 169/170 变成 **200/200**。warn 以上只有已知的 fail-open 与一条无关的扫描器 TLS 失败(无 SNI)。
 - **两处自己造的坑,记下来**:①第一次用 `sed -i '/pat/a\` 带续行插两行,经过 ssh 引号之后变成**一条拼接行**(`# 注释…ListenStream=127.0.0.1:18080`),systemd 把它读成注释 —— 于是那一轮换件其实没带上新监听口,`grep '^ListenStream='` 才露馅;改成按行号 `sed -i "${line}a 一条"` 才对,残留的拼接行已删。②bundle 的基线要选**对方有的**提交:第一次写 `082770c..main`,部署机没有 `082770c` 这个前置,fetch 报「requires this ref」,`merge` 却回「Already up to date」,看着像成功。
 - **没跑**:带点深链的现网结论(6.144 起观察,窗口仍短)。
+
+## 6.146 m2 那条长期红的「多区间」:不是 orbweb 错了,是夹具的正则错了
+
+TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立项修掉。**结论:响应一直是逐字节正确的,红的是断言本身。**
+
+- **先让那一发能自己说话**(原来它把 curl 的报错丢进 `/dev/null`,只留下一个数)。改成把整发请求落盘再断言:`-D` 存响应头、`-o` 存正文、`-w '%{http_code} size=%{size_download}'` 与退出码一起留,红的时候顺手把 `od -c` 打出来。一跑就见底:
+  ```text
+  诊断:curl rc=0 状态/字节=206 size=183
+  头:HTTP/1.1 206 Partial Content|ETag: W/"3-1798666222"|Content-Type: multipart/byteranges; boundary=orbweb6b6a416f42c|Content-Length: 183|Accept-Ranges: bytes|…
+  正文 183 字节:… Content-Range: bytes 0-0/3 \r \n X \r \n --orbweb… -- 段 2 是 Z —— 两段都在,183 = Content-Length
+  ```
+  `rc=0`、`size_download` 与 `Content-Length` 相等、`X` 与 `Z` 都在 —— 没有截断,也没有旧字节:`serve_multipart` 与 `filecache` 那一格是好的(前置的「就地改写成 `XYZ`」也没被缓存旧字节污染,`Content-Range` 的分母是新的 3)。
+- **真正的根因**:`grep -c '^X$\|^Z$'`。BSD grep 的 BRE 里这种交替**只有最后一支生效**:`printf 'X\nZ\n' | /usr/bin/grep -c '^X$\|^Z$'` 得 **1**(只匹配 `Z`),而 `grep -cE '^X$|^Z$'` 与 `grep -c -e '^X$' -e '^Z$'` 都得 2。所以「每一段都在」这条在 macOS 上永远数出 1。
+- **为什么以前怎么复现都是对的**:复现是在交互环境里跑的,那里的 `grep` 是 GNU 兼容的(支持 BRE 里的 `\|`);夹具是独立 bash 进程,走 PATH 上的 `/usr/bin/grep`(BSD grep 2.6.0-FreeBSD)。同一份字节,两边数得不一样 —— 这正是「只有跑完整套才红、单独跑全对」的全部原因。
+- **改法**:`grep -cE '^X$|^Z$'`。顺带把这一发补硬(只数「几段在」挡不住信封回退:`Content-Range` 写错、段间 CRLF 丢了、`Content-Length` 与实发不一致都还能数出 2):边界从响应头里取(不写死 `MULTIPART_BOUNDARY`),按 RFC 2046 逐字节拼期望正文再 `cmp -s`,再加一条 `Content-Length` 与 `wc -c` 一致。
+- **同类一起扫**(BSD 的 `grep`/`sed` 都不支持 BRE 的 `\|`):`tmp/ai_check.sh:279` 的「日志里 grep 不到两把密钥的值」以前**会漏数第一把钥匙**(假绿方向,最该改的一条)、`tmp/aih2_check.sh:199`、`tmp/aie2e.sh:129`、`tmp/aifail.sh:148`、`tmp/m2_check.sh` 另外三处(两处只影响失败文案,`good9.yaml` 那处影响一条判定)。全改 `-E`;`bash -n` 五个脚本都过,全仓库再无 BRE 交替。`sed` 里没用过 `\|`。
+- **跑过**:`./tmp/m2_check.sh` **338 passed / 0 failed**(改前 336 项 335 过 1 红;新增两条断言)、`./tmp/ai_check.sh` **36 ok / 0 bad**、`./tmp/aih2_check.sh` **10 passed / 0 failed**。本轮没动一行 Rust,`cargo test` / clippy / fmt 无需重跑(上一轮 443 / 0 warning / 干净)。
+- **顺带纠正入库文字**:docs/11 集成行原来写「断言那一发拿到被截断的正文」—— 那是错的,已换成真实根因;单元行的数字补成 443(本机)/ 447(Linux 容器 release);docs/06 的 m2 那行标上「断言里的正则一律用 `-E`」。
+- **没跑**:`tmp/aie2e.sh`(容器夹具,macOS 上出不了结论)只做了 `bash -n`;它那条断言在 Linux 的 GNU grep 下语义不变。

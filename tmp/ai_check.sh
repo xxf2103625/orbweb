@@ -276,7 +276,7 @@ echo "== 8) 总账与泄漏"
 seen=$(wc -l < "$SEEN" | tr -d ' ')
 want "到达上游几条就尝试几次" "$(att_all)" "$seen"
 want "整轮没有一次重试" "$(grep -c 'retry: true' "$RUN_LOG")" "0"
-leak=$(grep -c "$UPSTREAM_KEY\|$CLIENT_KEY" "$RUN_LOG")
+leak=$(grep -cE "$UPSTREAM_KEY|$CLIENT_KEY" "$RUN_LOG")
 want "日志里 grep 不到两把密钥的值" "$leak" "0"
 details=$(curl -sS -m 5 -H "$ADMIN_AUTH" "$ADMIN/readyz/details")
 has "管理口把合成的池报成这个站点的上游" "$details" "$AI_UPSTREAM"

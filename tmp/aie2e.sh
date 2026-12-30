@@ -126,4 +126,4 @@ cat "$D/seen.jsonl"
 echo "== 8) 不重试:请求数与上游尝试数"
 curl -sS -H "Authorization: Bearer metrics-read-please-1" "http://127.0.0.1:$ADM/metrics" | grep -E 'upstream_(attempts|requests|duration)_total' | grep -v '^#' | head -8
 echo "== 9) 日志与错误体里不许出现 Bearer 的值"
-grep -c 'sk-upstream-secret-1234\|sk-client-gateway-5678' "$D/run.log" || echo "日志里没有密钥"
+grep -cE 'sk-upstream-secret-1234|sk-client-gateway-5678' "$D/run.log" || echo "日志里没有密钥"

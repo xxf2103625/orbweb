@@ -156,9 +156,9 @@ sites:
       - {path: /file, root: $PWD/tmp/m2_check.sh}
 YAML
 $BIN check -c tmp/bad9.yaml 2>&1 | grep -q 'location #0.*definitely-not-here` cannot be read' \
-  && ok "check warns about a static root that is not there" || bad "check warns about a static root that is not there" "$($BIN check -c tmp/bad9.yaml 2>&1 | grep -i 'root\|directory' | head -3)"
+  && ok "check warns about a static root that is not there" || bad "check warns about a static root that is not there" "$($BIN check -c tmp/bad9.yaml 2>&1 | grep -iE 'root|directory' | head -3)"
 $BIN check -c tmp/bad9.yaml 2>&1 | grep -q 'location #1.*m2_check.sh` is not a directory' \
-  && ok "check warns when the static root is a file" || bad "check warns when the static root is a file" "$($BIN check -c tmp/bad9.yaml 2>&1 | grep -i 'root\|directory' | head -3)"
+  && ok "check warns when the static root is a file" || bad "check warns when the static root is a file" "$($BIN check -c tmp/bad9.yaml 2>&1 | grep -iE 'root|directory' | head -3)"
 # 一条连接的读缓冲小于 1 KiB 就装不下请求行加几个头,那是要把尺寸写错了;报错要说清下限与实际值
 cat > tmp/bad10.yaml <<'YAML'
 listen:
@@ -189,8 +189,8 @@ sites:
     locations:
       - {path: /, root: $PWD/tmp}
 YAML
-$BIN check -c tmp/good9.yaml 2>&1 | grep -q 'is not a directory\|cannot be read' \
-  && bad "a present root is not warned about" "$($BIN check -c tmp/good9.yaml 2>&1 | grep -i 'directory\|read' | head -2)" \
+$BIN check -c tmp/good9.yaml 2>&1 | grep -qE 'is not a directory|cannot be read' \
+  && bad "a present root is not warned about" "$($BIN check -c tmp/good9.yaml 2>&1 | grep -iE 'directory|read' | head -2)" \
   || ok "a present root is not warned about"
 # A configuration directory the service cannot write rejects every reload (the candidate is
 # validated by a probe file written next to the entry file) — while `orbweb reload` still exited 0,
@@ -630,8 +630,34 @@ want "元数据标签不作为表示身份的保证" \
 # 区间也从同一份字节里切:缓存里那份没有描述符可以回去读第二个块
 want "单区间是从缓存的字节里切的" \
   "$(curl -sS -m 10 -H 'Host: f.test' -r 0-2 "$FCB/a.txt" 2>/dev/null)" "XYZ"
-want "多区间也是,而且每一段都在" \
-  "$(curl -sS -m 10 -H 'Host: f.test' -r 0-0,2-2 "$FCB/a.txt" 2>/dev/null | tr -d '\r' | tr -d ' ' | grep -c '^X$\|^Z$')" "2"
+# 这一条以前红的时候只留下「数出来 1」:curl 的报错进了 /dev/null,正文也没留。
+# 现在把整发请求的原始字节、退出码与 size_download 留在 tmp/ 下,红了直接看是哪一截不对。
+mp_w=$(curl -sS -m 10 -D tmp/m2-multipart.h -o tmp/m2-multipart.b -H 'Host: f.test' -r 0-0,2-2 \
+  -w '%{http_code} size=%{size_download}' "$FCB/a.txt" 2>tmp/m2-multipart.err)
+mp_rc=$?
+mp_n=$(tr -d '\r' < tmp/m2-multipart.b | tr -d ' ' | grep -cE '^X$|^Z$')
+if [ "$mp_n" != "2" ]; then
+  printf '     诊断:curl rc=%s 状态/字节=%s\n' "$mp_rc" "$mp_w"
+  printf '     stderr:%s\n' "$(tr '\n' '|' < tmp/m2-multipart.err)"
+  printf '     头:%s\n' "$(tr -d '\r' < tmp/m2-multipart.h | tr '\n' '|')"
+  printf '     正文 %s 字节:%s\n' "$(wc -c < tmp/m2-multipart.b | tr -d ' ')" \
+    "$(od -c tmp/m2-multipart.b | tr -s ' ' | tr '\n' '|')"
+fi
+want "多区间也是,而且每一段都在" "$mp_n" "2"
+# 只数「几段在」挡不住信封本身回退:Content-Range 写错、段间 CRLF 丢了、CL 与实发不一致都还能数出 2。
+# 边界从响应头里取,不写死常量;期望正文按 RFC 2046 的写法逐字节拼(CRLF 属于分隔符)。
+mp_b=$(tr -d '\r' < tmp/m2-multipart.h | sed -n 's/.*boundary=\([^;]*\).*/\1/p' | head -1)
+printf -- '--%s\r\nContent-Type: text/plain\r\nContent-Range: bytes 0-0/3\r\n\r\nX\r\n' "$mp_b" > tmp/m2-multipart.want
+printf -- '--%s\r\nContent-Type: text/plain\r\nContent-Range: bytes 2-2/3\r\n\r\nZ\r\n' "$mp_b" >> tmp/m2-multipart.want
+printf -- '--%s--\r\n' "$mp_b" >> tmp/m2-multipart.want
+if cmp -s tmp/m2-multipart.b tmp/m2-multipart.want; then
+  ok "多区间的信封逐字节对得上"
+else
+  bad "多区间的信封逐字节对得上" "$(cmp tmp/m2-multipart.b tmp/m2-multipart.want 2>&1 | head -1)"
+fi
+want "信封的 Content-Length 与实发字节一致" \
+  "$(tr -d '\r' < tmp/m2-multipart.h | awk -F': ' 'tolower($1)=="content-length"{print $2}')" \
+  "$(wc -c < tmp/m2-multipart.b | tr -d ' ')"
 # 压缩过的那一份也进表:进表的是这次真正发出去的字节,不是被它代表的那个文件
 printf 'plain text for the sidecar\n' > tmp/fcache-web/g.txt
 python3 -c "import gzip;open('tmp/fcache-web/g.txt.gz','wb').write(gzip.compress(b'plain text for the sidecar\n'))"
