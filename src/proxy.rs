@@ -1424,7 +1424,13 @@ impl ProxyHttp for Orbweb {
                 ErrorSource::Downstream => match e.etype() {
                     pingora::prelude::WriteError
                     | pingora::prelude::ReadError
-                    | pingora::prelude::ConnectionClosed => 0,
+                    | pingora::prelude::ConnectionClosed
+                    // h2 那边「客户端把连接或流撤了」报的是 `H2Error`(pingora 的 catch-all,
+                    // 原因在 cause 链上,比如 TLS 的 unexpected eof)。它和上面三个是同一件事:
+                    // 对端没了,我们一个字节的响应都没发出去 —— 那就记 0(第 06 条的 h1 撤流就是
+                    // 0),不是 400:400 读起来像「我们判定请求不合法并回了响应」,而这里没人听见。
+                    // 真的 h2 帧违规在 `err=` 里仍是 `H2Error` + 原因,没被这个 0 抹掉。
+                    | pingora::prelude::H2Error => 0,
                     pingora::prelude::ReadTimedout => 408,
                     _ => 400,
                 },
@@ -1508,7 +1514,14 @@ impl ProxyHttp for Orbweb {
         client_reused: bool,
     ) -> Box<Error> {
         account_upstream_time(ctx);
-        let mut e = e.more_context(format!("Peer: {}", peer));
+        // 「哪个后端」这层上下文只对回源方向的错误有意义。下游方向的错误(客户端撤走、写不出去)
+        // 也贴上它,访问行就成了 `err="Downstream … context: Peer: addr: <后端>"` —— 方向写着
+        // 客户端,文案里却挂着后端,读日志的人会去找后端的毛病;`backend=` 字段本来就写着它。
+        let mut e = if *e.esource() == ErrorSource::Downstream {
+            e
+        } else {
+            e.more_context(format!("Peer: {}", peer))
+        };
         let idempotent = session.req_header().method.is_idempotent();
         let allowed = ctx
             .group

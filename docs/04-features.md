@@ -754,7 +754,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `-` | 固定占位 |
 | `user` | Basic Auth 用户名,未认证是 `-` |
 | `"METHOD path proto"` | 请求方法、`path?query`(**rewrite 前**)、协议版本 |
-| `status` | 实际发给客户端的状态码 |
+| `status` | 实际发给客户端的状态码。**客户端在响应写出去之前就撤走 ⇒ `0`**:一个字节的响应都没发出去,不该记成 400 或 500。h1 的 `ConnectionClosed`/`ReadError`/`WriteError` 与 h2 的撤流(`H2Error`,pingora 的 catch-all)都归这一条;真的 h2 帧违规在 `err=` 里仍然看得见 |
 | `sent` | 发给客户端的 body 字节数(不含响应头) |
 | `"referer"` `"user_agent"` | 请求头原值,缺失是 `-` |
 | `raw_target=` | **只在归一化改过请求路径时出现**:客户端原样发的 `path?query`(`//admin`、`/%2e/admin` 这类)。正文里引号那一格是归一化之后、rewrite 之前的形式,那才是门禁、文件映射与后端真正读到的;这一格保留原样,免得排障时看不见客户端到底发了什么 |
@@ -767,7 +767,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `ut=` | 所有后端尝试累计的耗时,秒(包括没产生响应头的尝试) |
 | `recv=` | 客户端发来的 body 字节数 |
 | `attempts=` | 后端选择次数(含被 `next_upstream` 丢弃的重试),没走上游是 `0` |
-| `err="…"` | 仅出错时出现,错误详情 |
+| `err="…"` | 仅出错时出现,错误详情。方向写在最前(`Downstream` / `Upstream` / `Internal`);**`Downstream` 的错误不带「哪个后端」那层上下文**(`backend=` 字段本来就写着它,挂着反而像后端的毛病),`Upstream` 的带 `Peer: …` |
 
 引号字段与 `err` 的转义按 nginx:`"` `\` → `\"` `\\`,`CR`/`LF`/`TAB` → `\r` `\n` `\t`,其它 ASCII 控制字节 → `\xHH`。一行永远只有一个物理行。`key=value` 尾巴里的值同样转义,分隔符保持可见。
 

@@ -3572,3 +3572,80 @@ Linux 容器 release 构建 + `cargo test --offline --locked --release --bin orb
 **428 passed**(基线 426);客户端夹具 `clientsim/harness.sh` 全量 **72 passed / 0 failed**(第 10 条从
 5 条断言长到 9 条,新增的都在里面)。
 **没跑**:部署机(生产机,只读)。
+
+## 6.131 客户端撤走之后,上游那条链路到底什么时候断(实测 + 夹具补上游侧断言)
+
+问题:不规矩的客户端(读到一半走、不读、上传走漏、隧道先关、源站还在算)会不会让源站那条链路
+一直挂着?要求是「orbweb 关客户端连接的同时,对应的上游请求也终止」。
+
+**结论:每种形状都实测到了终止,而且很快。**观测手段是源站自己报的行(`/drip`、`/big`、`/upload`
+写失败即 `gone endpoint=… elapsed=… err=…`),以及新加的 `/think`:它装成「还在算」(睡 `secs` 秒
+才回响应),期间每 0.2s 非阻塞探一次对端 —— 源站没在写的时候本来察觉不到对端走了,所以「客户端
+走了上游有没有断」只有这一探测量得到(夹具里 `/stall` 那种睡 60s 的端点就量不到,它要到下一次写
+才发现)。
+
+夹具口径(`downstream_write_timeout: 2s`、上游 `read_timeout: 3s`):
+
+| 客户端形状 | 上游终止于 |
+| --- | --- |
+| h1 读到响应一半 close | 0.31 s |
+| h2 收到响应头就 RST_STREAM / 读到一半 RST | 0.31 / 0.32 s |
+| h2 通告窗口=1 之后不补窗 | 2.04 s(= `downstream_write_timeout`) |
+| h1 上传中途 RST(chunked) | 1.00 s(源站 `gone endpoint=/upload got=196608`) |
+| Upgrade 隧道客户端先关 | 0.00 s(源站 `/ws` 回显循环同时结束) |
+| **源站还在算**时 h1 客户端 1.0s 撤 | 1.02 s(`err="Downstream ConnectionClosed"`) |
+| 同上但 h2 整条连接撤(裸客户端 ~2s 才 close) | 2.07 s |
+| h2 双流撤一条 | 撤的 0.32 s 断,另一条跑完 6.30 s —— 没有过取消 |
+| 连打三次半截 body 撤流 | 之后 9 发正常请求全 200,源站无解析错(脏连接没回池) |
+| 开了缓存的 location,回填中撤流(0.3s / 3.7s 各一次) | 0.31 s,回填被放弃(第二发仍 `X-Cache: MISS`) |
+
+代码为什么站得住:h1 的双向拷贝是 `tokio::try_join!`(`vendor/pingora-proxy/src/proxy_h1.rs:152`),
+下游半所有客户端异常出口都是 `Err(e.into_down())`(`:607`)→ 上游半在当时的 await 点被丢弃,
+`client_reuse=false` ⇒ 不 release、会话 drop、fd 关闭(`:178-190`、`lib.rs:485-493`)。h2 除同一
+`try_join!` 外还有显式的 `client_body.send_reset(CANCEL)`(`proxy_h2.rs:343-353`)。脏连接有四道闸
+(`client_reuse` → `respect_keepalive()` → `reuse()` 的 `body_complete()` → 还池时 peek),半截 body
+的连接进不了池。`src/` 里没有任何显式取消上游的代码,全靠这两条隐式路径。
+
+**唯一不理想的一格是黑洞读端**(客户端不读也不关):只要响应塞得进内核发送缓冲,每一次单独写都算
+「没超时」,`downstream_write_timeout` 就**根本不触发**。两条平台都量过(第 22 条打印的观测值,
+不是断言;夹具口径 `downstream_write_timeout: 2s`、响应 1.6 MB 滴流):
+
+| 平台 | 会话 rt | 推给客户端的字节 | 源站何时结束 | 为什么 |
+| --- | --- | --- | --- | --- |
+| macOS(本机) | 12.53 s | 548864 | 12.57 s(被 `WriteTimedout` 切) | 回环发送缓冲 ~536 KB,填满后写才卡住,再等满 2s |
+| Linux 容器 | 25.00 s | 1310720 | 25.25 s(客户端自己 close 才切) | `net.ipv4.tcp_wmem` 上限 **4 MB**,1.6 MB 全塞得下 → 写超时永不触发,期限只剩「客户端自己的耐心」 |
+
+也就是说:**对小于发送缓冲的响应,`downstream_write_timeout` 不构成期限**。第 22 条因此只钉两边都
+成立的那一半(客户端一走源站立刻被掐、不刷 ERROR、源站没滴完),平台相关的那一半打成观测值;
+处置见 6.133。
+
+夹具改动(`clientsim/`,不入库):`origin.py` 的 `gone/done/upgrade` 行一律带上 `target=`,否则同一
+端点连打多发时分不清是哪一发;新增 `/think`;`harness.sh` 起手截断 `origin.log`(它是 append 写的,
+不清就会被上一场的行骗到);`lib.sh` 新增 `origin_note/origin_of/wait_origin/origin_req/…`,并且源站
+日志一律 `grep -a` —— 手工截断过的文件带 NUL,默认 grep 会当二进制一行不吐,断言会假失败。第 01/02/20
+条补了上游侧断言,新增第 22 条(慢源站黑洞)与第 23 条(源站还在算时撤流)。
+
+## 6.132 h2 撤流不再记 400,下游方向的错误不再挂后端的 Peer 上下文
+
+6.131 顺手量出来的两个日志口径问题:
+
+- 客户端把 h2 连接撤走,访问行记的是 **400**(`err="Downstream H2Error …"`),而 h1 同样情形记 **0**。
+  客户端一个字节都没收到,400 读起来像「我们判定请求不合法并回了响应」。根因在
+  `src/proxy.rs` 的 `fail_to_proxy`:下游方向只把 `WriteError`/`ReadError`/`ConnectionClosed` 归到 0,
+  h2 的撤流是 `H2Error`(pingora 的 catch-all,真正的原因在 cause 链上,比如 TLS 的
+  `unexpected eof while reading`),于是落进 `_ => 400`。改成 `H2Error => 0`:「什么都没发出去」就是
+  0,和第 06 条钉住的 h1 撤流一致;真的 h2 帧违规在 `err=` 里仍是 `H2Error` + 原因,没被抹掉。
+- `err="Downstream … context: Peer: addr: <后端>"` —— 方向写着客户端,文案里却挂着后端,读日志的人
+  会去查后端的毛病。是 `error_while_proxy` 无条件 `more_context(format!("Peer: {}", peer))` 贴上去的
+  (`src/proxy.rs:1516`),现在只在非下游方向贴。`backend=` 字段本来就写着同一个地址。
+
+`docs/04` 的访问行字段表把两条口径写进 `status` 与 `err=` 两行。第 23 条用例钉住:h1/h2 撤流的访问行
+状态都是 0,`err` 里不出现 `Peer:`。
+
+**验证**(6.131 + 6.132 同一批):`cargo fmt --check` 干净;`cargo test --offline --locked` **424 passed**;
+`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 0 warning;
+`clientsim/harness.sh` 全量 macOS **95 passed / 0 failed**、Linux 容器(release 二进制)**95 passed / 0 failed**
+(从 72 条断言长上来:第 01 条 4→8、第 02 条 5→7、第 20 条 5→7,新增第 22 条 6 条、第 23 条 10 条);
+Linux 容器 `cargo test --offline --locked --release --bin orbweb -- --test-threads=1` **428 passed**。
+容器里第一次跑夹具用的是**没重编的旧 release 二进制**,6 条失败全是它造成的 —— 跑夹具前先 `cargo build --release`。
+**没跑**:部署机(生产机,只读)。
