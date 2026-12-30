@@ -2,6 +2,14 @@
 
 本文给出已实现功能的确切行为:匹配规则、状态码、响应头、日志字段。配置字段的类型与默认值见 [03-config-reference.md](03-config-reference.md),请求阶段的整体顺序见 [02-architecture.md](02-architecture.md)。凡「未实现」都指当前代码里没有,不是「配了不生效」。
 
+## 域名分配:兜底在这一步就定死,之后不变
+
+「归谁」只被决定一次。`request_filter`(`src/proxy.rs:573`)里 `:656` 按 host 选站点(`SiteTable::find`,exact→wildcard→regex→`*`→`default`,表按**监听口**各建一张),`:662` 把 `ctx.site` 落定 —— **全仓仅此一处赋值**,访问行的 `site=`(`:1638`)读的就是它。整条链路的形状(URI 归一化 → 站点 → `redirect_https` → location → 限速 → basic_auth → acl → 静态/反代 → 访问行)见 [02-architecture.md](02-architecture.md) 的流程图,这里只钉三条事实:
+
+- **兜底是这一步的结果,不是路径或状态码的退路**。命中站点之后,后面任何一步失败都不回头重选:每个站点自带根 location(`router.rs:641`),`match_location` 不会空手而回;全仓没有 `error_page` / `intercept_errors`(命中 0 行),上游回的 4xx/5xx 原样透传。所以已配置的域名,它对应的服务回 `404` 也好回 `500` 也好,访问行仍然是 `site=<那个站点>`,并带 `upstream=` / `backend=`。路径要到 `:683` 才第一次被看,与归属无关。
+- **站点之前那三步答的请求根本没有站点** —— 头块字节 `:584`、头字段个数 `:600`、ACME challenge `:618`(challenge 走在站点之前,所以不会被任何站点的 429/401/301/404 挡掉)。它们的访问行是 `site=- location=-` 且落全局 `access.log`(见「访问日志」)。这不是「落到了兜底」,是**还没走到分配那一步**。
+- **没配兜底站点时不存在 catchall**:`find` 返回 `None` → 直接 `404`(`:657`),`site=-`。
+
 ## 虚拟主机匹配
 
 Host 取值顺序:`Host` 请求头 → 请求 URI 的 authority(H2 的 `:authority`)→ 空字符串。空字符串仍然走一遍匹配,通常落到兜底站点。
