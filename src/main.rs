@@ -66,7 +66,7 @@ use pingora::services::background::BackgroundService;
 use crate::admin::AdminService;
 use crate::config::{
     Config, DEFAULT_CONNECTION_READ_BUFFER, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK,
-    HEADER_PARSE_HEADROOM, TlsConfig, byte_size,
+    HEADER_COUNT_HEADROOM, HEADER_PARSE_HEADROOM, TlsConfig, byte_size,
 };
 use crate::limits::{Limiters, MAX_BUCKETS};
 use crate::pool::{Pools, build_pools};
@@ -759,6 +759,7 @@ fn build_listeners(
             shared.logs.clone(),
             cfg.server.keepalive_time,
             cfg.max_request_header_size(),
+            cfg.max_request_headers(),
         );
         let mut service = http_proxy_service(&server.configuration, app);
         service.threads = Some(shares[idx]);
@@ -790,6 +791,12 @@ fn build_listeners(
             .max_request_header_size()
             .saturating_add(HEADER_PARSE_HEADROOM);
         options.max_header_size = Some(parse_cap as usize);
+        // 字段个数同理:解析器多读 [`HEADER_COUNT_HEADROOM`] 格,超限那一发才活得到 `request_filter`
+        // 的 431。vendored 解析器的槽位数组超过内联上限就改走堆上数组(见 WORKLOG 6.134)。
+        options.max_request_headers = Some(
+            cfg.max_request_headers()
+                .saturating_add(HEADER_COUNT_HEADROOM),
+        );
         app.server_options = Some(options);
         // Same ceiling on the h2 side, where the equivalent knob is the decoded header-list limit:
         // left at pingora's 64 KiB, an h2 client whose headers pass the configured limit would be

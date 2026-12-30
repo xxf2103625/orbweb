@@ -224,6 +224,10 @@ pub struct Orbweb {
     /// Largest request header block served; see `server.max_request_header_size`. Over it the
     /// request is answered `431` here, before a site, a limit or an upstream can react.
     max_request_header_size: u64,
+    /// Largest number of header fields served; see `server.max_request_headers`. Over it the request
+    /// is answered `431` here, for the same reason the byte cap is: the client reads the status, and
+    /// the access log gets a line.
+    max_request_headers: usize,
 }
 
 impl Orbweb {
@@ -238,6 +242,7 @@ impl Orbweb {
         logs: Arc<logging::LogFiles>,
         keepalive_time: Duration,
         max_request_header_size: u64,
+        max_request_headers: usize,
     ) -> Self {
         let active = metrics::listener(&listen_id);
         let unmatched = metrics::site(&listen_id, "-");
@@ -245,6 +250,7 @@ impl Orbweb {
             listen_id,
             table,
             max_request_header_size,
+            max_request_headers,
             limits,
             default_log,
             cache,
@@ -581,6 +587,22 @@ impl ProxyHttp for Orbweb {
             log::debug!(
                 "request header of {header_bytes} bytes over the limit of {} on listener `{}`",
                 self.max_request_header_size,
+                self.listen_id
+            );
+            respond_error(session, 431).await?;
+            return Ok(true);
+        }
+
+        // 字段数的上限,和上面那条同一口径:解析器多留 [`HEADER_COUNT_HEADROOM`] 格,所以这一发在这里
+        // 看得见请求,回的是 431 加一行访问日志,而不是框架在解析途中给的 400 与沉默。数的是解析完的
+        // `HeaderMap`,所以 `Host:` 算一格、一个名字重复三次算三格 —— 客户端能拿来堆数量的正是格数,
+        // 不是名字数。h2 也走这一条:协议层限的是解码后的字节,不限字段个数。
+        let header_fields = session.req_header().headers.len();
+        if header_fields > self.max_request_headers {
+            ctx.status = 431;
+            log::debug!(
+                "request header of {header_fields} fields over the limit of {} on listener `{}`",
+                self.max_request_headers,
                 self.listen_id
             );
             respond_error(session, 431).await?;

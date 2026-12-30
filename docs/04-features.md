@@ -468,7 +468,8 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 
 | 参数 | 默认 | 可配 | 对应 nginx |
 | --- | --- | --- | --- |
-| h1 头数量 | 253 个客户端头(不含 `Host`),超出 `400` | 否(pingora `MAX_HEADERS = 256`) | `max_headers 1000`(**1.29.8 才有**) |
+| 请求头字段数上限 | `server.max_request_headers` = `256`(含 `Host`,同名重复各算一个);超了边缘回 **`431`** 并留访问行,**不转发** | **是**(vendor 加了 `HttpServerOptions.max_request_headers`;槽位数组超过内联上限就改走堆上) | `max_headers 1000`(**1.29.8 才有**)。nginx 那个 1000 是策略上限,这里的 256 是沿用解析器的槽位数,不改边界 |
+| h1 字段数护栏 | 限额 + 64 格(`HEADER_COUNT_HEADROOM`);再超 → 解析器 `400` 且没有访问行(实测限额 `192` 时 256 个字段仍解析得出、257 个解析不出) | 跟着上一条走 | — |
 | 请求头上限 | `server.max_request_header_size` = `1m`;超了边缘回 **`431`** 并留访问行,**不转发** | **是** | `large_client_header_buffers 4 8k`(nginx 那是缓冲上限,这一条是策略上限) |
 | h1 解析器护栏 | 限额 + 64 KiB(`HEADER_PARSE_HEADROOM`);再超 → `400` 且没有访问行 | 跟着上一条走(vendor 的 `HttpServerOptions.max_header_size`) | — |
 | h2 解析器护栏 | 公告 `SETTINGS_MAX_HEADER_LIST_SIZE` = 限额 + 64 KiB(实测:限额 `16k` 时公告 81920,默认时公告 1114112) | 跟着上一条走(`h2_options`) | 同量级 |

@@ -3689,3 +3689,32 @@ docs/04 的「往客户端写:慢客户端与黑洞读端」,docs/03 的键表�
 `router::tests::a_locations_send_rate_is_parsed_as_bytes_per_second`:解析 `256k`、缺省与 `0` 都是不限、
 坏值报出 location 与键名);`cargo clippy --offline --locked --all-targets --all-features -- -D warnings`
 0 warning;夹具 macOS 与 Linux 容器全量各一遍(数字见下条提交说明)。**没跑**:部署机(生产机,只读)。
+
+## 6.134 请求头字段个数成了配置项:`server.max_request_headers`,超限回 431 并留访问行
+
+6.130 把字节上限做成了配置,个数上限还写死在 vendored pingora(`MAX_HEADERS = 256`),而且答的是
+解析器的 `400` 且**没有访问行** —— 同一件事的两种口径。这一条补齐:
+
+- **默认 256 = 解析器的槽位数,不改边界**。先量了边界到底在哪:vendored 解析器给 httparse 256 格,
+  实测 256 个字段解析得出、257 个解析不出(不是「留一格看块尾」)。所以默认值取 256,写与不写
+  客户端能发的字段数一样,变的只有**由谁答** —— 边缘的 431 + 访问行,而不是解析器的 400 + 沉默。
+- **护栏 `HEADER_COUNT_HEADROOM = 64`**,与字节那条(`HEADER_PARSE_HEADROOM`)同一笔交易:解析器多读
+  64 格,超限那一发才活得到 `request_filter`。夹具实测(限额 100 ⇒ 护栏 164):101 与 160 个字段
+  都是 **431 + 访问行 + `upstream=-`**,165 个起才是解析器的 **400 且没有访问行**。
+- **计数在 `HeaderMap` 上**(`src/proxy.rs` 的 `request_filter`,紧跟字节那条):`Host:` 算一格、同名
+  重复各算一格 —— 客户端能拿来堆数量的正是格数而不是名字数。边界在 `>` 上,正好等于限额要能过
+  (夹具钉了 90/100/101 三档)。h2 也走同一条:协议层限的是解码后的字节数,不限个数。
+- **vendor 改动**:`HttpServerOptions.max_request_headers` → `HttpServerV1::set_max_header_count`
+  (`apps/mod.rs` 两处 h1 接线,与 `set_max_header_size` 并排)。解析器那里槽位数组按
+  `MAX_INLINE_HEADERS = MAX_HEADERS + 64 = 320` 开在帧上、**按请求的格数切片**;超过 320 才改走堆上
+  数组(每格 ~40 B,配置上限因此封在 4096)。切片这一步是量出来的:第一版把整个 320 格数组交给
+  httparse,于是限额以下 220 格内的请求全都解析得出,夹具第 25 条一开始 200 个字段也回 431 —— 那
+  等于护栏有 220 格,不是 64。
+- 配置校验:`0` → error(`0` 会连带 `Host` 的请求都拒),`> 4096` → error(槽位预算)。
+
+**验证**:`cargo fmt --check` 干净;`cargo test --offline --locked` **426 passed**(新增
+`the_header_count_limit_is_parsed_and_bounded`);`cargo clippy --offline --locked --all-targets
+--all-features -- -D warnings` 0 warning;夹具新增第 25 条 10 条断言(90/100/101/160/165 + 无访问行 +
+h2 120 个字段两格 + 不刷 ERROR),全量 macOS **111 passed / 0 failed**(从 101 长上来);Linux 容器
+release 构建 + `cargo test --offline --locked --release --bin orbweb -- --test-threads=1`
+**430 passed**(基线 429)、夹具全量 **111 passed / 0 failed**。**没跑**:部署机(生产机,只读)。

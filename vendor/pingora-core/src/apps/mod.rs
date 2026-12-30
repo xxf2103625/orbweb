@@ -114,6 +114,11 @@ pub struct HttpServerOptions {
     /// status of its own and a line in its access log -- instead of inheriting the framework's
     /// bare `400`, which is written before any request exists and therefore logs nothing.
     pub max_header_size: Option<usize>,
+    /// Request header *field count* the downstream parser accepts, where [`Self::max_header_size`]
+    /// is the byte cap. `None` keeps the built-in 256. A caller that answers an over-count request
+    /// itself sets this above its own limit, so that the request still parses far enough to be
+    /// logged and answered with a chosen status.
+    pub max_request_headers: Option<usize>,
 }
 
 /// Settings persisted across HTTP/1.x keepalive requests on the same downstream connection.
@@ -419,6 +424,7 @@ where
                         false,
                     );
                     h1.set_max_header_size(options.max_header_size);
+                    h1.set_max_header_count(options.max_request_headers);
                 }
                 session.set_read_timeout(options.downstream_body_timeout);
                 session.set_write_timeout(options.downstream_write_timeout);
@@ -449,6 +455,7 @@ where
                             true,
                         );
                         h1.set_max_header_size(options.max_header_size);
+                        h1.set_max_header_count(options.max_request_headers);
                     }
                     session.set_read_timeout(options.downstream_body_timeout);
                     session.set_write_timeout(options.downstream_write_timeout);

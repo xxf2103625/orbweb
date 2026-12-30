@@ -99,6 +99,13 @@ pub struct ServerConfig {
     /// *while it is being read* has no request behind it, so it gets the framework's bare 400 and
     /// writes nothing in the access log -- a limit nobody can see fire is a limit nobody has.
     pub max_request_header_size: Option<String>,
+    /// How many header *fields* a request may carry (the `Host:` line counts as one, and a name
+    /// repeated counts once per value), before the request is answered `431`. The count is judged
+    /// after parsing, so unlike the byte cap it also holds on HTTP/2, where the protocol layer
+    /// bounds the decoded size but never the number of fields. Absent means
+    /// [`DEFAULT_MAX_REQUEST_HEADERS`] -- which is the boundary the vendored parser already enforces,
+    /// so writing nothing changes nothing.
+    pub max_request_headers: Option<usize>,
     /// Close a downstream keepalive connection after this many requests on it, sending
     /// `Connection: close` on the last one -- the same count as nginx's `keepalive_requests`. The
     /// point is not the connection but what it holds: a downstream connection keeps its read buffer
@@ -148,6 +155,7 @@ impl Default for ServerConfig {
             threads: DEFAULT_THREADS,
             file_cache: None,
             max_request_header_size: None,
+            max_request_headers: None,
             daemon: false,
             pid_file: None,
             upgrade_sock: None,
@@ -589,6 +597,24 @@ pub const HEADER_PARSE_HEADROOM: u64 = 64 * 1024;
 /// far past any real client (nginx's defaults are a 4 KiB buffer plus `large_client_header_buffers
 /// 4 8k`).
 pub const MAX_REQUEST_HEADER_SIZE: u64 = 8 * 1024 * 1024;
+
+/// What `server.max_request_headers` is when it is not written: 256, the number of slots the
+/// vendored parser hands httparse (`MAX_HEADERS`), which is also its acceptance boundary -- measured
+/// on this tree: a request carrying 256 fields parses, one carrying 257 does not. Writing nothing
+/// therefore keeps today's boundary exactly; what changes is only *who* answers it (see
+/// [`HEADER_COUNT_HEADROOM`]).
+pub const DEFAULT_MAX_REQUEST_HEADERS: usize = 256;
+
+/// How many fields further than the policy limit the parser still reads, per connection that is
+/// mid-header -- the count's share of [`HEADER_PARSE_HEADROOM`], bought the same way: a block the
+/// parser starves has no request behind it, so it gets pingora's bare `400` and no access line,
+/// while one that parses gets `431` from `request_filter`.
+pub const HEADER_COUNT_HEADROOM: usize = 64;
+
+/// Largest value `server.max_request_headers` accepts. Beyond the parser's inline slot array the
+/// slots become a heap vector allocated per parse attempt, ~40 bytes a field, so this is a memory
+/// budget per connection that is mid-header, not a formality.
+pub const MAX_REQUEST_HEADERS: usize = 4096;
 
 /// A listening endpoint; sites attach to it by `id`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1397,6 +1423,16 @@ impl Config {
         {
             Some(Ok(bytes)) => bytes,
             _ => DEFAULT_MAX_REQUEST_HEADER_SIZE,
+        }
+    }
+
+    /// The field count `server.max_request_headers` asks for, or
+    /// [`DEFAULT_MAX_REQUEST_HEADERS`] when it is not written. [`check`] has already judged the
+    /// written value, so anything out of range here means the two drifted apart.
+    pub fn max_request_headers(&self) -> usize {
+        match self.server.max_request_headers {
+            Some(n) if (1..=MAX_REQUEST_HEADERS).contains(&n) => n,
+            _ => DEFAULT_MAX_REQUEST_HEADERS,
         }
     }
 
@@ -2982,6 +3018,20 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             Err(e) => errors.push(e),
         }
     }
+    if let Some(n) = cfg.server.max_request_headers {
+        if n == 0 {
+            errors.push(
+                "server: `max_request_headers` must be at least 1; `0` would reject every request \
+                 that carries a `Host`"
+                    .to_string(),
+            );
+        } else if n > MAX_REQUEST_HEADERS {
+            errors.push(format!(
+                "server: `max_request_headers` {n} is above {MAX_REQUEST_HEADERS}, the field count \
+                 the parser's slot budget is sized for"
+            ));
+        }
+    }
     if let Err(e) = byte_size("server.cache", "max_bytes", &cfg.server.cache.max_bytes) {
         errors.push(e);
     }
@@ -3482,6 +3532,67 @@ sites:
         write("server:\n  max_request_header_size: 16m\n");
         let errors = Config::load(&entry).expect_err("16 MiB is past the buffer budget");
         assert!(errors.iter().any(|e| e.contains("budgeted")), "{errors:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The field-count limit beside the byte one: the default has to be the boundary the vendored
+    /// parser already enforces (writing nothing must not change what a client can send), and both
+    /// ends of the range have to be refused with a sentence that names the key.
+    #[test]
+    fn the_header_count_limit_is_parsed_and_bounded() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("orbweb-hdrcount-{nonce}"));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let entry = dir.join("orbweb.yaml");
+        let head = "\
+listen:
+  - id: web
+    addr: 127.0.0.1:18081
+sites:
+  - name: t
+    listen: [web]
+    server_names: [t.test]
+    locations:
+      - path: /
+        return:
+          status: 200
+";
+        let write = |extra: &str| {
+            fs::write(&entry, format!("{head}{extra}")).expect("write entry file");
+        };
+
+        write("server:\n  max_request_headers: 100\n");
+        let cfg = Config::load(&entry).expect("100 fields is a legal limit");
+        assert_eq!(cfg.max_request_headers(), 100);
+
+        // 没写就是 256 —— 与 vendored 解析器的槽位数一致,实测 256 个字段过得去、257 个通不过,
+        // 所以「不写」必须等于「不改边界」,改的只是由谁来答(431 + 访问行,而不是解析器的 400)。
+        write("");
+        let cfg = Config::load(&entry).expect("an unwritten count loads");
+        assert_eq!(
+            cfg.max_request_headers(),
+            DEFAULT_MAX_REQUEST_HEADERS,
+            "默认必须正好是今天过得去的那个数"
+        );
+
+        write("server:\n  max_request_headers: 0\n");
+        let errors = Config::load(&entry).expect_err("`0` would refuse every request");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("max_request_headers") && e.contains("at least 1")),
+            "{errors:?}"
+        );
+
+        write("server:\n  max_request_headers: 5000\n");
+        let errors = Config::load(&entry).expect_err("5000 is past the slot budget");
+        assert!(
+            errors.iter().any(|e| e.contains("field count")),
+            "{errors:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -110,6 +110,9 @@ pub struct HttpSession {
     header_reused: bool,
     /// Largest request header block accepted; see [`set_max_header_size`](Self::set_max_header_size).
     max_header_size: usize,
+    /// Header fields this connection may parse; see
+    /// [`set_max_header_count`](Self::set_max_header_count).
+    max_header_count: usize,
     /// How long to wait to make downstream session reusable, if body needs to be drained.
     total_drain_timeout: Option<Duration>,
     /// A copy of the response that is already written to the client
@@ -201,6 +204,7 @@ impl HttpSession {
             header_idle_timeout: None,
             header_reused: false,
             max_header_size: MAX_HEADER_SIZE,
+            max_header_count: MAX_HEADERS,
             total_drain_timeout: None,
             body_bytes_sent: 0,
             body_bytes_read: 0,
@@ -379,8 +383,21 @@ impl HttpSession {
 
             // Use loop as GOTO to retry escaped request buffer, not a real loop
             loop {
-                let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-                let mut req = httparse::Request::new(&mut headers);
+                // The slot array is the field-count cap (see `MAX_INLINE_HEADERS`); the common case
+                // stays on the frame and only a raised cap pays for a vector.
+                let mut inline = [httparse::EMPTY_HEADER; MAX_INLINE_HEADERS];
+                let mut heap: Vec<httparse::Header>;
+                // Sliced to the requested count: handing httparse the whole inline array would let
+                // it parse more fields than the caller asked to accept, which is the opposite of a
+                // cap.
+                let headers: &mut [httparse::Header] = if self.max_header_count <= MAX_INLINE_HEADERS
+                {
+                    &mut inline[..self.max_header_count]
+                } else {
+                    heap = vec![httparse::EMPTY_HEADER; self.max_header_count];
+                    &mut heap
+                };
+                let mut req = httparse::Request::new(headers);
                 let parsed = parse_req_buffer(&mut req, &buf);
                 match parsed {
                     HeaderParseState::Complete(s) => {
@@ -1487,6 +1504,13 @@ impl HttpSession {
     /// [`MAX_HEADER_SIZE`].
     pub fn set_max_header_size(&mut self, max: Option<usize>) {
         self.max_header_size = max.unwrap_or(MAX_HEADER_SIZE);
+    }
+
+    /// Raise or lower how many header fields this connection parses. `None` keeps the built-in
+    /// [`MAX_HEADERS`]. Up to [`MAX_INLINE_HEADERS`] the slots stay in the frame; above it they are
+    /// allocated per parse attempt, so a raised cap costs an allocation instead of stack.
+    pub fn set_max_header_count(&mut self, max: Option<usize>) {
+        self.max_header_count = max.unwrap_or(MAX_HEADERS).max(1);
     }
 
     /// Gets the downstream read timeout.

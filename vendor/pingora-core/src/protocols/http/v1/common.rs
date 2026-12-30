@@ -26,6 +26,17 @@ use crate::utils::KVRef;
 
 pub(super) const MAX_HEADERS: usize = 256;
 
+/// Header slots the parser keeps inline (in the frame) while a header is being read. The array is
+/// sized to this, then sliced down to the count the connection was configured with.
+///
+/// The slot array is what caps the field count: httparse reports `Partial` when the last slot is
+/// used before it sees the end of the block, and the caller reads that as "keep buffering" until
+/// the byte cap ends the request. A caller that wants to answer an over-count request with a status
+/// and an access log line of its own therefore raises the count *above* its limit — and past
+/// [`MAX_HEADERS`] the slots move to a heap vector, because 40 bytes a field does not belong on
+/// every task's frame.
+pub(super) const MAX_INLINE_HEADERS: usize = MAX_HEADERS + 64;
+
 pub(super) const INIT_HEADER_BUF_SIZE: usize = 4096;
 pub(super) const MAX_HEADER_SIZE: usize = 1048575;
 

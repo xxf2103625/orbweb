@@ -442,6 +442,19 @@ impl Session {
         }
     }
 
+    /// Sets how many request header fields this connection parses. `None` keeps the built-in 256.
+    ///
+    /// Noop for h2: the protocol layer bounds the decoded header *size*, not the field count, and a
+    /// caller that counts fields sees the request either way.
+    pub fn set_max_header_count(&mut self, max: Option<usize>) {
+        match self {
+            Self::H1(s) => s.set_max_header_count(max),
+            Self::H2(_) => {}
+            Self::Subrequest(_) => {}
+            Self::Custom(_) => {}
+        }
+    }
+
     /// Sets the minimum downstream send rate in bytes per second. This
     /// is used to calculate a write timeout in seconds based on the size
     /// of the buffer being written. If a `min_send_rate` is configured it
