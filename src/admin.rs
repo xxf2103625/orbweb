@@ -32,6 +32,7 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_yaml_ng::Value as Yaml;
 use std::convert::Infallible;
+use std::os::unix::io::{FromRawFd, RawFd};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::ReceiverStream;
@@ -219,9 +220,16 @@ pub struct AdminService {
     /// How long [`bind_waiting`] may wait for `listen` to come free -- the drain window of the
     /// process a binary upgrade is retiring, plus a margin.
     bind_wait: Duration,
+    /// A listening descriptor the supervisor (systemd's socket unit) opened for `listen` and
+    /// handed over. `Some` means the port is already held by something outside this process, so
+    /// binding it again would fail with `EADDRINUSE` against the very socket that was passed to us
+    /// -- [`take_listener`] serves on the descriptor instead. Claimed by address in
+    /// `crate::socket_activation::claim`, which is also what made it non-blocking.
+    inherited_fd: Option<RawFd>,
 }
 
 impl AdminService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: &AdminConfig,
         applier: Arc<Applier>,
@@ -230,6 +238,7 @@ impl AdminService {
         acme: Option<Arc<Acme>>,
         limits: Arc<Limiters>,
         bind_wait: Duration,
+        inherited_fd: Option<RawFd>,
     ) -> Self {
         // One account, one password, both read out of the configuration. Resolved here -- once per
         // process, and `server.admin` is a structural key, so not on reload -- and the Chinese lines
@@ -256,6 +265,7 @@ impl AdminService {
         AdminService {
             listen: cfg.listen.clone(),
             bind_wait,
+            inherited_fd,
             state: Arc::new(AdminState {
                 applier,
                 pools,
@@ -1201,8 +1211,51 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// The listener to serve the API on: the descriptor the supervisor handed over, or one we bind
+/// ourselves -- waiting out the drain window of whatever still holds the port.
+///
+/// The two are mutually exclusive by construction. With socket activation the socket unit holds
+/// `listen` for the whole life of the unit, so a bind of our own would never succeed; without it,
+/// nobody hands anything over and the wait is what carries us across a binary upgrade.
+async fn take_listener(
+    listen: &str,
+    inherited_fd: Option<RawFd>,
+    bind_wait: Duration,
+    shutdown: &mut ShutdownWatch,
+) -> Option<TcpListener> {
+    match inherited_fd {
+        // `crate::socket_activation::claim` matched this descriptor's own address against
+        // `server.admin.listen`, and `collect()` set `O_NONBLOCK` -- a supervisor's descriptor
+        // arrives blocking, and tokio would park in `accept` forever without it.
+        Some(fd) => {
+            // tokio only wants the descriptor wrapped, and only accepts a non-blocking one --
+            // which `collect()` already guaranteed. A failure here is a descriptor that is not a
+            // socket at all; binding would then fail against it too, so say so and stop.
+            let std = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+            match TcpListener::from_std(std) {
+                Ok(listener) => {
+                    log::info!(
+                        "admin api reuses the listening socket held by the supervisor (fd {fd})"
+                    );
+                    Some(listener)
+                }
+                Err(e) => {
+                    log::error!(
+                        "admin api: the socket handed over (fd {fd}) is not usable ({e}); \
+                         the management API stays off"
+                    );
+                    None
+                }
+            }
+        }
+        None => bind_waiting(listen, bind_wait, shutdown).await,
+    }
+}
+
 /// Bind the management port, allowing a previous process time to release it.
-/// A transient bind conflict must not silently leave a running proxy without its management API.
+/// A transient bind conflict must not silently leave a running proxy without its management API:
+/// `listen` is likely to be held for a while by the process being retired, so retry instead of
+/// giving up on the first `EADDRINUSE`.
 async fn bind_waiting(
     listen: &str,
     wait: Duration,
@@ -3148,7 +3201,7 @@ mod tests {
     use super::{ApiError, Level, chosen_coding, line_level, log_level};
     use super::{
         Note, actor, bind_waiting, bind_waiting_unix, client_address, inject_principal, kept_lines,
-        live, matches_token, note_text, served_over_https, stream_cursor,
+        live, matches_token, note_text, served_over_https, stream_cursor, take_listener,
     };
     use axum::extract::Request;
     use axum::extract::connect_info::ConnectInfo;
@@ -3424,6 +3477,51 @@ mod tests {
             "the wait should end in a listener"
         );
         releasing.await.expect("the holder let go");
+    }
+
+    /// 管理口由 supervisor 持有的时候要**用它**:再 bind 一次就是与递进来的那一发抢端口,
+    /// 永远 `EADDRINUSE`,`bind_waiting` 会一直等到预算用尽 —— 于是重启那一段里管理页吃 502。
+    /// 这里自己占住端口扮演 supervisor,把它的 fd 递出去,断言服的是那一发而不是新 bind 的。
+    #[tokio::test]
+    async fn an_inherited_descriptor_is_served_instead_of_binding_again() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let listen = holder.local_addr().expect("addr").to_string();
+        // 与 `socket_activation::collect()` 同一件事:递进来的 fd 必须是非阻塞的,否则 tokio
+        // 会挂在 accept 里。然后所有权跟着 fd 走,`holder` 到这里就没了。
+        holder
+            .set_nonblocking(true)
+            .expect("the fixture socket takes non-blocking mode");
+        let raw = std::os::fd::IntoRawFd::into_raw_fd(holder);
+        let mut extra = vec![crate::socket_activation::Inherited {
+            fd: raw,
+            addr: listen.parse().expect("addr"),
+            name: Some("admin".to_string()),
+        }];
+        let claimed = crate::socket_activation::claim(&mut extra, &listen).expect("管理口那一发");
+        assert!(extra.is_empty(), "认领不许顺带走别的一发");
+
+        let (_tx, mut rx) = tokio::sync::watch::channel(false);
+        let listener = take_listener(
+            &listen,
+            Some(claimed.fd),
+            Duration::from_millis(200),
+            &mut rx,
+        )
+        .await
+        .expect("递进来的那一发就是监听口");
+        assert_eq!(
+            listener.local_addr().expect("local addr").to_string(),
+            listen,
+            "服的必须是递进来的那个口"
+        );
+        // 端口还占着:走 bind 那条路拿不到东西。不补这一句,上面那段什么都没证 —— 两条路都会
+        // 给出一个能用的口,就分不出「用了递来的」和「又 bind 了一个」。
+        assert!(
+            take_listener(&listen, None, Duration::from_millis(200), &mut rx)
+                .await
+                .is_none(),
+            "同一个端口再 bind 一次必须失败,这就是不认领会有的样子"
+        );
     }
 
     /// A path for the admin socket tests, unique per test so they cannot collide.

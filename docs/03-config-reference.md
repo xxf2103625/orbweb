@@ -480,7 +480,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 
 | 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
 | --- | --- | --- | --- | --- |
-| `listen` | `IP:port` 或 `unix:/path` | `127.0.0.1:18080` | TCP 必须为数字 `IP:port`,且不能与业务 listener 冲突;Unix socket 建为 `0600`。非回环 HTTP 监听产生安全警告,须配置明确密码并由可信 TLS 前置保护 | 启动 |
+| `listen` | `IP:port` 或 `unix:/path` | `127.0.0.1:18080` | TCP 必须为数字 `IP:port`,且不能与业务 listener 冲突;Unix socket 建为 `0600`。非回环 HTTP 监听产生安全警告,须配置明确密码并由可信 TLS 前置保护。**装了 socket unit 也可以让 systemd 替你持有这个口**(`ListenStream=` 逐字写成这里的样子,orbweb 认领那一发而不是再 bind;`unix:` 与 `localhost:` 这类写法认领不到,见 [05-operations](05-operations.md)) | 启动 |
 | `account` | 字符串 | `orbweb` | 那个唯一账号的名字。`check` 查形状:1-64 个 `A-Za-z0-9._+-@`、不能有空格,不对 → error(`server.admin: \`account\` \`two words\` is not an account name; use 1-64 characters of \`A-Za-z0-9._+-@\`, no spaces`),空串也一样(否则登录屏就在对一个空名字要密码)。它是**标签不是凭据**:登录只输密码,这个名字进启动行、`/whoami` 的 `name`、`POST /login` 的 `name`、审计行与页面顶栏。改名 = 改这一行再重启(结构性键),没有改名的接口 | 启动 |
 | `password` | 字符串 | 未配 = 启动时随机生成 24 位 | **`listen` 不是回环地址而这一项没写 → error**(`allow` 收窄了也一样要写:它只管谁拿得到答话,不管密码是谁定的):`server.admin: \`listen\` 0.0.0.0:18080 is not a loopback address and no \`password\` is written here, so this process would generate one; write \`password\`, or bind \`127.0.0.1:18080\` or a \`unix:\` socket` —— 公网口 + 没人写过的密码 + 谁都能试的 `allow`,三样凑齐就是拿生成的密码去赌;回环口与 unix socket 不受这条限制,照旧自动生成。空串(`""`)→ error(`drop the key to have a random one generated at start-up`);短于 12 字符 → warn(生成的那个是 24)。**生成的那一个只活到这个进程重启**:打到 console 就结束了,orbweb 不写任何凭据文件(`check` 也不生成),下次启动是另一个密码,所以 正常重启 之前要么把它写在这一行,要么接受浏览器重新登录一次。换密码 = 改这一行再重启 | 启动 |
 | `allow` | 字符串列表 | 未配 = 任何来源,默认监听仍仅限本机 | 按 socket 对端检查 IP、CIDR 或 `all`,无效 → error。空列表拒绝受保护接口;Unix socket 依靠文件权限 | 启动 |

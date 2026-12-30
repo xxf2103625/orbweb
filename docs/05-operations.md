@@ -531,6 +531,8 @@ sudo systemctl stop orbweb && sudo systemctl start orbweb.socket && sudo systemc
 sudo systemctl enable orbweb.socket
 ```
 
+管理口那一发同理:给 unit 加上 `ListenStream=127.0.0.1:18080` 之后,**必须先把 orbweb 停下来**再重启 socket unit —— 老进程正占着 18080,systemd 绑不上,unit 会直接失败。业务口不受影响(它们由 unit 持有,进程放手也不会关端口)。
+
 装完之后 `ss -ltnp` 上每个口有两个持有者,这就是端口不再属于工作进程的证据:
 
 ```text
@@ -541,6 +543,8 @@ orbweb 自己会在启动日志里点名用了哪几个 fd:
 
 ```text
 INFO orbweb] socket activation: listening on 2 socket(s) held by the supervisor: 0.0.0.0:80 (fd 3), 0.0.0.0:443 (fd 4)
+INFO orbweb] socket activation: the admin api takes socket admin (127.0.0.1:18080), held by the supervisor
+INFO orbweb] admin api reuses the listening socket held by the supervisor (fd 5)
 ```
 
 对号规则(实现见 `src/socket_activation.rs`,三条都会在日志里说出来):
@@ -550,6 +554,7 @@ INFO orbweb] socket activation: listening on 2 socket(s) held by the supervisor:
 - **配置里有、unit 里没有的口照旧能用**:orbweb 自己去 bind,并 warn 哪一条该补进 unit。
 - **与 `--upgrade` 互斥**:`--upgrade` 是从「被它替换的那个进程」收 fd,supervisor 递 fd 是另一回事,同时来两边就会撞 EADDRINUSE,所以 orbweb 直接退出而不是猜。要手工交接就先 `systemctl stop orbweb.socket orbweb.service`。不过装了 socket unit 之后 `systemctl restart` 本身已经不空了 —— 手工两步交接(见上一节)本来就是为躲这个空窗才做的。
 - **只有 Linux 能用**:复用别人递来的 fd 走的是 pingora 的 `from_raw_fd` + 再 `listen()` 那条路,和 `--upgrade` 同一个限制。非 Linux 上收到继承 fd 会拒绝启动并说明,不会起一个「连得上但永远不答话」的进程(本机 macOS 实测过那个样子)。
+- **管理口也算一个监听口**:`server.admin.listen` 不在 `listen[]` 里,pingora 从不问它要 fd,所以它由 `socket_activation::claim` 单独认领,再交给 `AdminService` 直接服 —— 不是「orbweb 再 bind 一次」(端口被 unit 占着,那样永远 EADDRINUSE),也不是当没人认领的关掉。写这条 `ListenStream=` 要**逐字**与 `server.admin.listen` 一样(`unix:` 写法与 `localhost:18080` 都认领不到,那一发会按「没人认领」关掉并 warn)。不写也照常工作:orbweb 自己 bind,等前任把端口放开(`bind_waiting`),就是没有 socket activation 时的老样子。
 
 两个要提前知道的口径变化:
 
@@ -559,7 +564,7 @@ INFO orbweb] socket activation: listening on 2 socket(s) held by the supervisor:
 
 - 端口不再由 orbweb 绑之后,unit 里的 `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` / `AmbientCapabilities=` 理论上可以一并去掉(低端口由 systemd 绑)。仓库 unit 仍留着:一旦有人停掉 socket unit 让 orbweb 自己绑,少了这两个能力就是起不来,不是降级。
 
-实测(x86 测试机,`tmp/socket_activation_check.py` 用父进程持有监听口演 systemd,10 条全过;线上再量一次 `systemctl restart`,每 20 ms 探测):
+实测(x86 测试机,`tmp/socket_activation_check.py` 用父进程持有监听口演 systemd,**16 条全过**(2026-12-31,Linux 容器 release 复跑;新增的 6 条就是管理口那一发:认领到、服的是它、`/healthz` 回 200、没有重复 bind、也没被当多余的关掉);线上再量一次 `systemctl restart`,每 20 ms 探测):
 
 | | 装 socket unit 前 | 装之后 |
 | --- | --- | --- |

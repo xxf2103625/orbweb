@@ -27,8 +27,16 @@
 #     first -- but with this unit installed, a plain `systemctl restart` is already gapless, so
 #     the handover dance is what you were doing to avoid, and you no longer need it.
 #
-# The Admin listener (default 127.0.0.1:18080) is deliberately not here: it is orbweb's own
-# control plane, and an operator who restarts the proxy expects to log in again (docs/05).
+# The Admin listener belongs here too (default 127.0.0.1:18080), spelled exactly like
+# `server.admin.listen`. It used to be left out on the theory that an operator restarting the
+# proxy expects to log in again -- but browser sessions are per-process anyway (the session key
+# dies with the process), so what the gap actually cost was a 502 on the reverse-proxied page:
+# measured on the deployment machine, 1 sample in 170 during a restart, journald showing
+# `127.0.0.1:18080 Connection refused` while the site that proxies to it stayed up. With the
+# socket held here, orbweb takes that descriptor instead of binding (src/socket_activation.rs
+# `claim` -> AdminService), so the port answers across a restart like the other two.
+# Omit the line and nothing breaks: orbweb binds the port itself and waits out the previous
+# process' drain window, which is the pre-socket-activation behaviour.
 #
 # `Service=` cannot be turned off (measured, 2026-12-29): setting it to the empty string does not
 # disable activation, systemd falls back to the default -- the service named after the socket -- and
@@ -48,6 +56,9 @@ Documentation=man:systemd.socket(5)
 # inherited fd by the address it is bound to and binds any address the socket did not give it.
 ListenStream=0.0.0.0:80
 ListenStream=0.0.0.0:443
+# The management port, spelled exactly like `server.admin.listen` in the deployed config. Skip it
+# if you would rather the API keep binding itself; see the note above for what this line buys.
+ListenStream=127.0.0.1:18080
 # systemd's default is 128. During a restart this queue is the only thing absorbing traffic, and
 # a full queue is where "queued, not refused" turns back into dropped SYNs.
 Backlog=1024

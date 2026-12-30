@@ -30,7 +30,7 @@ cd web && pnpm lint              # oxlint
 ./tmp/aih2_check.sh              # ai_proxy 的回源协议:谈成 h2 与谈不成回退 h1,两边都由源站访问日志作证,10 项断言,约 15 秒
 ./tmp/dnsrefresh_check.sh        # 域名后端换地址与「解析失败就用上一批地址」:改 /etc/hosts,**只在容器里跑**,9 项断言,约 2 分钟
 ./tmp/shutdown_check.sh          # 停机窗口里已接手的连接不被切:13 项断言,约 2 分钟(要 restart 十轮)
-./tmp/socket_activation_check.py # socket activation 的 fd 认领:10 项断言,**只能 Linux**,argv[1] 传二进制路径
+./tmp/socket_activation_check.py # socket activation 的 fd 认领:16 项断言(含管理口那一发的认领),**只能 Linux**,argv[1] 传二进制路径
 ./tmp/acme_check.sh              # ACME 首次签发、续期与两个实例共用状态目录,要 pebble + challtestsrv:66 项断言,约 130 秒
 ./tmp/dns01_check.sh             # ACME DNS-01 与通配符(hook 写 TXT),要 pebble + challtestsrv:32 项断言,约 30 秒
 

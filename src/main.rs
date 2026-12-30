@@ -320,7 +320,8 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     // process would otherwise leave is absorbed by the kernel's accept queue instead of turning
     // into refused connections. Taking the handed-over descriptors has to happen before
     // `bootstrap()`, and before pingora prunes the addresses no service claims.
-    if let Some(conflict) = seed_inherited_listeners(&mut server, &cfg, upgrade) {
+    let seeded = seed_inherited_listeners(&mut server, &cfg, upgrade);
+    if let Some(conflict) = seeded.fatal {
         return fail(vec![conflict]);
     }
     // Serialize the receiver until bootstrap has consumed the inherited descriptors.
@@ -404,7 +405,7 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
             }
         }
     }
-    add_background_services(&mut server, &cfg, applier, &mut shared);
+    add_background_services(&mut server, &cfg, applier, &mut shared, seeded.admin_fd);
 
     server.run_forever();
 }
@@ -916,6 +917,7 @@ fn add_background_services(
     cfg: &Config,
     applier: Arc<Applier>,
     shared: &mut Shared,
+    admin_fd: Option<std::os::unix::io::RawFd>,
 ) {
     server.add_service(background_service(
         "reload",
@@ -962,6 +964,7 @@ fn add_background_services(
                 admin_acme,
                 shared.limits.clone(),
                 bind_wait,
+                admin_fd,
             ),
         ));
     }
@@ -1177,24 +1180,38 @@ fn tls_listener(
     Ok(settings)
 }
 
+/// 继承来的 fd 分完的结果:一条「不能继续」的理由,以及认领到的管理口那一发。
+#[derive(Default)]
+struct Seeded {
+    fatal: Option<String>,
+    admin_fd: Option<std::os::unix::io::RawFd>,
+}
+
 /// Register the listening descriptors the supervisor opened on our behalf.
 ///
 /// Returns a fatal message when the two ways of getting a socket overlap: `--upgrade` receives
 /// descriptors from a *predecessor process*, which contradicts a supervisor that already holds
 /// them -- binding would fail with `EADDRINUSE` against the supervisor's own socket, so the
 /// combination has to be refused rather than guessed at.
-fn seed_inherited_listeners(server: &mut Server, cfg: &Config, upgrade: bool) -> Option<String> {
+///
+/// Besides pingora's listeners, the management socket is claimed here too: it is not a `listen[]`
+/// entry, so nobody else would take it, and leaving it in the supervisor's hands while we bind our
+/// own is the same `EADDRINUSE` in a different place.
+fn seed_inherited_listeners(server: &mut Server, cfg: &Config, upgrade: bool) -> Seeded {
     let inherited = socket_activation::collect();
     if inherited.is_empty() {
-        return None;
+        return Seeded::default();
     }
     if upgrade {
-        return Some(
-            "--upgrade receives listening sockets from the process being replaced, but the \
-             supervisor already passed this process its own: restart the service instead (with a \
-             socket unit the ports do not close during a restart)."
-                .to_string(),
-        );
+        return Seeded {
+            fatal: Some(
+                "--upgrade receives listening sockets from the process being replaced, but the \
+                 supervisor already passed this process its own: restart the service instead \
+                 (with a socket unit the ports do not close during a restart)."
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
     }
     // Reusing an inherited descriptor is pingora's `--upgrade` machinery (`from_raw_fd` + a
     // second `listen()` on a socket that is already listening), and that machinery is supported
@@ -1202,11 +1219,14 @@ fn seed_inherited_listeners(server: &mut Server, cfg: &Config, upgrade: bool) ->
     // the descriptor is accepted by the kernel but never yields an accept, so refusing beats
     // starting a server that quietly never answers.
     if !cfg!(target_os = "linux") {
-        return Some(format!(
-            "{} listening socket(s) were inherited from the supervisor, which pingora can reuse \
-             on Linux only",
-            inherited.len()
-        ));
+        return Seeded {
+            fatal: Some(format!(
+                "{} listening socket(s) were inherited from the supervisor, which pingora can \
+                 reuse on Linux only",
+                inherited.len()
+            )),
+            ..Default::default()
+        };
     }
     let addrs: Vec<String> = cfg.listen.iter().map(|l| l.addr.clone()).collect();
     let matched = socket_activation::match_addrs(&inherited, &addrs);
@@ -1225,12 +1245,29 @@ fn seed_inherited_listeners(server: &mut Server, cfg: &Config, upgrade: bool) ->
             taken.join(", ")
         );
     }
+    // The management listener is not a `listen[]` entry, so pingora never asks for it -- and while
+    // the socket unit holds that port, binding it ourselves would fail with `EADDRINUSE` against
+    // the socket that was just handed over. Claim it by address and hand the descriptor to
+    // `AdminService`, which serves on it instead of binding.
+    let mut extra = matched.extra;
+    let mut admin_fd = None;
+    if let Some(admin) = &cfg.server.admin {
+        if let Some(sock) = socket_activation::claim(&mut extra, &admin.listen) {
+            log::info!(
+                "socket activation: the admin api takes socket {} ({}), held by the supervisor",
+                sock.name.as_deref().unwrap_or("unnamed"),
+                sock.addr
+            );
+            admin_fd = Some(sock.fd);
+        }
+    }
     // An inherited socket nobody claimed must be closed here: it keeps the port occupied, so the
     // next start could not bind it, and pingora never sees it (it only prunes what is registered).
-    for extra in &matched.extra {
+    for extra in &extra {
         let name = extra.name.as_deref().unwrap_or("unnamed");
         log::warn!(
-            "socket activation: closing inherited socket {name} ({}), which no listen[] entry claims",
+            "socket activation: closing inherited socket {name} ({}), which no listen[] entry or \
+             server.admin.listen claims",
             extra.addr
         );
         unsafe { libc::close(extra.fd) };
@@ -1241,7 +1278,10 @@ fn seed_inherited_listeners(server: &mut Server, cfg: &Config, upgrade: bool) ->
              (add a matching ListenStream= to the socket unit, or stop it first)"
         );
     }
-    None
+    Seeded {
+        fatal: None,
+        admin_fd,
+    }
 }
 
 fn fail(errors: Vec<String>) -> ExitCode {

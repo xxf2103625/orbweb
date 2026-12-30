@@ -34,7 +34,7 @@ def want(label, got, exp):
         bad(f"{label}: 期望 {exp},实得 {got}")
 
 
-def write_conf(dirpath, port, extra=""):
+def write_conf(dirpath, port, extra="", server_extra=""):
     conf = os.path.join(dirpath, "orbweb.yaml")
     www = os.path.join(dirpath, "www")
     os.makedirs(www, exist_ok=True)
@@ -43,7 +43,7 @@ def write_conf(dirpath, port, extra=""):
     with open(conf, "w") as fh:
         fh.write(f"""server:
   threads: 2
-  daemon: false
+{server_extra}  daemon: false
   pid_file: "{dirpath}/orbweb.pid"
   grace_period: 5s
   shutdown_drain: 1s
@@ -203,7 +203,65 @@ def main():
     else:
         bad("没说清:" + text[-200:])
 
-    print("\n== 4) 递了没人认领的 socket 要关掉并说明")
+    print("\n== 4) 管理口由 supervisor 持有时要认领它")
+    # 管理口不在 listen[] 里,pingora 从不问它要 fd。少认这一发有两种坏法:orbweb 自己再 bind
+    # 一次(端口被 supervisor 占着,EADDRINUSE,管理 API 永远起不来),或者把它当没人认领的关掉
+    # 再 bind(同样起不来)。现网要的是第三种:直接服那一发,所以 systemctl restart 期间
+    # 18080 一直有人听 —— 这就是 docs/05 里那条「管理页吃一发 502」的来由。
+    admin_port = PORT + 7
+    web5 = PORT + 2
+    conf5 = write_conf(dirpath, web5, server_extra=(
+        f'  admin:\n    listen: "127.0.0.1:{admin_port}"\n'
+        '    account: "orbweb"\n    password: "fixture-password-24-chars"\n'))
+    web_held = hold_listen_socket(web5)
+    admin_held = hold_listen_socket(admin_port)
+    os.dup2(web_held.fileno(), 3)
+    os.dup2(admin_held.fileno(), 4)
+    os.set_inheritable(3, True)
+    os.set_inheritable(4, True)
+    log5 = os.path.join(dirpath, "run5.log")
+    proc5 = subprocess.Popen([BIN, "run", "-c", conf5], stdout=open(log5, "w"),
+                             stderr=subprocess.STDOUT, pass_fds=(3, 4),
+                             env=dict(os.environ, LISTEN_FDS="2", LISTEN_FDNAMES="web:admin"))
+    ready5 = wait_ready(web5, 20.0)
+    text5 = open(log5, errors="replace").read()
+    if ready5:
+        ok("业务口照常起来")
+    else:
+        bad("没起来:" + text5[-300:])
+    code = ""
+    deadline = time.time() + 20.0
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", admin_port), 0.5) as s:
+                s.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                code = s.recv(64).split(b" ")[1].decode(errors="replace")
+            break
+        except (OSError, IndexError):
+            time.sleep(0.1)
+    want("管理口 /healthz 的状态码", code, "200")
+    if "the admin api takes socket admin" in text5:
+        ok("日志说明管理口那一发被认领了")
+    else:
+        bad("没认领:" + text5[-300:])
+    if "reuses the listening socket held by the supervisor" in text5:
+        ok("AdminService 服的是递进来的那一发")
+    else:
+        bad("没服它:" + text5[-300:])
+    if "closing inherited socket admin" in text5:
+        bad("管理口被当成没人认领的关掉了")
+    else:
+        ok("没有被当成多余的那一发关掉")
+    if "Address already in use" in text5 or "EADDRINUSE" in text5:
+        bad("管理口又 bind 了一次")
+    else:
+        ok("管理口没有重复 bind")
+    proc5.terminate()
+    proc5.wait()
+    web_held.close()
+    admin_held.close()
+
+    print("\n== 5) 递了没人认领的 socket 要关掉并说明")
     extra = hold_listen_socket(PORT + 1)
     # fd 3 = 配置里没有的口(不该被认领),fd 4 = 配置里那个
     os.dup2(held.fileno(), 3)

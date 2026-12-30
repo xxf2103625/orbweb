@@ -187,6 +187,21 @@ pub fn match_addrs(inherited: &[Inherited], configured: &[String]) -> Matched {
     matched
 }
 
+/// 从没人认领的那一发里,按地址取走一个。
+///
+/// 管理口(`server.admin.listen`)不是 `listen[]` 的一员,pingora 从不问它要 fd —— 可 socket unit
+/// 一旦持有那个端口,我们自己 bind 就是与递进来的那一发抢端口(EADDRINUSE),所以它必须在这里
+/// 被认领,交给 `AdminService` 直接用。
+///
+/// 口径与 [`match_addrs`] 一致:比的是 `getsockname` 读到的地址。配置里的写法解析不出
+/// `SocketAddr`(写成 `unix:/path`,或 `localhost:18080`)就什么都不取;等价但不同族的拼法
+/// (`[::ffff:127.0.0.1]:18080`)也不算同一个地址 —— 剩下的那一发由调用方关掉。
+pub fn claim(inherited: &mut Vec<Inherited>, addr: &str) -> Option<Inherited> {
+    let want: SocketAddr = addr.parse().ok()?;
+    let idx = inherited.iter().position(|f| f.addr == want)?;
+    Some(inherited.remove(idx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +241,27 @@ mod tests {
         assert_eq!(got.used, vec![("127.0.0.1:8080".to_string(), 3)]);
         assert_eq!(got.extra.iter().map(|f| f.fd).collect::<Vec<_>>(), vec![4]);
         assert!(got.missing.is_empty());
+    }
+
+    /// 管理口那一发在 `match_addrs` 那一轮永远是「多出来的」(它不在 `listen[]` 里),所以要单独
+    /// 认领一次;认领走的是同一个地址口径,别的一发也不顺带走。
+    #[test]
+    fn the_admin_socket_is_claimed_from_the_extras() {
+        let mut extra = vec![inh(5, "127.0.0.1:18080"), inh(6, "127.0.0.1:8443")];
+        let got = claim(&mut extra, "127.0.0.1:18080").expect("管理口那一发");
+        assert_eq!(got.fd, 5);
+        assert_eq!(extra.iter().map(|f| f.fd).collect::<Vec<_>>(), vec![6]);
+    }
+
+    /// 认不出来的写法不认领(`unix:` 与 `localhost:` 都解析不出 `SocketAddr`),等价拼法也不算
+    /// 同一个地址:那一发留给调用方关掉,而不是当成管理口用出去。
+    #[test]
+    fn a_spelling_that_is_not_an_addr_claims_nothing() {
+        let mut extra = vec![inh(5, "127.0.0.1:18080")];
+        assert!(claim(&mut extra, "localhost:18080").is_none());
+        assert!(claim(&mut extra, "unix:/run/orbweb/admin.sock").is_none());
+        assert!(claim(&mut extra, "[::ffff:127.0.0.1]:18080").is_none());
+        assert_eq!(extra.len(), 1, "没认领就不能从列表里少一发");
     }
 
     /// 配置里有、supervisor 没给的口要自己去 bind —— 少写一条 `ListenStream=` 是这个形状。
