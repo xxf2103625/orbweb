@@ -573,6 +573,15 @@ INFO orbweb] admin api reuses the listening socket held by the supervisor (fd 5)
 | 80 探测 | 同上一并失败 | 75 次里 74×301,0 次被拒 |
 | 空窗里那条连接的代价 | 直接被拒 | 排队,最慢一次 0.54 s 后正常答 |
 
+管理口那一发也装上了(2026-12-31,部署机)。装完之后 `systemctl show orbweb.socket -p Listen` 是三条;把 orbweb 停下来时 `127.0.0.1:18080` 由 systemd 单独持有(排队长度也跟着 unit 变成 1024,进程自己 bind 时是 128),起来之后同一 socket 有两个持有者,启动日志里是这两行:
+
+```text
+socket activation: the admin api takes socket orbweb.socket (127.0.0.1:18080), held by the supervisor
+admin api reuses the listening socket held by the supervisor (fd 5)
+```
+
+重启期间每 20 ms 打一发 `/healthz`:**400 发全 200**,最慢一发 0.560 s(排队,不是被拒);同一时刻公网五条探针各 200 发也全中,其中 `pui`(从 443 反代回环管理口)在装之前是 169/170 —— 那一条 502 就是这一发要消的东西。**切换本身有一次真空窗**:老进程占着 18080 时 systemd 绑不上,所以必须 `systemctl stop orbweb` → `systemctl restart orbweb.socket` → `systemctl start orbweb`(80/443 不受影响,它们本来就由 unit 持有)。
+
 **这张表的采样太粗,残留也被它写小了。** 每 20 ms 一条串行探测,一轮在 443 上只采到 4 次,所以「每口 1 次」其实只是「至少 1 次」。换成每 3 ms 一条、再加 8 条「连上 → 做完 TLS → 停 150 ms 才发第一个请求」的并行连接,同一个二进制每次 restart 有 **9 条**已接手的连接被切。
 
 这一条现在**已经消掉**(2026-12-29,`ad1dd24` + `65686ff`,机制与实测见 [docs/16](16-restart-semantics.md) §9):部署机密探测 10 轮 restart **0 条被切**、访问日志 0 条 5xx;「SIGTERM 之后 30 ms 才发出的第一个请求」8 次全是 200。排障口径:**已经服务过一次、此刻正闲着的 keepalive 连接,在收到停机信号那一瞬就被关掉**(不这样空闲连接池会把 `grace_period` 占满)—— 客户端看到的是「连接关了而没收到任何答复」,幂等请求重试即可,`curl` 与浏览器都会自己重试。这条是量过的:Linux 容器里同二进制 `grace_period: 6s`、`shutdown_drain: 1s`,挂着一条已服务过一次的空闲 keepalive 停机 **0.02 s**(夹具 `tmp/shutdown_check.sh` 那一格)。有一处与文档措辞不符已查明并记在 `TODO.md`:`first_request` 这个判定在 orbweb 里恒为 `true`(没实现 `persist_connection_context`),所以广播那一刻**正在出请求**的连接一律走 250 ms 沉降,不再区分「第一条」还是「第 N 条」—— 方向是宽容的(实测 0.24 s、请求照旧 200),不影响上面那条退役语义。

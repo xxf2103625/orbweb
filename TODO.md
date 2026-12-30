@@ -38,7 +38,7 @@
 - [x] **现网那两条 `fallback: /index.html` 已切到新默认(2026-12-31,WORKLOG 6.144)**:按 [docs/18](docs/18-spa-fallback-boundary.md) §5 —— 先与新二进制同时写 `fallback_scope: all`(旧件不认新键,做不到「先写再升级」),换件后两站缺资源仍 `200 text/html`;再逐站去掉 `all` 热加载,rust-ws 与 manju 的真资源(`/umi.css`、`/umi.js`、`/assets/index-*.css|js`)仍 `200` 且 MIME 正确,`/` 与深链仍 `200`,缺资源变 **`404`** 空正文,`MainPID` 全程未变。回滚只要写回 `all`。
 - [ ] **带点深链的观察窗还短(约 10 分钟)**:04:48 之后两站一共 25 发,404 只有探针那两条 —— **真实流量的 404 是 0 条**;全量 404 是扫描器路径,浏览器 UA 的 404 只有另一站点切换前就有的 `/favicon.ico`,没有像被打断的深链。但流量薄,`/user/ye.min` 这类路径要再几天才有结论(现网核对方法:`grep '" 404 ' /var/log/orbweb/{manju,rust_ws}.log` 里挑带点且不是资源后缀的)。
 
-- [ ] **管理口 18080 不是 socket-activated,`systemctl restart` 那几十毫秒会漏一发 502**(2026-12-31 实测:换件那一轮公网探针 `pui` 169/170,唯一那条 502 在 journald 里对得上 `127.0.0.1:18080 Connection refused` + `backend … marked down for 10s`,因为 `orbweb-ui` 是从 443 反代回环管理口的)。要消掉它得把 18080 也收进 `orbweb.socket`(80/443 已经是),数字与过程见 WORKLOG 6.144。
+- [x] **管理口 18080 已收进 `orbweb.socket`(2026-12-31,WORKLOG 6.145)**:orbweb 现在会认领 supervisor 递来的管理口(`socket_activation::claim` → `AdminService::take_listener`),不再自己 bind;部署机 unit 加了 `ListenStream=127.0.0.1:18080`。实测重启期间每 20 ms 一发 `/healthz` **400 发全 200**(最慢 0.560 s 是排队),公网 `pui` 从 169/170 变 **200/200**;`ss -ltnp` 上 18080 与 80/443 一样是「orbweb + systemd」两个持有者。切换要一次性真空窗(停 orbweb → 重启 socket unit → 起 orbweb)。
 - [ ] **(2026-12-31 问过:待定 —— 要先定「每连接的头内存预算」那个数)** h2 的字段数上限只写进了 `src/main.rs` 的注释(`max_header_list_size` 是字节闸,连带把 h2 的字段数抬到默认策略下约 3.4 万,对 h1 的 320 槽),**没有改行为**;要收紧得先定「每连接头内存预算」的口径。
 - [ ] 未收口表第 5 / 6 / 7 条的残留:静态选路在**慢盘**上的 A/B(否则「就地做会不会在 NFS 上把 worker 全占住」只是推测)、h2 会话仍拿不到 `first_request` 判据、明文口要不要真开 h2c。
 
