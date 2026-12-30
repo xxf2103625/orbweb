@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
@@ -40,7 +40,14 @@ impl RuntimeSnapshot {
 
 /// Routing state one listener serves, swappable without touching its service.
 pub struct ReloadableTable {
-    swap: ArcSwap<SiteTable>,
+    /// The start-up table, held only until the first runtime generation is published.
+    ///
+    /// Once [`Reload::new`] has bound `runtime`, every read goes through that generation, so this
+    /// slot is emptied ([`ReloadableTable::release_initial`]) instead of keeping the generation-zero
+    /// table -- with its compiled `RouteTree`, every `Regex` and each `StaticSite`'s caches -- alive
+    /// for the life of the process, one copy per listener. It is also the "two sources for one
+    /// piece of state" hazard: a reader added later would silently get the stale one.
+    swap: ArcSwapOption<SiteTable>,
     runtime: OnceLock<(Arc<ArcSwap<RuntimeGeneration>>, usize)>,
     listen_id: String,
     /// What this table is actually listening on. Like [`ReloadableTable::tls`] it is carried rather
@@ -76,7 +83,7 @@ impl ReloadableTable {
         threads: usize,
     ) -> Self {
         ReloadableTable {
-            swap: ArcSwap::from_pointee(table),
+            swap: ArcSwapOption::from_pointee(table),
             runtime: OnceLock::new(),
             listen_id,
             addr,
@@ -90,8 +97,30 @@ impl ReloadableTable {
     pub fn load(&self) -> Arc<SiteTable> {
         match self.runtime.get() {
             Some((runtime, index)) => Arc::clone(&runtime.load().tables[*index]),
-            None => self.swap.load_full(),
+            None => {
+                let initial = self.swap.load();
+                match &*initial {
+                    Some(table) => Arc::clone(table),
+                    // Only reachable between publishing a generation and binding it, which happens
+                    // inside `Reload::new` before any service exists.
+                    None => unreachable!("the start-up table outlives the unbound window"),
+                }
+            }
         }
+    }
+
+    /// The start-up table, for building the first runtime generation.
+    fn initial_table(&self) -> Arc<SiteTable> {
+        let initial = self.swap.load();
+        match &*initial {
+            Some(table) => Arc::clone(table),
+            None => unreachable!("the start-up table is released only after the runtime is bound"),
+        }
+    }
+
+    /// Drop the listener's own reference to the start-up table; the published generation owns it now.
+    fn release_initial(&self) {
+        self.swap.store(None);
     }
 
     pub(crate) fn generation(&self) -> Option<Arc<RuntimeGeneration>> {
@@ -1194,7 +1223,7 @@ impl Applier {
         let seen = WatchState::taken(cfg, &path);
         let editable = EditBaseline::taken(cfg, &path);
         let runtime = Arc::new(ArcSwap::from_pointee(RuntimeGeneration {
-            tables: tables.iter().map(|table| table.swap.load_full()).collect(),
+            tables: tables.iter().map(|table| table.initial_table()).collect(),
             pools: pools.generation(),
             certs: certs.snapshot(),
         }));
@@ -1203,6 +1232,11 @@ impl Applier {
                 table.runtime.set((Arc::clone(&runtime), index)).is_ok(),
                 "listener already bound to a runtime"
             );
+        }
+        // Only let go once every listener is bound: until then `load` still falls back to the
+        // start-up table, and after this nothing but the published generation holds it.
+        for table in &tables {
+            table.release_initial();
         }
         pools.bind_runtime(Arc::clone(&runtime));
         certs.bind_runtime(Arc::clone(&runtime));
@@ -3038,6 +3072,24 @@ sites:
         );
         // 清单是照着盘上那份建的,所以它不算「有人改过」:watcher 挂上监视之后不该自己再来一次。
         assert!(!applier.config_changed(), "刚建好的 applier 不该报告改动");
+    }
+
+    /// 绑过 runtime 之后,监听口自己不再钉着启动那一代站点表:除了发布出去的那一代,不该再有
+    /// 第二个持有者。以前 `swap` 永远握着它(每个监听口一份,进程寿命内不释放),那是「同一份
+    /// 状态两个来源」—— 以后谁加一个 `swap` 读者,读到的就是过期那份。
+    #[test]
+    fn the_listener_does_not_pin_the_start_up_table() {
+        let dir = Dir::new("no-gen-zero-pin");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(&path, BASE).unwrap();
+        let applier = applier(&path);
+        assert!(!applier.tables.is_empty(), "夹具里至少该有一个监听口");
+        let current = applier.tables[0].load();
+        assert_eq!(
+            Arc::strong_count(&current),
+            2,
+            "只该是「发布出去的那一代 + 手上这一个引用」,多出来的就是还在钉着旧表的持有者"
+        );
     }
 
     #[test]

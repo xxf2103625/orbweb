@@ -3469,3 +3469,29 @@ ALPN -> 按 h1 回 200)。
 (`tsc -b && vite build`)通过。
 
 **没跑**:浏览器里的实际页面(管理口要凭据,夹具没起管理口);Rust 侧没改,所以 `cargo` 那套没重跑。
+
+## 6.128 监听口不再钉着启动那一代站点表:`swap` 只在绑好 runtime 之后放手
+
+`b8d50fb` 留下的 `ReloadableTable::swap` 是 `ArcSwap<SiteTable>`,只在 `new` 里 `from_pointee` 填一次。
+`Reload::new` 用它建第 0 代 `RuntimeGeneration` 并把每个监听口绑上去,从此 `load()` 永远走 runtime 分支,
+全仓再无一次 `swap.store` —— 于是第 0 代 `SiteTable`(编译好的 `RouteTree`、全部 `Regex`、每个 location
+的 `StaticSite` 连同它的 `resolve_cache`/`header_cache`)被 `swap` 的 `Arc` 永久持有,**每个监听口一份,
+进程寿命内不释放**。功能没坏(没有读者会读到旧表),坏的是它留了个坑:同一份状态两个来源,以后谁加一个
+`swap` 读者,读到的就是过期那份。
+
+改成 `ArcSwapOption<SiteTable>`,并在 `Reload::new` 里把**每一个**监听口 `runtime.set` 成功之后才逐个
+`store(None)` —— 顺序是有意的:在那之前 `load()` 的 `None` 分支还要靠它兜底,先放手就会留下「已清空但
+还没绑定」的窗口。放手之后,启动那一代只剩发布出去的 runtime 代一个持有者。
+
+**钉住它的单测** `the_listener_does_not_pin_the_start_up_table`:拿 `applier` 夹具起一份 runtime,
+`Arc::strong_count(table.load())` 应当是 2(那一代 + 手上这一个引用)。**修前这里是 3**(多出来的就是
+`swap` 自己那份),修后 2。
+
+**跑了什么**:`cargo fmt --check` 干净;`cargo test --offline --locked` **422 passed**(基线 421,加的就是
+上面那条);`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` **0 warning**;
+Linux 容器 release 构建通过、`cargo test --offline --locked --bin orbweb -- --test-threads=1`
+**426 passed**(基线 425)。真机行为冒烟:本地起实例后改静态文件再 `orbweb reload`,日志
+`listener h2c: configuration 2 applied, 1 site(s)`,再请求读到的是改后的内容;停机全 runtime 正常退出。
+客户端夹具 `clientsim/harness.sh` 用新二进制重跑 **66 passed / 0 failed**。
+
+**没跑**:部署机(生产机,只读)。
