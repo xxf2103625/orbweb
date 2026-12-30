@@ -530,6 +530,11 @@ pub struct ConfigSnapshot {
     pub files: Vec<(PathBuf, String)>,
     /// Disk differs from the accepted or staged generation; versioned writes will be rejected.
     pub pending: bool,
+    /// Which editable files carry that difference. `GET /sites` reads it so an edit in one fragment
+    /// marks the sites defined *there*, not every site the configuration knows: a whole-configuration
+    /// flag would tell a browser that an untouched site went stale. A staged edit the process never
+    /// applied (`fallback`) leaves no file to blame, and then every file counts as pending.
+    pub pending_files: Vec<PathBuf>,
     /// MIME source and its bytes, or a missing default source. Not an editable YAML fragment.
     pub mime: Option<(PathBuf, Option<String>)>,
     /// CA files read from the same disk snapshot as the editable YAML.
@@ -1457,6 +1462,24 @@ impl Applier {
             || mime != baseline.mime
             || resources != baseline.resources
             || self.fallback().is_some();
+        // Per-file half of the same comparison: a byte difference against the accepted generation.
+        let pending_files: Vec<PathBuf> = files
+            .iter()
+            .filter(|(path, text)| {
+                self.fallback().is_some()
+                    || baseline
+                        .files
+                        .iter()
+                        .find(|(base, _)| base == path)
+                        .is_none_or(|(_, base)| match (base, text) {
+                            (Ok(base), Ok(text)) => base != text,
+                            // A file that read differently than the accepted generation did --
+                            // including one that only reads as an error now.
+                            _ => true,
+                        })
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
         let files = files
             .into_iter()
             .map(|(p, text)| text.map(|text| (p, text)))
@@ -1472,6 +1495,7 @@ impl Applier {
             version: self.version(),
             files,
             pending,
+            pending_files,
             mime,
             ca_files,
             resources,
@@ -4068,6 +4092,46 @@ sites:
         assert!(
             applier.config_changed(),
             "the fragment is watched, not just the entry file"
+        );
+    }
+
+    /// `GET /sites` marks a row not-live from the file that defines it, so the snapshot has to name
+    /// *which* file is waiting instead of only saying that something is.
+    #[test]
+    fn a_pending_edit_names_the_file_that_carries_it() {
+        let dir = Dir::new("pendingfile");
+        let frag_dir = dir.0.join("conf.d");
+        std::fs::create_dir_all(&frag_dir).expect("conf.d");
+        let fragment = frag_dir.join("10-site.yaml");
+        let site = |body: &str| {
+            format!(
+                "sites:\n  - name: two\n    server_names: [two.test]\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: \"{body}\\n\"\n"
+            )
+        };
+        std::fs::write(&fragment, site("two")).expect("write");
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(
+            &path,
+            "server:\n  threads: 1\n  daemon: false\ninclude: [conf.d]\nlisten:\n  - id: web\n    addr: 127.0.0.1:18099\n",
+        )
+        .expect("write");
+        let applier = applier(&path);
+        assert!(
+            applier
+                .read_snapshot()
+                .expect("snapshot")
+                .pending_files
+                .is_empty(),
+            "nothing waits against the generation that was just accepted"
+        );
+
+        std::fs::write(&fragment, site("two, edited")).expect("write");
+        let snap = applier.read_snapshot().expect("snapshot after the edit");
+        assert!(snap.pending, "the whole configuration is waiting too");
+        assert_eq!(
+            snap.pending_files,
+            vec![fragment],
+            "and the entry file is not among them: it still matches what was applied"
         );
     }
 

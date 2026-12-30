@@ -2527,7 +2527,7 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
     // the configuration reads is opened to find which one defines which name, so this belongs on the
     // blocking pool for the same reason a write does.
     let applier = state.applier.clone();
-    let (cfg, defined_in, pending) = blocking(move || {
+    let (cfg, defined_in, pending, pending_files) = blocking(move || {
         let snapshot = applier.read_snapshot().map_err(ApiError::Io)?;
         let cfg = match Config::load_with(applier.path(), &|path| {
             snapshot
@@ -2571,7 +2571,7 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
             .into_iter()
             .filter_map(|(file, text)| defined_names(&text, "sites").map(|names| (file, names)))
             .collect();
-        Ok((cfg, defined_in, snapshot.pending))
+        Ok((cfg, defined_in, snapshot.pending, snapshot.pending_files))
     })
     .await?;
     let sites = cfg
@@ -2588,15 +2588,20 @@ async fn list_sites(State(state): State<Arc<AdminState>>) -> Result<Response, Ap
                 .collect();
             upstreams.sort_unstable();
             upstreams.dedup();
+            let site_pending = pending
+                && defined
+                    .map(|(file, _)| pending_files.iter().any(|p| p == file))
+                    .unwrap_or(true);
             json!({
                 "name": site.name,
                 "server_names": site.server_names,
                 "listen": site.listen,
                 "default_site": site.default_site,
                 "enabled": site.enabled,
-                // On disk but not in the tables: someone edited a fragment and no reload has
-                // taken it. Saying so here is cheaper than a request hitting the old routing.
-                "live": defined.is_some() && !pending,
+                // On disk but not in the tables: someone edited the file that defines *this* site
+                // and no reload has taken it. Only that file's rows go stale -- an untouched site
+                // still answers from the tables it was applied into.
+                "live": defined.is_some() && !site_pending,
                 "locations": site.locations.len(),
                 "upstreams": upstreams,
                 "auto_tls": site.auto_tls,

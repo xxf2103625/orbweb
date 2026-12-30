@@ -269,8 +269,8 @@ python 的 `makefile` 还拽着那个 fd,FIN 根本没发出去 —— 直连 cu
 判成无效(`orbweb check` 却不报,因为它不建池)。修法是先 `dns::parse_server_addr` 判形状、只有数字地址才建
 `Backend`,域名留给建池与发布时解析 —— 与「预检不查 DNS」的既有口径一致。详见 WORKLOG 6.114。
 
-**夹具** `tmp/ai_check.sh`(31 项断言,`tmp/` 不入库):一个按路径分四种形态的流式上游(正常 / 静默 /
-半途中断 / 慢慢流),macOS(debug)与 Linux 容器(release)各 **31 ok / 0 bad**。断言的是:被拒的请求上游零
+**夹具** `tmp/ai_check.sh`(36 项断言,随仓库分发):一个按路径分四种形态的流式上游(正常 / 静默 /
+半途中断 / 慢慢流),macOS(debug)**36 ok / 0 bad**(2026-12-31);Linux 容器(release)那一格的历史数字是 31,按 36 项还没复跑。断言的是:被拒的请求上游零
 请求、上游收到的是网关的凭据而不是客户端的、路径按 `base_url` 的前缀映射(不写就原样)且 query 不动、SSE 第一个字节不等第二个事件、
 静默到 `read_timeout` 回 504 且只尝试一次、断流之后客户端只拿到上游真发过的那点、客户端取消后进程与站点
 都还在、`orbweb_upstream_attempts_total` 与到达上游的请求数相等、日志里 grep 不到两把密钥的值。
