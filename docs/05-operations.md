@@ -199,6 +199,11 @@ ClientHello、整个 ClientHello、把服务端那一趟(ServerHello/证书/Fini
 - `TLS accept() failed **after** the certificate callback: …` —— ClientHello 已解析、`SniSelector` 已经跑过
   (按名字挑了证,或者判定该名字没证),**对端是看着我们的答复走开的**。
 
+两句的句尾都带上客户端在 ClientHello 里自报的名字:`… callback (sni app.example.com): error:…`,没填是
+`(no sni)`。一台机子上十几个域名共用一个 IP 时,「是哪个名字没证 / 是哪个名字在敲」以前只能看计数涨没涨,
+现在这一行直接答。这个名字是对端写的,所以按不可信输入处理:非可打印字节换成 `?`、最长 253 字节、分相位的
+那半句一个字都不动(错误窗口按 `after the certificate callback` 分组,所以名字只能挂在句尾)。
+
 两半各自内部一字不差(`src/tls.rs` 的 `tls::tests::early_closes_split_at_the_certificate_callback` 拿四种对端
 行为钉:前两种落在 before、后两种落在 after,并且断言行里说的相位与「证书回调到底跑没跑」对上 —— 相位不是
 自报自话)。相邻三句也钉住了,它们是这一句**不是**的东西:对端 RST 是 `Connection reset by peer (os error …)`
@@ -471,6 +476,8 @@ WARN  pingora_core::services::listening] Downstream handshake error from <对端
   TLSHandshakeFailure context: TLS accept() failed before the certificate callback:
   error:0A00006E:SSL routines:tls_parse_ctos_psk:bad extension:ssl/statem/extensions_srvr.c:1610:
 ```
+
+(这行是加 SNI 之前抓的;现在同一句的句尾是 `(sni <名>)`,没填是 `(no sni)`,见「TLS 握手噪音」。)
 
 客户端那一头只是「连接失败了」,浏览器重试到不带票的那一次才连上(实测 2–6 秒,管理页上就是「要点两三次登录」);请求根本没生成,所以访问日志里查不到,只有上面这行握手日志。为此监听口**不发会话票**(`src/main.rs` 的 `tls_listener` 里 `set_num_tickets(0)`):没有票就没有能带回来的旧票,代价是每条新连接多一个往返。
 

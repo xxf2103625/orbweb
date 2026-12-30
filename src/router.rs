@@ -15,7 +15,7 @@ use crate::access::{Acl, BasicAuth, RealIp};
 use crate::cache::{CachePolicy, Codings};
 use crate::config::{
     AccessLog, Config, DEFAULT_BROTLI_LEVEL, DEFAULT_ZSTD_LEVEL, LimitsConfig, LocationConfig,
-    MatchKind, ReturnRule, RewriteRule, SiteConfig, byte_size,
+    MatchKind, ReturnRule, RewriteRule, SiteConfig, UnknownHostAction, byte_size,
 };
 use crate::mime::MimeTable;
 use crate::staticfile::{ResolveCache, StaticSite};
@@ -155,6 +155,90 @@ pub struct SiteTable {
     regex: Vec<(Regex, Arc<Site>)>,
     default: Option<Arc<Site>>,
     sites: Vec<Arc<Site>>,
+    /// `server.unknown_host_action`, carried here so a reload changes it with the rest of routing.
+    pub unknown_host_action: UnknownHostAction,
+    /// Which names this service claims on its **other** listeners, and whether all of those are TLS.
+    claims: HostClaims,
+}
+
+/// How a name reached a site: by its own name, or by the listener's catchall.
+///
+/// The difference is the whole content of `server.unknown_host_action` -- a request that landed on
+/// the catchall is a name nobody configured, and `reject` / `redirect_https` exist to answer that
+/// differently from a name that was configured and simply picked a site that 404s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameMatch {
+    /// An exact, wildcard or regex `server_names` entry matched.
+    Named,
+    /// Nothing matched and this listener's `default_site` took the request.
+    Default,
+}
+
+/// Names claimed on the listeners other than the one a [`SiteTable`] belongs to.
+///
+/// Built per table because the question is always "this entrance did not know the name -- does any
+/// other entrance of this service?", and the answer depends on which entrance is asking: a name
+/// served on both `:80` and `:443` is *not* a TLS-only name when `:443` is the one asking.
+///
+/// Each entry says whether **every** other listener carrying that name is a TLS one, which is what
+/// `redirect_https` needs: a name also served in plaintext must not be redirected upwards (the
+/// plaintext answer would come back at it), and a name nobody claims has nowhere to redirect to.
+#[derive(Default)]
+struct HostClaims {
+    exact: HashMap<String, bool>,
+    /// (suffix, tls-only) with the same matching rule as [`SiteTable::find_match`].
+    wildcard: Vec<(String, bool)>,
+    regex: Vec<(Regex, bool)>,
+}
+
+impl HostClaims {
+    /// `Some(true)` -- claimed elsewhere, and only over TLS; `Some(false)` -- claimed elsewhere, but
+    /// one of those entrances is plaintext; `None` -- not claimed outside this listener at all.
+    fn of(&self, host: &str) -> Option<bool> {
+        if let Some(tls_only) = self.exact.get(host) {
+            return Some(*tls_only);
+        }
+        for (suffix, tls_only) in &self.wildcard {
+            if host.ends_with(suffix.as_str()) && host.len() > suffix.len() {
+                return Some(*tls_only);
+            }
+        }
+        self.regex
+            .iter()
+            .find(|(re, _)| re.is_match(host))
+            .map(|(_, tls_only)| *tls_only)
+    }
+
+    /// Record one name claimed by a site that also sits on other listeners. `*` is a catchall
+    /// spelling, not a name a client asked for, so it never counts as a claim.
+    fn insert(&mut self, pattern: &NamePattern, tls_only: bool) {
+        match pattern {
+            NamePattern::Exact(name) => {
+                if name != "*" {
+                    let entry = self.exact.entry(name.clone()).or_insert(tls_only);
+                    *entry &= tls_only;
+                }
+            }
+            NamePattern::Wildcard(suffix) => {
+                match self.wildcard.iter_mut().find(|(s, _)| s == suffix) {
+                    Some((_, entry)) => *entry &= tls_only,
+                    None => self.wildcard.push((suffix.clone(), tls_only)),
+                }
+            }
+            // `Regex` has no `PartialEq`; the pattern text is the identity here, so two entries
+            // written the same way are the same claim.
+            NamePattern::Regex(re) => {
+                match self
+                    .regex
+                    .iter_mut()
+                    .find(|(r, _)| r.as_str() == re.as_str())
+                {
+                    Some((_, entry)) => *entry &= tls_only,
+                    None => self.regex.push((re.clone(), tls_only)),
+                }
+            }
+        }
+    }
 }
 
 impl SiteTable {
@@ -260,6 +344,8 @@ impl SiteTable {
         }
         table.wildcard.sort_by_key(|entry| Reverse(entry.0.len()));
         table.sites.sort_by(|a, b| a.name.cmp(&b.name));
+        table.unknown_host_action = cfg.server.unknown_host_action;
+        table.claims = build_claims(cfg, listen_id);
         if errors.is_empty() {
             Ok(table)
         } else {
@@ -267,25 +353,34 @@ impl SiteTable {
         }
     }
 
-    pub fn find(&self, host: &str) -> Option<Arc<Site>> {
+    /// Resolve a `Host` to a site, and say whether the name itself matched or the listener's
+    /// catchall caught the request.
+    pub fn find_match(&self, host: &str) -> Option<(Arc<Site>, NameMatch)> {
         let host = normalize_host(host);
         if let Some(site) = self.exact.get(host.as_ref()) {
-            return Some(site.clone());
+            return Some((site.clone(), NameMatch::Named));
         }
         for (suffix, site) in &self.wildcard {
             if host.ends_with(suffix.as_str()) && host.len() > suffix.len() {
-                return Some(site.clone());
+                return Some((site.clone(), NameMatch::Named));
             }
         }
         for (re, site) in &self.regex {
             if re.is_match(&host) {
-                return Some(site.clone());
+                return Some((site.clone(), NameMatch::Named));
             }
         }
-        if self.exact.contains_key("*") {
-            return self.exact.get("*").cloned();
+        if let Some(site) = self.exact.get("*") {
+            // A site literally named `*` is a catchall spelled as a name, so the request is still
+            // unmatched by name.
+            return Some((site.clone(), NameMatch::Default));
         }
-        self.default.clone()
+        self.default.clone().map(|site| (site, NameMatch::Default))
+    }
+
+    /// Where this name is served among this service's **other** listeners; see [`HostClaims`].
+    pub fn claimed_elsewhere(&self, host: &str) -> Option<bool> {
+        self.claims.of(&normalize_host(host))
     }
 
     /// Install the cache publication generation on a freshly built table before it is served.
@@ -315,18 +410,49 @@ impl SiteTable {
     }
 }
 
-fn build_site(
-    sc: &SiteConfig,
-    defaults: &AccessLog,
-    listen_id: &str,
-    real_ip: Arc<RealIp>,
-    mime: &Arc<MimeTable>,
-) -> Result<Site, String> {
+/// Which names the **other** listeners of this service serve, and whether all of them are TLS.
+///
+/// Recomputed per table rather than shared, because the question each table asks excludes itself:
+/// the same name is "TLS-only" to `:80` and "not claimed elsewhere" to the TLS listener that serves
+/// it. Regex names are carried as regexes and evaluated only on the unmatched-host path, which is
+/// rare enough not to need an index.
+fn build_claims(cfg: &Config, listen_id: &str) -> HostClaims {
+    let is_tls = |id: &str| cfg.listen.iter().any(|l| l.id == id && l.tls.is_some());
+    let mut claims = HostClaims::default();
+    for sc in cfg.sites.iter().filter(|s| s.enabled) {
+        let others: Vec<&str> = sc
+            .listen
+            .iter()
+            .map(String::as_str)
+            .filter(|l| *l != listen_id)
+            .collect();
+        if others.is_empty() {
+            continue;
+        }
+        let tls_only = others.iter().all(|l| is_tls(l));
+        // A name that will not compile is reported where the table itself is built; here it is
+        // simply not a claim anyone can redirect to.
+        let Ok(patterns) = name_patterns(sc) else {
+            continue;
+        };
+        for pattern in &patterns {
+            claims.insert(pattern, tls_only);
+        }
+    }
+    // Same rule as the routing table: the most specific suffix answers first.
+    claims
+        .wildcard
+        .sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
+    claims
+}
+
+/// One site's `server_names` as matchers: `~pat` a case-insensitive regex (the host is lowercased
+/// before matching, so a pattern written with capitals has to match case-insensitively or it never
+/// fires), `*.x` a suffix, `*` the catchall, anything else an exact name.
+fn name_patterns(sc: &SiteConfig) -> Result<Vec<NamePattern>, String> {
     let mut patterns = Vec::with_capacity(sc.server_names.len());
     for name in &sc.server_names {
         if let Some(pat) = name.strip_prefix('~') {
-            // Hostnames are case-insensitive and the host is lowercased before matching, so a
-            // pattern written with capitals has to match case-insensitively or it never fires.
             patterns.push(NamePattern::Regex(
                 RegexBuilder::new(pat)
                     .case_insensitive(true)
@@ -344,6 +470,17 @@ fn build_site(
             patterns.push(NamePattern::Exact(normalize_host(name).into_owned()));
         }
     }
+    Ok(patterns)
+}
+
+fn build_site(
+    sc: &SiteConfig,
+    defaults: &AccessLog,
+    listen_id: &str,
+    real_ip: Arc<RealIp>,
+    mime: &Arc<MimeTable>,
+) -> Result<Site, String> {
+    let patterns = name_patterns(sc)?;
     let acl = Acl::compile(&sc.access)
         .map_err(|errs| format!("site `{}`: {}", sc.name, errs.join("; ")))
         .map(Arc::new)?;
@@ -945,7 +1082,7 @@ impl Site {
 
 /// Lowercase, drop the port, drop the root dot: `API.Example.com:8443` → `api.example.com`.
 ///
-/// Borrows unless something actually has to change. Every request routes by this (`SiteTable::find`)
+/// Borrows unless something actually has to change. Every request routes by this (`SiteTable::find_match`)
 /// and every handshake looks a certificate up by it, and the overwhelmingly common input -- already
 /// lowercase, no port, no root dot -- needs no work at all, so handing back an owned `String` there
 /// was one allocation per request for a copy of bytes the caller already had.
@@ -1123,7 +1260,10 @@ mod tests {
         };
         let first = SiteTable::build(&cfg, "web").expect("the table builds");
         assert_eq!(first.site_count(), 2);
-        assert_eq!(first.find("regex.example").unwrap().name.as_ref(), "regex");
+        assert_eq!(
+            first.find_match("regex.example").unwrap().0.name.as_ref(),
+            "regex"
+        );
         assert_eq!(
             first
                 .sites()
@@ -1136,8 +1276,9 @@ mod tests {
         first.set_cache_epoch("epoch-one").unwrap();
         assert_eq!(
             first
-                .find("regex.example")
+                .find_match("regex.example")
                 .unwrap()
+                .0
                 .cache_epoch
                 .get()
                 .map(String::as_str),
@@ -1147,6 +1288,108 @@ mod tests {
         assert_eq!(cache_fingerprint(&cfg), fingerprint);
         cfg.sites[0].redirect_https = true;
         assert_ne!(cache_fingerprint(&cfg), fingerprint);
+    }
+
+    /// `server.unknown_host_action` answers one question -- is this name served on another entrance
+    /// of this service, and only over TLS? The answer belongs to the listener asking: the same name
+    /// is "TLS-only" to the plaintext port and "not claimed elsewhere" to the TLS port that owns it.
+    #[test]
+    fn a_name_claimed_elsewhere_is_reported_per_asking_listener() {
+        let listener = |id: &str, tls: bool| crate::config::ListenConfig {
+            id: id.into(),
+            addr: "127.0.0.1:18400".into(),
+            tls: tls.then(|| crate::config::TlsConfig {
+                cert: "c.crt".into(),
+                key: "c.key".into(),
+                h2: true,
+            }),
+            ..Default::default()
+        };
+        let site = |name: &str, host: &str, listeners: &[&str], default: bool| SiteConfig {
+            name: name.into(),
+            server_names: vec![host.into()],
+            listen: listeners.iter().map(|l| (*l).to_string()).collect(),
+            default_site: default,
+            ..Default::default()
+        };
+        let cfg = Config {
+            path: PathBuf::new(),
+            server: Default::default(),
+            listen: vec![
+                listener("plain", false),
+                listener("secure", true),
+                listener("spare", true),
+            ],
+            upstreams: Default::default(),
+            sites: vec![
+                // Only `secure` serves it: to a plaintext port that is a redirect.
+                site("secure-only", "tls-only.test", &["secure"], false),
+                // `plain` serves it too: from a third port it is answered in plaintext already, so
+                // there is nothing to upgrade.
+                site("both", "both.test", &["plain", "secure"], false),
+                // The catchall is spelled `*`, so it is never a name a client asked for.
+                site("catch", "*", &["plain"], false),
+            ],
+            files: Vec::new(),
+            includes: Vec::new(),
+            mime: MimeTable::builtin_arc(),
+        };
+        let tables = SiteTable::build_all(&cfg).expect("the tables build");
+        let (plain, secure, spare) = (&tables[0], &tables[1], &tables[2]);
+
+        assert_eq!(plain.claimed_elsewhere("tls-only.test"), Some(true));
+        assert_eq!(plain.claimed_elsewhere("nowhere.test"), None);
+        // The port that owns the name does not claim it from itself.
+        assert_eq!(secure.claimed_elsewhere("tls-only.test"), None);
+        // Asked from a port that serves neither: the name is answered in plaintext on `plain`, so
+        // it is claimed but not TLS-only -- the merge is over every other listener, not the first.
+        assert_eq!(spare.claimed_elsewhere("both.test"), Some(false));
+        assert_eq!(spare.claimed_elsewhere("tls-only.test"), Some(true));
+        // A catchall spelled `*` is not a name anybody asked for.
+        assert_eq!(plain.claimed_elsewhere("*"), None);
+
+        // What the action keys on: a name matched by name is never the catchall's business, a name
+        // the catchall caught is, and a listener without a catchall has nothing to fall back to.
+        assert!(matches!(
+            plain.find_match("both.test"),
+            Some((_, NameMatch::Named))
+        ));
+        assert!(matches!(
+            plain.find_match("nowhere.test"),
+            Some((_, NameMatch::Default))
+        ));
+        assert!(secure.find_match("nowhere.test").is_none());
+        // The action travels with the table, so `orbweb reload` changes it with the rest of routing.
+        assert_eq!(plain.unknown_host_action, UnknownHostAction::DefaultSite);
+    }
+
+    /// A `*` catchall and a `default_site` are the same answer to the question the action asks, so
+    /// both have to read as unmatched-by-name, not as a name that was configured.
+    #[test]
+    fn both_catchall_spellings_read_as_the_catchall() {
+        let cfg = Config {
+            path: PathBuf::new(),
+            server: Default::default(),
+            listen: vec![crate::config::ListenConfig {
+                id: "web".into(),
+                ..Default::default()
+            }],
+            upstreams: Default::default(),
+            sites: vec![SiteConfig {
+                name: "star".into(),
+                server_names: vec!["*".into()],
+                listen: vec!["web".into()],
+                ..Default::default()
+            }],
+            files: Vec::new(),
+            includes: Vec::new(),
+            mime: MimeTable::builtin_arc(),
+        };
+        let table = SiteTable::build(&cfg, "web").expect("the table builds");
+        assert!(matches!(
+            table.find_match("anything.test"),
+            Some((_, NameMatch::Default))
+        ));
     }
 
     /// A location that writes none of the gates is guarded by its site's -- the same compiled list

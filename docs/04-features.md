@@ -4,11 +4,19 @@
 
 ## 域名分配:兜底在这一步就定死,之后不变
 
-「归谁」只被决定一次。`request_filter`(`src/proxy.rs:573`)里 `:656` 按 host 选站点(`SiteTable::find`,exact→wildcard→regex→`*`→`default`,表按**监听口**各建一张),`:662` 把 `ctx.site` 落定 —— **全仓仅此一处赋值**,访问行的 `site=`(`:1638`)读的就是它。整条链路的形状(URI 归一化 → 站点 → `redirect_https` → location → 限速 → basic_auth → acl → 静态/反代 → 访问行)见 [02-architecture.md](02-architecture.md) 的流程图,这里只钉三条事实:
+「归谁」只被决定一次。`request_filter`(`src/proxy.rs:619`)里 `:702` 按 host 选站点(`SiteTable::find_match`,exact→wildcard→regex→`*`→`default`,表按**监听口**各建一张),`:752` 把 `ctx.site` 落定 —— **全仓仅此一处赋值**,访问行的 `site=`(`:1745`)读的就是它。整条链路的形状(URI 归一化 → 站点 → `redirect_https` → location → 限速 → basic_auth → acl → 静态/反代 → 访问行)见 [02-architecture.md](02-architecture.md) 的流程图,这里只钉四条事实:
 
-- **兜底是这一步的结果,不是路径或状态码的退路**。命中站点之后,后面任何一步失败都不回头重选:每个站点自带根 location(`router.rs:641`),`match_location` 不会空手而回;全仓没有 `error_page` / `intercept_errors`(命中 0 行),上游回的 4xx/5xx 原样透传。所以已配置的域名,它对应的服务回 `404` 也好回 `500` 也好,访问行仍然是 `site=<那个站点>`,并带 `upstream=` / `backend=`。路径要到 `:683` 才第一次被看,与归属无关。
-- **站点之前那三步答的请求根本没有站点** —— 头块字节 `:584`、头字段个数 `:600`、ACME challenge `:618`(challenge 走在站点之前,所以不会被任何站点的 429/401/301/404 挡掉)。它们的访问行是 `site=- location=-` 且落全局 `access.log`(见「访问日志」)。这不是「落到了兜底」,是**还没走到分配那一步**。
-- **没配兜底站点时不存在 catchall**:`find` 返回 `None` → 直接 `404`(`:657`),`site=-`。
+- **兜底是这一步的结果,不是路径或状态码的退路**。命中站点之后,后面任何一步失败都不回头重选:每个站点自带根 location(`router.rs:773`),`match_location` 不会空手而回;全仓没有 `error_page` / `intercept_errors`(命中 0 行),上游回的 4xx/5xx 原样透传。所以已配置的域名,它对应的服务回 `404` 也好回 `500` 也好,访问行仍然是 `site=<那个站点>`,并带 `upstream=` / `backend=`。路径要到 `:781` 才第一次被看,与归属无关。
+- **站点之前那三步答的请求根本没有站点** —— 头块字节 `:631`、头字段个数 `:647`、ACME challenge `:664`(challenge 走在站点之前,所以不会被任何站点的 429/401/301/404 挡掉)。它们的访问行是 `site=- location=-` 且落全局 `access.log`(见「访问日志」)。这不是「落到了兜底」,是**还没走到分配那一步**。
+- **没配兜底站点时不存在 catchall**:`find_match` 返回 `None` → 边缘直接 `404`(`:743`),`site=-`,正文点名客户端送的那个串(`no site serves host=…`)。
+- **只有「按 host 选不中」这一种落法**,`server.unknown_host_action` 就是为它准备的三档答法(取值与校验见 [03-config-reference.md](03-config-reference.md)):
+  | 档 | 谁答 | 访问行 |
+  | --- | --- | --- |
+  | `default_site`(默认) | 本口的兜底站点;本口没配兜底就边缘回 404 | `site=<兜底站点>` / `site=-` |
+  | `reject` | 边缘直接 404,正文 `no site serves host=<客户端送的名字>` | `site=- upstream=-` |
+  | `redirect_https` | 这个名字在**别的监听口**上被认领且那些口**全是 TLS** → 边缘 `301 https://$host$request_uri`;否则退回 `default_site` | `site=-` / `site=<兜底站点>` |
+
+  判据是**按提问的监听口**算的:同一个名字在 `:80` 与 `:443` 都服务时,对 `:80` 它是「别处也服务」(不重定向,否则绕圈),对 `:443` 它是「按名字命中」(根本不走这一档)。正则 `server_names` 也算认领。请求本来就在 TLS 上时永不重定向。
 
 ## 虚拟主机匹配
 
@@ -708,6 +716,8 @@ locations:
 
 所有响应先带上 `Server: orbweb` —— 回源的响应本来带的是后端的名字(`gunicorn/21.2`,后端爱写什么写什么),pingora 自己那几张错误页本来写 `Server: Pingora`,orbweb 生成的那些本来一个字都不写。写在头改写**之前**,所以 `clear_response_headers: [server]` 能把它整个去掉,`response_headers: {server: ...}` 能换成别的名字。管理口的每一个响应(包括 `/ui/` 与没匹配上的 404)带同一个头。
 
+**orbweb 自己作答的响应带 `X-Orbweb-Request-Id`**(拒绝、跳转、`return`、认证挑战、pingora 那几张错误页),值就是访问行的 `rid=`(16 位十六进制)。名字故意不叫通用的 `X-Request-Id`:后端自己写的那个不该被我们顶掉,两个 id 并存才有用。透传的上游响应与静态文件的字节体**不带**它 —— 那些不是 orbweb 写的响应。所以「这一发是我们自己答的」在日志里读 `rid=`、在客户端读这个头,两边说的是同一发请求:对方报一个 500 过来,拿这个号 `grep` 访问行就够了,不必再靠「时间 + IP + UA」猜是哪一行。
+
 上游响应(`response_filter`,1xx 响应头不参与):
 
 1. 开了缓存的 location 写 `X-Cache`。
@@ -732,7 +742,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 
 | 触发 | 状态 | 备注 |
 | --- | --- | --- |
-| Host 没命中任何站点 | 404 | 无站点可记,用 `server.access_log` |
+| Host 没命中任何站点 | 404 | 无站点可记,用 `server.access_log`;正文 `no site serves host=<客户端送的名字>`。`server.unknown_host_action` 可改成 `reject` / `redirect_https`,见「域名分配」 |
 | 没有 location 命中 | 404 | |
 | 只写 `rewrite` 的 location,重写链回到原地 | 404 | 没有任何内容处理器会答它 |
 | rewrite 链第 10 跳未收敛 | 500 | 并 `warn` |
@@ -766,7 +776,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 ### text 格式
 
 ```text
-[2026-12-23 10:11:12 +0800] 203.0.113.7:52413 - alice "GET /a?b=1 HTTP/1.1" 200 1043 "https://ref/" "curl/8.9" listener=web site=app location=/api upstream=app backend=10.0.0.11:8080 rt=0.014 ut=0.011 recv=17 attempts=1
+[2026-12-23 10:11:12 +0800] 203.0.113.7:52413 - alice "GET /a?b=1 HTTP/1.1" 200 1043 "https://ref/" "curl/8.9" rid=0123456789abcdef listener=web host=app.example.com site=app location=/api upstream=app backend=10.0.0.11:8080 rt=0.014 ut=0.011 recv=17 attempts=1
 ```
 
 **时间在最前面,而且写成 `2026-12-23 10:11:12 +0800`**,这两处是这一行偏离 nginx `combined` 的地方:JSON 格式的第一个键也是 `time`(RFC 3339,同样是年月日在前),两种格式同一个口径;而日志文件是按时间读、`tail`、`sort` 的,时间打头之后 `cut -d' ' -f1-3` 和裸 `sort` 都不用先算字段位置,月份名也不用去查那张只有英文的表。其余前段仍是 `combined` 的形状,后段是 `key=value` 尾巴:
@@ -781,8 +791,10 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `status` | 实际发给客户端的状态码。**客户端在响应写出去之前就撤走 ⇒ `0`**:一个字节的响应都没发出去,不该记成 400 或 500。h1 的 `ConnectionClosed`/`ReadError`/`WriteError` 与 h2 的撤流(`H2Error`,pingora 的 catch-all)都归这一条;真的 h2 帧违规在 `err=` 里仍然看得见 |
 | `sent` | 发给客户端的 body 字节数(不含响应头) |
 | `"referer"` `"user_agent"` | 请求头原值,缺失是 `-` |
+| `rid=` | 这一发请求的编号,16 位十六进制,写在 `key=value` 尾巴的最前面。我们自己答的响应同值写在 `X-Orbweb-Request-Id` 里(见「响应头改写」),所以对方报一个错就能直接 `grep` 到那一行。号是**进程内单调计数**混出来的,不是连续号,读不出流量;升级期间新老进程写同一份日志,号里带上进程自己的一半,所以两边不会撞 |
 | `raw_target=` | **只在归一化改过请求路径时出现**:客户端原样发的 `path?query`(`//admin`、`/%2e/admin` 这类)。正文里引号那一格是归一化之后、rewrite 之前的形式,那才是门禁、文件映射与后端真正读到的;这一格保留原样,免得排障时看不见客户端到底发了什么 |
 | `listener=` | listener 的 `id` |
+| `host=` | **客户端要的那个名字**:`Host` 头原值(h2 没有 `Host` 时取绝对 URI 的 authority),不折叠大小写、不去端口,超过 253 字节截断;两者都没有是 `-`。站点是按它选的,所以 `site=catchall` 只有配上这一列才知道是谁要的 |
 | `site=` | 站点名,未命中站点是 `-` |
 | `location=` | 生效 location 的 `path`(**配置里的模式本身**,不是命中后的路径),未选是 `-` |
 | `upstream=` | upstream 组名,没走上游是 `-` |
@@ -797,12 +809,14 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 
 ### JSON 格式
 
-一个对象,无缩进,固定 21 个键;可选字段缺失时是 `null`(每行形状一致,便于采集端建映射)。
+一个对象,无缩进,固定 23 个键;可选字段缺失时是 `null`(每行形状一致,便于采集端建映射)。
 
 | 键 | 类型 | 含义 |
 | --- | --- | --- |
 | `time` | string | 请求结束时间,RFC 3339 带本地时区偏移 |
+| `rid` | string | 这一发请求的编号,16 位十六进制的**字符串**(定宽,前导零不丢) |
 | `listener` | string | listener `id` |
+| `host` | string | 客户端要的域名(`Host` 头原值)或 `-` |
 | `client` | string | 客户端地址;直连带端口,前置报来的地址不带(见上面的文本格式那一表) |
 | `site` | string | 站点名或 `-` |
 | `location` | string | 生效 location 的 `path` 或 `-` |

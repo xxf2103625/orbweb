@@ -2339,7 +2339,7 @@ mod tests {
                     pinned
                         .tables
                         .iter()
-                        .all(|table| table.find("one.test").is_some())
+                        .all(|table| table.find_match("one.test").is_some())
                 );
                 assert!(pinned.certs.contains_key("one.test"));
                 assert!(!view.options().verify_cert);
@@ -2360,8 +2360,8 @@ mod tests {
                 loop {
                     let generation = tables[1].generation().unwrap();
                     let view = generation.pools.get("app").unwrap();
-                    if generation.tables[0].find("one.test").is_some() {
-                        assert!(generation.tables[1].find("one.test").is_some());
+                    if generation.tables[0].find_match("one.test").is_some() {
+                        assert!(generation.tables[1].find_match("one.test").is_some());
                         assert!(generation.certs.contains_key("one.test"));
                         assert!(!view.options().verify_cert);
                         assert!(
@@ -2374,7 +2374,7 @@ mod tests {
                             generation
                                 .tables
                                 .iter()
-                                .all(|table| table.find("two.test").is_some())
+                                .all(|table| table.find_match("two.test").is_some())
                         );
                         assert!(generation.certs.contains_key("two.test"));
                         assert!(view.options().verify_cert);
@@ -2490,7 +2490,7 @@ mod tests {
             .collect();
         let old_sites: Vec<_> = tables
             .iter()
-            .map(|table| table.load().find("one.test").unwrap())
+            .map(|table| table.load().find_match("one.test").unwrap().0)
             .collect();
         let certs = Arc::new(crate::tls::CertStore::empty());
         crate::tls::install_site_certs(&cfg, &certs).unwrap();
@@ -2525,11 +2525,14 @@ mod tests {
                 start.wait();
                 loop {
                     assert!(Arc::ptr_eq(
-                        &tables[0].load().find("one.test").unwrap(),
+                        &tables[0].load().find_match("one.test").unwrap().0,
                         &held_site
                     ));
                     for (table, site) in tables.iter().zip(&old_sites).skip(1) {
-                        assert!(Arc::ptr_eq(&table.load().find("one.test").unwrap(), site));
+                        assert!(Arc::ptr_eq(
+                            &table.load().find_match("one.test").unwrap().0,
+                            site
+                        ));
                     }
                     assert!(Arc::ptr_eq(&certs.lookup("one.test").unwrap(), &old_cert));
                     let options = group.options();
@@ -2565,7 +2568,10 @@ mod tests {
         assert_eq!(group.options().read_timeout, Some(Duration::from_secs(30)));
         assert!(Arc::ptr_eq(&certs.lookup("one.test").unwrap(), &old_cert));
         for (table, site) in tables.iter().zip(&old_sites) {
-            assert!(Arc::ptr_eq(&table.load().find("one.test").unwrap(), site));
+            assert!(Arc::ptr_eq(
+                &table.load().find_match("one.test").unwrap().0,
+                site
+            ));
         }
 
         // The candidate is valid, but the file replacement fails after preparation. A symlink to
@@ -2599,7 +2605,10 @@ mod tests {
         assert_eq!(group.options().read_timeout, Some(Duration::from_secs(30)));
         assert!(Arc::ptr_eq(&certs.lookup("one.test").unwrap(), &old_cert));
         for (table, site) in tables.iter().zip(&old_sites) {
-            assert!(Arc::ptr_eq(&table.load().find("one.test").unwrap(), site));
+            assert!(Arc::ptr_eq(
+                &table.load().find_match("one.test").unwrap().0,
+                site
+            ));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

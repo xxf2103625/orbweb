@@ -76,9 +76,19 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Everything a finished request knows. The caller fills it; this module only formats it.
 pub struct AccessFields<'a> {
+    /// This request's id, written as 16 hex digits. It is the same number the client was handed in
+    /// `X-Orbweb-Request-Id` whenever orbweb answered the request itself, which is what makes a
+    /// reported `500` findable: without it there is time + address + UA to guess a line from, and on
+    /// a shared address (a proxy, a NAT, a scanner fleet) that is no line at all.
+    pub rid: u64,
     pub listener: &'a str,
     /// `ip:port` of the downstream connection.
     pub client: &'a str,
+    /// The authority the client asked for: the `Host` header, or the URI authority when there was
+    /// no `Host` to read, as sent; `-` when the request carried neither. Routing chose the site
+    /// from exactly this, so a line reading `site=catchall` says nothing without it -- every
+    /// unmatched name would otherwise look like every other 404.
+    pub host: &'a str,
     pub site: &'a str,
     /// Matched location pattern.
     pub location: &'a str,
@@ -145,10 +155,10 @@ fn push_kv(dst: &mut String, key: &str, value: &str) {
 }
 
 /// `[time] client - user "METHOD path proto" status sent "referer" "ua"`, then a `key=value`
-/// tail (`raw_target= listener= site= location= upstream= backend= rt= ut= recv= attempts=`, plus
-/// `err="…"` when the request failed). `raw_target=` is only there when normalisation changed the
-/// target. One line, no trailing newline; the timestamp is taken here, i.e. when the request
-/// finished.
+/// tail (`rid= raw_target= listener= host= site= location= upstream= backend= rt= ut= recv=
+/// attempts=`, plus `err="…"` when the request failed). `raw_target=` is only there when
+/// normalisation changed the target. One line, no trailing newline; the timestamp is taken here,
+/// i.e. when the request finished.
 ///
 /// The timestamp leads, which is the one place the line leaves nginx's `combined` order: the
 /// JSON format's `time` is the first key too, and a log file is read, `tail`ed and `sort`ed by
@@ -177,12 +187,19 @@ fn text_line(f: &AccessFields<'_>, clock: bool) -> String {
     push_quoted(&mut line, f.referer.unwrap_or("-"));
     line.push(' ');
     push_quoted(&mut line, f.user_agent.unwrap_or("-"));
-    // First in the tail: it belongs to the request line just quoted, and a reader scanning for
+    // `rid=` leads the tail because it is what a line is looked up by, and it is written from the
+    // number: formatting a 16-character `String` per request to hand `push_kv` a `&str` would be one
+    // allocation the line does not need.
+    let _ = write!(&mut line, " rid={:016x}", f.rid);
+    // Next: it belongs to the request line just quoted, and a reader scanning for
     // "what did the client send" finds it next to the answer.
     if let Some(raw) = f.raw_target {
         push_kv(&mut line, "raw_target", raw);
     }
     push_kv(&mut line, "listener", f.listener);
+    // Next to the entrance it came through: this is the name the client asked for, and the site
+    // two fields later is what we made of it.
+    push_kv(&mut line, "host", f.host);
     push_kv(&mut line, "site", f.site);
     push_kv(&mut line, "location", f.location);
     push_kv(&mut line, "upstream", f.upstream);
@@ -241,7 +258,7 @@ pub fn format_json(f: &AccessFields<'_>) -> String {
     }
 }
 
-/// [`AccessFields`] as the twenty-one-key object, written as it is walked.
+/// [`AccessFields`] as the twenty-three-key object, written as it is walked.
 struct Line<'a>(&'a AccessFields<'a>);
 
 impl serde::Serialize for Line<'_> {
@@ -249,9 +266,13 @@ impl serde::Serialize for Line<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
         let f = self.0;
-        let mut map = serializer.serialize_map(Some(21))?;
+        let mut map = serializer.serialize_map(Some(23))?;
         map.serialize_entry("time", &Local::now().to_rfc3339())?;
+        // The id is a number here too, but a shipper maps it as text: 16 hex digits never overflow
+        // and never lose leading zeroes.
+        map.serialize_entry("rid", &format!("{:016x}", f.rid))?;
         map.serialize_entry("listener", f.listener)?;
+        map.serialize_entry("host", f.host)?;
         map.serialize_entry("client", f.client)?;
         map.serialize_entry("site", f.site)?;
         map.serialize_entry("location", f.location)?;
@@ -930,8 +951,10 @@ mod tests {
     /// A fixed request: every formatting test asserts on this exact data.
     fn fields() -> AccessFields<'static> {
         AccessFields {
+            rid: 0x0123_4567_89ab_cdef,
             listener: "http",
             client: "203.0.113.7:52134",
+            host: "example.com",
             site: "example.com",
             location: "/api",
             method: "GET",
@@ -978,6 +1001,51 @@ mod tests {
         );
     }
 
+    /// `host=` 是客户端自己要的那个名字:兜底 404 只有配上它才知道是谁要的。而它是客户端可控的串,
+    /// 所以换行与引号不能原样落进去 —— 一发请求不能伪造出第二行。
+    #[test]
+    fn the_requested_host_is_logged_and_escaped() {
+        let text = line(LogFormat::Text, &fields());
+        assert!(
+            text.contains(" listener=http host=example.com site=example.com "),
+            "{text}"
+        );
+        let json: Value = serde_json::from_str(&line(LogFormat::Json, &fields())).expect("json");
+        assert_eq!(json["host"], "example.com");
+
+        // 没有 Host 也没有绝对 URI:一个 `-`,行仍然完整。
+        let mut f = fields();
+        f.host = "-";
+        f.site = "catchall";
+        let text = line(LogFormat::Text, &f);
+        assert!(text.contains(" host=- site=catchall "), "{text}");
+
+        // 转义按字符来:CR 与 LF 各自变成两行的可见形式,引号前面加反斜杠。
+        f.host = "a\r\nb\"c";
+        let text = line(LogFormat::Text, &f);
+        assert!(!text.contains("\r\n"), "{text}");
+        assert!(text.contains(r#" host=a\r\nb\"c site=catchall "#), "{text}");
+    }
+
+    /// `rid=` 是这一发请求的编号,也是客户端拿到的那个响应头的值:十六进制 16 位定宽,前导零不能丢
+    /// —— 对方念一个 `7` 过来,日志里得是 `0000000000000007` 才找得着。
+    #[test]
+    fn the_request_id_is_a_fixed_width_hex_number_on_both_shapes() {
+        let text = line(LogFormat::Text, &fields());
+        assert!(text.contains(" rid=0123456789abcdef "), "{text}");
+
+        let mut f = fields();
+        f.rid = 7;
+        let text = line(LogFormat::Text, &f);
+        assert!(text.contains(" rid=0000000000000007 "), "{text}");
+        assert!(
+            text.contains("\"curl/8.0\" rid=0000000000000007 listener="),
+            "the id leads the key=value tail: {text}"
+        );
+        let json: Value = serde_json::from_str(&line(LogFormat::Json, &f)).expect("json");
+        assert_eq!(json["rid"], "0000000000000007");
+    }
+
     /// A unique scratch directory below the system temp dir; tests run in parallel.
     fn temp_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1003,7 +1071,8 @@ mod tests {
         assert_eq!(
             rest,
             "203.0.113.7:52134 - bob \"GET /api/v1/items?page=2 HTTP/1.1\" 200 1234 \
-             \"https://example.com/\" \"curl/8.0\" listener=http site=example.com location=/api \
+             \"https://example.com/\" \"curl/8.0\" rid=0123456789abcdef listener=http \
+             host=example.com site=example.com location=/api \
              upstream=api backend=10.0.0.2:8080 rt=0.123 ut=0.100 recv=42 attempts=2"
         );
         assert!(!line.ends_with('\n'));
@@ -1019,7 +1088,7 @@ mod tests {
         let line = format_text(&f);
         assert!(line.starts_with('['));
         assert!(line.contains("] 203.0.113.7:52134 - - \""));
-        assert!(line.contains("\"-\" \"-\" listener=http"));
+        assert!(line.contains("\"-\" \"-\" rid=0123456789abcdef listener=http"));
         assert!(line.ends_with(" attempts=2 err=\"upstream timed out\""));
     }
 
@@ -1030,7 +1099,9 @@ mod tests {
         f.err = Some("read timeout");
         let line = format_text(&f);
         assert!(
-            line.contains(" \"Gecko/1.0 (win\\\\3.1) \\\"test\\\"\" listener=http"),
+            line.contains(
+                " \"Gecko/1.0 (win\\\\3.1) \\\"test\\\"\" rid=0123456789abcdef listener=http"
+            ),
             "raw: {line}"
         );
         assert!(line.ends_with(" err=\"read timeout\""));
@@ -1091,7 +1162,7 @@ mod tests {
         assert_eq!(entry["err"], Value::Null);
         let time = want_str("time");
         chrono::DateTime::parse_from_rfc3339(time).expect("time is RFC 3339 with an offset");
-        assert_eq!(entry.len(), 21);
+        assert_eq!(entry.len(), 23);
 
         // The keys come out in the order the field table in `docs/04-features.md` lists them, not
         // in the order a `Map` sorts them into, so the line read left to right matches the table an
@@ -1099,7 +1170,9 @@ mod tests {
         let mut at = 0usize;
         for key in [
             "time",
+            "rid",
             "listener",
+            "host",
             "client",
             "site",
             "location",

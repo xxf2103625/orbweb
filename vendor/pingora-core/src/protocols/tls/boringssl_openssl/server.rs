@@ -38,11 +38,37 @@ pub fn prepare_tls_stream<S: IO>(ssl_acceptor: &SslAcceptor, io: S) -> Result<Ss
 /// Perform TLS handshake for the given connection with the given configuration
 pub async fn handshake<S: IO>(ssl_acceptor: &SslAcceptor, io: S) -> Result<SslStream<S>> {
     let mut stream = prepare_tls_stream(ssl_acceptor, io)?;
-    stream
-        .accept()
-        .await
-        .explain_err(TLSHandshakeFailure, |e| format!("TLS accept() failed: {e}"))?;
+    let accepted = stream.accept().await;
+    accepted.explain_err(TLSHandshakeFailure, |e| {
+        format!("TLS accept() failed{}: {e}", sni_note(&stream))
+    })?;
     Ok(stream)
+}
+
+/// The name this peer asked for, spelled the way the failure line wants it.
+///
+/// `SSL_get_servername` reads `sc->ext.hostname`, which openssl fills while it parses the
+/// ClientHello's extensions -- before the certificate callback, and not undone by whatever failure
+/// ends the handshake -- so a handshake that died after the hello was parsed still says which name
+/// it died for. That is the difference between "someone asked for a name we do not serve" and
+/// "someone sent no name at all", and on a public listener the second one is usually a scanner
+/// dialling the address while the first one is an operator's typo in a `server_names`.
+///
+/// Only the failure paths call this, so the string it builds costs nothing to a handshake that
+/// works. A name is filtered to printable ASCII and cut at 253 bytes: the value comes off the wire,
+/// and a log line that a peer can split in two is worse than a name reported one character short.
+fn sni_note<S: IO>(stream: &SslStream<S>) -> String {
+    let Some(name) = stream.ssl().servername(ssl::NameType::HOST_NAME) else {
+        return " (no sni)".to_string();
+    };
+    let mut safe = String::with_capacity(name.len().min(253) + 8);
+    for ch in name.chars() {
+        if safe.len() >= 253 {
+            break;
+        }
+        safe.push(if ch.is_ascii_graphic() { ch } else { '?' });
+    }
+    format!(" (sni {safe})")
 }
 
 /// Perform TLS handshake for the given connection with the given configuration and callbacks
@@ -67,22 +93,27 @@ pub async fn handshake_with_callback<S: IO>(
     // `suspend_when_need_ssl_cert` makes `accept()` return the moment the callback is due, so
     // "start_accept returned `Ok(false)`" and "the callback is about to run" are the same fact --
     // and an acceptor with no certificate on it is due for one on every handshake.
-    let done = Pin::new(&mut tls_stream)
-        .start_accept()
-        .await
-        .explain_err(TLSHandshakeFailure, |e| {
-            format!("TLS accept() failed before the certificate callback: {e}")
-        })?;
+    // The name goes at the end of each sentence: `services/listening.rs` keys its per-window
+    // warning on the words `after the certificate callback`, and `src/tls.rs` asserts each half is
+    // byte-identical inside, so nothing that is matched on may move.
+    let started = Pin::new(&mut tls_stream).start_accept().await;
+    let done = started.explain_err(TLSHandshakeFailure, |e| {
+        format!(
+            "TLS accept() failed before the certificate callback{}: {e}",
+            sni_note(&tls_stream)
+        )
+    })?;
     if !done {
         // safety: we do hold a mut ref of tls_stream
         let ssl_mut = unsafe { ext::ssl_mut(tls_stream.ssl()) };
         callbacks.certificate_callback(ssl_mut).await;
-        Pin::new(&mut tls_stream)
-            .resume_accept()
-            .await
-            .explain_err(TLSHandshakeFailure, |e| {
-                format!("TLS accept() failed after the certificate callback: {e}")
-            })?;
+        let resumed = Pin::new(&mut tls_stream).resume_accept().await;
+        resumed.explain_err(TLSHandshakeFailure, |e| {
+            format!(
+                "TLS accept() failed after the certificate callback{}: {e}",
+                sni_note(&tls_stream)
+            )
+        })?;
     }
     {
         let ssl = tls_stream.ssl();

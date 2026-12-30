@@ -1505,9 +1505,11 @@ mod tests {
     /// `before` = openssl never reached the certificate callback, so no ClientHello was acted on;
     /// `after` = the callback ran, a name was looked up, and the peer walked away from the answer.
     const EOF_BEFORE: &str = "TLSHandshakeFailure context: TLS accept() failed before the certificate \
-                              callback: error:0A000126:SSL routines::unexpected eof while reading";
+                              callback (no sni): error:0A000126:SSL routines::unexpected eof while \
+                              reading";
     const EOF_AFTER: &str = "TLSHandshakeFailure context: TLS accept() failed after the certificate \
-                             callback: error:0A000126:SSL routines::unexpected eof while reading";
+                             callback (sni eof.test): error:0A000126:SSL routines::unexpected eof \
+                             while reading";
 
     /// The two things `main.rs` hands pingora for a TLS listener: a mozilla-intermediate acceptor
     /// with **no certificate baked in**, and [`SniSelector`] to install one per handshake. Same

@@ -3800,3 +3800,51 @@ release 构建 + `cargo test --offline --locked --release --bin orbweb -- --test
 `limits.rate` 能把这 75% 的噪声从访问日志里挪走(见 `TODO.md:300`)。
 
 **没跑**:夹具第 26 条没在 Linux 容器复跑(纯路由断言,无平台相关分支);部署机上没跑夹具。
+
+## 6.138 兜底那一发现在说得出「谁要的、哪一发、该不该我们答」:`host=`、`rid=`、`unknown_host_action`、握手行带 SNI
+
+接着 6.137 的拆解往下做 —— 那 23,098 条兜底行当时只能按「连接地址 + UA + 路径」猜。四件事一起落地,
+都只碰 host 这一层与边缘自己作答的那批响应。
+
+**访问行加 `host=`**(代码上一轮写的,本轮才验)。`AccessFields.host` 取 `host_of()` 的原样串(h2 没有
+`Host` 时退绝对 URI 的 authority),`trim` 后为空记 `-`,按 `MAX_LOG_HOST_BYTES = 253` 在字符边界截断;
+text 贴在 `listener=` 之后 `site=` 之前,JSON 同位置加 `host` 键。取值点在 `logging` 钩子里与 `client` 同处,
+所以**选站之前被拒的那一发(431)也带 host** —— 夹具第 25 条钉的就是这一格。**偏离原方案:不折叠大小写、
+不去端口**(要的是客户端原始域名),`sort | uniq -c` 之前得先 `tr A-Z a-z` 才能并组。
+
+**`server.unknown_host_action` = `default_site` | `reject` | `redirect_https`**(默认 `default_site`,即现状)。
+判据是 `SiteTable::find` 改成 `find_match` 之后多回来的 `NameMatch`:exact/wildcard/regex 命中是 `Named`,
+`*` 与 `default_site` 接走的是 `Default` —— 只有 `Default`(以及本口根本没兜底的 `None`)才走这一档,所以
+「站点选定之后服务回 404/500」绝不会被它碰到。动作挂在 `SiteTable` 上而不是服务对象上,因此 **reload 就生效**。
+`redirect_https` 靠新加的 `HostClaims`(每张表各建一份,因为问题本身依赖「谁在问」):名字在本服务的其它监听口
+上被认领过、**且那些口全是 TLS** 才回 `301 https://$host$request_uri`;在明文口也服务、根本没被认领、请求本来
+就在 TLS 上,三种都退回 `default_site`;正则 `server_names` 也算认领。**偏离 TODO 原文的 kebab 写法**:取值取
+snake_case,与仓库里所有枚举一致(`least_conn`、`auto_tls`、站点的 `redirect_https`),写 kebab 会被 serde 当场
+拒掉(单测把「拼错要报错、报错里列得出三个取值」钉住)。
+
+**未知名字的 404 正文点名送来的串**:`no site serves host=<客户端送的串>`(原来是 pingora 的通用错误页,
+`Content-Length: 0`)。这个名字是对端自己写的,回给他不算泄露;`printable_host` 做与日志同一套清洗
+(trim、253 封顶、控制字符换 `?`、空成 `-`),免得一发请求在正文里写出第二行。
+
+**请求号 `rid=`**:进程内单调计数经 splitmix64 打散再混进 pid(升级期间新老进程写同一份访问日志,不会撞)。
+访问行每发都写 `rid=<16 位十六进制>`(text 贴在 `key=value` 尾巴最前,JSON 是 `time` 之后的第二个键,
+22 → 23 键);**orbweb 自己作答的响应**同值写进 `X-Orbweb-Request-Id`(四个出口 + `respond_no_site`),
+透传的上游响应与静态文件字节不带 —— 那些不是我们写的响应,而名字故意不叫通用的 `X-Request-Id`,后端自己写的那个不顶掉。
+
+**握手失败行带 SNI**:`vendor/pingora-core` 的 `handshake` / `handshake_with_callback` 三处错误文本在句尾追加
+`(sni <名>)` / `(no sni)`。位置是刻意选的:分相位那半句(`before|after the certificate callback`)是错误窗口的
+分组键(`services/listening.rs:297` 按 `contains` 判),一个字都不能动;名字对端自报,所以非可打印字节换 `?`、
+253 封顶。`src/tls.rs` 的 `EOF_BEFORE` / `EOF_AFTER` 两条常量跟着改。
+
+**验证**:`cargo fmt --check` 干净;`cargo test --offline --locked` **433 passed / 0 failed**(本轮新增 6 条:
+rid 两种格式、`unknown_host_action` 三值与拼错、`find_match` 的 Named/Default 与 `claimed_elsewhere` 三态、
+`*` 也算兜底、回显 Host 的清洗、号不重复);`cargo clippy --all-targets --all-features -- -D warnings` 0 warning
+(顺带删掉因此变成 dead code 的 `SiteTable::find`,调用点全迁到 `find_match`)。夹具 macOS 全量
+**147 passed / 0 failed**(从 130 长上来:第 25 条 +1「431 也记着送来的名字」、第 26 条 +5(三条 `host=` +
+超长 Host 截到 253 且只占一个物理行)、新增第 27 条 11 条)。第 27 条按 `UNKNOWN_HOST_ACTION` 分档各跑一遍:
+`default_site` 11、`reject` 12、`redirect_https` 12,全绿 —— 301 的 `location` 是 `https://h2.demo.local/…`
+(Host 写成 `H2.Demo.Local:18801` 也跳这个,`$host` 是归一化后的串),`reject` 下 TLS 口上明文口的名字不再被
+`edge-tls` 接走(`site=-`、正文点名 `demo.local`)。Linux 容器(release 二进制)`cargo test --locked --release`
+**437 passed / 0 failed**、夹具全量 **147 passed / 0 failed**。
+
+**没跑**:部署机(生产,只读)—— 升级之后要在现网确认兜底行里出现 `host=` 与 `rid=`。

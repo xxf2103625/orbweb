@@ -292,12 +292,21 @@
 
 - [x] **监听口不发 TLS 1.3 会话票**(2026-12-29 做完,见 [WORKLOG.md](WORKLOG.md) 6.85、6.86)。票密钥是 openssl 建 `SSL_CTX` 时随机生成的,没有交给后继进程的通道,换进程之后老票全解不开;而这个 openssl 不退回全握手,直接判 PSK 扩展不合法并掐断连接(`tls_parse_ctos_psk:bad extension`,相位「证书回调之前」),于是每次换进程之后访客的头一两次重连必失败,而访问日志里什么都没有 —— 管理页上就是「点两三次登录才进得去」。落点 `src/main.rs::tls_listener` 的 `set_num_tickets(0)`,代价是每条新连接多一个往返;`tls::tests::no_tickets_leaves_nothing_stale_for_the_next_process_to_refuse` 用「发 2 张票时第二次 `Reused`、发 0 张时无可复用」钉住是这个数在起作用。顺带把 401 的正文改成同时点名 bearer 头与 session cookie(原来只说 bearer,拿 cookie 的浏览器被指错方向)。
 
-- [ ] **访问行缺 `host=`:兜底 404 看不出是哪个域名要的**。现网实测(部署机,含轮转日志):`site=catchall` 的 404 共 **23,085** 条,能归组的只有「连接地址 + UA + 路径」—— 排前几位全是自家测试(`curl/8.14.1` 从公网打、`127.0.0.1` 与本机 `curl/8.5.0` 打的边界与长路径用例),真实访客混在里面分不出来。**路径这一半其实已经有了**:引号里的 `"METHOD path proto"` 带 query,归一化改过目标时另有 `raw_target=`;缺的只有客户端**要的那个名字**(`site=` 是我们配的名字,不是客户端送的串)。
+- [x] **访问行缺 `host=`:兜底 404 看不出是哪个域名要的**(2026-12-31 做完,验证数字见 [WORKLOG.md](WORKLOG.md) 6.138)。现网实测(部署机,含轮转日志):`site=catchall` 的 404 共 **23,085** 条,能归组的只有「连接地址 + UA + 路径」—— 排前几位全是自家测试(`curl/8.14.1` 从公网打、`127.0.0.1` 与本机 `curl/8.5.0` 打的边界与长路径用例),真实访客混在里面分不出来。**路径这一半其实已经有了**:引号里的 `"METHOD path proto"` 带 query,归一化改过目标时另有 `raw_target=`;缺的只有客户端**要的那个名字**(`site=` 是我们配的名字,不是客户端送的串)。
   方案(推荐):`AccessFields` 加 `host`,`format_text` 的 `key=value` 尾巴里贴在 `listener=` 之后、`site=` 之前(h2 取 `:authority`);值取客户端原样送的 authority,**转小写**(DNS 本来不分大小写,`sort | uniq -c` 才能并成一条)、按现有 `push_kv` 转义引号与控制字符、封顶 253 字节;没有 Host(h1.0)或 h2 没带 `:authority` 就 `host=-`。**每条都贴**,不做「只在跟命中的名字不同时才贴」:`server_names` 一个站点可以挂多个名字,条件式会让 `awk` 按域名分组分不全。代价量过:现网平均行长 **373 字节**,加这一格约 +21 字节 = **+5.6%**。JSON 格式同位置加 `host` 键。
   不做:带 `host` 标签的指标(基数由客户端决定,是自己给自己做放大)。
   验证:`format_text` 单测(有值 / 缺失成 `-` / 引号与控制字符转义 / 超长封顶),夹具新增一条「未知 Host 的 404 要把 `host=<那个串>` 记下来」,`docs/04` 的字段表(776 行那张)与 `clientsim/README.md` 的断言口径同步。
   不改代码期间的临时办法:明文口 `tcpdump -A tcp port 80` 直接看 `Host:`;443 上 Host 在 TLS 里,能看的是 ClientHello 的 **SNI**(与 Host 绝大多数时候一致)。
-- [ ] **兜底只跟 host 有关:已配置的名字不许落兜底,边缘自己答的错误要自带链路信息**。口径先钉住:**进兜底的条件只有一个 —— 按 host 选不中站点,与路径无关**。代码里名字的选择是**按监听口**建的表(`reload.rs::table_in` 按 `listen_id` 取 `generation.tables[i]`,`router.rs::SiteTable::find` 走完 exact→wildcard→regex→`*` 才退 `default`);站点一旦选定就不可能再落回兜底:每个站点都自带根 location(`router.rs:641`「The root is there even for a site with no locations at all」),`match_location` 不会空手而回,而全仓 `error_page` / `intercept_errors` 命中 **0 行** —— 上游回的 4xx/5xx 是原样透传,没有任何「按状态码改答」的机制。所以「域名对应服务却看见 `site=catchall`」只可能是 host 这一层出的,部署机实测(兜底今天共 **468** 条,全 404:`web` 462、`web-tls` 6)只有三条路:
+
+  **2026-12-31 做完:代码已验、已提交,数字见 [WORKLOG.md](WORKLOG.md) 6.138。**
+  - 钉住的两条:① 没匹配到域名进了兜底,也要把客户端送的**原始域名**记在行里;② 匹配到域名的行 `site` 就不该是 `catchall`。② 不是待修的缺陷,是既有事实,已用夹具第 26 条钉死(19 条断言,全量 130 passed / 0 failed,见 [WORKLOG.md](WORKLOG.md) 6.137):已配置的名字 + 服务回 404 / 回 500 都还是 `site=edge-h1 upstream=origin backend=…`;明文口没有兜底站点时未配置的名字是 `site=-`;TLS 口上名字连证书都不覆盖则死在握手、**日志零条**;握手成功但 Host 不认识才轮到 `default_site`。
+  - 兜底量的拆解同时做完了(同一条 WORKLOG):23,098 条里 **75% 是公网扫描器**直连 IP 或随便一个名字打 80/443,**24% 是自家测试**,**前置段 0 条** —— 兜底不是真实访客走错路。但正因为掺了 75% 噪声,`host=` 是把这堆行分开的唯一办法:现在只能按「地址 + UA + 路径」猜,单个畸形路径就占 5,035 条(22%)。
+  - 已写(随 6.138 一起验完提交):`src/logging.rs` —— `AccessFields.host` 字段、`format_text` 的 `key=value` 尾巴贴在 `listener=` 之后 `site=` 之前、JSON 同位置加 `host` 键(21 → 22 键:`serialize_map` 的提示数、`Line` 的注释、键序测试的清单、`entry.len()`、整行断言一起改了),新增单测 `the_requested_host_is_logged_and_escaped`(有值 / 缺失成 `-` / `a\r\nb"c` 必须转义成 `a\rb\nb\"c` 且一行不能被拆成两行);`src/proxy.rs` —— `host_for_log()`(取 `host_of()`:`Host` 头原值,h2 没有 `Host` 时退绝对 URI 的 authority;`trim` 后为空记 `-`;按 `MAX_LOG_HOST_BYTES = 253` 在字符边界截断),取值点放在 `logging` 钩子里与 `client` 同处,所以**站点选定之前被拒的那一发(431)也带 host**;`docs/04-features.md` —— text 示例行、text 字段表新增 `host=` 行、JSON 的「固定 22 个键」与键表。
+  - **与原方案一处偏离,别当笔误改回去**:原方案写「转小写」,实现成**原样不折叠大小写、不去端口** —— 要的是「客户端原始域名」,折叠大小写每请求还多一次分配。代价:`sort | uniq -c` 前要先 `tr A-Z a-z` 才能并组;若之后决定折叠,只改 `host_for_log` 一处。
+  - ①–④ 都做完了:fmt/test/clippy 全绿;夹具第 26 条加了「`host=` 记的就是客户端送的那个串」三条(已配置的名字 / 未配置的名字 / 兜底那一发)与「超长 Host 截到 253 且仍是一个物理行」,第 25 条加了「431 那一发也带 `host=`」,`clientsim/lib.sh` 的形状注释补了 `rid=…` 与 `host=…`,Linux 容器 release 复跑见 6.138。
+  - ⑤ 没做:部署机升级之后要在现网确认兜底行里出现 `host=`(生产只读,本轮没动它)。
+  - 顺序照计划走了:`host=` 先落地,`unknown_host_action` 与 `rid=` 在同一次提交里跟上。
+- [x] **兜底只跟 host 有关:已配置的名字不许落兜底,边缘自己答的错误要自带链路信息**(2026-12-31 做完,验证数字见 [WORKLOG.md](WORKLOG.md) 6.138)。口径先钉住:**进兜底的条件只有一个 —— 按 host 选不中站点,与路径无关**。代码里名字的选择是**按监听口**建的表(`reload.rs::table_in` 按 `listen_id` 取 `generation.tables[i]`,`router.rs::SiteTable::find_match` 走完 exact→wildcard→regex→`*` 才退 `default`);站点一旦选定就不可能再落回兜底:每个站点都自带根 location(`router.rs:773`「The root is there even for a site with no locations at all」),`match_location` 不会空手而回,而全仓 `error_page` / `intercept_errors` 命中 **0 行** —— 上游回的 4xx/5xx 是原样透传,没有任何「按状态码改答」的机制。所以「域名对应服务却看见 `site=catchall`」只可能是 host 这一层出的,部署机实测(兜底今天共 **468** 条,全 404:`web` 462、`web-tls` 6)只有三条路:
   1. **名字只在别的监听口上被认领**。现网实例:apex `rust-doc.com` 不在任何 `server_names` 里(2026-12-29 从内容站点删掉的),打 80 → `404 site=catchall`,打 443 → **连接直接死(TLS alert,`curl` 得 `000`),连访问行都没有** —— 这一条比兜底更瞎。
   2. **Host 缺失或就是 IP**(探针、直连 IP 的健康检查、扫描器、h1.0)。
   3. **前置回源用了我们没配的名字**。
@@ -306,6 +315,24 @@
   - 边缘自己生成的响应(400/401/404/429/431/502/503/504)一律带 **`X-Orbweb-Request-Id`**,访问行同位置加 `rid=`(全仓现在没有任何请求号:`request_id`/`x-request-id`/`rid=` 都搜不到,用户报一个 500 只能靠时间 + IP + UA 去猜是哪一行)。上游自己带 `X-Request-Id` 时不覆盖,我们的头另起名字。
   - 未知名字的 404 正文里点名**客户端自己送的那个串**(`no site serves host=…`)—— 不是我们的内部信息,是对方送回来的,写死通用 404 才是把线索扔掉。
   - TLS 侧补一条:`Downstream handshake error` 那行带上 **SNI**(现在只有 `TLSHandshakeFailure context: TLS accept() failed` + 地址),否则「443 上有人要一个我们没有的名字」在日志里是零条。
+
+  **2026-12-31 做完(四条全落地,见 [WORKLOG.md](WORKLOG.md) 6.138)**:
+  - 判据落在 `router.rs`:`SiteTable::find` 改成 `find_match`,多回一个 `NameMatch`(exact/wildcard/regex
+    命中是 `Named`,`*` 与 `default_site` 接走的是 `Default`)—— 只有 `Default` 与本口没有兜底的 `None` 才走
+    这一档,所以「站点选定之后回 404/500」绝不会被它碰到。动作挂在 `SiteTable` 上,因此 `orbweb reload` 就生效。
+  - `server.unknown_host_action` 三个值 `default_site` | `reject` | `redirect_https`。**偏离原文**:TODO 写的是
+    kebab(`default-site` / `redirect-https`),实现取 snake_case —— 仓库里所有枚举都是 snake_case(`least_conn`、
+    `auto_tls`、站点的 `redirect_https`),kebab 会被 serde 当场拒掉;单测钉住「拼错要报错且报错里列得出三个取值」。
+  - `redirect_https` 用新加的 `HostClaims`:每张表各建一份(问题本身依赖「谁在问」),这个名字在本服务的其它
+    监听口上被认领过、**且那些口全是 TLS** 才回 `301 https://$host$request_uri`;在明文口也服务、根本没被认领、
+    请求本来就在 TLS 上,三种都退回 `default_site`。正则 `server_names` 也算认领。
+  - `reject` 与「本口没有兜底」都走 `respond_no_site`:边缘 404,正文 `no site serves host=<客户端送的串>`,
+    清洗与 `host=` 同一套(trim、253 封顶、控制字符换 `?`、空成 `-`)。
+  - `rid=` 与 `X-Orbweb-Request-Id`:每发请求一个号(进程内计数打散后混进 pid,升级期间新老进程写同一份日志
+    不会撞),访问行每发都写 `rid=<16 位十六进制>`;**只有 orbweb 自己作答的响应**同值带这个头,透传的上游响应
+    与静态文件字节不带。名字故意不叫通用的 `X-Request-Id`,后端自己写的那个不顶掉。
+  - 握手行带 SNI:`vendor/pingora-core` 三处错误文本句尾追加 `(sni <名>)` / `(no sni)`;分相位那半句一个字没动
+    (错误窗口按 `after the certificate callback` 分组)。
 - [ ] **SPA 的 `fallback` 把缺文件报成 200,和兜底无关,别混在一起看**。manju / rust-ws 的 `path: /` 都写了 `fallback: /index.html`(文档也写了「缺掉的文件也拿外壳」),于是 `/assets/app-abc.js` 缺了也是 **200 + HTML**,状态码里没有 404 这回事。收法不用等代码:给 `/assets/` 这类前缀单独加一条 `match: prefix_stop` 的静态 location(不写 fallback),缺资源就是诚实的 404 —— 纯配置活。
 
 ## 7. 验证方案

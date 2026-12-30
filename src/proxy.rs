@@ -28,7 +28,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 use crate::acme::Challenges;
 use crate::cache::{self, Codings, Store};
-use crate::config::{AccessLog, ReturnRule};
+use crate::config::{AccessLog, ReturnRule, UnknownHostAction};
 use crate::limits::{Limiters, Permit, limit_key};
 use crate::live;
 use crate::logging::{self, AccessFields};
@@ -36,7 +36,7 @@ use crate::metrics::{self, ActiveGuard, RejectKind, StatusClass};
 use crate::onexit::DrainSlot;
 use crate::pool::{InflightGuard, UpstreamView};
 use crate::reload::{ReloadableTable, RuntimeGeneration};
-use crate::router::{Location, Site, normalize_host};
+use crate::router::{Location, NameMatch, Site, normalize_host};
 use crate::staticfile::{self, Decision, FileMeta, Range, RangeOutcome, RequestInfo, StaticSite};
 
 /// The token in `/.well-known/acme-challenge/<token>`, if this is that path.
@@ -54,14 +54,15 @@ fn challenge_token(path: &str) -> Option<&str> {
 
 /// A small text response written by hand, for the two places that answer outside the
 /// `return`/static machinery.
-async fn respond_text(session: &mut Session, status: u16, body: &[u8]) -> Result<()> {
-    let mut header = ResponseHeader::build(status, Some(3))?;
+async fn respond_text(session: &mut Session, status: u16, body: &[u8], rid: u64) -> Result<()> {
+    let mut header = ResponseHeader::build(status, Some(4))?;
     header
         .append_header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .ok();
     header
         .append_header(header::CONTENT_LENGTH, body.len().to_string())
         .ok();
+    stamp_rid(&mut header, rid);
     // No `Connection` here on purpose: the h1 serializer replaces that header itself with whatever
     // `will_keepalive()` says (pingora-http's `insert_header` overwrites the name), so writing it by
     // hand would only be a claim the transport is free to contradict.
@@ -270,6 +271,9 @@ impl Orbweb {
 
 /// Per-request state, filled in as the request walks the proxy pipeline.
 pub struct Ctx {
+    /// This request's id: the number in the access line's `rid=` and, on an answer orbweb wrote
+    /// itself, in the client's `X-Orbweb-Request-Id`. See [`next_rid`].
+    rid: u64,
     site: Option<Arc<Site>>,
     location: Option<usize>,
     group: Option<Arc<UpstreamView>>,
@@ -332,6 +336,7 @@ pub struct Ctx {
 impl Default for Ctx {
     fn default() -> Self {
         Ctx {
+            rid: 0,
             site: None,
             location: None,
             group: None,
@@ -357,6 +362,38 @@ impl Default for Ctx {
             body_seen: 0,
         }
     }
+}
+
+/// One increment per request, for [`next_rid`].
+static RID_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The per-process half of every request id, taken once.
+///
+/// An upgrade hands the listeners to a new process while the old one is still finishing requests,
+/// and both write the same access log: two processes running the same counter from 1 would hand out
+/// the same id to two different requests, which is the one thing an id may not do. `RandomState`'s
+/// seed is random per process and costs no dependency and no syscall per request; the pid rides
+/// along so two processes started in the same instant still differ.
+static RID_SEED: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    RandomState::new().build_hasher().finish().rotate_left(17)
+        ^ (u64::from(std::process::id())).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+});
+
+/// The next request's id.
+///
+/// splitmix64's finalizer over a counter, so consecutive requests do not get consecutive numbers:
+/// an id that reads `17` tells a client how busy the process was, and on a public edge that is a
+/// fact worth not giving away. It is unique within the process (the counter is monotonic and the
+/// finalizer is a bijection) and, with the seed above, across processes.
+fn next_rid() -> u64 {
+    let mut x = *RID_SEED ^ RID_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
 /// Whether the gates let a request through or answered it themselves.
@@ -426,6 +463,7 @@ impl Orbweb {
                         &[("retry-after", after.to_string())],
                         "rate limit exceeded\n",
                         None,
+                        ctx.rid,
                     )
                     .await?;
                     return Ok(GateOutcome::Answered);
@@ -443,6 +481,7 @@ impl Orbweb {
                             &[("retry-after", configured.to_string())],
                             "too many concurrent requests\n",
                             None,
+                            ctx.rid,
                         )
                         .await?;
                         return Ok(GateOutcome::Answered);
@@ -469,6 +508,7 @@ impl Orbweb {
                         &[("www-authenticate", "Bearer error=\"invalid_token\"".into())],
                         &crate::aiproxy::error_json("Invalid API key provided.", "invalid_api_key"),
                         location,
+                        ctx.rid,
                     )
                     .await?;
                     return Ok(GateOutcome::Answered);
@@ -489,6 +529,7 @@ impl Orbweb {
                             "gateway_not_configured",
                         ),
                         location,
+                        ctx.rid,
                     )
                     .await?;
                     return Ok(GateOutcome::Answered);
@@ -514,6 +555,7 @@ impl Orbweb {
                         &[("www-authenticate", auth.challenge())],
                         "authentication required\n",
                         None,
+                        ctx.rid,
                     )
                     .await?;
                     return Ok(GateOutcome::Answered);
@@ -524,7 +566,7 @@ impl Orbweb {
         // socket) matches no rule, which is how nginx treats `allow`/`deny` against `unix:`.
         if ctx.client_ip.is_some_and(|ip| !acl.allows(ip)) {
             ctx.status = 403;
-            respond_error(session, 403).await?;
+            respond_error(session, 403, ctx.rid).await?;
             return Ok(GateOutcome::Answered);
         }
         Ok(GateOutcome::Passed)
@@ -537,6 +579,7 @@ impl ProxyHttp for Orbweb {
 
     fn new_ctx(&self) -> Self::CTX {
         Ctx {
+            rid: next_rid(),
             _active: Some(self.active.enter()),
             drain: Some(DrainSlot::enter()),
             runtime: self.table.generation(),
@@ -589,7 +632,7 @@ impl ProxyHttp for Orbweb {
                 self.max_request_header_size,
                 self.listen_id
             );
-            respond_error(session, 431).await?;
+            respond_error(session, 431, ctx.rid).await?;
             return Ok(true);
         }
 
@@ -605,7 +648,7 @@ impl ProxyHttp for Orbweb {
                 self.max_request_headers,
                 self.listen_id
             );
-            respond_error(session, 431).await?;
+            respond_error(session, 431, ctx.rid).await?;
             return Ok(true);
         }
 
@@ -624,7 +667,7 @@ impl ProxyHttp for Orbweb {
                 .and_then(|c| c.answer(token))
                 .unwrap_or_default();
             ctx.status = if answer.is_empty() { 404 } else { 200 };
-            respond_text(session, ctx.status, answer.as_bytes()).await?;
+            respond_text(session, ctx.status, answer.as_bytes(), ctx.rid).await?;
             return Ok(true);
         }
 
@@ -643,7 +686,7 @@ impl ProxyHttp for Orbweb {
             }
             if !replace_path(session, &path) {
                 ctx.status = 400;
-                respond_error(session, 400).await?;
+                respond_error(session, 400, ctx.rid).await?;
                 return Ok(true);
             }
         }
@@ -653,10 +696,54 @@ impl ProxyHttp for Orbweb {
             .runtime
             .as_ref()
             .expect("runtime initialized before serving");
-        let site = self.table.table_in(generation).find(&host_of(session));
-        let Some(site) = site else {
+        let table = self.table.table_in(generation);
+        let host = host_of(session);
+        let mut matched = table.find_match(&host);
+        // Either the listener's catchall took this request or nothing did: the name the client
+        // asked for is not configured on this entrance. `default-site` (the default) lets the
+        // catchall answer exactly as it always has; the other two actions are for "this name
+        // belongs somewhere else, and I know where".
+        let catchall = match matched.as_ref() {
+            None => true,
+            Some((_, NameMatch::Default)) => true,
+            Some((_, NameMatch::Named)) => false,
+        };
+        if catchall {
+            match table.unknown_host_action {
+                UnknownHostAction::DefaultSite => {}
+                // A configured name landing in the catchall is a routing mistake, and the catchall
+                // -- whose whole job is "nobody's name" -- should not absorb it: refuse at the edge
+                // and say which name was refused.
+                UnknownHostAction::Reject => matched = None,
+                UnknownHostAction::RedirectHttps => {
+                    // Only "this name exists, and it exists over TLS" redirects: a name also
+                    // served in plaintext elsewhere would be pushed into a loop, a name nobody
+                    // claims has nowhere to go, and a request already on TLS has nothing left to
+                    // upgrade to.
+                    if !is_tls(session)
+                        && table
+                            .claimed_elsewhere(&host)
+                            .is_some_and(|tls_only| tls_only)
+                    {
+                        let target = expand_vars("https://$host$request_uri", session);
+                        ctx.status = 301;
+                        respond_with(
+                            session,
+                            301,
+                            &[("location", target)],
+                            "redirecting\n",
+                            None,
+                            ctx.rid,
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let Some((site, _)) = matched else {
             ctx.status = 404;
-            respond_error(session, 404).await?;
+            respond_no_site(session, &host, ctx.rid).await?;
             return Ok(true);
         };
         ctx.site = Some(site.clone());
@@ -676,7 +763,15 @@ impl ProxyHttp for Orbweb {
         if site.redirect_https && !is_tls(session) {
             let target = expand_vars("https://$host$request_uri", session);
             ctx.status = 301;
-            respond_with(session, 301, &[("location", target)], "redirecting\n", None).await?;
+            respond_with(
+                session,
+                301,
+                &[("location", target)],
+                "redirecting\n",
+                None,
+                ctx.rid,
+            )
+            .await?;
             return Ok(true);
         }
 
@@ -706,7 +801,7 @@ impl ProxyHttp for Orbweb {
                         }
                         if !set_path(session, &target) {
                             ctx.status = 400;
-                            respond_error(session, 400).await?;
+                            respond_error(session, 400, ctx.rid).await?;
                             return Ok(true);
                         }
                         match site.match_location(&routing_path(session)) {
@@ -731,7 +826,7 @@ impl ProxyHttp for Orbweb {
                                     )) {
                                         log::warn!("{line}{note}");
                                     }
-                                    respond_error(session, 500).await?;
+                                    respond_error(session, 500, ctx.rid).await?;
                                     return Ok(true);
                                 }
                             }
@@ -759,7 +854,15 @@ impl ProxyHttp for Orbweb {
         {
             let target = expand_vars("https://$host$request_uri", session);
             ctx.status = 301;
-            respond_with(session, 301, &[("location", target)], "redirecting\n", None).await?;
+            respond_with(
+                session,
+                301,
+                &[("location", target)],
+                "redirecting\n",
+                None,
+                ctx.rid,
+            )
+            .await?;
             return Ok(true);
         }
 
@@ -775,7 +878,7 @@ impl ProxyHttp for Orbweb {
         }
         let Some(route) = route else {
             ctx.status = 404;
-            respond_error(session, 404).await?;
+            respond_error(session, 404, ctx.rid).await?;
             return Ok(true);
         };
 
@@ -794,7 +897,7 @@ impl ProxyHttp for Orbweb {
                 ctx.orig_target = Some(request_target(session).into_boxed_str());
                 if !replace_path(session, &mapped) {
                     ctx.status = 400;
-                    respond_error(session, 400).await?;
+                    respond_error(session, 400, ctx.rid).await?;
                     return Ok(true);
                 }
             }
@@ -807,6 +910,7 @@ impl ProxyHttp for Orbweb {
                 &[("location", location_target)],
                 "redirecting\n",
                 Some(location),
+                ctx.rid,
             )
             .await?;
             return Ok(true);
@@ -821,7 +925,7 @@ impl ProxyHttp for Orbweb {
                 // looked at; framing holds the rest of the promise afterwards.
                 Some(len) if len > cap => {
                     ctx.status = 413;
-                    respond_error(session, 413).await?;
+                    respond_error(session, 413, ctx.rid).await?;
                     return Ok(true);
                 }
                 // No declared length -- `Transfer-Encoding: chunked`, or neither header: the cap
@@ -846,16 +950,16 @@ impl ProxyHttp for Orbweb {
                 && coding_for(location, session.req_header()).is_none()
             {
                 ctx.status = 406;
-                respond_error(session, 406).await?;
+                respond_error(session, 406, ctx.rid).await?;
                 return Ok(true);
             }
-            ctx.status = serve_static(session, &site, route.index).await?;
+            ctx.status = serve_static(session, &site, route.index, ctx).await?;
             return Ok(true);
         }
 
         if let Some(rule) = &location.ret {
             ctx.status = rule.status();
-            respond_local(session, rule, location).await?;
+            respond_local(session, rule, location, ctx.rid).await?;
             return Ok(true);
         }
 
@@ -864,7 +968,7 @@ impl ProxyHttp for Orbweb {
             // location whose chain came back to where it started: nothing was ever going to
             // answer it. nginx answers 404 for a location without a content handler.
             ctx.status = 404;
-            respond_error(session, 404).await?;
+            respond_error(session, 404, ctx.rid).await?;
             return Ok(true);
         };
         match ctx
@@ -888,7 +992,7 @@ impl ProxyHttp for Orbweb {
                     log::error!("{line}{note}");
                 }
                 ctx.status = 500;
-                respond_error(session, 500).await?;
+                respond_error(session, 500, ctx.rid).await?;
                 return Ok(true);
             }
         }
@@ -1434,7 +1538,7 @@ impl ProxyHttp for Orbweb {
         if let Some(code) = downstream_error_code(e, ctx.status) {
             if code == 408 {
                 // 读超时是还能回话的客户端,这条要真发出去
-                let _ = respond_error(session, code).await;
+                let _ = respond_error(session, code, ctx.rid).await;
             }
             account_upstream_time(ctx);
             ctx.status = code;
@@ -1470,7 +1574,7 @@ impl ProxyHttp for Orbweb {
             },
         };
         if code > 0 {
-            respond_error(session, code)
+            respond_error(session, code, ctx.rid)
                 .await
                 .unwrap_or_else(|e| log::debug!("downstream gone before error response: {e}"));
         }
@@ -1607,6 +1711,9 @@ impl ProxyHttp for Orbweb {
             return;
         }
         let client = client_addr(session, ctx.client_ip);
+        // The name the client asked for, before any of it was matched to a site: a line reading
+        // `site=catchall` is only useful if it also says what was being asked for.
+        let host = host_for_log(session);
         let req = session.req_header();
         let total_ms = ctx.start.elapsed().as_millis();
         // What the client asked for, not what the last `rewrite` turned it into.
@@ -1633,8 +1740,10 @@ impl ProxyHttp for Orbweb {
             .unwrap_or_else(|| "-".into());
         let err = error.map(|e| e.to_string());
         let fields = AccessFields {
+            rid: ctx.rid,
             listener: &self.listen_id,
             client: &client,
+            host: &host,
             site: ctx.site.as_ref().map(|s| s.name.as_ref()).unwrap_or("-"),
             location: ctx
                 .location
@@ -1920,6 +2029,28 @@ fn host_of(session: &Session) -> String {
     host_header(session).unwrap_or_default()
 }
 
+/// The longest requested name worth a log line: a DNS FQDN is 253 characters, so anything longer
+/// is a probe or an attack, and the access line stays one bounded line per request.
+const MAX_LOG_HOST_BYTES: usize = 253;
+
+/// The authority the client asked for, for the access line: as sent (no case folding, no port
+/// stripping -- this is what the client typed), cut at [`MAX_LOG_HOST_BYTES`] on a character
+/// boundary; `-` when the request carried neither a `Host` nor an absolute URI.
+fn host_for_log(session: &Session) -> String {
+    let mut host = host_of(session);
+    let mut end = host.len().min(MAX_LOG_HOST_BYTES);
+    while end > 0 && !host.is_char_boundary(end) {
+        end -= 1;
+    }
+    host.truncate(end);
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        "-".to_string()
+    } else {
+        host
+    }
+}
+
 fn host_header(session: &Session) -> Option<String> {
     let req = session.req_header();
     // `&HeaderName`, not the text spelling: reading by text parses the name into a `HeaderName`
@@ -2066,9 +2197,10 @@ async fn respond_local(
     session: &mut Session,
     rule: &ReturnRule,
     location: &Location,
+    rid: u64,
 ) -> Result<()> {
     let body = rule.body().unwrap_or("").as_bytes();
-    let mut header = ResponseHeader::build(rule.status(), Some(3))?;
+    let mut header = ResponseHeader::build(rule.status(), Some(4))?;
     header
         .append_header(
             "Content-Type",
@@ -2078,6 +2210,7 @@ async fn respond_local(
     header
         .append_header("Content-Length", body.len().to_string())
         .ok();
+    stamp_rid(&mut header, rid);
     // No `Connection` here, same as `respond_text`: the h1 serializer writes that header from
     // `will_keepalive()` as it serialises, so the `close` that used to be appended here never
     // reached a client -- a `return` response went out saying `Connection: keep-alive` and the
@@ -2106,6 +2239,7 @@ async fn respond_with(
     headers: &[(&'static str, String)],
     body: &str,
     location: Option<&Location>,
+    rid: u64,
 ) -> Result<()> {
     respond_typed(
         session,
@@ -2114,6 +2248,7 @@ async fn respond_with(
         body,
         location,
         "text/plain; charset=utf-8",
+        rid,
     )
     .await
 }
@@ -2127,8 +2262,18 @@ async fn respond_json(
     headers: &[(&'static str, String)],
     body: &str,
     location: Option<&Location>,
+    rid: u64,
 ) -> Result<()> {
-    respond_typed(session, status, headers, body, location, "application/json").await
+    respond_typed(
+        session,
+        status,
+        headers,
+        body,
+        location,
+        "application/json",
+        rid,
+    )
+    .await
 }
 
 async fn respond_typed(
@@ -2138,8 +2283,10 @@ async fn respond_typed(
     body: &str,
     location: Option<&Location>,
     content_type: &'static str,
+    rid: u64,
 ) -> Result<()> {
-    let mut header = ResponseHeader::build(status, Some(3))?;
+    // Content-Type, Content-Length, the request id, and whatever the caller brought.
+    let mut header = ResponseHeader::build(status, Some(3 + headers.len()))?;
     for (name, value) in headers {
         let value = encode_header_value(value);
         if let Err(e) = header.append_header(*name, value) {
@@ -2154,6 +2301,7 @@ async fn respond_typed(
     header
         .append_header(header::CONTENT_LENGTH, body.len().to_string())
         .ok();
+    stamp_rid(&mut header, rid);
     // A refusal made before any location was chosen has no `clear`/`response_headers` to run, but
     // it is still this proxy answering.
     stamp_server_header(&mut header);
@@ -2186,13 +2334,67 @@ fn stamp_server_header(header: &mut ResponseHeader) {
         .ok();
 }
 
+/// The header an answer orbweb wrote itself carries this request's id in.
+const RID_HEADER: &str = "X-Orbweb-Request-Id";
+
+/// Every response orbweb authors says which request it was.
+///
+/// A name of our own rather than the widely used `X-Request-Id` on purpose: a backend that generates
+/// its own id must never be overwritten by ours, and when both are in play an operator wants the two
+/// ids in one log, not one hiding the other. So this header only ever appears on a response we wrote
+/// -- a refusal, a redirect, a `return`, a challenge -- and never on a proxied response or on the
+/// bytes a static file is served from. The access line carries `rid=` either way, which is what
+/// makes "the edge answered this one" readable straight off the log.
+fn stamp_rid(header: &mut ResponseHeader, rid: u64) {
+    header.insert_header(RID_HEADER, format!("{rid:016x}")).ok();
+}
+
+/// The answer to "no site on this entrance serves the name you asked for".
+///
+/// The name goes back out because it is the sender's own string: `no site serves host=www.example`
+/// is the difference between a typo in a `server_names` and a backend that is down, and the person
+/// on the other end of the connection is the one who typed it -- nothing of ours is being disclosed.
+/// The generic error page threw that clue away, which is what makes a fallback 404 impossible to
+/// tell apart from any other fallback 404.
+async fn respond_no_site(session: &mut Session, host: &str, rid: u64) -> Result<()> {
+    respond_with(
+        session,
+        404,
+        &[],
+        &format!("no site serves host={}\n", printable_host(host)),
+        None,
+        rid,
+    )
+    .await
+}
+
+/// The requested name as it may be shown back to whoever sent it: trimmed, cut at
+/// [`MAX_LOG_HOST_BYTES`] on a character boundary, control characters replaced with `?` so one
+/// request cannot write a second line wherever this lands, and `-` when there was no name at all.
+fn printable_host(host: &str) -> String {
+    let mut end = host.len().min(MAX_LOG_HOST_BYTES);
+    while end > 0 && !host.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = &host[..end];
+    let trimmed = cut.trim();
+    if trimmed.is_empty() {
+        return "-".to_string();
+    }
+    trimmed
+        .chars()
+        .map(|c| if c.is_ascii_control() { '?' } else { c })
+        .collect()
+}
+
 /// pingora's error page for this status, with this proxy's identity on it.
 ///
 /// [`Session::respond_error`] writes `gen_error_response` verbatim, and that header is built with
 /// pingora's name in it. Everything else about it is kept, including the connection close that
 /// `write_error_response` asks for and the skip when a response already went out.
-async fn respond_error(session: &mut Session, status: u16) -> Result<()> {
+async fn respond_error(session: &mut Session, status: u16, rid: u64) -> Result<()> {
     let mut header = gen_error_response(status);
+    stamp_rid(&mut header, rid);
     stamp_server_header(&mut header);
     session
         .as_downstream_mut()
@@ -2457,7 +2659,15 @@ fn expand_vars(template: &str, session: &Session) -> String {
 }
 
 /// Serve a `root`/`alias` location; returns the status written downstream, for the log.
-async fn serve_static(session: &mut Session, site: &Arc<Site>, index: usize) -> Result<u16> {
+///
+/// `ctx` is borrowed for one thing only -- the request id every refusal written below carries --
+/// which is why it comes in by reference while the response goes out through `session`.
+async fn serve_static(
+    session: &mut Session,
+    site: &Arc<Site>,
+    index: usize,
+    ctx: &Ctx,
+) -> Result<u16> {
     let location = &site.locations[index];
     let request_path = session.req_header().uri.path().to_owned();
     let method = session.req_header().method.as_str().to_owned();
@@ -2480,7 +2690,7 @@ async fn serve_static(session: &mut Session, site: &Arc<Site>, index: usize) -> 
     {
         Some(decision) => decision,
         None => {
-            respond_error(session, 503).await?;
+            respond_error(session, 503, ctx.rid).await?;
             return Ok(503);
         }
     };
@@ -2499,16 +2709,17 @@ async fn serve_static(session: &mut Session, site: &Arc<Site>, index: usize) -> 
                 &[("location", target)],
                 "redirecting\n",
                 Some(location),
+                ctx.rid,
             )
             .await?;
             Ok(301)
         }
         Decision::MethodNotAllowed => {
-            respond_error(session, 405).await?;
+            respond_error(session, 405, ctx.rid).await?;
             Ok(405)
         }
         Decision::NotFound => {
-            respond_error(session, 404).await?;
+            respond_error(session, 404, ctx.rid).await?;
             Ok(404)
         }
         Decision::Autoindex { dir } => {
@@ -2528,18 +2739,18 @@ async fn serve_static(session: &mut Session, site: &Arc<Site>, index: usize) -> 
             })
             .await;
             let Some(result) = result else {
-                respond_error(session, 503).await?;
+                respond_error(session, 503, ctx.rid).await?;
                 return Ok(503);
             };
             let body = match result {
                 Ok(body) => body,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    respond_error(session, 404).await?;
+                    respond_error(session, 404, ctx.rid).await?;
                     return Ok(404);
                 }
                 // A directory the worker may stat but not read is forbidden, not broken.
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    respond_error(session, 403).await?;
+                    respond_error(session, 403, ctx.rid).await?;
                     return Ok(403);
                 }
                 Err(e) => {
@@ -2579,7 +2790,7 @@ async fn serve_static(session: &mut Session, site: &Arc<Site>, index: usize) -> 
                 }
             }
             if compress.is_none() && !cache::identity_allowed(&session.req_header().headers) {
-                respond_error(session, 406).await?;
+                respond_error(session, 406, ctx.rid).await?;
                 return Ok(406);
             }
             apply_location_headers(&mut header, location);
@@ -2589,7 +2800,7 @@ async fn serve_static(session: &mut Session, site: &Arc<Site>, index: usize) -> 
             }
             Ok(200)
         }
-        Decision::Serve { path } => serve_file(session, &path, site, index).await,
+        Decision::Serve { path } => serve_file(session, &path, site, index, ctx).await,
     }
 }
 
@@ -2824,6 +3035,7 @@ async fn serve_file(
     path: &Path,
     site: &Arc<Site>,
     index: usize,
+    ctx: &Ctx,
 ) -> Result<u16> {
     let location = &site.locations[index];
     let files = location.static_site.as_ref().expect("static location");
@@ -2864,17 +3076,17 @@ async fn serve_file(
     })
     .await;
     let Some(result) = result else {
-        respond_error(session, 503).await?;
+        respond_error(session, 503, ctx.rid).await?;
         return Ok(503);
     };
     let (opened, served, is_sidecar) = match result {
         Ok(result) => result,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            respond_error(session, 404).await?;
+            respond_error(session, 404, ctx.rid).await?;
             return Ok(404);
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            respond_error(session, 403).await?;
+            respond_error(session, 403, ctx.rid).await?;
             return Ok(403);
         }
         Err(e) => {
@@ -2957,7 +3169,7 @@ async fn serve_file(
         // header this one was built with.
         RangeOutcome::Multiple(ranges) if precompressed.is_none() => {
             if !cache::identity_allowed(&session.req_header().headers) {
-                respond_error(session, 406).await?;
+                respond_error(session, 406, ctx.rid).await?;
                 return Ok(406);
             }
             return serve_multipart(session, header, path, &meta, ranges, location, opened).await;
@@ -3009,7 +3221,7 @@ async fn serve_file(
         && compress.is_none()
         && !cache::identity_allowed(&session.req_header().headers)
     {
-        respond_error(session, 406).await?;
+        respond_error(session, 406, ctx.rid).await?;
         return Ok(406);
     }
     apply_location_headers(&mut header, location);
@@ -3096,6 +3308,42 @@ mod tests {
             super::header_block_size(&big) > 4096,
             "一个 4 KiB 的头值本身就该贡献 4 KiB"
         );
+    }
+
+    /// 兜底正文里回显的是客户端自己送的那个名字:控制字符不能跟着出去(一发请求不能凭空写出第二
+    /// 行),超长截到 253,没有名字要写成 `-`。
+    #[test]
+    fn an_echoed_host_stays_one_line_and_bounded() {
+        assert_eq!(
+            super::printable_host("www.Example.COM:8443"),
+            "www.Example.COM:8443",
+            "原样回显:不折叠大小写、不去端口"
+        );
+        assert_eq!(super::printable_host("  a\r\nb  "), "a??b");
+        assert_eq!(super::printable_host("   "), "-");
+        assert_eq!(super::printable_host(""), "-");
+
+        let long = "a".repeat(400);
+        assert_eq!(
+            super::printable_host(&long).len(),
+            super::MAX_LOG_HOST_BYTES
+        );
+        // 多字节的名字要截在字符边界上,不能把字符切成半个。
+        let multi = "名字".repeat(200);
+        let cut = super::printable_host(&multi);
+        assert!(cut.len() <= super::MAX_LOG_HOST_BYTES);
+        assert!(cut.is_char_boundary(cut.len()));
+    }
+
+    /// 一发请求一个号。升级期间新老进程写同一份访问日志,所以号里带上进程自己的一半;写成定宽
+    /// 16 位十六进制,对方念一个 `7` 过来才搜得到 `0000000000000007`。
+    #[test]
+    fn request_ids_do_not_repeat_and_read_as_fixed_width_hex() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..20_000 {
+            assert!(seen.insert(super::next_rid()), "每发请求一个不同的号");
+        }
+        assert_eq!(format!("{:016x}", super::next_rid()).len(), 16);
     }
 
     #[test]

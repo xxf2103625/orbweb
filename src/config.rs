@@ -33,6 +33,30 @@ struct FileConfig {
     sites: Vec<SiteConfig>,
 }
 
+/// What the edge does with a request whose name no site **on that listener** claims.
+///
+/// The condition is about the name and nothing else: a request that picked a site can never fall
+/// back here, because every site carries a root location and upstream `4xx`/`5xx` answers are
+/// passed through untouched (there is no `error_page` mechanism in this project).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownHostAction {
+    /// Hand it to this listener's `default_site`; 404 from the edge when there is none. What nginx
+    /// does with a `default_server`, and what orbweb did before this key existed.
+    #[default]
+    DefaultSite,
+    /// Answer 404 at the edge and name the requested host in the body. A name configured on another
+    /// entrance of this service is a routing mistake, and the catchall site -- whose whole job is
+    /// "nobody's name" -- should not be the one absorbing it.
+    Reject,
+    /// Answer `301 https://$host$request_uri` when this name is claimed on this service's other
+    /// listeners **and every one of those is TLS** -- the apex-name-served-only-over-HTTPS case. Any
+    /// other answer (claimed on a plaintext listener too, or not claimed anywhere) falls back to
+    /// [`UnknownHostAction::DefaultSite`], because a redirect to a place that does not answer would
+    /// loop. Never applies to a request that is already on TLS.
+    RedirectHttps,
+}
+
 /// Process level settings, mapped onto pingora's `ServerConf`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -106,6 +130,10 @@ pub struct ServerConfig {
     /// [`DEFAULT_MAX_REQUEST_HEADERS`] -- which is the boundary the vendored parser already enforces,
     /// so writing nothing changes nothing.
     pub max_request_headers: Option<usize>,
+    /// What answers a request whose `Host` no site on that listener claims. Absent means
+    /// [`UnknownHostAction::DefaultSite`]. Takes effect on reload: the routing tables carry it, not
+    /// the listener.
+    pub unknown_host_action: UnknownHostAction,
     /// Close a downstream keepalive connection after this many requests on it, sending
     /// `Connection: close` on the last one -- the same count as nginx's `keepalive_requests`. The
     /// point is not the connection but what it holds: a downstream connection keeps its read buffer
@@ -156,6 +184,7 @@ impl Default for ServerConfig {
             file_cache: None,
             max_request_header_size: None,
             max_request_headers: None,
+            unknown_host_action: UnknownHostAction::DefaultSite,
             daemon: false,
             pid_file: None,
             upgrade_sock: None,
@@ -3594,6 +3623,39 @@ sites:
             "{errors:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `server.unknown_host_action` 三个取值都要写得出来,不写就是现状。拼错必须当场报错:这一项
+    /// 决定「没配到的名字怎么答」,拼错一个字母若静默退回默认,线上就是把访客悄悄送进兜底站点。
+    #[test]
+    fn the_unknown_host_action_reads_three_ways_and_rejects_the_rest() {
+        let parse = |raw: &str| serde_yaml_ng::from_str::<ServerConfig>(raw);
+        assert_eq!(
+            parse("").unwrap().unknown_host_action,
+            UnknownHostAction::DefaultSite,
+            "不写等于不改现状"
+        );
+        for (raw, want) in [
+            (
+                "unknown_host_action: default_site\n",
+                UnknownHostAction::DefaultSite,
+            ),
+            ("unknown_host_action: reject\n", UnknownHostAction::Reject),
+            (
+                "unknown_host_action: redirect_https\n",
+                UnknownHostAction::RedirectHttps,
+            ),
+        ] {
+            assert_eq!(parse(raw).unwrap().unknown_host_action, want, "{raw}");
+        }
+        // 拼错要报错,而且报错里要列得出能写什么。
+        let err = parse("unknown_host_action: redirect\n")
+            .expect_err("`redirect` is not one of the three")
+            .to_string();
+        assert!(
+            err.contains("redirect_https") && err.contains("reject"),
+            "{err}"
+        );
     }
 
     #[test]
