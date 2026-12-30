@@ -292,6 +292,12 @@
 
 - [x] **监听口不发 TLS 1.3 会话票**(2026-12-29 做完,见 [WORKLOG.md](WORKLOG.md) 6.85、6.86)。票密钥是 openssl 建 `SSL_CTX` 时随机生成的,没有交给后继进程的通道,换进程之后老票全解不开;而这个 openssl 不退回全握手,直接判 PSK 扩展不合法并掐断连接(`tls_parse_ctos_psk:bad extension`,相位「证书回调之前」),于是每次换进程之后访客的头一两次重连必失败,而访问日志里什么都没有 —— 管理页上就是「点两三次登录才进得去」。落点 `src/main.rs::tls_listener` 的 `set_num_tickets(0)`,代价是每条新连接多一个往返;`tls::tests::no_tickets_leaves_nothing_stale_for_the_next_process_to_refuse` 用「发 2 张票时第二次 `Reused`、发 0 张时无可复用」钉住是这个数在起作用。顺带把 401 的正文改成同时点名 bearer 头与 session cookie(原来只说 bearer,拿 cookie 的浏览器被指错方向)。
 
+- [ ] **访问行缺 `host=`:兜底 404 看不出是哪个域名要的**。现网实测(部署机,含轮转日志):`site=catchall` 的 404 共 **23,085** 条,能归组的只有「连接地址 + UA + 路径」—— 排前几位全是自家测试(`curl/8.14.1` 从公网打、`127.0.0.1` 与本机 `curl/8.5.0` 打的边界与长路径用例),真实访客混在里面分不出来。**路径这一半其实已经有了**:引号里的 `"METHOD path proto"` 带 query,归一化改过目标时另有 `raw_target=`;缺的只有客户端**要的那个名字**(`site=` 是我们配的名字,不是客户端送的串)。
+  方案(推荐):`AccessFields` 加 `host`,`format_text` 的 `key=value` 尾巴里贴在 `listener=` 之后、`site=` 之前(h2 取 `:authority`);值取客户端原样送的 authority,**转小写**(DNS 本来不分大小写,`sort | uniq -c` 才能并成一条)、按现有 `push_kv` 转义引号与控制字符、封顶 253 字节;没有 Host(h1.0)或 h2 没带 `:authority` 就 `host=-`。**每条都贴**,不做「只在跟命中的名字不同时才贴」:`server_names` 一个站点可以挂多个名字,条件式会让 `awk` 按域名分组分不全。代价量过:现网平均行长 **373 字节**,加这一格约 +21 字节 = **+5.6%**。JSON 格式同位置加 `host` 键。
+  不做:带 `host` 标签的指标(基数由客户端决定,是自己给自己做放大)。
+  验证:`format_text` 单测(有值 / 缺失成 `-` / 引号与控制字符转义 / 超长封顶),夹具新增一条「未知 Host 的 404 要把 `host=<那个串>` 记下来」,`docs/04` 的字段表(776 行那张)与 `clientsim/README.md` 的断言口径同步。
+  不改代码期间的临时办法:明文口 `tcpdump -A tcp port 80` 直接看 `Host:`;443 上 Host 在 TLS 里,能看的是 ClientHello 的 **SNI**(与 Host 绝大多数时候一致)。
+
 ## 7. 验证方案
 
 - [x] 前端:`cd web && pnpm test` 245 项 / 19 个文件(2026-12-30 复测,原记 226)(diff 计算、新建站点的 YAML 骨架、主题、查询状态、日志流的帧解析与续传、`/metrics` 文本的解析与差分/分位、折线图的坐标几何与渲染、CSRF cookie 的读取与写请求的注入、写请求的 `X-Orbweb-Note` 备注头、`listen:` 段的读/加/改地址、改每口的 `threads:`(插入/替换/删掉那一行,注释与邻居不动)与「文件里写的 vs 在听的」差值(地址与线程数两种)),`pnpm lint` 与 `pnpm build` 干净
