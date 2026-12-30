@@ -309,6 +309,9 @@ pub struct UpstreamGroup {
     /// 上一次成功解析(对纯数字的池就是建池那一刻)的时间。解析一直失败时这个年龄会涨,
     /// 日志里的告警按它说话。
     dns_ok_at: ArcSwap<std::time::Instant>,
+    /// 解析失败的**累计**次数(不是连续次数):`orbweb_dns_failures_total` 的来源。日志说得了「这一轮
+    /// 为什么没换地址」,说不了「这一小时失败了几次」—— 后者要一条曲线才看得出来。
+    dns_failures: AtomicU64,
     balancer: Balancer,
     registry: Arc<HealthRegistry>,
     views: Mutex<Vec<Weak<UpstreamView>>>,
@@ -657,6 +660,26 @@ impl PoolGeneration {
         self.groups.get(name)
     }
 
+    /// 域名后端的健康度。纯数字的池不出现:它没有可解析的东西,报一条 0 只是给曲线添噪。
+    pub(crate) fn dns_status(&self) -> Vec<DnsStatus> {
+        self.groups
+            .values()
+            .filter_map(|view| {
+                let sources = view.group.sources.load();
+                // 有没有域名后端只是筛子:名字几个不报 —— 它由配置决定,几乎不变,不值得占一条曲线。
+                if !sources.iter().any(|(addr, _)| addr.is_name()) {
+                    return None;
+                }
+                Some(DnsStatus {
+                    name: view.name.clone(),
+                    addresses: view.backends.len(),
+                    age_secs: view.group.dns_ok_at.load().elapsed().as_secs(),
+                    failures: view.group.dns_failures.load(Ordering::Relaxed),
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn status(&self) -> Vec<UpstreamStatus> {
         self.groups
             .values()
@@ -734,6 +757,20 @@ pub struct UpstreamStatus {
     /// HTTP/1.1 whatever this says.
     pub h2: bool,
     pub backends: Vec<BackendStatus>,
+}
+
+/// 一个从域名后端建起来的池:配置里写了几个名字、当前解出几个地址、这批地址多久了、
+/// 解析失败累计几次。地址年龄是运维真正要看的那一格 —— 解析一直失败时 orbweb 照旧用旧地址
+/// (见 `docs/03` 的「域名后端」),曲线不告警就等于没人知道还在用多久以前解出来的机器。
+#[derive(Debug)]
+pub struct DnsStatus {
+    pub name: String,
+    /// 当前在用的地址数:一个名字解出几条 A/AAAA 就是几个后端。
+    pub addresses: usize,
+    /// 距上一次成功解析的秒数。
+    pub age_secs: u64,
+    /// 解析失败的累计次数。
+    pub failures: u64,
 }
 
 impl Pools {
@@ -890,6 +927,7 @@ impl Pools {
     }
 
     fn report_dns_failure(&self, group: &UpstreamGroup, reason: &str) {
+        group.dns_failures.fetch_add(1, Ordering::Relaxed);
         let age = group.dns_ok_at.load().elapsed();
         let line = format!("upstream `{}`: dns refresh failed: {reason}", group.name);
         if age >= DNS_STALE_WARN {
@@ -919,6 +957,28 @@ impl Pools {
             pools: self.generation(),
             certs: current.certs.clone(),
         }));
+    }
+
+    /// 域名后端的指标视图:只报有域名后端的池。
+    pub fn dns_status(&self) -> Vec<DnsStatus> {
+        if let Some(runtime) = self.runtime.get() {
+            return runtime.load().pools.dns_status();
+        }
+        self.groups
+            .values()
+            .filter_map(|group| {
+                let sources = group.sources.load();
+                if !sources.iter().any(|(addr, _)| addr.is_name()) {
+                    return None;
+                }
+                Some(DnsStatus {
+                    name: group.name.clone(),
+                    addresses: group.balancer.backends().iter().count(),
+                    age_secs: group.dns_ok_at.load().elapsed().as_secs(),
+                    failures: group.dns_failures.load(Ordering::Relaxed),
+                })
+            })
+            .collect()
     }
 
     /// Snapshot of every pool: which backends are in it and which are marked down.
@@ -1261,6 +1321,7 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
             backends,
             sources: ArcSwap::from_pointee(sources),
             dns_ok_at: ArcSwap::from_pointee(std::time::Instant::now()),
+            dns_failures: AtomicU64::new(0),
             balancer,
             registry,
             views: Mutex::new(Vec::new()),
@@ -1924,6 +1985,33 @@ mod tests {
         }
     }
 
+    /// 只有域名后端才有 DNS 可报:纯数字的池不进这条曲线(报一条 0 只是给告警添噪)。
+    #[test]
+    fn dns_status_reports_only_name_based_pools() {
+        let named = upstream("servers:\n  - localhost:18080\n");
+        let numeric = upstream("servers:\n  - 127.0.0.1:18080\n");
+        let pools = pools(&[("named", &named), ("numeric", &numeric)]);
+        let rows = pools.dns_status();
+        assert_eq!(rows.len(), 1, "纯数字的池没有 DNS 可报: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.name, "named");
+        assert!(row.addresses >= 1, "localhost 至少解出一个地址: {row:?}");
+        assert_eq!(row.failures, 0);
+        // 失败计数要在写告警那一处加一:日志与曲线说的是同一件事,否则「日志刷了一屏而曲线不动」
+        // 这种分歧只能靠人对日志。
+        pools.report_dns_failure(pools.get("named").unwrap(), "test: no address resolved");
+        let rows = pools.dns_status();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].failures, 1,
+            "解析失败要计进 orbweb_dns_failures_total: {rows:?}"
+        );
+        assert!(
+            rows[0].age_secs < 5,
+            "地址年龄从上一次成功解析算起: {rows:?}"
+        );
+    }
+
     /// Pools built the way `build_pools` builds them, minus the `Server` that registering the
     /// background service needs: what a reload changes is the data the pools read, not the
     /// services, and these tests are about the data.
@@ -1948,6 +2036,7 @@ mod tests {
                     backends,
                     sources: ArcSwap::from_pointee(configured_sources(u)),
                     dns_ok_at: ArcSwap::from_pointee(std::time::Instant::now()),
+                    dns_failures: AtomicU64::new(0),
                     balancer: Balancer::RoundRobin(lb),
                     registry,
                     views: Mutex::new(Vec::new()),

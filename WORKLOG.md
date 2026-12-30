@@ -3074,3 +3074,16 @@ localhost 回环、`.invalid` 失败有消息),`pool` 4 条(域名展开成数�
 **夹具踩到的三个坑**(脚本不入库,教训只能记在 WORKLOG 与 `docs/14`):`localhost` 双地址且 `::1` 排序在前(上游要双栈);python 的 `makefile` 拽着 fd,`connection.close()` 发不出 FIN(要拿直连对照才知道是夹具);SSE 事件间隔必须明显小于 location 的 `read_timeout`,否则量到的是超时而不是缓冲。
 
 **没跑**:部署机真机;回源走 HTTP/2(合成池固定 h1,等真机验过再默认打开)。
+
+## 6.116 域名后端的三条指标(补 AI 代理第 1 步留下的缺口)
+
+**代码**(`src/pool.rs`、`src/metrics.rs`):第 1 步只给了日志 —— 解析失败先 warn、超过 180 s 按窗口升 error,但「这一小时失败了几次」「现在用的地址多久了」日志答不了。补三条按 `upstream` 分的指标:`orbweb_dns_backend_addresses`(在用的地址数)、`orbweb_dns_address_age_seconds`(距上一次成功解析的秒数)、`orbweb_dns_failures_total`(每 60 s 一拍重新解析时失败的次数)。
+
+- 失败计数加在 `report_dns_failure` 里,也就是写告警日志那一处 —— 日志与曲线必须说同一件事,否则「日志刷了一屏而曲线不动」这种分歧只能靠人去对日志。
+- 只报**有域名后端**的池:纯数字的池没有可解析的东西,报一条 0 只是给告警添噪。视图 `Pools::dns_status()` 与 `status()` 同形(有 runtime 快照就读快照,否则读本地 group)。
+- 配置里写了几个域名一度也做成了字段,但没人读它 —— 由配置决定、几乎不变,不值得占一条曲线,删掉;「有没有域名」只当筛子用。
+- `ai_proxy` 合成的池主机永远是域名,所以它天生就在这三条里(`upstream="ai#<站点>#<下标>"`),不需要为它单开东西。
+
+**验证**:macOS `fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 0 warning、`cargo test --offline --locked` **418 passed / 0 failed**;Linux 容器 `cargo test --bin orbweb -- --test-threads=1` **421 passed / 0 failed**。新增单测 `pool::tests::dns_status_reports_only_name_based_pools`:纯数字的池不进这三条;调用一次 `report_dns_failure` 之后 `failures` 变成 1,地址年龄仍从上一次成功解析算起。端到端:`tmp/ai_check.sh` 加三条断言(三条指标都带 `upstream="ai#ai#0"` 出现、失败计数为 0),macOS(debug)与容器(release)各 **34 ok / 0 bad**。
+
+**没跑**:解析失败计数在真机上的增长曲线(刷新节拍 60 s,夹具不等到那一拍;计数本身由单测钉住);部署机真机。

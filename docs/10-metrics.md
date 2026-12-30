@@ -19,6 +19,9 @@
 | `orbweb_upstream_duration_seconds` | histogram | `upstream` | `Ctx` 的上游耗时(选 peer 到读完) |
 | `orbweb_upstream_attempts_total` | counter | `upstream` | 每次回源尝试加一,大于请求数即发生过重试 |
 | `orbweb_backend_healthy` | gauge 0/1 | `upstream,backend` | 主动健康检查结论 且 未被 `passive:` 标记 |
+| `orbweb_dns_backend_addresses` | gauge | `upstream` | 域名后端当前在用的地址数(一个名字解出几条 A/AAAA 就是几个后端);纯数字的池不报 |
+| `orbweb_dns_address_age_seconds` | gauge | `upstream` | 距上一次成功解析的秒数 —— 解析一直失败时 orbweb 照旧用旧地址,这一格说的是「还在用多久以前解出来的机器」 |
+| `orbweb_dns_failures_total` | counter | `upstream` | 每 60 s 一拍重新解析时失败的次数(失败就继续用上一批地址) |
 | `orbweb_cache_bytes_held` | gauge | — | `MemoryCache::bytes_held()` |
 | `orbweb_cache_budget_bytes` | gauge | — | `MemoryCache::budget()` |
 | `orbweb_cache_fill_bytes` / `orbweb_cache_fills_active` | gauge | — | 当前缓存填充及受预算控制的磁盘 304 重验证副本占用的字节和槽位 |

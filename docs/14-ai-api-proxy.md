@@ -280,3 +280,21 @@ python 的 `makefile` 还拽着那个 fd,FIN 根本没发出去 —— 直连 cu
    `finish()` 去关。**测「对端掐断」必须拿直连对照**,否则量到的是夹具。
 3. SSE 事件间隔要明显小于 location 上的 `read_timeout`(夹具里 `read_timeout: 2s`、间隔 1s),否则量到的是
    超时而不是缓冲。
+
+### 域名后端的指标(补第 1 步的缺口)
+
+第 1 步当时只有日志:解析失败会 warn、超过 180 s 按窗口升 error,但「这一小时失败了几次」「现在用的
+地址多久了」这类问题日志答不了。补三条(`docs/10` 的指标表):
+
+| 指标 | 类型 | 说的是什么 |
+| --- | --- | --- |
+| `orbweb_dns_backend_addresses{upstream}` | gauge | 这个池当前在用的地址数(一个名字解出几条 A/AAAA 就是几个后端) |
+| `orbweb_dns_address_age_seconds{upstream}` | gauge | 距上一次成功解析的秒数 —— 解析一直失败时 orbweb 照旧用旧地址,这一格才是「还在用多久以前解出来的机器」 |
+| `orbweb_dns_failures_total{upstream}` | counter | 每 60 s 一拍重新解析时失败的次数,与写告警日志是同一处(`report_dns_failure`),所以日志与曲线不会各说一套 |
+
+只报**有域名后端**的池:纯数字的池没有可解析的东西,报一条 0 只是给告警添噪。`ai_proxy` 由 `base_url`
+编译出的池主机永远是域名,所以它天生就在这三条里(`upstream="ai#<站点>#<下标>"`)。
+
+实测:`tmp/ai_check.sh` 里断言这三条都带着 `upstream="ai#ai#0"` 出现、失败计数为 0(34 项断言);单测
+`pool::tests::dns_status_reports_only_name_based_pools` 断言纯数字的池不进这三条,以及调用一次
+`report_dns_failure` 之后 `failures` 变成 1、地址年龄仍从上一次成功解析算起。

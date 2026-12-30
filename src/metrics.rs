@@ -575,6 +575,48 @@ pub fn render(snapshot: &Snapshot) -> String {
         "gauge",
         "1 when the backend passes the active check and is not marked down by `passive:`.",
     );
+    // 域名后端专属的三条:纯数字的池一条都不报(没有可解析的东西,报 0 只是给告警添噪)。
+    // 地址年龄是真正要看的那一格 —— 解析一直失败时 orbweb 照旧用旧地址,曲线不吭声就等于
+    // 没人知道还在用多久以前解出来的机器。
+    family(
+        &mut out,
+        "orbweb_dns_backend_addresses",
+        "gauge",
+        "Addresses currently in use behind a name-based upstream; one name may yield several.",
+    );
+    family(
+        &mut out,
+        "orbweb_dns_address_age_seconds",
+        "gauge",
+        "Seconds since the name-based upstream last resolved successfully.",
+    );
+    family(
+        &mut out,
+        "orbweb_dns_failures_total",
+        "counter",
+        "Failed DNS refreshes for name-based upstreams; the old addresses stay in use.",
+    );
+    for dns in snapshot.pools.dns_status() {
+        let labels = format!("upstream=\"{}\"", escape(&dns.name));
+        sample(
+            &mut out,
+            "orbweb_dns_backend_addresses",
+            &labels,
+            dns.addresses as f64,
+        );
+        sample(
+            &mut out,
+            "orbweb_dns_address_age_seconds",
+            &labels,
+            dns.age_secs as f64,
+        );
+        sample(
+            &mut out,
+            "orbweb_dns_failures_total",
+            &labels,
+            dns.failures as f64,
+        );
+    }
     for upstream in snapshot.pools.status() {
         let labels = format!("upstream=\"{}\"", escape(&upstream.name));
         let metrics = UPSTREAMS.get(&upstream.name, |_| {});
