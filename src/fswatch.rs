@@ -235,6 +235,24 @@ mod tests {
 
     /// 一个不存在的目录不该被算成「在盯」:日志里那个数是运维判断「编辑会不会被立刻看见」的依据。
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_directory_the_kernel_refuses_is_not_counted_as_watched() {
+        let dir = std::env::temp_dir().join(format!("orbweb-fswatch-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        let missing = dir.join("never-created");
+        // 挂监视要 tokio 的 reactor,所以这一步得在 runtime 里跑(和上面那条唤醒测试同样的理由)。
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let events = FileEvents::for_dirs(&[dir.clone(), missing]);
+            assert_eq!(events.count(), 1, "两个目录里只有一个存在,内核只会接下一个");
+        });
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_directory_is_watched_once_however_many_files_live_in_it() {
         let paths = [
             PathBuf::from("/etc/orbweb/orbweb.yaml"),
