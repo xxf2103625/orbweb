@@ -45,6 +45,8 @@
 - **`orbweb_cert_expiry_days` 只有 `domain`。** 证书仓库是全进程共享的(SNI 查这里),一张证书可能同时服务多个 listener,挂 `listener` 标签会自相欺骗。仓库里既有 ACME 签发的,也有启动时从 `listen.tls.cert` 装进去的那张,两者都在指标里。
 :::
 
+`ai_proxy` 由 `base_url` 编译出的回源池在指标里就是一个普通上游,`upstream` 标签是 `ai#<站点>#<下标>`;它不带主动健康检查,所以 `orbweb_backend_healthy` 只反映被动标记的结果。
+
 ## 格式与基数约定
 
 - 文本格式 v0.0.4:每个指标一组 `# HELP` + `# TYPE`,随后是样本;`# EOF` 不写。直方图的样本落在 `<name>_bucket{le="…"}` / `_sum` / `_count` 上,`# TYPE` 只打在 `<name>` 上 —— 解析器按 `_bucket` 后缀找桶,少了这个后缀样本会被当成一个带陌生标签的普通指标。

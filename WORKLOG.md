@@ -3064,3 +3064,13 @@ localhost 回环、`.invalid` 失败有消息),`pool` 4 条(域名展开成数�
 **修法**:`validate_candidate` 先 `dns::parse_server_addr`(不查 DNS,只判形状),数字地址才建 `Backend`,域名直接放过 —— 解析在建池与发布时做,那里解不开会拒绝这次 reload 并点名后端,和 `orbweb check` 是同一口径。权重不在这里查(`Config::validate` 已管 1..=1000)。
 
 **验证**:新增 `pool::tests::validate_candidate_takes_name_based_backends`(域名 + 数字都 `Ok`,带 scheme 的形状错误仍报);macOS `fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 0 lint、`cargo test --offline --locked` **417 passed / 0 failed**(416 + 1)。端到端:重编后 `POST /check/site`(ai 站点,`gw.example.com` 解析不了)→ `{"ok":true}`;`POST /check`(整份配置 + 一个域名后端 `gw.example.com:443`)→ `{"ok":true}`;浏览器里保存那次改动随之成功。**没跑**:容器与部署机(改动只在 `validate_candidate` 一处,无平台相关代码)。
+
+## 6.115 AI 代理第 7 步:端到端夹具 `tmp/ai_check.sh` 与文档收尾
+
+**没有改代码**。新增 `tmp/ai_check.sh`(31 项断言;`tmp/` 整目录 gitignore,夹具不入库,数字记在这里),文档收尾:`docs/04` 加「AI API 代理(`ai_proxy`)」一节、`docs/06` 的夹具清单与表格各加一行、`docs/10` 说明合成池在指标里的名字与「不带主动健康检查」这件事、`docs/14` 状态改成「已实现」。
+
+**夹具跑出来的数字**:macOS(debug 二进制)**31 ok / 0 bad**,Linux 容器(release)**31 ok / 0 bad**(约 20 秒)。断言的是:无/错 `Authorization` 都是 401 + `application/json` + `code":"invalid_api_key"`;被拒的请求上游零请求;上游收到的是网关的凭据、客户端那一份没被转上去;路径 `/v1/chat/completions?x=1`(去前缀、query 原样、不叠成 `/v1/v1`);SSE 第一个字节 < 0.5 s 而整条流跑满上游节奏、两个事件都到;透传站点上游收到客户端那一份;静默到 `read_timeout` 回 504 且只尝试一次、之后同一站点立刻 200;断流回的是已经写出去的 200、客户端只拿到上游真发过的那 13 字节、不伪造 `[DONE]` 也不接 JSON 错误体、日志里有 `prematurely closed without the termination chunk`;客户端取消后进程存活、下一个请求 200;`orbweb_upstream_attempts_total` 两个合成池相加 == 到达上游的 8 条请求、整轮 `retry: true` 出现 0 次;日志里 grep 两把密钥 = 0;`/readyz/details` 里出现 `ai#ai#0`。
+
+**夹具踩到的三个坑**(脚本不入库,教训只能记在 WORKLOG 与 `docs/14`):`localhost` 双地址且 `::1` 排序在前(上游要双栈);python 的 `makefile` 拽着 fd,`connection.close()` 发不出 FIN(要拿直连对照才知道是夹具);SSE 事件间隔必须明显小于 location 的 `read_timeout`,否则量到的是超时而不是缓冲。
+
+**没跑**:部署机真机;回源走 HTTP/2(合成池固定 h1,等真机验过再默认打开)。

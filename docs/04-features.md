@@ -554,6 +554,26 @@ orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,�
 
 端到端断言在 `tmp/ws_check.sh`(45 项):握手与转发头、101 之后双向字节(含 66000 字节这种一帧装不下的、分片的、ping/pong)、`concurrent` 的归还、ACL 拒绝、reload 前后、`read_timeout` 掐断、TLS 上 h1 隧道与 h2 不隧道。
 
+## AI API 代理(`ai_proxy`)
+
+把「转发到某个 OpenAI 兼容网关」这件事收进一条 location,而不是让运维自己拼 `upstream:` + `rewrite:` + 头改写。字段的权威口径见 [03-config-reference.md](03-config-reference.md) 的 `locations[].ai_proxy`,方案与逐项实测见 [14-ai-api-proxy.md](14-ai-api-proxy.md)。
+
+```yaml
+locations:
+  - path: /openai
+    ai_proxy:
+      base_url: https://gateway.example.com/v1   # 主机必须是域名(要验证书)
+      upstream_api_key_env: AI_UPSTREAM_KEY      # 发给上游的凭据在哪个环境变量里
+      client_api_key_env: AI_CLIENT_KEY          # 客户端要带哪个变量的值才算自家客户
+```
+
+- 一条字段做三件事:**客户端闸门**(Bearer 不对就 401,响应体是 OpenAI 的 `error` 形状;上游一个字节都收不到,因此不产生计费)、**凭据替换**(上游看到的是网关自己的那一份,客户端那一份不会替它带上去)、**去前缀映射**(`/openai/chat/completions?x=1` → `/v1/chat/completions?x=1`,接缝处恰好一个 `/`,query 原样;访问日志留客户端打的那一条)。
+- 两把密钥都只写**环境变量名**,配置文件里没有密钥;值在 orbweb 进程的环境里,启动时读一次。替换模式缺值 → 503,绝不退化成透传(那等于把「谁都能用」当成配置意图)。`client_api_key_env` 不给就是透传站点:谁连上都能用,客户端那一份原样发上去。
+- 回源池由 `base_url` 编译出来,几件事由构造保证:**只尝试一次**(不重试,POST 不会被重放到第二个网关)、必须验证书、SNI 取 `base_url` 的主机、`read_timeout` 默认 5 分钟(推理模型能在第一个字节之前静默一分钟以上;location 上写了就覆盖)。
+- 流式响应提前转发:第一个事件不等第二个(实测 `starttransfer` 毫秒级而整条流跑满上游节奏)。上游途中掐断时客户端看到的就是截断本身 —— 网关不补 `data: [DONE]` 那样的成功结尾,也不在半个流后面接一个 JSON 错误体,真实原因写在访问日志的 `err=` 里。
+- 生效方式与 `upstream:` 同级(见 `docs/03` 的字段表):这一条 location 的增删与 `ai_proxy` 的改动要正常重启,因为回源池的名字是 `ai#<站点>#<下标>`,热加载不接受新的上游名。
+- 失败路径的实测数字(静默到 `read_timeout`、流到一半断、客户端提前取消)在 [14-ai-api-proxy.md](14-ai-api-proxy.md) 的「第 5 步的落地进度」;端到端夹具是 `tmp/ai_check.sh`(31 项断言,macOS 与 Linux 各跑过一遍)。
+
 ## 响应缓存
 
 开关两层:`server.cache.max_bytes`(`256m`,`0` 关掉整个缓存)+ location 的 `cache: true` 或映射形式(`default_ttl` / `max_ttl` / `stale_while_revalidate` / `vary`)。只有 `upstream` location 有缓存策略:`return` 或 `root`/`alias` location 上写 `cache` 会被 `check` 警告 `cache has no effect here`,并在建表时丢弃。`cache.default_ttl > cache.max_ttl` 是配置错误。

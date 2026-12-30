@@ -1,6 +1,6 @@
 # OpenAI 兼容 AI API 代理(规划)
 
-**状态:设计已定,实现方案已定(见文末「实现方案」一节,2026-12-31)。落地进度:第 1-4 步已落 —— 域名后端与刷新、`ai_proxy` 字段与校验与回源池、客户端 `Bearer` 闸门、去前缀映射与凭据替换,端到端实测过(见文末「第 3、4 步的落地进度」)、第 5 步的失败路径(静默超时、途中断流、客户端取消,见「第 5 步的落地进度」)、第 6 步的管理口与 UI(页面里是第四个选项「AI 网关」)。未落:第 7 步的仓库内夹具 `tmp/ai_check.sh`。** 本文是功能设计,不是当前配置参考:下面的 `ai_proxy` 及其字段目前不能使用,现有 `orbweb check` 会拒绝它们(`LocationConfig` 带 `deny_unknown_fields`,`src/config.rs:829`)。目标是在既有站点的一个 location 中,用少量配置把 OpenAI 兼容客户端的 HTTP 请求转发给指定服务商或自建服务,而不是实现模型服务。
+**状态:已实现。** 七步全落(2026-12-31):域名后端与刷新、`ai_proxy` 字段与校验与由 `base_url` 编译出的回源池、客户端 `Bearer` 闸门、去前缀映射与凭据替换、失败路径实测、管理口与页面(第四个选项「AI 网关」)、端到端夹具 `tmp/ai_check.sh`(31 项断言,macOS 与 Linux 各跑过一遍)。各步的实测数字在文末「落地进度」几节。**没跑过的**:部署机真机、回源走 HTTP/2(合成池现在固定 h1)。 本文是功能设计,不是当前配置参考:下面的 `ai_proxy` 及其字段目前不能使用,现有 `orbweb check` 会拒绝它们(`LocationConfig` 带 `deny_unknown_fields`,`src/config.rs:829`)。目标是在既有站点的一个 location 中,用少量配置把 OpenAI 兼容客户端的 HTTP 请求转发给指定服务商或自建服务,而不是实现模型服务。
 
 ## 最简配置草案
 
@@ -250,3 +250,33 @@ python 的 `makefile` 还拽着那个 fd,FIN 根本没发出去 —— 直连 cu
 `error_while_proxy` 里,同一件事不该有两处口径。
 
 **没跑**:部署机真机(本轮全部在容器里)。
+
+### 第 6、7 步的落地进度(2026-12-31)
+
+**管理口不用改**:`/status`、`/sites`、`/readyz/details` 本来就把合成池当普通上游报 —— 实测
+`{"name":"ai#ai-gw#0","healthy":true}`。
+
+**页面**:`Serves` 扩成第四个值 `ai`,读、写、删三处一起改(`readSiteForm` / `renderServes` / `servesLines`),
+所以从「AI 网关」切走时整块 `ai_proxy:` 会掉,不会留下「后端 + 网关」这种配置错误;三个输入框抽成
+`AiProxyFields` 给「新建站点」与「站点编辑」共用,表单里只有环境变量名、没有密钥。浏览器实测:编辑弹窗
+回填三个键且不误报「将写回」;改一个环境变量名 → 预览只有那三行(`read_timeout` 原样)→ 写回后盘上确实
+只改了那三行,站点仍 healthy;向导选「AI 网关」的预览就是 `ai_proxy:` 整块。
+
+顺带挖出一个 6.109 的回归:管理口每次写入都过 `pool::validate_candidate`,它把配置里写的**域名**直接交给
+`Backend::new_with_weight` → 报 `invalid socket addr`,含域名后端的配置在管理口与结构性 reload 那条路上都被
+判成无效(`orbweb check` 却不报,因为它不建池)。修法是先 `dns::parse_server_addr` 判形状、只有数字地址才建
+`Backend`,域名留给建池与发布时解析 —— 与「预检不查 DNS」的既有口径一致。详见 WORKLOG 6.114。
+
+**夹具** `tmp/ai_check.sh`(31 项断言,`tmp/` 不入库):一个按路径分四种形态的流式上游(正常 / 静默 /
+半途中断 / 慢慢流),macOS(debug)与 Linux 容器(release)各 **31 ok / 0 bad**。断言的是:被拒的请求上游零
+请求、上游收到的是网关的凭据而不是客户端的、路径去前缀且 query 原样、SSE 第一个字节不等第二个事件、
+静默到 `read_timeout` 回 504 且只尝试一次、断流之后客户端只拿到上游真发过的那点、客户端取消后进程与站点
+都还在、`orbweb_upstream_attempts_total` 与到达上游的请求数相等、日志里 grep 不到两把密钥的值。
+
+夹具本身值得记的三个坑(都曾是「看起来像网关的毛病」):
+1. `base_url` 写 `localhost` 会解析出两个地址,`::1` 排序在前 —— 上游只绑 v4 就 `ConnectRefused`。域名后端的
+   双栈就是这个语义(两个地址就是两个后端),上游因此双栈监听。
+2. python 里 `self.connection.close()` 掐不断连接:`makefile` 还拽着 fd,FIN 发不出去,直连都挂满超时。改成让
+   `finish()` 去关。**测「对端掐断」必须拿直连对照**,否则量到的是夹具。
+3. SSE 事件间隔要明显小于 location 上的 `read_timeout`(夹具里 `read_timeout: 2s`、间隔 1s),否则量到的是
+   超时而不是缓冲。
