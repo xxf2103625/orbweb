@@ -88,8 +88,9 @@
 
 - **唯一的行为变更**:带扩展名的 miss 从 `200 + 外壳` 变成 `404`。浏览器控制台从 `Unexpected token '<'` 变成一条指名道姓的 404;搜索引擎不再把缺页当 200 收。
 - **带点的客户端路由**(`/user/ye.min`)会从 200 变 404。风险**无法从现有日志量化**:部署机上这两个 SPA 站点的访问日志只有 38 行与 1 行(且那条是探针),没有样本量。
-- 上线顺序(部署机两条 `fallback: /index.html` 尚未动,等用户说部署):
-  1. 先给两条 location 显式写 `fallback_scope: all` 再升级二进制 → 行为与今天**完全一致**;
+- 上线顺序(**2026-12-31 已在部署机走完,过程与数字见 WORKLOG 6.144**):
+  1. 给两条 location 写 `fallback_scope: all`,与升级**同时**生效 → 行为与今天**完全一致**。
+     原写的「先写 `all` 再升级二进制」做不到:旧二进制对未知键是 `deny_unknown_fields`,带着 `all` 去 `check`/`reload`/`restart` 会被整份配置拒掉,所以 `all` 只能与新二进制同批落地。窗口无害的条件是 `server.watch_config` 关着(默认 `None`,现网没写)—— 否则旧进程会因盘上多了这个键去 reload 并失败。
   2. 逐站去掉 `all` 并 reload,看访问行新增的 `404` 里有没有本该是深链的路径(有 → 那一条写回 `all`);
   3. 回滚不需要动二进制:`fallback_scope: all` 热加载即回旧行为。
 
@@ -99,7 +100,7 @@
 | --- | --- |
 | 判定规则 | 扩展名(不是前缀列表,也不是看 mime 表) |
 | 默认值 | 新行为 `routes`(现网两条不改配置即修好) |
-| 键名与形状 | `fallback_scope: routes|all`,`fallback` 形状不动 |
+| 键名与形状 | `fallback_scope: routes\|all`,`fallback` 形状不动 |
 | 访问行加字段 | 加(`hostmatch=`),接受这是日志格式变更 |
 | 兜底站点配 `fallback` 要不要 warn | 不 warn |
 
@@ -113,4 +114,7 @@
 | `tmp/m2_check.sh` | **335 passed / 1 failed** —— 唯一那条是既有的「多区间也是,而且每一段都在」(与本轮无关,已记 TODO) |
 | `clientsim/harness.sh` | 见 WORKLOG 6.143 |
 | Linux 容器 release 复跑 | **没跑** |
-| 部署机 | **没动**(两条 `fallback` 配置原样) |
+| 部署机:带 `all` 换件 | 缺资源仍 `200 text/html`(两站各测 `/`、深链、缺的 `.js`)—— 与今天一致 |
+| 部署机:逐站去掉 `all`(热加载) | 真资源 `200`(`text/css` / `text/javascript`)、`/` 与深链 `200`、缺资源 **`404`** 空正文;`MainPID` 全程未变 |
+| 部署机:404 观察窗 | 切换后新增的 404 全是扫描器路径(`/.env*`、`/.git/config`、`/login.asp`、`/owa/auth/logon.aspx`),浏览器 UA 的 404 只有另一站点切换前就有的 `/favicon.ico` —— **没有像被新默认打断的深链**;窗口只有约 4 分钟、两站流量薄,这条要继续看 |
+| 部署机:公网探针 | 换件前后共 230 次/条 ×5 条,只有 `pui` 采到 **1 次 502**(管理口不是 socket activation,重启那一下 `orbweb-ui` 的反代没人接),其余全中 |

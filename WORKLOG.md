@@ -1299,3 +1299,28 @@ Linux 容器(release 二进制)`cargo test --locked --release` **438 passed / 0 
 - **翻脸的断言**:`src/staticfile.rs` 的 `fallback_answers_a_miss_with_the_entry_file`(`/assets/missing.css` 从外壳改成 404,并补 `all` 那一档)、`fallback_chain_hands_over_to_the_next_candidate`(同上)、`fallback_never_shadows_a_file_that_shows_up_later`(它要验的是「回落不进 resolve_cache」,与外壳发给谁无关,所以那一格显式写 `fallback_routes_only: false`);`tmp/m2_check.sh` 的「a missing file falls back too(nginx try_files 的同一条代价)」整条换成断言 404。
 - **数字**:`cargo fmt -- --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 0 warning;`cargo test --offline --locked` **440 passed / 0 failed**(改前 438,新增 `only_a_dot_inside_the_last_segment_makes_a_path_look_like_a_file` 与 `the_fallback_scope_reads_two_ways_and_rejects_the_rest`);`tmp/m2_check.sh` **335 passed / 1 failed**(唯一那条是既有的多区间截断红,与本轮无关);`clientsim/harness.sh` **151 passed / 0 failed**(改前 149,27 号用例新增 `hostmatch` 两条)。`orbweb check` 对拼错取值的报错实测为 `sites[0].locations[0].fallback_scope: unknown variant \`asset\`, expected \`routes\` or \`all\``。
 - **没跑**:Linux 容器 release 复跑;部署机两条 `fallback: /index.html` 一行没动(等用户说部署,顺序写在 docs/18 §5);带点深链在现网会不会被打断**没有日志样本可判断**(那两个站点的访问日志只有 38 行与 1 行)。
+
+## 6.144 部署机升到 `13c0d60`:现网两条 SPA 切到「缺文件回 404」,`systemctl restart` 0.47 s、逐站切换是热加载
+
+`fallback_scope` 与访问行 `hostmatch=` 上现网,并把 docs/18 §5 的上线顺序走完。**§5 的字面顺序做不到,已改文档**:「先写 `fallback_scope: all` 再升级二进制」要求旧二进制认识这个键,而它对未知键是 `deny_unknown_fields` —— 带着 `all` 去 `check`/`reload`/`restart` 会被整份配置拒掉。实际是**新二进制与 `all` 同批落地**(窗口无害的前提:`server.watch_config` 默认 `None` 且现网没写,所以旧进程不会因盘上多了这个键去 reload;期间不手工 reload 或发 SIGHUP)。
+
+- **源码过去**:还是 bundle —— `git bundle create … 33f1fb2..main`(316,149 字节)→ `git fetch <bundle> main` + `git merge --ff-only`,部署机落地 `HEAD=13c0d60`。`web/` 一行没动,但 `docs/03` 与 `conf/full-example.yaml` 是 `include_str!` 进二进制的(`src/configdocs.rs:14,19`),所以配置说明页与编辑器示例跟着这次换件走,不需要单独重编前端。
+- **编译**:`cargo build --release --locked --offline` **5m32s**,产物 27,939,520 字节,`sha1 = 93f3d87f…`(旧件 `ceffd129…`,备份成 `orbweb.prev-20261231-0447`)。
+- **配置**:先把 `conf.d` 里那份站点配置整份备份成同名 `.pre-spa-20261231-0440`,再给两条 SPA location 各插一行 `fallback_scope: all`(`diff -u` 只有这两行新增),用**新件** `check` 现网配置 → `9 site(s), 4 upstream(s), 2 listener(s): configuration is valid`。
+- **换件**:`install -m 0755` → `systemctl restart` **0.47 s**(socket activation 在场,两口全程没人松手)。`MainPID` 3497566 → 3502860,`/proc/<pid>/exe` 的 sha1 就是新件,`pgrep -xc orbweb` = 1,80/443 由 systemd 与该 pid 同持、18080 收在回环。
+- **换件后行为与今天完全一致**(`all` 生效):两站各测 `/`、`/deep/route-check`、`/assets/nope-check-9f3c.js`,六个全是 `200 text/html`(manju 478 字节、rust-ws 358 字节)。访问行新字段落地:`… host=mj.rust-doc.com hostmatch=name site=manju location=/ …`;未知 Host 那一发是 `… host=probe-host-check.example hostmatch=catchall site=catchall …`。journald warn 以上只有已知的 `audit logging is fail-open`。
+- **公网探针**(`tmp/deploy_probe.sh`,五条并行 ×170 次,横跨重启前后):`p80host` 301 **170/170**、`p80ip` 404 **170/170**、`p443` 200 **170/170**、`p18080` 000 **170/170**、`pui` 200 **169/170** —— 那**一条 502** 在 journald 里对得上:`Fail to proxy … 127.0.0.1:18080 … Connection refused` + `backend 127.0.0.1:18080 marked down for 10s`。原因是**管理口不是 socket-activated**(它是进程内的普通监听),重启那几十毫秒 `orbweb-ui` 那一发反代没人接;与本轮改动无关(上一轮 `restart` 走的是同一条路,只是那次没采到),要消掉它得把 18080 也收进 `orbweb.socket`,已记进下面的待办。切换完成后再跑一轮 60 次 ×5 条:**五条全中,零红**。
+- **逐站切到新默认(热加载,`MainPID` 全程 = 3502860)**:先 rust-ws(删 `fallback_scope: all` 那一行 → `check` valid → `systemctl reload`)后 manju,每站切换前后各量一遍:
+
+| 站点 | 真资源(首页里的) | `/` | 深链 `/deep/route-check` | 缺的 `/assets/nope-check-9f3c.js` |
+| --- | --- | --- | --- | --- |
+| rust-ws 切前 | `/umi.css` `200 text/css`、`/umi.js` `200 text/javascript` | `200` | `200` | `200 text/html`(外壳) |
+| rust-ws 切后 | 同左,不变 | `200` | `200` | **`404`** 空正文 |
+| manju 切前 | `/assets/index-DZQ1UPjD.css` `200 text/css`、`/assets/index-LI5Nfbov.js` `200 text/javascript` | `200` | `200` | `200 text/html`(外壳) |
+| manju 切后 | 同左,不变 | `200` | `200` | **`404`** 空正文 |
+
+  reload 的日志是 `listener web: configuration 3 applied, 7 site(s)`(两口各一条)+ `file cache: 8610 of 8388608 bytes held`,没有新 warn。配置备份三份留在部署机(那份站点配置的 `.pre-spa-20261231-0440`、`.pre-flip-rust-ws-0448`、`.pre-flip-manju-0448`);回滚 = 写回 `fallback_scope: all` + reload,不动二进制。
+- **带点深链的观察(§5 第 3 步)**:切换在 04:48,窗口约 4 分钟。两站新增请求 manju 15 发 / rust-ws 20 发,其中 404 各 2 条**都是我自己的探针**。全量 404 路径 top 是 `/.env`、`/phpinfo.php`、`/.git/config`、`/.env.production`、`/login.asp`、`/owa/auth/logon.aspx`、`/boaform/adminformLogout/…`、`/v1/admin/config.json` —— 全是扫描器;浏览器 UA 的 404 只有 `www.rust-doc.com` 的 `/favicon.ico`(切换前就有,且不是这两站)。**没有一条像被新默认打断的深链**,但流量薄,这条只算「暂时没踩到」,继续看的口径写进了 TODO。
+- **现网核对第二件补上了**(TODO 欠的那条):无改动 `POST /reload` → `200 {"ok":true,"sites_after":14,"sites_before":14,"version":4}`;往入口配置写 `max_request_header_size: 2mb` 之后,新件 `check` 仍 valid,但 `POST /reload` → **`409`**,正文 `server changed; apply with \`orbweb run --upgrade\` on Linux or restart the service (…)`,同时 `MainPID` 未变、兜底站点继续答;改回(与备份逐字节相同)再 reload → `200 version 5`。**结论要收一下口径**:409 点名的是**部件** `server`(`changed_parts` 返回的是 `structural_parts` 的条目名,`src/reload.rs:398-419`),不是键名 —— 6.139 写的「点名拒绝」在 server 级键上只到部件级,TODO 已改。
+- **顺手修的一处文档 bug**:docs/18 §6 的决定表里 `fallback_scope: routes\|all` 直接写在单元格里,竖线会把表打断(渲染出来那一行会多出一格),已转义。TODO 里同样的写法在正文条目里,不受影响。
+- **没跑**:Linux 容器 release 复跑(TODO 仍欠);带点深链的现网结论(窗口太短);把管理口 18080 收进 `orbweb.socket` 以消掉重启那一发 502(未做,只是定位到了原因)。
