@@ -60,10 +60,10 @@ impl FileEvents {
         }
     }
 
-    /// Whether the kernel is actually watching anything: the log line says what the process is
-    /// doing rather than what it tried to do.
-    pub fn watching(&self) -> bool {
-        self.backend.is_some()
+    /// 内核真的接下的监视数。日志里那句「watching N configuration directories」报的是这个数,不是
+    /// 请求数:一个不存在的目录、一个抢不到 watch 的目录,都不该被算成「在盯」。
+    pub fn count(&self) -> usize {
+        self.backend.as_ref().map_or(0, Backend::watched)
     }
 }
 
@@ -100,7 +100,13 @@ mod imp {
     /// in [`Backend::changed`] comes back for more when the queue has it.
     const READ_BUF: usize = 4096;
 
-    pub(super) struct Backend(AsyncFd<OwnedFd>);
+    pub(super) struct Backend {
+        fd: AsyncFd<OwnedFd>,
+        /// 内核**真的**接下的监视数,不是「我们想盯几个」。不存在的目录(比如没建过的默认 include)
+        /// 在 `inotify_add_watch` 那里是要命的,把它算进「watching N configuration directories」那句
+        /// 就是报一个做不到的数。
+        watched: usize,
+    }
 
     impl Backend {
         /// Everything that can change what a directory holds or what a file in it is, plus the two
@@ -155,7 +161,7 @@ mod imp {
             // IO driver, which is what pingora builds every service runtime with (`enable_all`), and
             // the watcher only ever runs there.
             match unsafe { AsyncFd::register(fd) } {
-                Ok(fd) => Some(Backend(fd)),
+                Ok(fd) => Some(Backend { fd, watched }),
                 Err(error) => {
                     log::debug!("cannot watch the configuration directories: {error}");
                     None
@@ -163,15 +169,20 @@ mod imp {
             }
         }
 
+        /// How many of the requested directories the kernel accepted.
+        pub(super) fn watched(&self) -> usize {
+            self.watched
+        }
+
         pub(super) async fn changed(&self) {
             let mut buf = [0u8; READ_BUF];
             loop {
-                let Ok(mut guard) = self.0.readable().await else {
+                let Ok(mut guard) = self.fd.readable().await else {
                     return;
                 };
                 // SAFETY: reading into a buffer of this length from a non-blocking descriptor.
                 let read =
-                    unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                    unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if read > 0 {
                     guard.clear_ready();
                     return;
@@ -208,6 +219,10 @@ impl Backend {
         None
     }
 
+    fn watched(&self) -> usize {
+        0
+    }
+
     async fn changed(&self) {
         std::future::pending::<()>().await
     }
@@ -218,6 +233,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// 一个不存在的目录不该被算成「在盯」:日志里那个数是运维判断「编辑会不会被立刻看见」的依据。
     #[test]
     fn a_directory_is_watched_once_however_many_files_live_in_it() {
         let paths = [
@@ -249,7 +265,7 @@ mod tests {
             .expect("runtime");
         runtime.block_on(async {
             let events = FileEvents::for_dirs(std::slice::from_ref(&missing));
-            assert!(!events.watching());
+            assert_eq!(events.count(), 0);
             let asleep =
                 tokio::time::timeout(std::time::Duration::from_millis(50), events.changed())
                     .await
@@ -280,7 +296,7 @@ mod tests {
             // still named it -- which it could do unnoticed, since it compiles on Linux only).
             let events = FileEvents::for_dirs(std::slice::from_ref(&dir));
             assert!(
-                events.watching(),
+                events.count() > 0,
                 "the kernel refused to watch {}",
                 dir.display()
             );

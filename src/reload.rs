@@ -2331,6 +2331,30 @@ impl BackgroundService for ConfigWatcher {
             Event,
         }
         loop {
+            // 先挂监视,再等唤醒。目录来自「当前跑着的配置是从哪些文件读的」,而 `Applier::new` 就是拿
+            // 那份配置建的,所以进程一起来就有清单 —— 不必等到第一次轮询。旧写法把挂监视放在唤醒之后,
+            // 于是启动后的第一个周期里根本没有事件源:那期间的第一次编辑只能等轮询,`watch_config` 写
+            // 多大就白等多久(20s 就是 20 秒)。它当时的解释是「启动的进程还没应用过任何东西,清单是
+            // 空的」—— 那句与 `Applier::new`(它就用那份配置建 `WatchState`)对不上,清单从来不是空的。
+            //
+            // 每轮都比一次,因为目录集合会在三种情况下变:reload 之后配置读到了新目录;一个 fragment
+            // 从没人盯的目录里冒出来(是它的 apply 把它放进 `watch_dirs()` 的);内核把监视丢了 ——
+            // 队列溢出或目录被换掉时 `changed()` 会直接回来而不是继续睡。
+            let dirs = self.applier.watch_dirs();
+            if dirs != armed {
+                armed = dirs;
+                events = crate::fswatch::FileEvents::for_dirs(&armed);
+                // 只在真的挂上时说这句话,而且数报的是内核接下的那几个,不是请求的那几个:没有事件源
+                // 的平台上正确的说法是上面那行轮询周期;而配置里一个不存在的 include 目录会被内核拒掉,
+                // 把它算进「在盯几个目录」就是报一个做不到的数。
+                let watching = events.count();
+                if watching > 0 {
+                    log::info!(
+                        "watching {watching} configuration director{} for changes",
+                        if watching == 1 { "y" } else { "ies" }
+                    );
+                }
+            }
             let wake = {
                 let events = &events;
                 tokio::select! {
@@ -2341,32 +2365,8 @@ impl BackgroundService for ConfigWatcher {
             };
             match wake {
                 Wake::Shutdown => break,
-                // The interval is the fallback: it catches what an event could not deliver, and on
-                // a platform with no event source it is the whole mechanism.
-                Wake::Poll | Wake::Event => {
-                    self.check_and_apply().await;
-                    // Re-arm whenever the directories behind the configuration are not the ones the
-                    // watch covers. Three ways that happens, and the first is the common one: a
-                    // process that starts has not applied anything yet, so the list is empty and the
-                    // watch can only go up after the first poll has taken the state. The others are a
-                    // fragment that arrived from a directory nobody was watching (its apply put it in
-                    // `watch_dirs()`), and a watch the kernel dropped -- an overflowed queue or a
-                    // replaced directory returns from `changed()` instead of sleeping.
-                    let dirs = self.applier.watch_dirs();
-                    if dirs != armed {
-                        armed = dirs;
-                        events = crate::fswatch::FileEvents::for_dirs(&armed);
-                        // Only when it actually went up: on a platform with no event source the
-                        // right message is the poll interval printed above, not a claim.
-                        if events.watching() {
-                            log::info!(
-                                "watching {} configuration director{} for changes",
-                                armed.len(),
-                                if armed.len() == 1 { "y" } else { "ies" }
-                            );
-                        }
-                    }
-                }
+                // 周期是兜底:它接住事件送不到的东西;在没有事件源的平台上,它就是全部机制。
+                Wake::Poll | Wake::Event => self.check_and_apply().await,
             }
         }
     }
@@ -3009,6 +3009,35 @@ sites:
             &cfg,
             None,
         )
+    }
+
+    /// watcher 一上来就该有监视可挂:目录来自 `Applier::new` 手里那份配置,不是等到第一次轮询或第一次
+    /// reload 才有。这条是那个不变量的守门断言 —— 少了它,watcher 只会在被叫醒一次之后才去挂监视,
+    /// 启动后的第一个周期就没有事件源。
+    #[test]
+    fn a_fresh_applier_already_knows_which_directories_to_watch() {
+        let dir = Dir::new("watch-dirs-at-startup");
+        let inc = dir.0.join("conf.d");
+        std::fs::create_dir(&inc).unwrap();
+        std::fs::write(
+            inc.join("10-site.yaml"),
+            "sites:\n  - name: one\n    server_names: [one.test]\n    listen: [web]\n    locations:\n      - path: /\n        return:\n          status: 200\n          body: \"one\\n\"\n",
+        )
+        .unwrap();
+        let path = dir.0.join("orbweb.yaml");
+        std::fs::write(
+            &path,
+            "server:\n  threads: 1\n  daemon: false\ninclude: [conf.d]\nlisten:\n  - id: web\n    addr: 127.0.0.1:18099\n",
+        )
+        .unwrap();
+        let applier = applier(&path);
+        let dirs = applier.watch_dirs();
+        assert!(
+            dirs.contains(&dir.0) && dirs.contains(&inc),
+            "入口文件的目录与 include 目录都要在: {dirs:?}"
+        );
+        // 清单是照着盘上那份建的,所以它不算「有人改过」:watcher 挂上监视之后不该自己再来一次。
+        assert!(!applier.config_changed(), "刚建好的 applier 不该报告改动");
     }
 
     #[test]

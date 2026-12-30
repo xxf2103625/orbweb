@@ -3168,3 +3168,24 @@ curl -sS -m 2 -H 'Host: one.test' "$BASE/" >/dev/null 2>&1 && break
 - `ai_check.sh` 原来是启动后 `sleep 3` 就开测 —— 忙机器上不够,而第一条断言报的是 `000`,读起来像网关没起来。改成**等闸门真回 401**(那正是第一条断言要的答复,拿到它说明站点表与网关都装好了)。改后 macOS **34 ok / 0 bad**,还比原来快(12 s)。
 
 **为什么值得改夹具而不是加 sleep**:弱探针会让任何一次负载抖动变成一串互相矛盾的失败,读的人得先把「502 也算 curl 成功」这件事想起来才知道在看什么;按状态码等一次,失败就只剩「真的没起来」这一种解释。
+
+## 6.120 配置 watcher 的监视要等到第一次轮询才挂上:启动后的第一次编辑白等一整个周期
+
+**代码**(`src/reload.rs`、`src/fswatch.rs`)。起点是 `tmp/watch_check.sh` 在容器里长期报两条失败:Linux 断言「20 秒的周期之内就应用了,是文件系统先叫醒的」与「日志说清楚了盯住几个目录」。查下来两条是同一个真缺口:
+
+- `ConfigWatcher::start` 的循环把**挂监视**放在 `select!` **之后** —— 第一次唤醒之前什么都没挂。第一次唤醒最早来自 `sleep(interval)`,于是 `watch_config: 20s` 的进程在头 20 秒里**根本没有事件源**,那期间的第一次编辑只能等轮询;`watch_config` 写多大就白等多久。
+- 支撑这个写法的注释说「启动的进程还没应用过任何东西,所以清单是空的,监视只能在第一次轮询取到状态之后挂」—— 这句话与代码对不上:`Applier::new` 就是用启动那份配置建 `WatchState` 的(`src/reload.rs:1194`、`1221`),清单从来不是空的。缺口能活下来就是因为这条注释读起来像理由。
+- 修法:把挂监视挪到循环**开头**,先挂再等。`check_and_apply` 仍在唤醒之后跑(不在启动时自己应用一遍)。
+
+顺带挖出第二条口径:日志那句 `watching N configuration directories for changes` 报的是**请求**的目录数。配置里带一个不存在的 `include:` 目录(默认那个 `/etc/orbweb` 也常在),`inotify_add_watch` 会拒掉它,于是日志声称在盯 3 个目录而内核只挂了 2 个 —— 正是这个模块自己的注释警告过的「报它想做的事而不是它做的事」。改成 `Backend` 记下内核接下的数目,`FileEvents::count()` 暴露,日志与 `watching` 都按它说话;数不上的目录仍然只 `debug!` 一行。
+
+**验证**:
+- macOS:`cargo fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 0 warning、`cargo test --offline --locked` **419 passed / 0 failed**;`tmp/watch_check.sh` **31 checks passed / 0 failed**(macOS 那两条反向断言照旧:不假装收到事件、不声称在盯目录)。
+- Linux 容器:`cargo test --bin orbweb -- --test-threads=1` **423 passed / 0 failed**,其中新增的 `fswatch::tests::a_directory_the_kernel_refuses_is_not_counted_as_watched`(只在 Linux 编)与既有的唤醒、"watching nothing 让等待者睡着" 三条都过;`tmp/watch_check.sh` **31 checks passed / 0 failed** —— 改之前同一夹具是 **30 passed / 1 failed**,再之前(本轮开始)是 29/2。
+- 直接观察:容器里起 `watch_config: 20s` 的实例,3 秒内就出现 `watching 2 configuration directories for changes`(改之前 24 秒都没有这行),编辑 fragment 在 5 秒窗口内被应用。
+
+**新增单测**:`reload::tests::a_fresh_applier_already_knows_which_directories_to_watch`(守住「清单不是空的」这条不变量,并断言刚建好的 applier 不报告改动 —— 否则挂上监视后 watcher 会自己再来一次)、上面那条 fswatch 计数测试。
+
+**夹具侧**:`tmp/watch_check.sh` 原来还有一处 `tmp/watch.d/` 目录不存在就在第 22 行的 heredoc 上失败(开发机上目录是上一次跑留下的,换机器就露馅),补了 `mkdir -p`。
+
+**没跑**:部署机真机(inotify 那条路只有 Linux 有,容器已覆盖;真机上 `watch_config` 的实际周期由部署配置决定)。
