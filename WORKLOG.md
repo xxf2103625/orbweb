@@ -3136,3 +3136,13 @@ docker exec <容器名> bash -c 'cd /work && BIN=/target-linux/release/orbweb RU
 **真机这一项仍然阻塞,两条**:①部署机上跑的是旧 schema 的构建 —— 拿一份只含 `ai_proxy` 的临时配置在它上面 `orbweb check`,报的是 `listen[0]: invalid type: string, expected struct ListenConfig`,连 `listen` 的字符串形状都不认,更不含 `ai_proxy`;那台机器上没有 cargo/rustc,要真机验这个特性得先送一个 x86_64 的新二进制过去,那是**部署**动作,等点头。②x86 测试机现在进不去:`ssh` 在 `kex_exchange_identification` 阶段被对端关掉连接(banner 都没交换完),不是认证失败,像被 sshd 的连接限制或封禁策略挡了。
 
 顺带记一条有用的事实:`tmp/ai_check.sh` 的端口是**临时随机挑的空闲口**(python 先 bind 再释放),所以它可以在跑着生产的机器上跑而不撞生产监听的口 —— 一旦有新二进制,真机验证不需要改生产配置。
+
+## 6.118 域名后端三条指标跑通之后的两处口径核对
+
+**没有改代码**,这一节记三件核实过的事实。
+
+**① 上游失败给客户端的是空体,这是全项目一致的口径,不是 `ai_proxy` 的漏洞**:`src/proxy.rs:2044 respond_error` 写的是 `write_error_response(header, Bytes::new())` —— orbweb 自己生成的每个错误响应都是 pingora 的信封加空体(6.112 量到的静默超时那个空体 504 就是它)。所以「给 ai 站点的 504 补一个 OpenAI 形状的 `error` 体」是一项**新增功能**,不是补漏:它要在 `fail_to_upstream` 里另写一份答复,而重试判定住在 `error_while_proxy`(`src/proxy.rs:1461`),同一件事两处口径。按现况留着,`docs/14` 已写明。
+
+**② 容器里的并行抖动这一轮复现不出来**:`cache::disk::tests::a_revalidation_rewrites_the_frame_and_keeps_the_body` 与 `onexit::tests` 那两条,连跑 **15 遍并行 `cargo test --bin orbweb` 全绿**(421 passed × 15,每遍 2.5 s)。结合 6.104 那轮「与评审子代理并行、绝对值整体偏低」的记录,推断这些抖动与机器负载相关而不是测试自身的时序 —— 只是推断,没有做对照实验(要证它得把负载源固定下来再跑同样 15 遍)。
+
+**③ x86_64 上的真机验证在准备**:部署机没有编译环境、上面的构建又不认新 schema(6.117),所以先用 `--platform linux/amd64` 的容器出一个真正的 x86_64 Linux release 二进制,在它里面跑 `tmp/ai_check.sh` —— 这不是部署机,但它是 x86_64 Linux 上的端到端结果,能替部署机挡掉「平台相关」那一类问题(fd 继承、`SO_REUSEPORT`、定时器粒度)。夹具挑的是临时随机空闲端口,依赖只有 python3 + curl + awk,这个容器里都齐。QEMU 模拟下 C 依赖(zlib-ng 走 cmake/make)很慢,构建仍在跑;跑完的结果补在这一节下面。
