@@ -1,10 +1,10 @@
-# OpenAI 兼容 AI API 代理(规划)
+# OpenAI 兼容 AI API 代理
 
 **状态:已实现。** 七步全落(2026-12-31):域名后端与刷新、`ai_proxy` 字段与校验与由 `base_url` 编译出的回源池、客户端 `Bearer` 闸门、前缀映射(`base_url` 不写路径前缀就原样转发)与凭据替换、失败路径实测、管理口与页面(第四个选项「AI 网关」)、端到端夹具 `tmp/ai_check.sh`(36 项断言,macOS 与 aarch64 / x86_64 容器各跑过一遍)、回源协议夹具 `tmp/aih2_check.sh`(10 项)、域名刷新夹具 `tmp/dnsrefresh_check.sh`(12 项,只在容器里跑)。各步的实测数字在文末「落地进度」几节。**没跑过的**:部署机真机(部署机上跑的还是旧 schema 的构建,不认 `ai_proxy`;那台机器没有 cargo/x86 编译环境,要验得先送一个新二进制过去,而那是部署动作)。回源**默认提议 HTTP/2**(`ALPN h2,h1`),网关不选 h2 就回退 h1,两边都由源站的访问日志作证(`tmp/aih2_check.sh`);通用反代路径的 h2 四格见 WORKLOG 6.117(orbweb 静态 h2 比 h1 慢 10.3%、反代慢 6.7%),那是吞吐口径,不是 ai 网关回源的数字。 本文是功能设计与实测记录;字段的权威口径见 [03-config-reference.md](03-config-reference.md) 的 `ai_proxy` 一节。
 
 ## 最简配置草案
 
-假设已有 TLS listener `https` 和覆盖 `ai.example.com` 的证书。以下是**拟议格式**,不是可运行的现有配置:
+假设已有 TLS listener `https` 和覆盖 `ai.example.com` 的证书。下面就是可运行的写法(字段语义见 `docs/03`,行为边界见 `docs/04`):
 
 ```yaml
 sites:

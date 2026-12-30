@@ -9,14 +9,56 @@
 | M1 | 静态配置多站点反向代理 | 多站点 + TLS + LB + 健康检查,配置错误可 `check` 出来 | **已完成**,见 TODO.md 1.1 验证记录 |
 | M2 | nginx 基础功能补齐 | nginx 常用指令集覆盖、热加载与零停机升级 | 热加载已打流验证;Linux 平滑交接已恢复,并在两端加上 `SO_PEERCRED` 对端账号校验(见 [WORKLOG.md](../WORKLOG.md) 6.100);交接期间的打流仍是历史数据 |
 | M3 | 动态配置 + Admin API | 不 reload 改站点/后端并生效,坏配置不至于让进程起不来 | **已完成**:站点级改动、乐观锁(含「磁盘上有一次没应用的编辑」那道闸)、审计、上一次能用的配置与坏文件回退、后端摘除/恢复、按 URL/前缀 purge 已过 `tmp/m3_check.sh`(238 项)与 `tmp/cache_check.sh`(77 项);新增 upstream 仍是结构性变更,需换新进程,见 [07-admin-api.md](07-admin-api.md) |
-| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 40 项:首次签发要人点一下、续期自动、CA 挂掉后从磁盘恢复、整单作废时点名那个名字);**真实域名签发也已过**两次(生产 Let's Encrypt:一次 HTTP-01 穿过 Cloudflare,下单到装好 8 秒;一次 `backrun.cn` 直连,15 秒);自动续期只能等窗口打开(预置进来的那张到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口),见 WORKLOG.md 6.3 与 [08-tls-acme.md](08-tls-acme.md) |
+| M4 | ACME 证书自动签发与续期 | pebble 全链路通过,真实域名签发 + 自动续期 | **pebble 全链路已过**(`tmp/acme_check.sh` 66 项:首次签发要人点一下、两个实例共用一个状态目录、续期自动、CA 挂掉后从磁盘恢复、整单作废时点名那个名字);**真实域名签发也已过**两次(生产 Let's Encrypt:一次 HTTP-01 穿过 Cloudflare,下单到装好 8 秒;一次 `backrun.cn` 直连,15 秒);自动续期只能等窗口打开(预置进来的那张到期前 30 天;orbweb 自己签的那张 2027-02-22 进窗口),见 WORKLOG.md 6.3 与 [08-tls-acme.md](08-tls-acme.md) |
 | M5 | Web UI + 可观测性 | 浏览器完成建站 → 签发 → 看指标全流程 | **已完成**:页面挂在 admin 口的 `/ui/`(内嵌),浏览器走通「输密码登录换会话 cookie → 新建站点 → 校验 → 写回 → 立刻生效 → 登出」;`/metrics`、`/healthz`、`/readyz`、运行期日志级别已过 `tmp/metrics_check.sh`(55 项);日志实时流(SSE)与指标图也已在页面上(数据只有 `/metrics` 那份文本,曲线是页面差分的,不存时间序列),见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md) |
 
 M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API 上。M4 与 M5 之间没有硬依赖,但 SNI 逐连接选证是证书页能看到东西的前提,所以顺序上 M4 先。
 
+## 已交付清单(按里程碑)
+
+从 [TODO.md](../TODO.md) 挪过来的:那份文件只留进度勾选、待决策与未收口,已完成的能力清单归这里。**行为口径一律以 [04-features.md](04-features.md)、[03-config-reference.md](03-config-reference.md) 为准**,下面每行只说「交付了什么、验到哪一步、细节在哪」。
+
+### M1 静态配置多站点反向代理
+
+- `check` 一次性列出全部配置错误并退 1;路由优先级(exact → wildcard → regex → 兜底)、`prefix_stop` 压过 regex、最长前缀、通配域名、`return` 本地响应、维护模式 `return: 503`。
+- 负载均衡:加权轮询与 `ip_hash`;主动健康检查(`tcp`/`http`,带 `path`/`host`/`interval`/`fall`/`rise`/`port`/`tls`+`sni`)与被动摘除(连续 `fall` 次连接失败摘除 `fail_timeout`,收到响应即恢复)。
+- 超时 `connect`/`read`/`write` 每 upstream 可配,默认流式转发不缓冲整包;头处理 `X-Forwarded-For` 追加(保留既有链)、`X-Forwarded-Proto/Host`、`host_rewrite`、请求与响应头的增删改,hop-by-hop 清理由 pingora 负责。
+- WebSocket / HTTP Upgrade 透传(101 切换 + 双向往返);访问日志按站点开关,结构化单行。
+- 第 1 轮代码审查(两个 reviewer 并行审 `proxy.rs`/`pool.rs`/`config.rs`/`router.rs`/`main.rs`)21 项发现全部落地,逐条「发现 / 修法 / 复验」在 `git log -p -- TODO.md`。
+
+### M2 nginx 基础功能
+
+`max_body_size`、访问日志(text/JSON + 慢请求阈值 + 按站点分文件 + 定时 flush)、`rewrite`(内部重写与外部跳转、10 跳上限)、静态文件服务(`root`/`alias`/`index`/`autoindex`/条件请求/`Range`/目录补斜杠)、站点级 `redirect_https`、SPA 的 `fallback`、限速(令牌桶 + 并发槽)、访问控制(CIDR + Basic Auth)、`real_ip_from`、响应压缩(`gzip`/`brotli`/`zstd`,含静态替身与 brotli 收尾补块那个 vendor 级修复)、`Server: orbweb`、响应缓存(准入/新鲜度/stale 两窗口/变体键/purge/LRU/磁盘后端)、`least_conn`、location 级门禁与超时、`min_send_rate`、`proxy_next_upstream`、热加载、零停机二进制升级、systemd unit 与 Dockerfile。语义与边界见 [04-features.md](04-features.md),字段见 [03-config-reference.md](03-config-reference.md)。
+
+- 集成期修 27 项、第 2 轮缓存审查(`58caf4e`,逐条对照 pingora 0.9.1 源码)再修 6 项;典型的几条留在「已知限制」与 WORKLOG,逐条表在 `git log -p -- TODO.md`。
+- 曾经的坑值得记一句:brotli 的流以前是断的 —— pingora 的压缩器收尾只 `flush` 不 `finish`,最后一块没标 `ISLAST`,curl 类宽容解码器看不出、严格解码器报 `unexpected end of file`;orbweb 这一层在最后一块补 `0x03`,gzip 与 zstd 自己写页脚所以只有这一档要补(三条各有一个用严格解码器的单测)。
+
+### M3 动态配置与 Admin API
+
+配置分层与内存快照、后端池运行时换集合(`BackendSet` + `Pools::apply`/`refresh`)、路由表原子替换、配置 watcher(Linux 上 inotify 盯住配置目录,周期只兜底)、Admin API(`GET/PUT /config` + `ETag`/`If-Match`、`POST /check`、`POST /reload`、`GET /status`、条目级 `GET/PUT /sites/{name}`、`PUT /upstreams/{name}/servers`、`POST /cache/purge`、`GET /certs`、日志与级别、`unix:` 管理口与 `allow` 白名单)、变更审计、上一次能用的配置与坏文件回退。见 [07-admin-api.md](07-admin-api.md)。
+
+### M4 ACME
+
+`instant-acme 0.8.6` 只做 RFC 8555 与 JWS;账户持久化与复用、`auto_tls`、首次签发由人下单(`POST /certs/issue`)、challenge 先于站点规则、证书仓库(0600,tmp+rename)、热替换、续期循环与退避、多 SAN 单证、**HTTP-01 / TLS-ALPN-01 / DNS-01(通配符)**、预置已有证书、多实例共用一个状态目录(`flock` + 先读磁盘)、失败不动旧证、整单作废时点名那个名字。OCSP stapling 决定不做(LE 已关停 OCSP)。见 [08-tls-acme.md](08-tls-acme.md)。
+
+### M5 Web UI 与可观测性
+
+内嵌单页 UI(`/ui/`,React + antd + vite,`include_dir`)、站点列表与编辑器(保存只动那一个条目占的那几行)、后端实时视图、证书页、日志实时流(`GET /logs` 与 SSE 的 `/logs/stream`,读进程内环形缓冲)、四张指标图(数据只有 `/metrics` 一份文本,曲线由页面差分,不存时间序列)、口令登录 + 会话 cookie + CSRF + 登录限速、「自己代理自己」把 UI 挂到自己的证书后面(并补上 `server.admin.real_ip_from`)。见 [09-web-ui.md](09-web-ui.md)、[10-metrics.md](10-metrics.md)。
+
+### 可观测性与运维的几处口径
+
+- 客户端断流那一类 `Fail to proxy (client side)` 降成 `debug`(默认级别下一行都不留),依据是上线实数:每一条都对着**成功的**访问行 —— WORKLOG 6.82、6.84。
+- 握手失败日志分成 `before`/`after` the certificate callback,再补 SNI(2026-12-31,WORKLOG 6.138)——「对端在哪个阶段放弃」「它要的是哪个名字」读得出来了。
+- 监听口不发 TLS 1.3 会话票:票密钥不跨进程,而这个 openssl 解不开老票时直接判 PSK 扩展非法掐断连接,于是每次换进程访客头一两次重连必失败 —— WORKLOG 6.85、6.86。
+- 访问行自带 `host=`、`rid=` 与响应头 `X-Orbweb-Request-Id`,新增 `server.unknown_host_action`(默认 `default_site`),兜底那一发现在说得出「谁要的、哪一发、该不该我们答」—— WORKLOG 6.138。
+
+### AI API 代理(2026-12-31)
+
+`locations[].ai_proxy` 三字段(闸门 / 凭据替换 / 前缀映射)、回源池由 `base_url` 编译、由构造保证非幂等只尝试一次、SSE 提前转发、域名后端每 60 s 重新解析 + 三条指标、页面第四个「回什么」选项。见 [14-ai-api-proxy.md](14-ai-api-proxy.md)。
+
 ## 还没做的事
 
-按 TODO.md 的节号,细节在对应设计文档里:
+下面左列的编号是 2026-12-31 之前 TODO.md 的节号(现在只作历史对照,那些已完成的内容已归到上面的「已交付清单」),细节在对应设计文档里:
 
 | 节 | 内容 | 状态 | 设计文档 |
 | --- | --- | --- | --- |
@@ -34,17 +76,18 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | 8 | OpenAI 兼容 AI API 代理:简洁配置上游 Base URL、凭据及流式转发 | **已实现**(2026-12-31,七步全落)。`locations[].ai_proxy` 做三件事(闸门 / 凭据替换 / 前缀映射),回源池由 `base_url` 编译、由构造保证只尝试一次与强制验证书,SSE 提前转发;域名后端与每 60 s 的重新解析是第 1 步的产物,现在也有三条指标。端到端 `tmp/ai_check.sh` 34 项断言(macOS 与 Linux 容器各一遍)。没跑:部署机真机。回源默认提议 HTTP/2(ALPN `h2,h1`,谈不成回退 h1)。方案与逐项实测见 [14-ai-api-proxy.md](14-ai-api-proxy.md) | [14-ai-api-proxy.md](14-ai-api-proxy.md) |
 | — | HTTP 网关的迁移、可观测性、流量治理与多实例方向 | 建议方向,未列入现有里程碑 | [15-http-gateway-roadmap.md](15-http-gateway-roadmap.md) |
 
-## 验证方案(TODO.md 第 7 节)
+## 验证方案
 
 历史基准数字保留作记录:旧夹具曾校验 `/bench.html` 却压测 `/` 或 `/bench.html/`,专用反代剖析也曾未对齐上游复用和每口线程数。修正之前的文件与反代性能结论不能视为相同成功响应的对比,需用修正后的夹具重测。
 
 | 层 | 要验什么 | 现状 |
 | --- | --- | --- |
-| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、`acmeIdentifier` 扩展的 DER、并发下的读-改-写(「这张证是我们签的」名单与两张验证答题表)、交接口对端身份与快照代际回收 | **已过**:`cargo test --offline --locked` **382 passed / 0 failed**(2026-12-30;Linux 上 385 —— 多三项只有 Linux 跑得动的:`inotify` 唤醒、非 UTF-8 文件名的 autoindex 链接、交接口的哑对端) |
+| 单元 | location 优先级、`server_name` 匹配、CIDR 判定、`real_ip_from` 的 XFF 链判定、配置解析与默认值、限速令牌桶、`acmeIdentifier` 扩展的 DER、并发下的读-改-写(「这张证是我们签的」名单与两张验证答题表)、交接口对端身份与快照代际回收 | **已过**:`cargo test --offline --locked` **437 passed / 0 failed**(2026-12-31 本机 macOS;Linux 上多几项只有 Linux 跑得动的 —— `inotify` 唤醒、非 UTF-8 文件名的 autoindex 链接、交接口的哑对端,见 [WORKLOG.md](../WORKLOG.md) 6.138) |
 | 前端 | diff 计算、新建站点的 YAML 骨架、主题与查询状态、日志流的帧解析与续传 | **已过**:`cd web && pnpm test` **245 passed(19 个文件)**(2026-12-30,见 [09-web-ui.md](09-web-ui.md)) |
 | 集成 | orbweb + 两个 HTTP 后端:LB 分布、健康摘除与恢复、热加载期间请求不失败、`real_ip_from` 决定 `X-Forwarded-For` 算不算数、大文件静态响应、两张站点证书按 SNI 各归各 | **已过**:`tmp/m2_check.sh` 327 项断言 |
 | 集成 | WebSocket:101 之后字节还能来回、日志在隧道结束时写一条、`limits.concurrent` 什么时候放手 | **已过**:`tmp/ws_check.sh` 45 项断言(裸 socket 自己写帧的编解码)。原先这条记在上一行下面,实际 0 断言 |
-| 集成 | 控制 API 与页面(登录、乐观锁、启停、文件视图)、日志实时流、四张指标图、响应缓存、配置 watcher | **已过**:`tmp/m3_check.sh` 353 项(含页面挂在自己的 TLS 站点后面的一段)、`tmp/logs_check.sh` 105 项、`tmp/metrics_check.sh` 61 项、`tmp/cache_check.sh` 173 项、`tmp/watch_check.sh` 31 项(Linux 与 macOS 各 31 项,断言的是各自平台该发生的事) |
+| 集成 | 控制 API 与页面(登录、乐观锁、启停、文件视图)、日志实时流、四张指标图、响应缓存、配置 watcher | **已过**:`tmp/m3_check.sh` 353 项(含页面挂在自己的 TLS 站点后面的一段)、`tmp/logs_check.sh` 105 项、`tmp/metrics_check.sh` 61 项、`tmp/cache_check.sh` 173 项、`tmp/watch_check.sh` 32 项(Linux 与 macOS 各 32 项,断言的是各自平台该发生的事) |
+| 协议侧 | 裸 h1/h2 客户端对着可控源站打:请求行与头的形状(超长 Host 截到 253 且仍是一个物理行、空格写成 `\x20`)、431/404/408 的状态与访问行字段、`rid=`/`host=`、边缘作答才带 `X-Orbweb-Request-Id`、`unknown_host_action` 三档 | **已过**:`clientsim/harness.sh` **149 passed / 0 failed**(2026-12-31,评审整改之后全量复跑;27 号用例是 `unknown_host_action` 三档) |
 | ACME | 本地 pebble CA 跑通「申请 → 验证 → 安装 → 续期 → 热替换」,三种验证方式各一条:HTTP-01、TLS-ALPN-01(站点只挂 TLS 口)、DNS-01(通配名 + hook) | **已过**:`tmp/acme_check.sh` 66 项(含两个实例共用一个状态目录:锁挡住第二单、邻居签好的直接拿来用) + `tmp/dns01_check.sh` 32 项全绿(pebble 配 8080 验证端口、443 验证端口、120 秒证书);作废的 order 点名那个名字、以及 TLS-ALPN-01 的真签发另在生产 LE 上验过,见 [08-tls-acme.md](08-tls-acme.md) |
 | 基准 | `wrk`/`hey` 与 nginx 同机对比:吞吐不低于 nginx、P99 更低、内存显著更小 | **测了十轮(八轮容器 + 两轮部署机,第十轮在真 x86 机上),三条没有一条完整达成,但后两条在真机上各达成一半**(Linux 容器,arm64,10 核,`ab -n 20000 -c 50` 取三轮中位;百分位第四轮及以前用 `wrk -t4 -c 50 -d 5s`,第五轮起改用 `hey -z 3s -c 50`(它的表是亚毫秒的,`ab` 那一张整毫秒),数字见 [WORKLOG.md](../WORKLOG.md) 的 6.2)。静态:新建连接 44.2k 对 nginx 41.1k(反超),keepalive 97.8k 对 170–185k —— 第四轮把这一格从 66.9k 提到 97.8k(路径解析与响应头排版各缓存 1 秒),差距从 2.5 倍收窄到 1.8 倍。反代:第二轮的「低 12–25%」查到根因是分配器(on-cpu 早就齐平),换 mimalloc 后 2 worker keepalive 54.7k 对 56.7k、新建连接 40.9k 对 48.5k;同机加到 4 worker 则新建连接 46.1k 对 37.6k(反超)、keepalive 79.3k 对 106.3k。**P99 更低在容器里没达成**(1.66ms 对 1.26ms);**内存显著更小没达成**(启动 31.6 MiB 对 13.4 MiB,其中 9.6 MiB 是二进制 text、10 MiB 线程栈、10 MiB mimalloc 缓存),但 nginx 每加一个 worker 是一个进程,8 worker 时两边都是 ~51 MiB。**反代两格的口径在 6.16 更正过**:nginx 侧当时没写 `upstream {}` + `keepalive`,而 nginx 不写就每请求重连上游(pingora 默认复用),所以「54.7k 对 56.7k」「79.3k 对 106.3k」量的是 orbweb 复用对 nginx 重连;补上复用之后同一格是 nginx 140.8k 对 orbweb 48.8k(−65%),上游复用是 nginx 的 `keepalive` 指令给的,不算我们省下来的钱。第五轮(6.2)在夹具里加了 `server.file_cache` 那一格:同一份 4 KiB 热文件,静态 keepalive 95 092 → 122 088(+28%),P50 0.6 → 0.5 ms、P95 1.0 → 0.8 ms —— 这一格是 orbweb 对自己,对 nginx(0.2 / 0.5 / 0.8 ms)仍没追上;第六轮(6.2)是回归核对加 `server.cache.dir` 那一格:HEAD 的 18 格与第五轮同量级、方向全为正(B1-B4 没有引入回退,被 B4 动过的 `cache` keepalive 48 144 → 51 616),文件后端与内存后端同轮 52 110 对 49 877 RPS,差值落在这一格 ±8% 的轮间散布里 —— 开不开 `cache.dir` 在吞吐上看不出来。第七轮(6.2)第一次上**部署机真机**(部署机:4 核 Xeon E5-2697 v4、`Linux 6.8.0-138`、nginx 1.24.0 (Ubuntu)、`BIN` 就是线上那个 `/usr/local/bin/orbweb`、线上真流量在场):容器里反超的那几格翻成落后 —— 静态 keepalive 15 386 对 nginx 37 764(**−59%**)、静态新建 −17%、带日志 keepalive −33%、反代 keepalive −45%;缓存两格仍赢(5 938 对 1 247 = 4.76×,nginx 那两行 P50 0.6 ms 而 P99 5 016 ms,`proxy_cache_lock` 的双峰);`cache.dir` 与内存后端同一格 −31%(容器里 −4.3%,量不出来是因为容器那台机器页缓存全热);hey 的 P99 静态 keepalive 16.8 对 21.7、反代 keepalive 32.6 对 37.1 是 orbweb 低,带日志两格与反代新建是 nginx 低;内存 nginx 17.8-19.4 MiB 对 orbweb 29.0-54.3 MiB。**结论按机器分开说:容器那七轮只证明「没有回退」,「不低于 nginx」这条在 4 核真机上没达成**。第七轮容器(6.55)修的不是代码是夹具:`server.threads` 改成「所有 listener 的总数」之后,主夹具那三个口掉到 1/1/1,静态 keepalive 会读成 50 097(**−47%**),看着像大回归;修成每口 2 个(一格只打一个口,nginx 那 2 个 worker 也是服务被打的那个口,按口对齐才是同一件事)之后重跑,除 `file_cache` 两格 −5.4% / −7.0%(在 6.7 量过的自身散布 ±5.6% 之内,待复测)外与第五轮齐平 —— **读这张表的数字之前,先确认两边的线程是按口给的**。第九轮(异步日志写线程改造后复测,同容器同夹具):六格与上一轮齐平,`logged` 格先回退 23% 再修回——根因是写线程的睡醒 futex 唤醒摊到每行,排空后加 200 µs 自旋窗口解决,最终 keepalive 82.4k(改造前同日基线 78.8k,nginx 193.6k)、新建连接 44.1k(nginx 41.8k),过程与教训在 WORKLOG 6.68。**第十轮换真机**(x86 真机:x86_64 AMD Ryzen 7 5800X 8C/16T、Ubuntu 24.04.5、nginx 1.24.0、`THREADS=8` 按口对齐、`ab -n 20000 -c 50` 三轮中位):新建连接六格贴平 nginx(−4.2% ~ −7.4%,两边都被同一把 ~26k RPS 的建连天花板压着),keepalive 四格仍是 nginx 的 57%~73%(静态 120.0k 对 168.0k、logged 119.9k 对 164.0k、cache 119.2k 对 163.5k、反代 93.0k 对 161.8k);**内存显著更小这一条在真机上达成**(每格 43~104 MiB 对 nginx 8 worker 的 121~124 MiB,单进程对 9 个进程);**P99 更低达成 5/6 格**(只有反代 keepalive 那格 1.4 ms 对 0.8 ms)。数字与口径在 WORKLOG 6.69。**第十一轮(同一台 x86 真机加压 + h2)**:`ab -n 200000 -c 200` 与 `h2load -n 200000 -c 200 -t 8` 各三轮中位 —— keepalive 四格的比例不随并发变(−27.3% ~ −41.5%),但**反代新建连接从 −7.4% 掉到 −36.8%**(15 693 对 24 828,C=50 时两边都被 ~26k 的建连天花板压着,并发抬开之后 `accept→task` 交接才露出来);h2 由 `h2load` 打(ab 与 hey 都是 h1 生成器),四个 TLS 口打流前断言 ALPN 真协商到 h2,**静态 h2 是对 nginx 最差的一格 −40.7%**,而同一格里 nginx 相对自己的 h1 只掉 5.3%、orbweb 掉 22.6%。数字与口径在 WORKLOG 6.70 |
 | 升级 | fd 继承期间持续打流,断言 0 连接错误 | 历史 Linux 测试曾通过 55 项、连跑三遍并在部署机验证,打流那一半仍是历史数据。对端身份这一半本轮有真进程断言,`deploy/ci_e2e.py` 里两段:①把交接口故意开成 0666、换个 uid 每 5 ms 敲一次门,交接照常完成、两个业务口不断流;②先 `SIGSTOP` 前手再启动后继(前手送不出 SIGQUIT),此时接收端能 accept 到的只有夹具自己造的邻居连接,于是「拒绝行必须出现」是确定的,而它最终等满预算退非零而不是挂住。非 root 环境两支都改测同账号哑对端(不该被拒、也不该占住交接)。见 [WORKLOG.md](../WORKLOG.md) 6.100 与 6.101 |
