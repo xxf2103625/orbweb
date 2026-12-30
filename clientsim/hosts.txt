@@ -1,0 +1,11 @@
+# orbweb clientsim 的域名映射(与 clientsim/certs.sh 签的 SAN 一致)。
+#
+# 装进 /etc/hosts:`clientsim/hosts_install.sh install`(要 sudo);
+# 不想动 /etc/hosts 就用免 root 的两条路(见 clientsim/README.md):
+#   curl --resolve demo.local:18801:127.0.0.1 http://demo.local:18801/
+#   python 侧 h1raw/h2raw 的 --host / --sni 直接给名字,连的是 127.0.0.1:端口。
+127.0.0.1   demo.local
+127.0.0.1   h1.demo.local
+127.0.0.1   h2.demo.local
+127.0.0.1   h2c.demo.local
+127.0.0.1   www.demo.local
