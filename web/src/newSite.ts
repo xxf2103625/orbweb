@@ -7,6 +7,7 @@
  */
 
 import { appendEntry } from "./appendEntry";
+import type { AiShape } from "./siteForm";
 
 /** 一个 `sites:` 条目的最小可用形状:能路由起来的两三个键,其余留给用户在编辑器里加 */
 export interface NewSite {
@@ -16,7 +17,9 @@ export interface NewSite {
   /** 这条 location 的前缀,不给就是 `/`。`/api` 这种前缀要能填,否则「`/api` 转后端 + `/` 走静态」
    *  这种两行的结构就得建完之后手写 */
   path?: string;
-  /** 三选一:回源到这个后端 … */
+  /** … 或者当 AI 网关(去掉本地前缀,换成 `base_url` 的路径前缀)… */
+  ai?: AiShape;
+  /** … 回源到这个后端 … */
   upstream?: string;
   /** … 或从这个目录回静态文件(`index` 的默认值就是 `index.html`/`index.htm`,所以不用写)… */
   root?: string;
@@ -46,7 +49,12 @@ export function siteBlock(site: NewSite): string {
     "    locations:",
     `      - path: ${normalizePath(site.path)}`,
   ];
-  if (site.upstream) {
+  if (site.ai) {
+    // 与站点表单写回的是同一个形状,键的顺序也一致:`ai_proxy` 生效要正常重启,写出来就得能直接读
+    lines.push("        ai_proxy:", `          base_url: ${quote(site.ai.baseUrl)}`);
+    if (site.ai.upstreamKeyEnv) lines.push(`          upstream_api_key_env: ${quote(site.ai.upstreamKeyEnv)}`);
+    if (site.ai.clientKeyEnv) lines.push(`          client_api_key_env: ${quote(site.ai.clientKeyEnv)}`);
+  } else if (site.upstream) {
     lines.push(`        upstream: ${quote(site.upstream)}`);
   } else if (site.root) {
     lines.push(`        root: ${quote(site.root)}`);

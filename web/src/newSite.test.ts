@@ -22,6 +22,13 @@ describe("siteBlock", () => {
     );
   });
 
+  it("AI 网关写出 `ai_proxy:` 整块;没给的环境变量名不写那一行", () => {
+    const block = siteBlock({ ...site, upstream: undefined, ai: { baseUrl: "https://gw.example.com/v1", clientKeyEnv: "AI_CLIENT_KEY" } });
+    expect(block).toContain('        ai_proxy:\n          base_url: "https://gw.example.com/v1"\n          client_api_key_env: "AI_CLIENT_KEY"');
+    expect(block).not.toContain("upstream:");
+    expect(block).not.toContain("upstream_api_key_env");
+  });
+
   it("后端与目录同时给时后端说话,不会写出一块两个出口的 location", () => {
     const block = siteBlock({ ...site, root: "/var/www/shop" });
     expect(block).toContain('        upstream: "app-a"');

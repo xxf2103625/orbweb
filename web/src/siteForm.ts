@@ -11,8 +11,18 @@
 
 import { normalizePath, quote } from "./newSite";
 
-/** 这一条 location 拿什么回:转后端、回静态目录,还是先回 404(与新建站点同一套) */
-export type Serves = "upstream" | "root" | "none";
+/** 这一条 location 拿什么回:转后端、回静态目录、当 AI 网关,还是先回 404(与新建站点同一套) */
+export type Serves = "upstream" | "root" | "ai" | "none";
+
+/** `ai_proxy:` 那一块:表单只看得见这三个键,其余(`read_timeout` 之类)块里原样留着 */
+export interface AiShape {
+  /** 上游网关的根地址,`https://<域名>/<前缀>`;主机必须是域名,证书要能验 */
+  baseUrl: string;
+  /** 替换模式:发给上游的凭据取哪个环境变量。不给就是透传客户端那一份 */
+  upstreamKeyEnv?: string;
+  /** 客户端要带哪个环境变量里的密钥才算自家客户。不给就是谁都能用 */
+  clientKeyEnv?: string;
+}
 
 /** 一条 location 在文件里的样子(表单只看得见这些) */
 export interface LocationShape {
@@ -22,6 +32,7 @@ export interface LocationShape {
   serves: Serves;
   upstream?: string;
   root?: string;
+  ai?: AiShape;
 }
 
 /** 从块里读出来的东西:表单初值 + 「有几条 location」这个事实 */
@@ -43,6 +54,7 @@ export interface SiteFormValues {
   serves: Serves;
   upstream?: string;
   root?: string;
+  ai?: AiShape;
 }
 
 const KEY_RE = (key: string) => new RegExp(`^(\\s*)${key}:\\s*(.*)$`);
@@ -176,6 +188,35 @@ function locationKey(lines: string[], range: [number, number], key: string): { l
   return null;
 }
 
+/** `parent:` 那个块里的子键(只认缩进比 `parent:` 更深、且还在本条 location 内的行) */
+function nestedKey(lines: string[], range: [number, number], parent: string, key: string): string | null {
+  const head = locationKey(lines, range, parent);
+  if (!head) return null;
+  const indent = indentOf(lines[head.line]);
+  const re = KEY_RE(key);
+  for (let i = head.line + 1; i < range[1]; i += 1) {
+    const line = lines[i];
+    if (line.trim() === "") continue;
+    if (indentOf(line) <= indent) break;
+    const hit = re.exec(line);
+    if (hit) return hit[2].trim();
+  }
+  return null;
+}
+
+/** 读出 `ai_proxy:` 那一块 */
+function readAi(lines: string[], range: [number, number]): AiShape | null {
+  const baseUrl = nestedKey(lines, range, "ai_proxy", "base_url");
+  if (baseUrl === null) return null;
+  const upstreamKeyEnv = nestedKey(lines, range, "ai_proxy", "upstream_api_key_env");
+  const clientKeyEnv = nestedKey(lines, range, "ai_proxy", "client_api_key_env");
+  return {
+    baseUrl: unquote(baseUrl),
+    upstreamKeyEnv: upstreamKeyEnv === null ? undefined : unquote(upstreamKeyEnv),
+    clientKeyEnv: clientKeyEnv === null ? undefined : unquote(clientKeyEnv),
+  };
+}
+
 /** 读:文件里那几行 → 表单初值 */
 export function readSiteForm(block: string): SiteShape {
   const lines = block.split("\n");
@@ -186,15 +227,17 @@ export function readSiteForm(block: string): SiteShape {
     const path = locationKey(lines, range, "path");
     const upstream = locationKey(lines, range, "upstream");
     const root = locationKey(lines, range, "root");
-    // 三条都没有的 location 也算 `none`(表单显示成「先回 404」),但只有真的改了才动它的行 ——
+    const ai = locationKey(lines, range, "ai_proxy") ? readAi(lines, range) : null;
+    // 四条都没有的 location 也算 `none`(表单显示成「先回 404」),但只有真的改了才动它的行 ——
     // 它可能靠 `fallback`/`try_files` 之类的键回东西,那些表单看不见
-    const serves: Serves = upstream ? "upstream" : root ? "root" : "none";
+    const serves: Serves = upstream ? "upstream" : root ? "root" : ai ? "ai" : "none";
     return {
       index,
       path: path ? unquote(path.value) : "/",
       serves,
       upstream: upstream ? unquote(upstream.value) : undefined,
       root: root ? unquote(root.value) : undefined,
+      ai: ai ?? undefined,
     };
   });
   return { serverNames: readListKey(lines, "server_names", fieldIndent), listen: readListKey(lines, "listen", fieldIndent), locations, flowStyle };
@@ -225,34 +268,53 @@ function setListKey(lines: string[], key: string, fieldIndent: string, next: str
   return [...lines.slice(0, range[0]), line, ...lines.slice(range[1])];
 }
 
-/** 把一条 location 的「回什么」换成 `upstream:` / `root:` / `return:` 那几行 */
-function renderServes(indent: string, values: Pick<SiteFormValues, "serves" | "upstream" | "root">): string[] {
+/** 把一条 location 的「回什么」换成 `upstream:` / `root:` / `ai_proxy:` / `return:` 那几行 */
+function renderServes(indent: string, values: Pick<SiteFormValues, "serves" | "upstream" | "root" | "ai">): string[] {
   if (values.serves === "upstream") return [`${indent}upstream: ${quote(values.upstream ?? "")}`];
   if (values.serves === "root") return [`${indent}root: ${quote(values.root ?? "")}`];
+  if (values.serves === "ai") return renderAi(indent, values.ai ?? { baseUrl: "" });
   return [`${indent}return:`, `${indent}  status: 404`, `${indent}  body: "no route for this path\\n"`];
 }
 
-/** 这一条 location 里属于「回什么」的行:`upstream:`、`root:`、`return:` 以及 `return:` 的子行 */
+/** 三个键逐个比。空串与「没这个键」算同一个意思:表单里清空了就是不再写那一行 */
+function sameAi(a: AiShape | null, b: AiShape | null): boolean {
+  if (a === null || b === null) return a === b;
+  return (
+    a.baseUrl === b.baseUrl &&
+    (a.upstreamKeyEnv ?? "") === (b.upstreamKeyEnv ?? "") &&
+    (a.clientKeyEnv ?? "") === (b.clientKeyEnv ?? "")
+  );
+}
+
+/** 键的顺序与 `conf/full-example.yaml` 一致;两个环境变量名不给就不写那一行 */
+function renderAi(indent: string, ai: AiShape): string[] {
+  const lines = [`${indent}ai_proxy:`, `${indent}  base_url: ${quote(ai.baseUrl)}`];
+  if (ai.upstreamKeyEnv) lines.push(`${indent}  upstream_api_key_env: ${quote(ai.upstreamKeyEnv)}`);
+  if (ai.clientKeyEnv) lines.push(`${indent}  client_api_key_env: ${quote(ai.clientKeyEnv)}`);
+  return lines;
+}
+
+/** 这一条 location 里属于「回什么」的行:`upstream:`、`root:`、`return:`/`ai_proxy:` 以及它们的子行 */
 function servesLines(lines: string[], range: [number, number]): number[] {
   const drop: number[] = [];
-  let inReturn = false;
-  let returnIndent = 0;
+  let inBlock = false;
+  let blockIndent = 0;
   for (let i = range[0]; i < range[1]; i += 1) {
     const line = lines[i];
     if (line.trim() === "") continue;
     const indent = indentOf(line);
-    if (inReturn) {
-      if (indent > returnIndent) {
+    if (inBlock) {
+      if (indent > blockIndent) {
         drop.push(i);
         continue;
       }
-      inReturn = false;
+      inBlock = false;
     }
     if (KEY_RE("upstream").test(line) || KEY_RE("root").test(line)) drop.push(i);
-    else if (KEY_RE("return").test(line)) {
+    else if (KEY_RE("return").test(line) || KEY_RE("ai_proxy").test(line)) {
       drop.push(i);
-      inReturn = true;
-      returnIndent = indent;
+      inBlock = true;
+      blockIndent = indent;
     }
   }
   return drop;
@@ -273,15 +335,24 @@ export function applySiteForm(block: string, values: SiteFormValues): string {
     // `- path: /` 那一行的 `- ` 占一格,和 `path` 对齐的键在 itemIndent + 2
     const keyIndent = " ".repeat(indentOf(next[range[0]]) + 2);
     const wantedPath = normalizePath(values.path);
-    const currentServes = locationKey(next, range, "upstream")
+    const currentServes: Serves = locationKey(next, range, "upstream")
       ? "upstream"
       : locationKey(next, range, "root")
         ? "root"
-        : "none";
+        : locationKey(next, range, "ai_proxy")
+          ? "ai"
+          : "none";
     const currentServesValue = currentServes === "upstream" ? unquote(locationKey(next, range, "upstream")!.value) : currentServes === "root" ? unquote(locationKey(next, range, "root")!.value) : "";
     const wantedValue = values.serves === "upstream" ? (values.upstream ?? "") : values.serves === "root" ? (values.root ?? "") : "";
+    // AI 网关比的是三个键的值,逐个比:表单字段的顺序与文件里的键序不必一致,而没变就连引号写法
+    // 一起留着(文件里 `base_url: https://…` 不带引号,渲染出来带,值相同就不该动它)
+    const currentAi = currentServes === "ai" ? readAi(next, range) : null;
+    const wantedAi = values.serves === "ai" && (values.ai?.baseUrl ?? "") !== "" ? (values.ai ?? null) : null;
+    const aiChanged = !sameAi(currentAi, wantedAi);
     // 「回什么」没变就一个字都不动:换成 404 才需要写整块 `return:`,而那时才动行
-    const servesChanged = currentServes !== values.serves || (values.serves !== "none" && currentServesValue !== wantedValue);
+    const servesChanged =
+      currentServes !== values.serves ||
+      (values.serves === "ai" ? aiChanged : values.serves !== "none" && currentServesValue !== wantedValue);
     // 「回什么」没变就一行都不许掉:`root:`/`upstream:`/`return:` 只有在真的要换掉时才删
     const drop = new Set(servesChanged ? servesLines(next, range) : []);
     const kept: string[] = [];

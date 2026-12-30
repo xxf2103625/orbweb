@@ -6,12 +6,11 @@ import { checkConfig, etagOf, getConfig, putConfig } from "../api/orbweb";
 import { errorsOf, isConflict } from "../api/http";
 import { appendSite, hasTlsListener, siteBlock, type NewSite } from "../newSite";
 import { listenerOption } from "../listeners";
+import type { AiShape, Serves } from "../siteForm";
+import AiProxyFields from "./AiProxyFields";
 import ErrorList from "./ErrorList";
 import NoteInput from "./NoteInput";
 import { useStatus } from "../hooks/useStatus";
-
-/** 这个站点拿什么回:转后端、回静态目录,还是先回 404(建完再去编辑页补) */
-type Serves = "upstream" | "root" | "none";
 
 interface FormValues {
   name: string;
@@ -22,6 +21,8 @@ interface FormValues {
   serves: Serves;
   upstream?: string;
   root?: string;
+  /** `serves === "ai"` 时的三个键(嵌套成 `ai.baseUrl` 那种名字路径) */
+  ai?: AiShape;
 }
 
 /**
@@ -34,6 +35,7 @@ const toSite = (values: Partial<FormValues>): NewSite => ({
   path: values.path,
   upstream: values.serves === "upstream" ? values.upstream || undefined : undefined,
   root: values.serves === "root" ? values.root?.trim() || undefined : undefined,
+  ai: values.serves === "ai" ? values.ai : undefined,
 });
 
 /**
@@ -228,6 +230,7 @@ export default function NewSiteModal({
             options={[
               { value: "upstream", label: "转发给后端" },
               { value: "root", label: "静态目录" },
+              { value: "ai", label: "AI 网关" },
               { value: "none", label: "先回 404" },
             ]}
           />
@@ -257,6 +260,7 @@ export default function NewSiteModal({
             <Input placeholder="/var/www/shop" autoComplete="off" />
           </Form.Item>
         ) : null}
+        {serves === "ai" ? <AiProxyFields /> : null}
         {serves === "none" ? (
           <Alert
             type="info"

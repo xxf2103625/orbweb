@@ -8,6 +8,7 @@ import { useStatus } from "../hooks/useStatus";
 import { applySiteForm, readSiteForm, type SiteFormValues, type SiteShape } from "../siteForm";
 import { listenerOption } from "../listeners";
 import QueryState from "./QueryState";
+import AiProxyFields from "./AiProxyFields";
 import ErrorList from "./ErrorList";
 import NoteInput from "./NoteInput";
 import DiffPreview from "./DiffPreview";
@@ -26,6 +27,7 @@ const initialValues = (shape: SiteShape): SiteFormValues => ({
   serves: shape.locations[0]?.serves ?? "none",
   upstream: shape.locations[0]?.upstream,
   root: shape.locations[0]?.root,
+  ai: shape.locations[0]?.ai,
 });
 
 /** 换一条 location:前缀与「回什么」跟着换成那一条的,别的字段不动 */
@@ -37,6 +39,7 @@ const pickLocation = (shape: SiteShape, index: number): Partial<SiteFormValues> 
     serves: item?.serves ?? "none",
     upstream: item?.upstream,
     root: item?.root,
+    ai: item?.ai,
   };
 };
 
@@ -87,6 +90,7 @@ export default function SiteFormModal({ name, onClose }: { name: string | null; 
     serves: watched?.serves ?? "none",
     upstream: watched?.upstream,
     root: watched?.root,
+    ai: watched?.ai,
   };
   const next = useMemo(() => (shape && !shape.flowStyle ? applySiteForm(original, values) : original), [shape, original, values]);
   const dirty = next !== original;
@@ -239,7 +243,15 @@ export default function SiteFormModal({ name, onClose }: { name: string | null; 
                       <Select
                         options={locations.map((item) => ({
                           value: item.index,
-                          label: `第 ${item.index + 1} 条 ${item.path}(${item.serves === "upstream" ? `转发给 ${item.upstream}` : item.serves === "root" ? `静态目录 ${item.root}` : "先回 404"})`,
+                          label: `第 ${item.index + 1} 条 ${item.path}(${
+                            item.serves === "upstream"
+                              ? `转发给 ${item.upstream}`
+                              : item.serves === "root"
+                                ? `静态目录 ${item.root}`
+                                : item.serves === "ai"
+                                  ? `AI 网关 ${item.ai?.baseUrl}`
+                                  : "先回 404"
+                          })`,
                         }))}
                         onChange={(index: number) => form.setFieldsValue(pickLocation(shape as SiteShape, index))}
                       />
@@ -258,6 +270,7 @@ export default function SiteFormModal({ name, onClose }: { name: string | null; 
                       options={[
                         { value: "upstream", label: "转发给后端" },
                         { value: "root", label: "静态目录" },
+                        { value: "ai", label: "AI 网关" },
                         { value: "none", label: "先回 404" },
                       ]}
                     />
@@ -286,6 +299,7 @@ export default function SiteFormModal({ name, onClose }: { name: string | null; 
                       <Input placeholder="/var/www/shop" autoComplete="off" />
                     </Form.Item>
                   ) : null}
+                  {serves === "ai" ? <AiProxyFields /> : null}
                 </Form>
                 {dirty ? (
                   <>

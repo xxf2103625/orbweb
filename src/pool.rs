@@ -967,8 +967,28 @@ pub(crate) fn validate_candidate(cfg: &Config) -> std::result::Result<(), Vec<St
             errors.push(format!("upstream `{name}`: no usable backend"));
         }
         for server in &upstream.servers {
-            if let Err(e) = Backend::new_with_weight(server.addr(), server.weight()) {
-                errors.push(format!("upstream `{name}`: {}: {e}", server.addr()));
+            // 域名后端不是错误:预检不查 DNS(与 `orbweb check` 同一口径),解析在建池与发布时做
+            // (`expand_servers`),那里解不开会拒绝这次 reload 并点名是哪个后端。
+            // 把名字交给 `Backend::new_with_weight` 正是 `src/dns.rs` 顶部禁掉的那条 —— 它下面就是
+            // `to_socket_addrs().unwrap()`,拿到非法字面量时报的是「invalid socket addr」,和真实原因
+            // (这是个域名)毫不相干。6.109 之前后端一律是数字地址,这条没人踩;`ai_proxy` 合成的池
+            // 主机永远是域名,于是管理口每一次写入都被判成配置无效。
+            // 权重不在这里查:`Config::validate` 已经管 1..=1000。
+            let parsed = match crate::dns::parse_server_addr(server.addr()) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    errors.push(format!("upstream `{name}`: {e}"));
+                    continue;
+                }
+            };
+            let crate::dns::ServerAddr::Numeric(addr) = parsed else {
+                continue;
+            };
+            // `Backend::new_with_weight` 收的是字符串,自己再解析一次 —— 走到这里的只能是数字字面量,
+            // 形状由上面那步保证。
+            let addr = addr.to_string();
+            if let Err(e) = Backend::new_with_weight(&addr, server.weight()) {
+                errors.push(format!("upstream `{name}`: {addr}: {e}"));
             }
         }
         if let Err(e) = UpstreamOptions::new(upstream) {

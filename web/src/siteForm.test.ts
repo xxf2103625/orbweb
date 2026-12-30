@@ -217,3 +217,76 @@ describe("applySiteForm", () => {
     expect(next).not.toContain("      - b.demo.local");
   });
 });
+
+const aiSite = yaml([
+  "  - name: ai",
+  "    server_names: [ai.demo.local]",
+  "    listen: [18080端口]",
+  "    locations:",
+  "      - path: /openai",
+  "        ai_proxy:",
+  "          base_url: https://gw.example.com/v1",
+  "          upstream_api_key_env: AI_UP_KEY",
+  "          client_api_key_env: AI_CLIENT_KEY",
+  "        read_timeout: 5m",
+  "",
+]);
+
+const aiValues = (over: Partial<SiteFormValues>): SiteFormValues =>
+  values({
+    serverNames: ["ai.demo.local"],
+    listen: ["18080端口"],
+    path: "openai",
+    serves: "ai",
+    upstream: undefined,
+    root: undefined,
+    ai: { baseUrl: "https://gw.example.com/v1", upstreamKeyEnv: "AI_UP_KEY", clientKeyEnv: "AI_CLIENT_KEY" },
+    ...over,
+  });
+
+describe("ai_proxy 那条 location", () => {
+  it("读成 AI 网关,三个键都读出来", () => {
+    const item = readSiteForm(aiSite).locations[0];
+    expect(item.serves).toBe("ai");
+    expect(item.ai).toEqual({ baseUrl: "https://gw.example.com/v1", upstreamKeyEnv: "AI_UP_KEY", clientKeyEnv: "AI_CLIENT_KEY" });
+  });
+
+  it("只有 base_url 的透传写法:两个环境变量名是 undefined,不是空串", () => {
+    const block = yaml(["  - name: relay", "    server_names: [r.demo.local]", "    listen: [18080端口]", "    locations:", "      - path: /v1/", "        ai_proxy:", "          base_url: https://gw.example.com/v1", ""]);
+    expect(readSiteForm(block).locations[0].ai).toEqual({ baseUrl: "https://gw.example.com/v1", upstreamKeyEnv: undefined, clientKeyEnv: undefined });
+  });
+
+  it("原样保存一个字都不动:`ai_proxy:` 那几行与块外的 `read_timeout` 都留在原地", () => {
+    expect(siteFormUnchanged(aiSite, aiValues({}))).toBe(true);
+  });
+
+  it("表单字段的顺序与文件里的键序不一致时也不算改过(文件里不带引号,渲染带引号,值相同就不动行)", () => {
+    const reordered = aiValues({ ai: { clientKeyEnv: "AI_CLIENT_KEY", baseUrl: "https://gw.example.com/v1", upstreamKeyEnv: "AI_UP_KEY" } as never });
+    expect(siteFormUnchanged(aiSite, reordered)).toBe(true);
+    expect(applySiteForm(aiSite, reordered)).toBe(aiSite);
+  });
+
+  it("换 base_url 只重写那几行,块外的键一个不掉", () => {
+    const next = applySiteForm(aiSite, aiValues({ ai: { baseUrl: "https://other.example.com/v1", upstreamKeyEnv: "AI_UP_KEY", clientKeyEnv: "AI_CLIENT_KEY" } }));
+    expect(next).toContain('          base_url: "https://other.example.com/v1"');
+    expect(next).toContain('          client_api_key_env: "AI_CLIENT_KEY"');
+    expect(next).toContain("        read_timeout: 5m");
+    expect(next.match(/base_url:/g)?.length).toBe(1);
+  });
+
+  it("换成后端时整块 `ai_proxy:` 都要掉:后端与网关并排是配置错误,不能让表单写出这种组合", () => {
+    const next = applySiteForm(aiSite, aiValues({ serves: "upstream", upstream: "echo", ai: undefined }));
+    expect(next).toContain('        upstream: "echo"');
+    expect(next).not.toContain("ai_proxy");
+    expect(next).not.toContain("base_url");
+    expect(next).not.toContain("client_api_key_env");
+    expect(next).toContain("        read_timeout: 5m");
+  });
+
+  it("把只回 404 的那条换成 AI 网关:写出整块,`return:` 那三行一起掉", () => {
+    const block = yaml(["  - name: gw", "    server_names: [gw.demo.local]", "    listen: [18080端口]", "    locations:", "      - path: /v1/", "        return:", "          status: 404", '          body: "no route for this path\\n"', ""]);
+    const next = applySiteForm(block, aiValues({ serverNames: ["gw.demo.local"], path: "v1", ai: { baseUrl: "https://gw.example.com/v1", clientKeyEnv: "AI_CLIENT_KEY" } }));
+    expect(next).toContain('        ai_proxy:\n          base_url: "https://gw.example.com/v1"\n          client_api_key_env: "AI_CLIENT_KEY"');
+    expect(next).not.toContain("status: 404");
+  });
+});

@@ -3035,3 +3035,32 @@ localhost 回环、`.invalid` 失败有消息),`pool` 4 条(域名展开成数�
 **已知粗糙处**(写进文档而不是偷偷修):上游静默到 `read_timeout` 给的是空体 504。响应还没开始,补 OpenAI 形状的错误体是允许的,但要做就得新写 `fail_to_upstream`,而重试判定已经住在 `error_while_proxy` 里 —— 同一件事不该两处口径,等有真需求再一起收。
 
 **没跑**:部署机真机(本轮全部在容器里);第 6 步的管理口与 UI、第 7 步的仓库内夹具。
+
+## 6.113 AI 代理第 6 步:站点表单与「新建站点」加第四个「回什么」——AI 网关
+
+**代码**(`web/src/siteForm.ts`、`web/src/newSite.ts`、`web/src/components/{AiProxyFields.tsx,SiteFormModal.tsx,NewSiteModal.tsx}`、两份测试):
+- `Serves` 扩成 `"upstream" | "root" | "ai" | "none"`;`AiShape{baseUrl,upstreamKeyEnv,clientKeyEnv}` 是 `ai_proxy:` 那块在表单里的样子,读(`readSiteForm`)、写(`renderServes`/`renderAi`)、删(`servesLines` 现在连 `ai_proxy:` 的子行一起认)三处一起改,所以从「AI 网关」切走时整块会掉,不会留下「后端 + 网关」这种配置错误。
+- 三个输入框抽成 `AiProxyFields`,新建与编辑两处共用 —— 写进文件的块因此只有一种形状、一种键序。表单里只有**环境变量名**,没有密钥。
+- `NewSiteModal` 原来自己抄了一份 `type Serves`(少一个值就编译不过的那种抄法),删掉,改从 `siteForm` 导入。
+- 管理口不用改:`/readyz/details`、`/sites`、`/status` 本来就把合成池 `ai#<站点>#<下标>` 当普通上游报(实测 `{"name":"ai#ai-gw#0","healthy":true}`)。
+
+**踩到两处**:
+1. 「什么都没改」被判成要重写。第一版用 `JSON.stringify` 比 `ai_proxy` 整块,而 antd 表单字段的键序是**渲染顺序**,与文件里的键序不必一致 —— 于是打开编辑弹窗就出现「将写回这几行」。改成三个键逐个比(`sameAi`),并把输入框顺序对齐文件里的键序。单测里补一条「键序不同也算没改过」,这是浏览器里看出来的,单测原先的形状恰好躲过了它。
+2. 校验把 `base_url` 的域名报成 `invalid socket addr`(见 6.114),写不进去。
+
+**验证**(开发机 macOS,起真 orbweb + vite,浏览器实测):
+- `pnpm test` **253 passed / 19 文件**(基线 245,+8)、`pnpm lint`(oxlint)0 问题、`pnpm build` ✓。
+- 编辑弹窗:第四个选项「AI 网关」选中,三个框从文件里回填,按钮是「没有改动」(改之前它一直亮着「将写回」);改客户端环境变量名 → 预览只有 `ai_proxy:` 那三行(`read_timeout: 5m` 原样)→ 确认写回 → 盘上文件确实是 `client_api_key_env: "AI_CLIENT_KEY_V2"` 且 `read_timeout` 没掉,`/readyz/details` 里站点仍 healthy。
+- 向导:选「AI 网关」后预览就是 `ai_proxy:` 整块(base_url + 两个环境变量名),没给的环境变量名不写那一行。
+- **没跑**:部署机真机;向导的「校验并创建」真提交(预览已核对,提交会往临时配置里塞站点,没必要)。
+
+## 6.114 修回归:`validate_candidate` 把域名后端判成非法地址(6.109 留下的)
+
+**症状**:管理口一切写入(`POST /check`、`/check/site`、`PUT /config`、`PUT /sites/{name}`)对含域名后端的配置报
+`upstream \`ai#ai-gw#0\`: gw.example.com:443: InternalError context: invalid socket addr`。`orbweb check` 命令行却是通过的 —— 两条路径不同:`check` 不建池,管理口走 `check_candidate` → `pool::validate_candidate`。
+
+**根因**(`src/pool.rs:963`):`validate_candidate` 直接 `Backend::new_with_weight(server.addr(), …)`,而 `server.addr()` 是**配置里写的那个地址**;域名不是合法 `SocketAddr` 字面量,pingora 报的是「invalid socket addr」,和真实原因(这是个域名)毫不相干。`expand_servers` 的注释早就写着「绝不允许把主机名交给 `Backend::new_with_weight`(它下面就是 `to_socket_addrs().unwrap())」—— 6.109 之前后端一律是数字地址,这条不变式没人踩;6.109 允许写域名之后就漏了,`ai_proxy` 合成的池主机永远是域名,于是每一次写入都被判成配置无效。结构性改动的 reload 走同一处(`reload.rs:1901`),所以含域名后端的配置在那条路上也过不去。
+
+**修法**:`validate_candidate` 先 `dns::parse_server_addr`(不查 DNS,只判形状),数字地址才建 `Backend`,域名直接放过 —— 解析在建池与发布时做,那里解不开会拒绝这次 reload 并点名后端,和 `orbweb check` 是同一口径。权重不在这里查(`Config::validate` 已管 1..=1000)。
+
+**验证**:新增 `pool::tests::validate_candidate_takes_name_based_backends`(域名 + 数字都 `Ok`,带 scheme 的形状错误仍报);macOS `fmt --check` 干净、`clippy --all-targets --all-features -D warnings` 0 lint、`cargo test --offline --locked` **417 passed / 0 failed**(416 + 1)。端到端:重编后 `POST /check/site`(ai 站点,`gw.example.com` 解析不了)→ `{"ok":true}`;`POST /check`(整份配置 + 一个域名后端 `gw.example.com:443`)→ `{"ok":true}`;浏览器里保存那次改动随之成功。**没跑**:容器与部署机(改动只在 `validate_candidate` 一处,无平台相关代码)。
