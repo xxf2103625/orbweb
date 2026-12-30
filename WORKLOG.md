@@ -3226,3 +3226,13 @@ curl -sS -m 2 -H 'Host: one.test' "$BASE/" >/dev/null 2>&1 && break
 **验证**:Linux 容器 `tmp/dnsrefresh_check.sh` **9 checks passed / 0 failed**(改夹具前是 8/2,再之前脚本根本没跑起来)。`docs/06` 的夹具清单与表格里那条的断言数按实数改成 9。
 
 **没跑**:macOS 上这一项(它要改 `/etc/hosts`,开发机上要 root;域名解析路径两平台同码,`refresh_dns` 的单测在 macOS 也跑)。
+
+## 6.123 回源形状的边界:明文 h1 的自建服务,或带域名的第三方 h2 接口;证书不归 `ai_proxy` 管
+
+**口径,无代码改动。** 6.121 把「`ai_proxy` 验证书却没有 `ca_file` 可写」记成一个待补缺口;这一轮定下来它是**边界**而不是缺口:转发的上游只有两种形状 —— 明文 `http://` 的自建服务(h1),或带域名的第三方平台(`https` + h2,证书在系统信任链里)。所以 `ai_proxy` 不暴露 `ca_file`/`verify_cert`,证书一律按系统信任链验。
+
+这条边界和 6.121 那个 h2 开关正好咬合:`h2: endpoint.tls` 的含义就是「明文 → 永远 h1;`https` 域名 → 提议 h2,握手谈不成回退 h1」,两种形状各落在一种协议上,没有第三种要照顾。
+
+写进文档的位置:`docs/03` 的 `ai_proxy` 注意里加一条(含逃生口:自签/私有 CA 的服务改用普通 `upstreams:` + `upstream:` 自己带 `ca_file`,代价是没有闸门与凭据替换);`docs/14` 那张能力对照表标出 `ai_proxy` 只带 `tls`/`sni`/`h2` 与强制的 `verify_cert`。
+
+**没跑**:这一条只是口径,没有可跑的东西。真供应商网关的 h2 仍未实测(夹具里的「网关」是另一个 orbweb 实例,证书靠 `SSL_CERT_FILE` 喂 —— 那是测试脚手架,不是产品能力,别当成 `ca_file` 的替代)。

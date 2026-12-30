@@ -59,7 +59,7 @@ sites:
 
 | 需要的能力 | 现在就有 | 位置 |
 | --- | --- | --- |
-| 回源 HTTPS、SNI、证书校验、自定义 CA、回源 h2 | `upstreams.*` 的 `tls`/`sni`/`verify_cert`/`ca_file`/`h2` | `src/config.rs:729-735`;编成 peer 选项 `src/pool.rs:245-297`,落到 peer `src/pool.rs:490-501` |
+| 回源 HTTPS、SNI、证书校验、自定义 CA、回源 h2 | `upstreams.*` 的 `tls`/`sni`/`verify_cert`/`ca_file`/`h2`;`ai_proxy` 只带 `tls`/`sni`/`h2` 与强制的 `verify_cert` —— 证书走系统信任链,不带 `ca_file` | `src/config.rs:729-735`;编成 peer 选项 `src/pool.rs:245-297`,落到 peer `src/pool.rs:490-501` |
 | 「等下一个字节」的长超时(`5m`) | location 级 `read_timeout`(humantime) | `src/config.rs:876-890`;覆写 peer `src/proxy.rs:862-872` |
 | 换掉发往上游的 `Host` | `host_rewrite` | `src/proxy.rs:943-945`,且不会被 pingora 的 authority 回写冲掉(`proxy_h1.rs:87` → `proxy_common.rs:210-215`) |
 | 剥掉客户端 `Authorization` | `clear_request_headers` | `src/proxy.rs:932-934` |
