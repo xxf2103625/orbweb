@@ -34,7 +34,7 @@
 
 ### 代码侧
 
-- [ ] **SPA 的 `fallback` 把缺文件报成 200 —— 口径已定(2026-12-31):缺文件要回 404,而且这个 404 要由该域名对应站点的静态路径直接发出,不许把请求丢进兜底站点**。manju / rust-ws 的 `path: /` 都写了 `fallback: /index.html`(文档也写了「缺掉的文件也拿外壳」),于是 `/assets/app-abc.js` 缺了也是 **200 + HTML**,状态码里没有 404 这回事。要做的是给 `fallback` 一个「什么样的路径算路由」的边界(资源路径带扩展名就不该拿外壳),改的是 `src/staticfile.rs` 的缺文件分支与 `docs/04` 的口径;现网那两条 `fallback` 配置在代码改完之后再决定要不要留。
+- [ ] **SPA 的 `fallback` 把缺文件报成 200 —— 口径已定(2026-12-31):缺文件要回 404,而且这个 404 要由该域名对应站点的静态路径直接发出,不许把请求丢进兜底站点。方案已出:[docs/18-spa-fallback-boundary.md](docs/18-spa-fallback-boundary.md),等五项决定(判定规则、默认值、键名、访问行加不加字段、兜底站点配 `fallback` 要不要 warn)。** 两条核实过的事实写进那份方案:①**catchall 的介入入口只有一个** —— `SiteTable::find_match`(`src/router.rs:358-378`)里名字没命中才走 `*` / `default_site`,`NameMatch::Named` 之后全仓没有任何回头重选(`Decision::NotFound` → `src/proxy.rs:2729` 的 404 由该站点自己发),所以「缺文件被丢进兜底」这条路径今天不存在,要改的是同站点内的 `fallback`;②静态 location 配 `cache: true` 时**外壳不进响应缓存**(本机实跑连打两次缺的 `.js`,两次都是 `200 text/html` 且没有 `X-Cache` 头),不存在「外壳被缓存住」的额外风险。manju / rust-ws 的 `path: /` 都写了 `fallback: /index.html`(文档也写了「缺掉的文件也拿外壳」),于是 `/assets/app-abc.js` 缺了也是 **200 + HTML**,状态码里没有 404 这回事。推荐口径(方案 §3):`fallback_scope: routes|all`,默认 `routes` = 「最后一个段带不在段首的点」就是资源路径 → 缺就 404;`all` 是旧行为,给带点深链的站点当逃生口(热加载)。现网那两条 `fallback` 配置按方案 §5 的顺序处理:先显式写 `all` 升级,再逐站去掉观察访问行。
 - [ ] **(2026-12-31 问过:待定 —— 要先定「每连接的头内存预算」那个数)** h2 的字段数上限只写进了 `src/main.rs` 的注释(`max_header_list_size` 是字节闸,连带把 h2 的字段数抬到默认策略下约 3.4 万,对 h1 的 320 槽),**没有改行为**;要收紧得先定「每连接头内存预算」的口径。
 - [ ] 未收口表第 5 / 6 / 7 条的残留:静态选路在**慢盘**上的 A/B(否则「就地做会不会在 NFS 上把 worker 全占住」只是推测)、h2 会话仍拿不到 `first_request` 判据、明文口要不要真开 h2c。
 

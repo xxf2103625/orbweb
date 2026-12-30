@@ -21,6 +21,7 @@
 | [15-http-gateway-roadmap.md](15-http-gateway-roadmap.md) | HTTP 网关定位、差异化功能建议和优先级(规划中) |
 | [16-restart-semantics.md](16-restart-semantics.md) | 重启语义:`check`/`run --test`/`reload`/`restart`/`--upgrade` 各做什么、`systemctl restart` 那 15 秒从哪来、改成交接式之后的实测(§4 的 C1/C2/A 已落地) |
 | [17-config-guide.md](17-config-guide.md) | 配置指南:文件在哪、怎么改、改了要不要重启、值的写法(管理页「配置说明」的指南那一半) |
+| [18-spa-fallback-boundary.md](18-spa-fallback-boundary.md) | **方案(未实现)**:SPA 缺文件回 404 的边界怎么划,以及 catchall 的介入入口为什么只有一个、要不要把它钉成不变量 |
 
 进度与待决策在仓库根的 [TODO.md](../TODO.md),逐轮验证记录在 [WORKLOG.md](../WORKLOG.md);这里是「怎么用与为什么这样设计」,那两个文件是「做到哪一步、验过什么」与「当时是怎么验的」。
 
