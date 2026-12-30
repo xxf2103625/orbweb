@@ -3204,3 +3204,25 @@ curl -sS -m 2 -H 'Host: one.test' "$BASE/" >/dev/null 2>&1 && break
 **改测试而非改口径**:`the_ai_prefix_swaps_once_and_never_twice` 里「空前缀就剥掉本地前缀」那条断言是旧口径的钉子,按新口径改成原样转发,并补了 SDK 默认形状那条。
 
 **没跑**:部署机真机;真供应商网关的 h2(夹具里的「网关」是另一个 orbweb 实例,不是 openai.com)。
+
+## 6.122 域名后端的一拍换址在真 getaddrinfo 下验到了;夹具侧三个坑记下来
+
+**夹具 `tmp/dnsrefresh_check.sh`(9 项,只在容器里跑,约 2 分钟)**。补的是第 1 步(域名后端与每 60 s 重新解析)一直没跑过的那一维:单测里解析是注入的,这里走真 `getaddrinfo`。改 `/etc/hosts` 让一个名字从 `127.0.0.1` 改指 `127.0.0.2`,不需要一个会变的 DNS 服务器。
+
+跑出来的口径(Linux 容器,release):
+
+- 一拍之内池跟着换了地址 —— 判定是**把旧后端下线**之后请求只能落到 B;换址过程中 `orbweb_dns_failures_total` 始终 0。
+- 再把名字从 hosts 里删掉:下一拍解析失败,计进 `orbweb_dns_failures_total`,**旧地址继续在用**(请求照常打到 B),日志里 `dns refresh failed` 说清了原因与旧地址多久了。这条就是「把还能用的旧地址摘掉会把一次 DNS 抖动变成整站不可用」那条口径的实测。
+- `orbweb_dns_backend_addresses{upstream="app"} 1`、`orbweb_dns_address_age_seconds` 在刚解析完时很小 —— 本轮新加的三条指标确实在动。
+
+**三个夹具坑**(都是「失败看起来像产品坏了」那一类):
+
+1. **`sed -i` 改不动容器里的 `/etc/hosts`**:它是 bind mount,`sed -i` 要重命名临时文件,跨挂载点直接 `Device or resource busy`。改完没生效而脚本继续往下跑,报出来的是「产品没换地址」。就地覆写(`cat new > /etc/hosts`)才行。
+2. **别拿 Admin `/status` 里的 `"addr"` 当后端地址**:监听口也叫 `addr`,按逗号切再 grep 挑出来的第一条是监听口。这一版改成用行为判定(下线旧后端),不再解析那份 JSON。
+3. **h1 的 keepalive 会把请求钉在旧后端那条连接上**:换完地址只看请求落点,测不出换没换 —— 必须先把旧后端下线,那时还落到 A 才是真没换。
+
+顺带:同一轮里 `tmp/ai_check.sh` 的「到达上游几条就尝试几次」被自己加的请求打破了 —— 那条断言是拿上游记到的条数对 `upstream_attempts_total`,所以夹具里**不能截断** `seen.jsonl`(前一版为了读新记录做了 `: > $SEEN`,于是总账少一条,报成「多了一次尝试」)。改成记下行数再取那一行。
+
+**验证**:Linux 容器 `tmp/dnsrefresh_check.sh` **9 checks passed / 0 failed**(改夹具前是 8/2,再之前脚本根本没跑起来)。`docs/06` 的夹具清单与表格里那条的断言数按实数改成 9。
+
+**没跑**:macOS 上这一项(它要改 `/etc/hosts`,开发机上要 root;域名解析路径两平台同码,`refresh_dns` 的单测在 macOS 也跑)。

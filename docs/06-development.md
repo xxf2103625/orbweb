@@ -26,7 +26,7 @@ cd web && pnpm lint              # oxlint
 ./tmp/fb_check.sh                # 「上一次能用的配置」那份缓存:19 项断言,约 50 秒
 ./tmp/ai_check.sh                # AI API 代理:闸门、凭据替换、前缀映射、流式提前转发、三种失败路径都不重试:36 项断言,约 20 秒
 ./tmp/aih2_check.sh              # ai_proxy 的回源协议:谈成 h2 与谈不成回退 h1,两边都由源站访问日志作证,10 项断言,约 15 秒
-./tmp/dnsrefresh_check.sh        # 域名后端换地址与「解析失败就用上一批地址」:改 /etc/hosts,**只在容器里跑**,12 项断言,约 3 分钟
+./tmp/dnsrefresh_check.sh        # 域名后端换地址与「解析失败就用上一批地址」:改 /etc/hosts,**只在容器里跑**,9 项断言,约 2 分钟
 ./tmp/shutdown_check.sh          # 停机窗口里已接手的连接不被切:13 项断言,约 2 分钟(要 restart 十轮)
 ./tmp/socket_activation_check.py # socket activation 的 fd 认领:10 项断言,**只能 Linux**,argv[1] 传二进制路径
 ./tmp/acme_check.sh              # ACME 首次签发、续期与两个实例共用状态目录,要 pebble + challtestsrv:66 项断言,约 130 秒
@@ -78,7 +78,7 @@ cd web && pnpm lint              # oxlint
 | 端到端 | `tmp/fb_check.sh` | 起真进程 + 一个静态站点(19 项),验「上一次能用的配置」这一份缓存:启动后缓存目录里那份与盘上的一致、权限抄入口文件;把入口文件改坏再启动 —— console 两行中文说清为什么起不来、改用了哪份缓存,站点照样命中(缓存里的相对 `root` 仍解析到配置目录,这是走 `Config::load_with` 读取替换而不是去缓存目录里 load 的原因)、`/status` 的 `fallback` 指向缓存目录、`GET /config` 给的是盘上那份坏文件;修好后 `POST /reload` 让 `fallback` 回到 `null` 并把缓存刷成新那份;删掉缓存再改坏 = 照旧启动失败并说明没有可用缓存;`check` 不写缓存 |
 | 端到端 | `tmp/ai_check.sh` | 起真进程 + 一个按路径分四种形态的流式上游(正常 / 静默 / 半途中断 / 慢慢流),断言被拒的请求上游零请求、上游收到的是网关的凭据而不是客户端的、路径按 `base_url` 的前缀映射(不写就原样)且 query 不动、SSE 第一个字节不等第二个事件、静默到 `read_timeout` 回 504 且只尝试一次、断流之后客户端只拿到上游真发过的那点(不伪造结尾)、客户端取消后进程与站点都还在、`upstream_attempts_total` 与到达上游的请求数相等(整轮零重试)、日志里 grep 不到两把密钥的值 |
 | 端到端 | `tmp/aih2_check.sh` | 客户端 → orbweb(`ai_proxy`)→ 源站 orbweb(TLS)→ 流式上游;两个源站监听口只差 `h2`,断言源站访问日志里分别是 `HTTP/2.0` 与 `HTTP/1.1`、两跳的 SSE 都完整且第一个事件不等第二个(10 项) |
-| 端到端 | `tmp/dnsrefresh_check.sh` | 改 `/etc/hosts` 让一个域名后端换到另一个地址,等一拍(60 s)断言池跟着换、`orbweb_dns_address_age_seconds` 归零;再把名字删掉,断言解析失败计进 `orbweb_dns_failures_total` 而旧地址继续在用(12 项,**只在容器里跑**:它改 `/etc/hosts`) |
+| 端到端 | `tmp/dnsrefresh_check.sh` | 改 `/etc/hosts` 让一个域名后端换到另一个地址,等一拍(60 s)断言池跟着换、`orbweb_dns_address_age_seconds` 归零;再把名字删掉,断言解析失败计进 `orbweb_dns_failures_total` 而旧地址继续在用(9 项,**只在容器里跑**:它改 `/etc/hosts`) |
 | 端到端 | `tmp/ws_check.sh` | 起真进程 + 一个自己写的 RFC 6455 echo 后端(`tmp/ws_echo.py`)与裸 socket 客户端(`tmp/ws_client.py`),断言 101 握手与它转发的头、切换之后双向字节(小帧、66000 字节这种一帧装不下的、分片的、ping/pong、close)、`concurrent` 的许可在隧道结束时归还、`access:` 在握手前就拒、`cache:` 的位置不缓存 101、热加载不断已有隧道、`read_timeout` 会掐掉空闲隧道、TLS 上 h1 隧道而 h2 不隧道。帧的编解码自己写,所以「过了代理」是真的过了代理 |
 | 端到端 | `tmp/grpc_check.sh`(需要 node) | 真 gRPC 帧穿过代理:后端是 node 的 h2 服务(`allowHTTP1: false`,所以「请求到达了」就等于「这一跳是 h2」),客户端同一套九项分别打「直连后端」与「经 orbweb」,两边结果必须逐格相同 —— unary、服务端流的到达间隔(代理不缓冲)、客户端流、双向流锁步(请求体流式)、`grpc-status`/`grpc-message` 透传、`grpc-timeout` 透传、4 MiB 消息、挂断在后端记成 reset、`retries: 2` 不重放。另外钉住三条边界:明文后端写 `h2: true` 仍是 h1、`h2: false` 会丢 trailer 而响应照旧 200、明文监听口对 h2 前缀回 `HTTP/1.1 400` |
 | 端到端 | `tmp/h2_check.sh` | 起真进程,一个站点当前端、另一个站点当前端用 TLS 回源到自己:前端只听明文,所以后端日志里的 `HTTP/2.0` 只可能来自回源那一跳。断言 `upstreams.*.h2` 真的换了 ALPN(`h2: true` 后端记 `HTTP/2.0`,`h2: false` 记 `HTTP/1.1`)、监听口对要求 h2 的客户端给出 h2、头与 `Host` 与 80 KB 请求体(五个 h2 帧)原样到达、后端的 500 原样回来、以及 `h2: true` 配明文后端不会把能用的后端弄坏(ALPN 只在 TLS 上存在,那一条的真相由 `tmp/grpc_check.sh` 钉:明文后端拿到的是 h1 请求行) |
