@@ -736,14 +736,16 @@ impl HttpSession {
         let timed_out = writer.timed_out();
         writer.complete();
         if timed_out {
-            return Error::e_explain(WriteTimedout, "writing response header timed out");
+            return Err(
+                Error::explain(WriteTimedout, "writing response header timed out").into_down(),
+            );
         }
         match result {
             Ok(()) => {
                 self.response_written = Some(header);
                 Ok(())
             }
-            Err(e) => Error::e_because(WriteError, "writing response header", e),
+            Err(e) => Err(Error::because(WriteError, "writing response header", e).into_down()),
         }
     }
 
@@ -982,7 +984,7 @@ impl HttpSession {
         // Serialize header to bytes
         let mut write_buf = BytesMut::with_capacity(INIT_HEADER_BUF_SIZE);
         http_resp_header_to_buf(header, &mut write_buf)
-            .map_err(|_| Error::explain(WriteError, "serializing response header"))?;
+            .map_err(|_| Error::explain(WriteError, "serializing response header").into_down())?;
 
         // Determine if we should flush
         // Don't have to flush response with content length because it is less
@@ -1046,7 +1048,7 @@ impl HttpSession {
             let t = self.write_timeout(buf.len()).expect("positive minimum rate has a timeout");
             return match timeout(t, self.do_write_body(buf)).await {
                 Ok(res) => res,
-                Err(_) => Error::e_explain(WriteTimedout, format!("writing body, timeout: {t:?}")),
+                Err(_) => Err(Error::explain(WriteTimedout, format!("writing body, timeout: {t:?}")).into_down()),
             };
         }
         let mut writer = IdleWriter::new(&mut self.underlying_stream, &mut self.write_budget, self.write_timeout);
@@ -1054,12 +1056,19 @@ impl HttpSession {
         let timed_out = writer.timed_out();
         writer.complete();
         if timed_out {
-            return Error::e_explain(WriteTimedout, "writing response body timed out");
+            return Err(
+                Error::explain(WriteTimedout, "writing response body timed out").into_down(),
+            );
         }
         if let Ok(Some(n)) = result {
             self.body_bytes_sent += n;
         }
-        result
+        // Anything the body writer hands back is a failure to write to *our* client,
+        // whichever shared machinery underneath produced it.
+        result.map_err(|mut e| {
+            e.as_down();
+            e
+        })
     }
 
     /// Whether the cancel-safe proxy task API is enabled for this session.
@@ -1148,7 +1157,7 @@ impl HttpSession {
             let t = self.write_timeout(self.body_write_buf.len()).expect("positive minimum rate has a timeout");
             return match timeout(t, self.do_write_body_buf()).await {
                 Ok(res) => res,
-                Err(_) => Error::e_explain(WriteTimedout, format!("writing body, timeout: {t:?}")),
+                Err(_) => Err(Error::explain(WriteTimedout, format!("writing body, timeout: {t:?}")).into_down()),
             };
         }
         if self.body_write_buf.is_empty() {
@@ -1160,12 +1169,19 @@ impl HttpSession {
         writer.complete();
         self.body_write_buf.clear();
         if timed_out {
-            return Error::e_explain(WriteTimedout, "writing response body timed out");
+            return Err(
+                Error::explain(WriteTimedout, "writing response body timed out").into_down(),
+            );
         }
         if let Ok(Some(n)) = result {
             self.body_bytes_sent += n;
         }
-        result
+        // Anything the body writer hands back is a failure to write to *our* client,
+        // whichever shared machinery underneath produced it.
+        result.map_err(|mut e| {
+            e.as_down();
+            e
+        })
     }
 
     fn maybe_force_close_body_reader(&mut self) {
@@ -1183,15 +1199,27 @@ impl HttpSession {
         let mut writer = IdleWriter::new(&mut self.underlying_stream, &mut self.write_budget, self.write_timeout);
         let result: Result<Option<usize>> = async {
             let result = self.body_writer.finish(&mut writer).await?;
-            writer.flush().await.or_err(WriteError, "flushing body")?;
+            writer
+                .flush()
+                .await
+                .or_err(WriteError, "flushing body")
+                .map_err(|mut e| {
+                    e.as_down();
+                    e
+                })?;
             Ok(result)
         }.await;
         let timed_out = writer.timed_out();
         writer.complete();
         if timed_out {
-            return Error::e_explain(WriteTimedout, "finishing response body timed out");
+            return Err(
+                Error::explain(WriteTimedout, "finishing response body timed out").into_down(),
+            );
         }
-        let res = result?;
+        let res = result.map_err(|mut e| {
+            e.as_down();
+            e
+        })?;
 
         trace!(
             "finish body (response body writer), upgraded: {}",
@@ -1703,9 +1731,16 @@ impl HttpSession {
                     let timed_out = writer.timed_out();
                     writer.complete();
                     if timed_out {
-                        return Error::e_explain(WriteTimedout, "flushing response timed out");
+                        return Err(
+                            Error::explain(WriteTimedout, "flushing response timed out").into_down(),
+                        );
                     }
-                    result.or_err(WriteError, "flushing response")?;
+                    result
+                        .or_err(WriteError, "flushing response")
+                        .map_err(|mut e| {
+                            e.as_down();
+                            e
+                        })?;
                     return Err(e);
                 }
             }
@@ -1770,7 +1805,9 @@ impl HttpSession {
                 let timed_out = writer.timed_out();
                 writer.complete();
                 if timed_out {
-                    return Error::e_explain(WriteTimedout, "writing response task timed out");
+                    return Err(
+                        Error::explain(WriteTimedout, "writing response task timed out").into_down(),
+                    );
                 }
                 if let Some(n) = result.map_err(|e| e.into_down())? {
                     self.body_bytes_sent += n;
@@ -3160,8 +3197,13 @@ mod tests_stream {
             .await
             .unwrap();
         http_stream.body_write_buf = BytesMut::from(&b"abc"[..]);
-        let res = http_stream.write_body_buf().await;
-        assert_eq!(res.unwrap_err().etype(), &WriteTimedout);
+        let err = http_stream.write_body_buf().await.unwrap_err();
+        assert_eq!(err.etype(), &WriteTimedout);
+        assert_eq!(
+            err.esource(),
+            &pingora_error::ErrorSource::Downstream,
+            "a failure to write the response body is the client's direction"
+        );
     }
 
     #[tokio::test]
@@ -3675,9 +3717,13 @@ mod test_proxy_tasks {
         assert_eq!(http_stream.proxy_task_state.tasks.len(), 3);
 
         // Try to write all tasks - this should timeout while writing the second body chunk
-        let result = http_stream.write_proxy_tasks().await;
-        assert!(result.is_err());
-        assert_eq!(result.unwrap_err().etype(), &WriteTimedout);
+        let err = http_stream.write_proxy_tasks().await.unwrap_err();
+        assert_eq!(err.etype(), &WriteTimedout);
+        assert_eq!(
+            err.esource(),
+            &pingora_error::ErrorSource::Downstream,
+            "a stalled response task write is the client's direction"
+        );
 
         // With the refactored cancel-safe design:
         // - First task (header) was written successfully and removed from queue

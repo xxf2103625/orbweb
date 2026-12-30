@@ -120,15 +120,18 @@ ring**,第三方 target 的 debug 只写 stderr/journal —— 分块追踪本�
 while sending response to client`、`client terminated stream 1 with status 5 …` 全是 `[info]`),默认阈值
 `error` 之下那些行根本不落盘;留在 `[error]` 的是 `connect() failed … while connecting to upstream` 这类
 服务端能动手的事。orbweb 对应两处:① 代理最终错误由 `src/proxy.rs` 的 `suppress_error_log` 分流,方向按
-`ErrorSource` 判,`esource` 是 `Unset` 时再顺着错误的 context 用词判(`downstream_context`:h2 服务端的
-「while writing h2 response to downstream」那一排与 h1 服务端的「flushing response header」那一排都只
-`or_err` 不贴 `esource`,`Unset` 里既有真内部故障也有客户端撤流)。客户端撤流那一路降 `debug` 并加
-`(client side)` 前缀 —— 同一件事在访问行的 `err=` 那一格里本来就有,状态码也在,所以这一路默认不打;
-`Upstream`/`Internal` 留 `ERROR`。同一个方向在 `fail_to_proxy` 里还保住**已经决定要回的那个状态**:静态
-文件未命中先 `ctx.status = 404` 再写响应,写失败时访问行仍然记 404(以前记 500,站点计数因此白多一个
-5xx),并且不再对着已经断掉的流回第二条错误响应。认不出来的那一类是 h1 的 `"flushing body"`:这个词
-出站(`v1/server.rs`)与回源(`v1/client.rs`、`v1/body.rs`)都在用,认了会把真上游写失败降成 debug,
-所以宁可让它继续记 500;
+`ErrorSource` 判,而这个方向是在**源头**贴上去的:出站方向(朝客户端写)在 `vendor/pingora-core` 里
+造错误的时候就 `as_down()` / `into_down()` —— `protocols/http/v1/server.rs` 的写响应头、写响应体、
+flush、四类写超时,以及 `body_writer` 透传上来的那一路;`protocols/http/v2/server.rs` 的 h2 response、
+trailers、body 三处。回源方向(朝后端写)贴 `into_up()`(`v1/client.rs` 的请求头写/flush/体写超时、
+`v2/client.rs` 的空体写)。两侧共用的那台写机器(`v1/body.rs`、`v1/header.rs`)**不猜方向**,由调用它
+的 server / client 出口贴标签,所以 `"while writing body"`、`"flushing body"` 这种两侧同词的错误分得开
+「客户端读到一半走了」和「后端把请求体写死了」。客户端撤流那一路降 `debug` 并加 `(client side)` 前缀
+—— 同一件事在访问行的 `err=` 那一格里本来就有,状态码也在,所以这一路默认不打;`Upstream`/`Internal`
+留 `ERROR`。同一个方向在 `fail_to_proxy` 里还保住**已经决定要回的那个状态**(`downstream_error_code`):
+静态文件未命中先 `ctx.status = 404` 再写响应,写失败时访问行仍然记 404(以前记 500,站点计数因此白多
+一个 5xx),并且不再对着已经断掉的流回第二条错误响应;`ReadTimedout` 是还能回话的客户端,记 408 并且
+真把这条发出去;还没决定状态的客户端错误(坏请求行那类)照旧走状态表,活连接上真回 400。
 ② 监听阶段的握手失败(`services::listening` 的 `Downstream handshake error` / `Downstream handshake timeout`、
 `apps` 的 `H2 handshake error`)每事件 `debug`,每分钟每相位放行一条 `warn`(键 `tls:before` / `tls:after` /
 `tls:timeout` / `h2`,相位看句子里那句 `before|after the certificate callback`);同一段里的 `Accept() failed`、

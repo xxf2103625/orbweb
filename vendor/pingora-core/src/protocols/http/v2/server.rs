@@ -691,10 +691,17 @@ impl HttpSession {
 
         let resp = Response::from_parts(header.as_owned_parts(), ());
 
-        let body_writer = self.send_response.send_response(resp, end).or_err(
-            ErrorType::WriteError,
-            "while writing h2 response to downstream",
-        )?;
+        let body_writer = self
+            .send_response
+            .send_response(resp, end)
+            .or_err(
+                ErrorType::WriteError,
+                "while writing h2 response to downstream",
+            )
+            .map_err(|mut e| {
+                e.as_down();
+                e
+            })?;
 
         self.response_written = Some(header);
         self.send_response_body = Some(body_writer);
@@ -743,10 +750,16 @@ impl HttpSession {
                 "try to send trailers before header is sent",
             ));
         };
-        writer.send_trailers(trailers).or_err(
-            ErrorType::WriteError,
-            "while writing h2 response trailers to downstream",
-        )?;
+        writer
+            .send_trailers(trailers)
+            .or_err(
+                ErrorType::WriteError,
+                "while writing h2 response trailers to downstream",
+            )
+            .map_err(|mut e| {
+                e.as_down();
+                e
+            })?;
         // sending trailers closes the stream
         self.ended = true;
         Ok(())
@@ -771,10 +784,16 @@ impl HttpSession {
         }
         if let Some(writer) = self.send_response_body.as_mut() {
             // use an empty data frame to signal the end
-            writer.send_data("".into(), true).or_err(
-                ErrorType::WriteError,
-                "while writing h2 response body to downstream",
-            )?;
+            writer
+                .send_data("".into(), true)
+                .or_err(
+                    ErrorType::WriteError,
+                    "while writing h2 response body to downstream",
+                )
+                .map_err(|mut e| {
+                    e.as_down();
+                    e
+                })?;
             self.ended = true;
         };
         // else: the response header is not sent, do nothing now.

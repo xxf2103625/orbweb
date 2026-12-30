@@ -3310,3 +3310,61 @@ HEADERS,服务端 recv 侧在写响应之前就把连接判死了,走不到 `fai
 B 段)。所以没贴 esource 这一路靠单测按原样形状钉住(`Error::because(WriteError, "while writing h2
 response to downstream", …)`),加上部署机日志里那 7 条同类 ERROR 的原文。实测到的撤流路径报的是
 `Downstream H2Error … downstream error while idling`(贴了方向的),`logs_check` 现在钉的是它。
+
+## 6.125 方向贴到源头:vendor 的出站/回源写错误带上 `ErrorSource`,`src/proxy.rs` 不再猜用词
+
+6.124 那一版是按 context 的**用词**认方向的。词是两侧共用的:`"flushing body"` 出站(`v1/server.rs`)和
+回源(`v1/client.rs`)一模一样,认了就会把真上游写失败降成 debug,所以那一版故意留了洞(那个词继续记
+500)。这一版把方向贴到错误产生的地方 —— 仓库 `[patch.crates-io]`(`Cargo.toml:83-85`)把 `pingora-core`
+指到 `vendor/`,那些裸 `or_err` 就是我们自己的代码,没有比源头更准的位置,而且贴好之后
+`vendor/pingora-proxy` 里本来就依赖 `esource` 的几处判断(`proxy_h2.rs:344/626`、`proxy_trait.rs:643`)
+也一起受益。
+
+**vendor 改了什么**(`vendor/pingora-core/src/protocols/http/`):
+
+- `v1/server.rs` 出站 12 处:写响应头 + 它的超时、`serializing response header`、写响应体的两类超时
+  (`writing body, timeout: …`、`writing response body timed out`)、`flushing body`、
+  `finishing response body timed out`、`flushing response` + 它的超时、`writing response task timed out`;
+  再加 `body_writer` 透传的三个出口(`write_body`、`write_body_buf`、`finish_body`)—— 部署机上那两条
+  `err=" WriteError context: while writing body …"`(方向那格是空的)就是从 `write_body` 原样漏出去的。
+- `v2/server.rs` 三处:`while writing h2 response to downstream`、`…response trailers…`、`…response body…`。
+- `v1/client.rs` 四处 + `v2/client.rs` 一处(请求头写与超时、`flushing request header`、请求体写超时、
+  `flushing body`、h2 空体写)贴 `into_up()` / `as_up()`。
+- 两侧共用的写机器 `v1/body.rs`、`v1/header.rs` **不动**:它们不知道自己在给谁写,方向由调用方的出口贴。
+
+**`src/proxy.rs` 因此删掉启发式**:`downstream_context()`、`gone_mid_body()` 删除,`is_client_side()` 回到
+只认 `esource == Downstream`;`fail_to_proxy` 里「保住已决定的状态」那一段抽成纯函数
+`downstream_error_code(error, ctx.status)` —— 客户端方向且已决定状态 → 保住那个状态(静态未命中的 404
+既不记 500 也不记 0),`ReadTimedout` → 408 且真发出去,没决定状态 → `None` 交给状态表(活连接上的坏
+请求行仍真回 400)。
+
+**实测**(macOS debug 二进制,`tmp/goneprobe.sh`):
+
+| 场景 | 访问行 | ERROR |
+|---|---|---|
+| h1 读到一半断 | `200 131072 … err="Downstream WriteError context: while writing body …"` | 0 |
+| 黑洞读端 + `downstream_write_timeout: 2s` | `200 524288 rt=2.005 err="Downstream WriteTimedout context: writing response body timed out"`,12 s 后连接仍开着 | 0 |
+| 上传中途断 | 状态 0(什么都没回),源站收到 65431 / 4194304 字节 | — |
+
+6.124 那版里第一行场景还会先刷一条 `Fail to filter request: … status: 500` 的 ERROR,现在 0 条。链路
+取消(`tmp/cancelprobe.sh`,三种链路)不变:源站 `chunks=6 elapsed=1.24~1.25 BrokenPipeError`,甲的访问
+行 h1 `200 327680 rt=1.005` / h2 `200 327680 rt=1.004`,甲乙两边 ERROR 各 0 条。
+
+**部署机那 7 条**(`Fail to filter request:  WriteError context: while writing h2 response to downstream
+cause: user error: unexpected frame type, status: 500, GET /favicon.svg`)方向那格是空的,正是
+`v2/server.rs:694` 这一处;贴上 `as_down()` 后同一件事走客户端方向:访问行保住 404、ERROR 降 debug。
+这条仍未在本地复现(要的是「recv 侧判死连接之前先把响应写出去」那个时序,6.124 记过),依据是错误原文
+与这一处代码的对应关系;同形状的「h2 要一个不存在的文件」在容器里实测客户端 `404 (proto 2)`、访问行
+`404`、ERROR 0 条(`tmp/statusrepro.sh`)。
+
+**跑了什么**:macOS `cargo fmt --check` 干净、`cargo build --offline --locked --bin orbweb` 通过、
+`cargo test --offline --locked` **421 passed**(基线 420:删一条钉措辞的测试,加两条钉方向的)、
+`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` **0 warning**。vendor 的测试
+在工作区里跑不了(`package pingora-core cannot be tested because it requires dev-dependencies and is not
+a member of the workspace`),单独在 `vendor/pingora-core` 里 `cargo test --offline --lib protocols::http`
+**476 passed / 0 failed**;其中两条断言是新加的 —— `test_write_body_buf_write_timeout` 与
+`test_proxy_task_cancel_safety` 除了 etype 还钉 `esource() == Downstream`。Linux 容器 release 构建通过、
+`cargo test --bin orbweb -- --test-threads=1` **425 passed**(基线 424);夹具 `h2_check` 27/0、
+`logs_check` 105/0、`metrics_check` 61/0、`ai_check` 36/0。
+
+**没跑**:vendor 全量测试(只跑了 `protocols::http` 那 476 条);部署机(生产机,只读)。

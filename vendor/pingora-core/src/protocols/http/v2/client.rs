@@ -185,7 +185,7 @@ impl Http2Session {
         body_writer
             .send_data("".into(), true)
             .or_err(WriteError, "while writing empty h2 request body")
-            .map_err(|e| self.handle_err(e))?;
+            .map_err(|e| self.handle_err(e).into_up())?;
         self.ended = true;
         Ok(())
     }

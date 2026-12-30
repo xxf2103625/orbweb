@@ -141,14 +141,19 @@ impl HttpSession {
         .map_err(|e| match e.kind() {
             ErrorKind::TimedOut => {
                 Error::because(WriteTimedout, "while writing request headers (timeout)", e)
+                    .into_up()
             }
-            _ => Error::because(WriteError, "while writing request headers", e),
+            _ => Error::because(WriteError, "while writing request headers", e).into_up(),
         })?;
 
         self.underlying_stream
             .flush()
             .await
-            .or_err(WriteError, "flushing request header")?;
+            .or_err(WriteError, "flushing request header")
+            .map_err(|mut e| {
+                e.as_up();
+                e
+            })?;
 
         // write was successful
         self.request_written = Some(req);
@@ -175,7 +180,11 @@ impl HttpSession {
         match self.write_timeout {
             Some(t) => match timeout(t, self.do_write_body(buf)).await {
                 Ok(res) => res,
-                Err(_) => Error::e_explain(WriteTimedout, format!("writing body, timeout: {t:?}")),
+                Err(_) => Err(Error::explain(
+                    WriteTimedout,
+                    format!("writing body, timeout: {t:?}"),
+                )
+                .into_up()),
             },
             None => self.do_write_body(buf).await,
         }
@@ -195,7 +204,11 @@ impl HttpSession {
         self.underlying_stream
             .flush()
             .await
-            .or_err(WriteError, "flushing body")?;
+            .or_err(WriteError, "flushing body")
+            .map_err(|mut e| {
+                e.as_up();
+                e
+            })?;
 
         self.maybe_force_close_body_reader();
         Ok(res)
