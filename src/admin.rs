@@ -353,7 +353,14 @@ impl BackgroundService for AdminService {
 
 impl AdminService {
     async fn serve_tcp(&self, mut shutdown: ShutdownWatch) {
-        let Some(listener) = bind_waiting(&self.listen, self.bind_wait, &mut shutdown).await else {
+        let Some(listener) = take_listener(
+            &self.listen,
+            self.inherited_fd,
+            self.bind_wait,
+            &mut shutdown,
+        )
+        .await
+        else {
             // Logged by `bind_waiting`. A proxy that works beats an API that arrived late.
             return;
         };
