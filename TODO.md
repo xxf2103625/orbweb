@@ -297,6 +297,16 @@
   不做:带 `host` 标签的指标(基数由客户端决定,是自己给自己做放大)。
   验证:`format_text` 单测(有值 / 缺失成 `-` / 引号与控制字符转义 / 超长封顶),夹具新增一条「未知 Host 的 404 要把 `host=<那个串>` 记下来」,`docs/04` 的字段表(776 行那张)与 `clientsim/README.md` 的断言口径同步。
   不改代码期间的临时办法:明文口 `tcpdump -A tcp port 80` 直接看 `Host:`;443 上 Host 在 TLS 里,能看的是 ClientHello 的 **SNI**(与 Host 绝大多数时候一致)。
+- [ ] **已配置的名字不许落兜底,边缘自己答的错误要自带链路信息**。部署机实测:兜底站点今天共 **468** 条,全是 404(`listener=web` 462 条、`web-tls` 6 条)。代码里名字的选择是**按监听口**建的表(`reload.rs::table_in` 按 `listen_id` 取 `generation.tables[i]`,`router.rs::SiteTable::find` 走完 exact→wildcard→regex→`*` 才退 `default`),所以「域名对应服务却回兜底」只有三条路,逐条量过:
+  1. **名字只在别的监听口上被认领**。现网实例:apex `rust-doc.com` 不在任何 `server_names` 里(2026-12-29 从内容站点删掉的),打 80 → `404 site=catchall`,打 443 → **连接直接死(TLS alert,`curl` 得 `000`),连访问行都没有** —— 这一条比兜底更瞎。
+  2. **Host 缺失或就是 IP**(探针、直连 IP 的健康检查、扫描器、h1.0)。
+  3. **前置回源用了我们没配的名字**。
+  方案:
+  - `server.unknown_host_action: default-site | reject | redirect-https`,默认 `default-site`(现状不变)。`redirect-https` 的判据是「这个名字在**本服务**的其它监听口上被认领过,而那些口都是 TLS」→ 回 `301 https://$host$request_uri`,与整站 `redirect_https` 同形;`reject` 直接 404 且不进兜底站点(兜底站点是「谁都不认」的落点,不该替已配置的域名背 404)。
+  - 边缘自己生成的响应(400/401/404/429/431/502/503/504)一律带 **`X-Orbweb-Request-Id`**,访问行同位置加 `rid=`(全仓现在没有任何请求号:`request_id`/`x-request-id`/`rid=` 都搜不到,用户报一个 500 只能靠时间 + IP + UA 去猜是哪一行)。上游自己带 `X-Request-Id` 时不覆盖,我们的头另起名字。
+  - 未知名字的 404 正文里点名**客户端自己送的那个串**(`no site serves host=…`)—— 不是我们的内部信息,是对方送回来的,写死通用 404 才是把线索扔掉。
+  - TLS 侧补一条:`Downstream handshake error` 那行带上 **SNI**(现在只有 `TLSHandshakeFailure context: TLS accept() failed` + 地址),否则「443 上有人要一个我们没有的名字」在日志里是零条。
+  - **不改代码就能收口的一半**:SPA 的 `fallback: /index.html` 会把缺文件报成 **200 + HTML**(manju / rust-ws 都这么配,文档也写了「缺掉的文件也拿外壳」)。给 `/assets/` 这类前缀单独加一条 `match: prefix_stop` 的静态 location(不写 fallback),缺资源就是诚实的 404 —— 这是配置活,不用等代码。
 
 ## 7. 验证方案
 
