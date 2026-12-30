@@ -3718,3 +3718,24 @@ docs/04 的「往客户端写:慢客户端与黑洞读端」,docs/03 的键表�
 h2 120 个字段两格 + 不刷 ERROR),全量 macOS **111 passed / 0 failed**(从 101 长上来);Linux 容器
 release 构建 + `cargo test --offline --locked --release --bin orbweb -- --test-threads=1`
 **430 passed**(基线 429)、夹具全量 **111 passed / 0 failed**。**没跑**:部署机(生产机,只读)。
+
+## 6.135 部署机升到 `e0d8cae`:走 `systemctl restart`,不是 fd 交接
+
+生产机停在 `c21b435`,一次提上去 45 个提交。路径与两处口径:
+
+- **源码怎么过去**:部署机上 root 没有 GitHub 凭据(`git fetch` 报 access rights),所以本机
+  `git bundle create … c21b435..main`(530 KB)拷过去,`git fetch <bundle> main` + `git merge --ff-only`。
+- **`web/dist` 必须一起过去**:`ui` 是默认特性,`build.rs` 要求 `web/dist` 非空。部署机有 node/pnpm
+  但没有 `node_modules`,所以前端在**本机** `pnpm build` 之后 rsync 过去,再在部署机上
+  `cargo build --release --locked --offline`(5m39s,产物 27,891,712 字节)。
+- **为什么不是 `--upgrade`**:这台机上 `orbweb.socket` 是 active + enabled,监听口握在 systemd 手里,
+  而 `--upgrade` 在 socket unit 活跃时不可用(`deploy/orbweb.socket` 的说明)。反过来,`systemctl restart`
+  因为监听口不松手,不会开出「端口空了」那一档 —— 这正是装 socket unit 的理由。
+- **换件顺序**:`orbweb check` 用新件跑现网配置(9 站点 / 4 upstream / 2 监听口,valid)→ 旧件备份成
+  `orbweb.prev-<时间戳>` → `install -m 0755` 到 `/usr/local/bin/orbweb` → `systemctl restart`。回滚要把
+  备份**装回同名路径**再重启:接棒进程认的是 `/proc/<pid>/exe` 的文件名,拿备份名启动会被判成不同程序。
+
+**实测**:公网探针 5 条各 200 次采样,横跨重启前后,全部落在期望码上(301 / 404 / 200 / 200 / 000),
+**没有一条 000,没有一条 5xx**;`p443` 与 `pui` 在交接那一秒各有一条采样超过 1 s(那一格没出数,不
+是失败)。重启后 journald 里 warn 以上只有已知的 `audit logging is fail-open` 一条加 4 条公网 TLS
+握手失败(扫描噪声);访问行照常落盘,字段是新的 `listener= site= location= upstream=`。
