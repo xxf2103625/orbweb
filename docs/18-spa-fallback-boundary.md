@@ -1,113 +1,116 @@
-# SPA 回退的边界与 catchall 的介入入口(**方案,未实现**)
+# SPA 缺文件的边界,与 catchall 的介入入口
 
-两件要一起定的事,分开落:
+**2026-12-31 已实现**(`fallback_scope` + 访问行 `hostmatch=`)。这一篇留下的是「为什么这样划」与「当时的核实过程」,用法在 [03-config-reference.md](03-config-reference.md) 与 [04-features.md](04-features.md)。
 
-1. **catchall 只兜「域名/host 没配上」这件事,今天已经是真的** —— 代码里它只有一个介入入口。要做的是把这个不变量从文档里的一句话变成**类型里的形状 + 访问行里看得见的字段**,并加断言,免得以后长出第二个入口。
-2. **SPA 缺文件回 404 与 catchall 无关** —— 把缺文件变成 200 的是**同一个站点内**的 `fallback`(`try_files` 那一格),要改的是它的边界判定。
+两件一起定的事:
 
-本轮只出方案,不改代码。
+1. **catchall 只兜「域名/host 没配上」** —— 代码里它本来就只有一个介入入口;这一轮把它从文档里的一句话变成**上下文里的类型 + 访问行里看得见的字段**,并加断言,免得以后长出第二个入口。
+2. **SPA 缺文件回 404** —— 把缺文件变成 200 的是**同一个站点内**的 `fallback`(`try_files` 那一格),改的是它的边界判定,新增 `fallback_scope`。
 
 ## 1. catchall 的介入入口只有一个,而且就是 host 缺失
 
 | 环节 | 位置 | 事实 |
 | --- | --- | --- |
-| 选站点 | `src/router.rs:358-378` `SiteTable::find_match` | 顺序 exact → wildcard → regex → 名字写成 `*` → `default_site`。前三类命中返回 `NameMatch::Named`;**只有后两条**返回 `NameMatch::Default` |
-| 兜底判定 | `src/proxy.rs:700-741` | `catchall` 布尔**只**由 `NameMatch` 算出;`server.unknown_host_action` 三档(`default_site` / `reject` / `redirect_https`)全部作用在这一步 |
-| 归属落定 | `src/proxy.rs:745` `ctx.site = Some(site)` | 全仓仅此一处赋值(见 [04-features.md](04-features.md) 「域名分配」一节) |
-| 命中之后 | `src/router.rs:771-784` `RouteTree::default` | 每个站点自带根 location,`match_location` 不会空手而回;全仓没有 `error_page` / `intercept_errors` → **没有任何一步会回头重选站点** |
-| 静态缺文件 | `src/proxy.rs:2729` `Decision::NotFound => respond_error(session, 404, …)` | 404 由**这个站点**发,访问行是 `site=<该站点> location=<该 location>` |
+| 选站点 | `src/router.rs:358` `SiteTable::find_match` | 顺序 exact → wildcard → regex → 名字写成 `*` → `default_site`。前三类返回 `NameMatch::Named`;**只有后两条**返回 `NameMatch::Default` |
+| 兜底判定 | `src/proxy.rs:705-747` | `catchall` 布尔**只**由 `NameMatch` 算出;`server.unknown_host_action` 三档全部作用在这一步 |
+| 归属落定 | `src/proxy.rs:753` `ctx.site = Some(site)` | 全仓仅此一处赋值;`ctx.name_match` 就在它下面一行 |
+| 命中之后 | `src/router.rs:771` `RouteTree::default` | 每个站点自带根 location,`match_location` 不会空手而回;全仓没有 `error_page` / `intercept_errors` → **没有任何一步会回头重选站点** |
+| 静态缺文件 | `src/proxy.rs:2735` `Decision::NotFound => respond_error(session, 404, …)` | 404 由**这个站点**发,访问行是 `site=<该站点> hostmatch=name location=<该 location>` |
 
-**实测证据(部署机,只读)**:`/var/log/orbweb/rust_ws.log` 里唯一一行是探针请求 ——
+**实测证据(部署机,只读)**:`rust_ws` 的访问日志里那一行探针请求 ——
 
 ```
 "GET /assets/nope.js HTTP/2.0" 200 358 … listener=web-tls site=rust-ws location=/ upstream=- backend=-
 ```
 
-外壳是 `rust-ws` 自己按 `fallback` 发的(`site=rust-ws`,不是 `site=-`,也不是 catchall)。所以「缺文件被丢进兜底站点」这条路径**今天不存在**,不需要"关掉";要改的是 `fallback` 本身。
+外壳是 `rust-ws` 自己按 `fallback` 发的(`site=rust-ws`,不是 `site=-`,也不是兜底)。所以「缺文件被丢进兜底站点」这条路径**改之前就不存在**;要改的是 `fallback` 本身,而不是去关一个不存在的入口。
 
-顺带核实的一件事:静态 location 上配 `cache: true` 时,外壳**不进响应缓存** —— 本机实跑(`target/debug/orbweb`,静态站点 + `cache: true` + `fallback`),连打两次缺的 `/assets/app.js` 都是 `200 text/html` 且**一个 `X-Cache` 头都没有**,store 那条路没走。所以不存在「外壳被缓存住、真文件上线后还吐外壳」的额外风险,改完也不需要清缓存。
+顺带核实:静态 location 上配 `cache: true` 时,外壳**不进响应缓存** —— 本机实跑(静态站点 + `cache: true` + `fallback`),连打两次缺的 `/assets/app.js` 都是 `200 text/html` 且**一个 `X-Cache` 头都没有**,store 那条路没走。所以不存在「外壳被缓存住、真文件上线还吐外壳」的额外风险,改完也不需要清缓存。
 
-## 2. 源头治理:把「只兜 host 缺失」做实
+## 2. 这一轮把不变量做实了什么
 
-| 编号 | 做什么 | 为什么 |
+| 编号 | 做什么 | 结果 |
 | --- | --- | --- |
-| **S1** | `NameMatch` 现在算完就丢(`src/proxy.rs:741` 是 `let Some((site, _)) = matched`)。把它存进请求上下文,访问行加一个字段(写法见 §6 第 4 项),值 `name` / `catchall` | 「这一发是不是兜底接的」今天只能靠 `site=` 反推(得先知道兜底站点叫什么)。字段落地之后,「兜底有没有介入」在日志里直接可数,§5 的部署观察也靠它 |
-| **S2** | `check` 阶段 warn:兜底站点(`default_site: true` 或 `server_names: ["*"]`)配了 `fallback` | 兜底站点的职责是「没人认领的名字」,它再配一层 SPA 外壳,等于让任意未知 host 的任意深链都回 200 —— 那是把 host 层的兜底又往下延伸成路径层的兜底,正是这次要收的方向 |
-| **S3** | `unknown_host_action` 默认值不动 | 默认 `default_site`,没配兜底站点时边缘直接 `404 no site serves host=…`(`src/proxy.rs:742-745`),已经是最保守的形状 |
-| **S4** | 夹具钉住:已配置域名 + 缺文件 → `404` 且访问行 `site=<该站点>`、`hostmatch=name`;未知 host 三档仍由 `clientsim/cases/27-unknown-host-action.sh` 覆盖 | 防的是以后有人加「404 再给一次机会」这类二次兜底 —— 那才是真正会「把请求丢进兜底站点」的写法 |
+| **S1** | `NameMatch` 以前算完就丢,现在存进 `Ctx`,访问行加 `hostmatch=name|catchall|-`(text 与 JSON 各一份,JSON 从 23 键变 24 键) | **已做**。「这一发是不是兜底接的」从此在日志里直接可数 |
+| **S2** | 兜底站点(`default_site: true` 或 `server_names: ["*"]`)自己配了 `fallback` 时 `check` 出 warn | **不做**(2026-12-31 用户定:那是运维自己的选择) |
+| **S3** | `unknown_host_action` 默认值 | 不动。默认 `default_site`,没配兜底站点时边缘 `404 no site serves host=…`,已经是最保守的形状 |
+| **S4** | 夹具钉住:已配置域名 + 缺文件 → `404` 且访问行 `site=<该站点> hostmatch=name`;未知 host 三档 → `clientsim/cases/27` 加 `hostmatch` 断言 | **已做**(`tmp/m2_check.sh` 两条 + case 27 三条) |
 
-S1/S2 是行为可见的改动(日志多一个字段、`check` 多一条 warn),要一起进 §6 的决定。
+`hostmatch=-` 说的是「根本没有站点答这一发」:站点之前就被答掉(头块字节、头字段个数、ACME challenge),或 `unknown_host_action: reject` 在边缘拒了。
 
-## 3. SPA 缺文件回 404:边界划在哪
+## 3. `fallback_scope` 的边界划在哪
 
-### 3.1 判定规则(推荐)
-
-**看请求路径最后一段有没有扩展名。** 定义:去掉查询串后,最后一个 `/` 之后的字节段里存在一个**不在段首**的 `.` → 资源路径;资源路径缺文件 = 该站点直接 `404`,不吃外壳。
+**看请求路径最后一段有没有扩展名。** 定义:最后一个 `/` 之后的字节段里存在一个**不在段首**的 `.` → 资源路径;资源路径缺文件 = 该站点直接 `404`,不吃外壳。
 
 | 请求 | 判定 | 缺文件时的答复 |
 | --- | --- | --- |
-| `/assets/app-9f3c.js`、`/theme.css`、`/favicon.ico` | 资源 | **404**(今天:200 + HTML) |
+| `/assets/app-9f3c.js`、`/theme.css`、`/favicon.ico` | 资源 | **404**(改之前:200 + HTML) |
 | `/deep/route`、`/user/42`、`/blog/`、`/` | 路由 | 200 + 外壳(不变) |
 | `/v1.2/users` | 路由(点不在最后一段) | 200 + 外壳 |
 | `/.well-known/x`、`/.hidden` | 路由(点在段首) | 200 + 外壳 |
-| `/sub/`(目录无 index、未开 autoindex) | 路由(最后一段为空) | 200 + 外壳,与 nginx `try_files $uri $uri/ /index.html` 同 |
+| `/sub/`(目录无 `index`、未开 `autoindex`) | 路由(最后一段为空) | 200 + 外壳,与 nginx `try_files $uri $uri/ /index.html` 同 |
 | `/index.html` 自己缺失 | 资源 | 404(外壳不在就是没部署,不该再拿外壳盖) |
 
 三条刻意的取舍:
 
-- **不看 mime 表**。判定只看「有没有扩展名」,不看这个扩展名在不在 `server.mime_types` 里。否则改一张为了 `Content-Type` 的表会顺带改变路由语义(reload 之后某类深链从 200 变 404),一个键两个作用。
-- **不看文件内容**,也不用去猜:判定发生在 `open` 之前,常数时间、零分配。
-- **用解码后的字节**判:`/.%65` 之类编码点与 `decide` 现有的解码口径一致(`src/staticfile.rs:357` 起)。
+- **不看 mime 表**。只看「有没有扩展名」,不看这个扩展名在不在 `server.mime_types` 里 —— 否则改一张为了 `Content-Type` 的表会顺带改变路由语义(reload 之后某类深链从 200 变 404),一个键两个作用。
+- **不看文件内容**,判定发生在 `open` 之前:常数时间、零分配。
+- **用解码后的字节**判,与 `decide` 现有的解码口径一致(`%2e` 解码之后才算数)。
 
-### 3.2 配置形状
-
-`fallback` 的形状不动(字符串或链),新增一个 location 键:
+配置形状与校验:
 
 ```yaml
 - path: /
   root: /srv/app/dist
   index: [index.html]
   fallback: /index.html
-  fallback_scope: routes      # 默认 routes = 新行为;写 all = 旧行为(任何 miss 都吃外壳)
+  fallback_scope: routes      # 不写就是 routes;all = 旧行为
 ```
 
-- **默认 `routes`**,即行为变更:现网两条 `fallback: /index.html` 不改配置就得到「资源缺 = 404、深链 = 外壳」。
-- 逃生口是热加载的:出问题给那一条 location 写 `fallback_scope: all`,`POST /reload` 生效,**不需要回滚二进制**。
-- 校验:`fallback_scope` 配在没有 `fallback` 的 location → warn(这一格不起作用);取值不是 `routes`/`all` → error 点名(与 `unknown_host_action` 同一族 enum 的报错形状)。
+- 取值拼错当场 error:`sites[0].locations[0].fallback_scope: unknown variant \`asset\`, expected \`routes\` or \`all\``。
+- 配了 `fallback_scope` 而这一格没有 `fallback` → warn `has nothing to scope`。
+- 热加载键(跟着站点表换),不用重启。
 
-### 3.3 为什么不顺手把 nginx 的 `try_files` 做全
+**为什么不做成 nginx 的完整 `try_files`**:`=404` 在这边是 no-op(链天然以 404 收尾),`$uri/`(把请求路径当目录再试)是另一件事,不该混进这一格。`docs/04` 的 nginx 对照表已按这个口径改写。
 
-- `=404`:orbweb 的 `fallback` 链**天然以 404 收尾**(一个都不在就是 404),写它是 no-op。
-- `$uri/`(把请求路径当目录再试一次)是另一件事,和「资源该不该吃外壳」无关,不该混进这一格。
-- 结论:`docs/04-features.md` 的 nginx 对照表里那一行改成说明「链以 404 收尾,`=404` 无需写;缺的是 `$uri/`」,别让读者以为少了一个开关。
+## 4. 实现落点
 
-## 4. 改动面(逐项,给实现那一轮)
-
-| 文件 | 改什么 |
+| 文件 | 内容 |
 | --- | --- |
-| `src/config.rs` | `LocationConfig` 加 `fallback_scope`(serde default + enum,同 `unknown_host_action` 的写法);校验两条(warn 无 `fallback` 的、error 非法值);`structural_parts` 不涉及(热加载键) |
-| `src/router.rs:670` | `StaticSite` 构造带上新字段 |
-| `src/staticfile.rs` | `StaticSite` 加一个布尔;`decide()` 在进 `fallback_decision`(`:412`、`:428`)之前先判资源路径;`resolve_cache` 不用动(miss 与 fallback 本来就不缓存) |
-| `src/proxy.rs` | S1:`Ctx` 存 `NameMatch`;访问行组装(`:1745` 附近)加字段 |
-| 单测(会翻脸) | `src/staticfile.rs:1716` 那条循环里含 `/assets/missing.css`,新默认下要拆成两条(资源 → `NotFound`,深链 → 外壳);`fallback_chain_*`、`fallback_never_shadows_*`、`switching_root_*` 用的都是无扩展名路径,不受影响 |
-| 夹具(会翻脸) | `tmp/m2_check.sh:988` 「a missing file falls back too(nginx try_files 的同一条代价)」——`/theme.css` 要改成断言 404;`:983-1008` 其余各条(`/deep/route`、`/chain/deep`、`/nochain/deep`、`/%2e%2e%2fetc/passwd`、`/sub`、etag 相等、POST 405)都在无扩展名路径上,不变 |
-| 夹具(新增) | `tmp/m2_check.sh`:缺 `.js` → 404、缺 `.js` 在 `fallback_scope: all` 的站点 → 200 外壳、`/user/ye.min` 这类带点深链 → 404(把代价写死在测试里);`clientsim`:S4 那条访问行断言 |
-| 文档 | `docs/03`(`fallback` 行改口径 + 新键行 + 报错表两行)、`docs/04`(§SPA 回退整段、:298 那条「给资源单独一条 location」改成「默认就不会吃」、§域名分配加一句、访问行字段表加一行、:870 的 `try_files` 行)、`docs/17` 配置指南、`conf/full-example.yaml:229`、`conf/conf.d/example.yaml:150-156` 的注释(那条「资源单独一条 location」的建议降级为可选) |
-| WORKLOG | 新节:判定规则、翻脸的断言、现网观察口径 |
+| `src/config.rs` | `FallbackScope` enum(`routes`/`all`,默认 `routes`)+ `LocationConfig::fallback_scope`(`Option`,所以能分辨「没写」与「写了 routes」)+ `routes_only()` + warn 校验 + 单测 `the_fallback_scope_reads_two_ways_and_rejects_the_rest` |
+| `src/router.rs:682` | `build_static` 把 `fallback_scope.unwrap_or_default().routes_only()` 交给 `StaticSite` |
+| `src/staticfile.rs` | `StaticSite::fallback_routes_only`;`looks_like_asset()`(只看形状);`fallback_decision(.., asset)` 在 `asset && routes_only` 时直接 `NotFound`;单测 `only_a_dot_inside_the_last_segment_makes_a_path_look_like_a_file` |
+| `src/proxy.rs` | `Ctx::name_match` + 访问行 `hostmatch` |
+| `src/logging.rs` | `AccessFields::hostmatch`、text 与 JSON 两份、字段顺序表 |
+| 夹具 | `tmp/m2.yaml`(spa 站点加一条 `/legacy/` 用 `all`)、`tmp/m2_check.sh`(资源 404、带点深链 404、段首点/非末段点吃外壳、`all` 吃外壳、`check` 那条 warn、`hostmatch` 两条)、`clientsim/cases/27`(三档的 `hostmatch`) |
 
 ## 5. 兼容性与上线顺序
 
-- **唯一的行为变更**:带扩展名的 miss 从 `200 + 外壳` 变成 `404`。状态码、`ETag`、gzip、访问日志的 `status` 都跟着变正 —— 今天浏览器拿到 200 的 HTML 去当脚本解析,控制台只有 `Unexpected token '<'`,排障要一个个猜。
-- **带点的客户端路由**会从 200 变 404(`/user/ye.min`、`/v1/files.txt` 这类)。风险**无法从现有日志量化**:部署机上 `manju.log` 38 行、`rust_ws.log` 1 行(还是探针),没有样本量。
-- 建议顺序:
-  1. 本机 + 测试机复跑(`tmp/m2_check.sh`、`clientsim/harness.sh`);
-  2. 部署机先给两条 location 显式写 `fallback_scope: all` 再升级二进制 → 行为与今天**完全一致**;
-  3. 逐站去掉 `all` 并 reload,观察访问行:新增的 `404` 里有没有本该是深链的路径(有 → 那一条写回 `all`,或把资源目录拆成单独 location)。
+- **唯一的行为变更**:带扩展名的 miss 从 `200 + 外壳` 变成 `404`。浏览器控制台从 `Unexpected token '<'` 变成一条指名道姓的 404;搜索引擎不再把缺页当 200 收。
+- **带点的客户端路由**(`/user/ye.min`)会从 200 变 404。风险**无法从现有日志量化**:部署机上这两个 SPA 站点的访问日志只有 38 行与 1 行(且那条是探针),没有样本量。
+- 上线顺序(部署机两条 `fallback: /index.html` 尚未动,等用户说部署):
+  1. 先给两条 location 显式写 `fallback_scope: all` 再升级二进制 → 行为与今天**完全一致**;
+  2. 逐站去掉 `all` 并 reload,看访问行新增的 `404` 里有没有本该是深链的路径(有 → 那一条写回 `all`);
+  3. 回滚不需要动二进制:`fallback_scope: all` 热加载即回旧行为。
 
-## 6. 要你定的五项
+## 6. 决定记录(2026-12-31 用户答复)
 
-1. **判定规则**:扩展名(推荐)/ 显式前缀列表(`fallback_except: [/assets/]`)/ 看 mime 表。
-2. **默认值**:新行为 `routes`(推荐,现网零配置即修好)/ 旧行为 `all`(等于现网不改动,只在文档里劝)。
-3. **键名与形状**:`fallback_scope: routes|all`(推荐)/ 把 `fallback` 做成映射(`{to: /index.html, scope: routes}`)。
-4. **访问行加不加字段**(S1):加了才可数,但这是**日志格式变更** —— 外部采集与现有 grep 习惯要跟着改。
-5. **S2 要不要做**:兜底站点配 `fallback` 时 `check` 出 warn。
+| 项 | 决定 |
+| --- | --- |
+| 判定规则 | 扩展名(不是前缀列表,也不是看 mime 表) |
+| 默认值 | 新行为 `routes`(现网两条不改配置即修好) |
+| 键名与形状 | `fallback_scope: routes|all`,`fallback` 形状不动 |
+| 访问行加字段 | 加(`hostmatch=`),接受这是日志格式变更 |
+| 兜底站点配 `fallback` 要不要 warn | 不 warn |
+
+## 7. 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo fmt -- --check` | 干净 |
+| `cargo clippy --offline --locked --all-targets --all-features -- -D warnings` | 0 warning |
+| `cargo test --offline --locked` | **440 passed / 0 failed**(改前 438,新增两条) |
+| `tmp/m2_check.sh` | **335 passed / 1 failed** —— 唯一那条是既有的「多区间也是,而且每一段都在」(与本轮无关,已记 TODO) |
+| `clientsim/harness.sh` | 见 WORKLOG 6.143 |
+| Linux 容器 release 复跑 | **没跑** |
+| 部署机 | **没动**(两条 `fallback` 配置原样) |

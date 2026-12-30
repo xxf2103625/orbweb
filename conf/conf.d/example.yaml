@@ -148,9 +148,12 @@ sites:
 
       # SPA: a path under this prefix that names no file gets the entry file, so
       # a deep link like /app/users/42 renders the app instead of 404ing. Real
-      # files still win, and a missing file falls back too -- that is why the
-      # asset prefix above has its own location without a `fallback`, so a
-      # missing .css stays a 404 instead of returning HTML with a 200.
+      # files still win. A path that *looks* like a file (last segment has a dot
+      # that is not at its start) does not get the shell: a missing .css is a 404,
+      # not 200 + HTML -- `fallback_scope: routes`, the default. The asset prefix
+      # above keeps its own location only for its own headers now; and a site
+      # whose client-side routes contain dots (/user/ye.min) opts back into
+      # nginx's behaviour with `fallback_scope: all`.
       - path: /app/
         root: htdocs
         fallback: /index.html

@@ -37,6 +37,7 @@ assert_match "边缘作答的响应带 16 位十六进制的号" "$rid_hdr" '^[0
 assert_eq "头里的号就是访问行里的号" "$rid_hdr" "$rid_line"
 assert_match "访问行记着客户端送的名字" "$(access "$U27")" " host=h2\.demo\.local "
 assert_eq "没有站点可记:site=-" "$(afield "$U27" site)" "-"
+assert_eq "也没有兜底接手:hostmatch=-" "$(afield "$U27" hostmatch)" "-"
 
 # ---- 已配置的名字落在本口兜底上:三档在这里分开 ----
 # `demo.local` 只在明文口 h1 上服务;TLS 口的 edge-tls 是 default_site,所以在 TLS 口上打它
@@ -56,8 +57,10 @@ fi
 if ! wait_access "$U27B" 6; then bad "兜底那一发没留访问行"; fi
 if [[ "$ACTION" == "reject" ]]; then
   assert_eq "reject 之下没有站点可记" "$(afield "$U27B" site)" "-"
+  assert_eq "reject 之下也没有兜底接手" "$(afield "$U27B" hostmatch)" "-"
 else
   assert_eq "其余档仍由兜底站点接走" "$(afield "$U27B" site)" "edge-tls"
+  assert_eq "访问行说得出这是兜底接的,不是域名自己命中的" "$(afield "$U27B" hostmatch)" "catchall"
 fi
 
 # ---- 透传的上游响应不带这个号 ----

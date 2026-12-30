@@ -956,6 +956,10 @@ pub struct LocationConfig {
     /// Each is absolute and relative to the same base as `index` (`/index.html` is
     /// `<root>/index.html`); none of them existing is the plain 404. See [`LocationConfig::index`].
     pub fallback: Option<Fallback>,
+    /// Which misses the entry file may answer: `routes` (the default) keeps it off paths that look
+    /// like a file, `all` is nginx's `try_files` where every miss gets the shell. Only read when
+    /// `fallback` is configured. See [`FallbackScope`].
+    pub fallback_scope: Option<FallbackScope>,
     /// Plaintext requests that land in *this* location get `301 https://$host$request_uri`; the
     /// rest of the site is served normally. The site-wide key is the same rule for every path --
     /// this is for the site that wants TLS on the app and plaintext on one path beside it.
@@ -1040,6 +1044,7 @@ impl Default for LocationConfig {
             autoindex: false,
             index: vec!["index.html".into(), "index.htm".into()],
             fallback: None,
+            fallback_scope: None,
             redirect_https: false,
             rewrite: None,
             max_body_size: None,
@@ -1074,6 +1079,31 @@ impl Fallback {
             Fallback::One(one) => std::slice::from_ref(one),
             Fallback::Chain(chain) => chain,
         }
+    }
+}
+
+/// Which misses a `fallback` entry file is allowed to answer.
+///
+/// The boundary is the shape of the path, never its bytes on disk: a path whose last segment carries
+/// a dot that is not at the segment start (`/assets/app-9f3c.js`, `/favicon.ico`) is a client asking
+/// for a file, and a missing file is a 404 -- not a 200 full of HTML that the browser then tries to
+/// parse as a script. Everything else (deep links, directories, `/.well-known/x`, `/v1.2/users`) is
+/// a route, and the shell is the right answer for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackScope {
+    /// Only route-shaped misses get the entry file; a missing file 404s from this site.
+    #[default]
+    Routes,
+    /// Every miss gets the entry file -- nginx's `try_files $uri $uri/ /index.html` exactly, kept for
+    /// the sites whose client-side routes contain dots (`/user/ye.min`).
+    All,
+}
+
+impl FallbackScope {
+    /// Whether asset-shaped misses are kept away from the entry file.
+    pub fn routes_only(self) -> bool {
+        matches!(self, FallbackScope::Routes)
     }
 }
 
@@ -2820,6 +2850,16 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                     "{at}: no `index` file and `autoindex` off, directory requests will 404"
                 ));
             }
+            if loc.fallback_scope.is_some()
+                && loc
+                    .fallback
+                    .as_ref()
+                    .is_none_or(|f| f.candidates().is_empty())
+            {
+                warnings.push(format!(
+                    "{at}: `fallback_scope` has nothing to scope -- this location has no `fallback`"
+                ));
+            }
             if let Some(fallback) = &loc.fallback {
                 if !files {
                     errors.push(format!("{at}: `fallback` needs `root` or `alias`"));
@@ -3659,6 +3699,43 @@ sites:
             err.contains("redirect_https") && err.contains("reject"),
             "{err}"
         );
+    }
+
+    /// `fallback_scope` 两个取值都写得出来,不写 = `None`(等价默认那一档 `routes`)。拼错必须当场
+    /// 报错:这一项决定「缺掉的资源文件是 404 还是外壳」,拼错一个字母若静默退回默认,线上就是
+    /// 缺文件悄悄 200 —— 正是这一格要修掉的行为。
+    #[test]
+    fn the_fallback_scope_reads_two_ways_and_rejects_the_rest() {
+        let parse = |raw: &str| serde_yaml_ng::from_str::<LocationConfig>(raw);
+        assert_eq!(
+            parse("path: /\n").unwrap().fallback_scope,
+            None,
+            "不写等于默认那一档"
+        );
+        assert!(
+            FallbackScope::default().routes_only(),
+            "默认必须是 routes:现网那两条 `fallback: /index.html` 不改配置就要拿到新行为"
+        );
+        assert!(
+            parse("path: /\nfallback_scope: routes\n")
+                .unwrap()
+                .fallback_scope
+                .expect("routes")
+                .routes_only(),
+            "routes 是资源缺了 404"
+        );
+        assert!(
+            !parse("path: /\nfallback_scope: all\n")
+                .unwrap()
+                .fallback_scope
+                .expect("all")
+                .routes_only(),
+            "all 是旧的 try_files:任何 miss 都吃外壳"
+        );
+        let err = parse("path: /\nfallback_scope: asset\n")
+            .expect_err("`asset` is not one of the two")
+            .to_string();
+        assert!(err.contains("routes") && err.contains("all"), "{err}");
     }
 
     #[test]

@@ -679,6 +679,8 @@ fn build_static(lc: &LocationConfig, mime: &Arc<MimeTable>) -> Option<StaticSite
             .flat_map(|chain| chain.candidates())
             .map(|rel| PathBuf::from(rel.trim_start_matches('/')))
             .collect(),
+        // 没写 `fallback_scope` 就是默认那一档:资源缺了 404,深链才吃外壳。
+        fallback_routes_only: lc.fallback_scope.unwrap_or_default().routes_only(),
         resolve_cache: ResolveCache::default(),
         header_cache: Default::default(),
         mime: Arc::clone(mime),

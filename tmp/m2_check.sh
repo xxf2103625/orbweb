@@ -985,8 +985,16 @@ want "fallback answers a deep link with the entry file" \
   "$(req spa.test /deep/route | tail -n +2)" '<h1>root index</h1>'
 want "a real file is never shadowed by the fallback" "$(status spa.test /data.txt)" "200"
 want "a real file keeps its own body" "$(req spa.test /data.txt | tail -n +2)" "$(cat tmp/web/data.txt)"
-want "a missing file falls back too (nginx try_files 的同一条代价)" \
-  "$(req spa.test /theme.css | tail -n +2)" '<h1>root index</h1>'
+# `fallback_scope` 的默认那一档:看着像要一个文件的 miss 就是这个站点的 404,不再拿外壳顶上去。
+# 改这条之前,`/theme.css` 缺了回的是 200 + HTML,浏览器控制台只有 `Unexpected token '<'`。
+want "a missing asset 404s instead of wearing the shell" "$(status spa.test /theme.css)" "404"
+hasnt "the missing asset answer is not HTML" "$(req spa.test /theme.css | tail -n +2)" '<h1>root index</h1>'
+want "a dotted deep link pays the same price (the cost of the rule)" "$(status spa.test /user/ye.min)" "404"
+want "a dot at the segment start is still a route" "$(req spa.test /.well-known/x | tail -n +2)" '<h1>root index</h1>'
+want "a dot outside the last segment is still a route" "$(req spa.test /v1.2/users | tail -n +2)" '<h1>root index</h1>'
+want "fallback_scope: all keeps nginx's try_files (every miss gets the shell)" \
+  "$(req spa.test /legacy/missing.js | tail -n +2)" '<h1>root index</h1>'
+want "…and its deep links too" "$(req spa.test /legacy/deep | tail -n +2)" '<h1>root index</h1>'
 want "a location without fallback still 404s" "$(status spa.test /assets/nope.css)" "404"
 want "a fallback chain hands over to the link that exists" \
   "$(req spa.test /chain/deep | tail -n +2)" '<h1>root index</h1>'
@@ -1006,6 +1014,19 @@ want "a directory without its slash still redirects" \
 want "the fallback answer carries the entry file's own etag" \
   "$(hdrs spa.test /deep/route | grep '^etag:')" "$(hdrs spa.test / | grep '^etag:')"
 want "the fallback answer is a 200, not a 404 with a body" "$(status spa.test /deep/route)" "200"
+# `fallback_scope` 单写在一格不发外壳的 location 上,`check` 要说这一格没东西可管。
+cat > tmp/bad19.yaml <<YAML
+listen: [{id: web, addr: "127.0.0.1:18499"}]
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - {path: /, root: $PWD/tmp/web, fallback_scope: all}
+YAML
+$BIN check -c tmp/bad19.yaml 2>&1 | grep -q 'has nothing to scope' \
+  && ok "check warns when fallback_scope has no fallback to scope" \
+  || bad "check warns when fallback_scope has no fallback to scope" "$($BIN check -c tmp/bad19.yaml 2>&1 | grep -i fallback | head -2)"
 
 # --- decoded-path guard ------------------------------------------------------
 want "guard location matches the encoded path" "$(status guard.test /%61dmin/secret.txt)" "403"
@@ -1020,6 +1041,15 @@ has "json line has the status" "$(head -1 tmp/access.log)" '"status"'
 grep -q '"status":403' tmp/access.log && ok "403 logged" || bad "403 logged" "$(grep -c 403 tmp/access.log)"
 grep -q '"site":"static"' tmp/access.log && ok "static requests logged" || bad "static requests logged" "no static lines"
 grep -q '"site":"both"' tmp/access.log && ok "rate-before-auth site logs" || bad "rate-before-auth site logs" "no both lines"
+# `hostmatch=` 说的是「这一发是不是兜底站点接的」:域名自己命中的 = name,兜底接的 = catchall。
+# 没有它,`site=<兜底站点>` 的 404 与「域名根本没人配」的 404 在日志里长得一样。
+status spa.test /deep/route >/dev/null
+status nosuch-host.test / >/dev/null
+sleep 1.2
+grep -q '"host":"spa.test","hostmatch":"name"' tmp/access.log \
+  && ok "已配置域名的请求记 hostmatch=name" || bad "已配置域名的请求记 hostmatch=name" "$(grep -o '"host":"spa[^,]*,"hostmatch":"[^"]*"' tmp/access.log | tail -1)"
+grep -q '"host":"nosuch-host.test","hostmatch":"catchall","client":"[^"]*","site":"fallback"' tmp/access.log \
+  && ok "没配上的域名由兜底接手,记 hostmatch=catchall" || bad "没配上的域名由兜底接手,记 hostmatch=catchall" "$(grep -o '"host":"nosuch[^,]*,"hostmatch":"[^"]*"' tmp/access.log | tail -1)"
 grep -q 'server.error_log only takes effect with daemon' tmp/run.log \
   && ok "error_log in the foreground is reported" || bad "error_log in the foreground is reported" "no warning"
 grep -q 'server.user/server.group only take effect with daemon' tmp/run.log \

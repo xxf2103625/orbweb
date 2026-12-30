@@ -89,6 +89,16 @@ pub struct AccessFields<'a> {
     /// from exactly this, so a line reading `site=catchall` says nothing without it -- every
     /// unmatched name would otherwise look like every other 404.
     pub host: &'a str,
+    /// Whether the client's name reached a site of its own: `name` (an exact, wildcard or regex
+    /// `server_names` entry matched), `catchall` (this listener's `default_site`, or a site named
+    /// `*`, took it), or `-` when no site answered at all -- answered before the lookup (header
+    /// limits, ACME challenge) or refused at the edge by `unknown_host_action: reject`.
+    ///
+    /// The catchall's whole job is "a name nobody configured", so this is what tells a 404 from the
+    /// site that owns the domain apart from a 404 handed to the catchall: without it a line reading
+    /// `site=catchall` and one reading `site=catchall` because the name was never configured look
+    /// identical, and "did the fallback site get involved?" is not answerable from the log.
+    pub hostmatch: &'static str,
     pub site: &'a str,
     /// Matched location pattern.
     pub location: &'a str,
@@ -182,7 +192,7 @@ fn push_kv_oneshot(dst: &mut String, key: &str, value: &str) {
 }
 
 /// `[time] client - user "METHOD path proto" status sent "referer" "ua"`, then a `key=value`
-/// tail (`rid= raw_target= listener= host= site= location= upstream= backend= rt= ut= recv=
+/// tail (`rid= raw_target= listener= host= hostmatch= site= location= upstream= backend= rt= ut= recv=
 /// attempts=`, plus `err="…"` when the request failed). `raw_target=` is only there when
 /// normalisation changed the target. One line, no trailing newline; the timestamp is taken here,
 /// i.e. when the request finished.
@@ -227,6 +237,7 @@ fn text_line(f: &AccessFields<'_>, clock: bool) -> String {
     // Next to the entrance it came through: this is the name the client asked for, and the site
     // two fields later is what we made of it.
     push_kv_oneshot(&mut line, "host", f.host);
+    push_kv(&mut line, "hostmatch", f.hostmatch);
     push_kv(&mut line, "site", f.site);
     push_kv_oneshot(&mut line, "location", f.location);
     push_kv(&mut line, "upstream", f.upstream);
@@ -285,7 +296,7 @@ pub fn format_json(f: &AccessFields<'_>) -> String {
     }
 }
 
-/// [`AccessFields`] as the twenty-three-key object, written as it is walked.
+/// [`AccessFields`] as the twenty-four-key object, written as it is walked.
 struct Line<'a>(&'a AccessFields<'a>);
 
 impl serde::Serialize for Line<'_> {
@@ -293,13 +304,14 @@ impl serde::Serialize for Line<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
         let f = self.0;
-        let mut map = serializer.serialize_map(Some(23))?;
+        let mut map = serializer.serialize_map(Some(24))?;
         map.serialize_entry("time", &Local::now().to_rfc3339())?;
         // The id is a number here too, but a shipper maps it as text: 16 hex digits never overflow
         // and never lose leading zeroes.
         map.serialize_entry("rid", &format!("{:016x}", f.rid))?;
         map.serialize_entry("listener", f.listener)?;
         map.serialize_entry("host", f.host)?;
+        map.serialize_entry("hostmatch", f.hostmatch)?;
         map.serialize_entry("client", f.client)?;
         map.serialize_entry("site", f.site)?;
         map.serialize_entry("location", f.location)?;
@@ -982,6 +994,7 @@ mod tests {
             listener: "http",
             client: "203.0.113.7:52134",
             host: "example.com",
+            hostmatch: "name",
             site: "example.com",
             location: "/api",
             method: "GET",
@@ -1034,7 +1047,7 @@ mod tests {
     fn the_requested_host_is_logged_and_escaped() {
         let text = line(LogFormat::Text, &fields());
         assert!(
-            text.contains(" listener=http host=example.com site=example.com "),
+            text.contains(" listener=http host=example.com hostmatch=name site=example.com "),
             "{text}"
         );
         let json: Value = serde_json::from_str(&line(LogFormat::Json, &fields())).expect("json");
@@ -1043,15 +1056,22 @@ mod tests {
         // 没有 Host 也没有绝对 URI:一个 `-`,行仍然完整。
         let mut f = fields();
         f.host = "-";
+        f.hostmatch = "catchall";
         f.site = "catchall";
         let text = line(LogFormat::Text, &f);
-        assert!(text.contains(" host=- site=catchall "), "{text}");
+        assert!(
+            text.contains(" host=- hostmatch=catchall site=catchall "),
+            "{text}"
+        );
 
         // 转义按字符来:CR 与 LF 各自变成两行的可见形式,引号前面加反斜杠。
         f.host = "a\r\nb\"c";
         let text = line(LogFormat::Text, &f);
         assert!(!text.contains("\r\n"), "{text}");
-        assert!(text.contains(r#" host=a\r\nb\"c site=catchall "#), "{text}");
+        assert!(
+            text.contains(r#" host=a\r\nb\"c hostmatch=catchall site=catchall "#),
+            "{text}"
+        );
     }
 
     /// 名字与 location 里的空格写成 `\x20`:空格是这一行的分隔符,原样写出去会把后面每一格都往后挪
@@ -1062,7 +1082,10 @@ mod tests {
         spaced.host = "a b";
         spaced.location = "/sub dir/";
         let line = format_text(&spaced);
-        assert!(line.contains(r" host=a\x20b site="), "raw: {line}");
+        assert!(
+            line.contains(r" host=a\x20b hostmatch=name site="),
+            "raw: {line}"
+        );
         assert!(
             line.contains(r" location=/sub\x20dir/ upstream="),
             "raw: {line}"
@@ -1123,7 +1146,7 @@ mod tests {
             rest,
             "203.0.113.7:52134 - bob \"GET /api/v1/items?page=2 HTTP/1.1\" 200 1234 \
              \"https://example.com/\" \"curl/8.0\" rid=0123456789abcdef listener=http \
-             host=example.com site=example.com location=/api \
+             host=example.com hostmatch=name site=example.com location=/api \
              upstream=api backend=10.0.0.2:8080 rt=0.123 ut=0.100 recv=42 attempts=2"
         );
         assert!(!line.ends_with('\n'));
@@ -1201,6 +1224,7 @@ mod tests {
         assert_eq!(want_str("listener"), "http");
         assert_eq!(want_str("client"), "203.0.113.7:52134");
         assert_eq!(want_str("site"), "example.com");
+        assert_eq!(want_str("hostmatch"), "name");
         assert_eq!(want_str("location"), "/api");
         assert_eq!(want_str("method"), "GET");
         assert_eq!(want_str("path"), "/api/v1/items?page=2");
@@ -1213,7 +1237,7 @@ mod tests {
         assert_eq!(entry["err"], Value::Null);
         let time = want_str("time");
         chrono::DateTime::parse_from_rfc3339(time).expect("time is RFC 3339 with an offset");
-        assert_eq!(entry.len(), 23);
+        assert_eq!(entry.len(), 24);
 
         // The keys come out in the order the field table in `docs/04-features.md` lists them, not
         // in the order a `Map` sorts them into, so the line read left to right matches the table an
@@ -1224,6 +1248,7 @@ mod tests {
             "rid",
             "listener",
             "host",
+            "hostmatch",
             "client",
             "site",
             "location",

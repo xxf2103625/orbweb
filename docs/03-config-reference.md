@@ -351,7 +351,8 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `alias` | 路径 | 未配 | 与 `root` 互斥;不能配 `match: regex`(正则没有可替换的前缀) | 热加载 |
 | `autoindex` | bool | `false` | 必须有 `root` 或 `alias` | 热加载 |
 | `index` | 字符串列表 | `["index.html", "index.htm"]` | 清空且 `autoindex: false` → warn(目录请求必然 404) | 热加载 |
-| `fallback` | 路径或列表 | 未配 | 静态 location 的 `try_files`:请求没有落上任何文件时改发这个入口文件(深链 `/deep/route` 拿到 SPA 外壳)。也可以给一个列表,按写下的顺序逐级试,第一个存在的文件答复(`[/en/index.html, /index.html]`)。每一项都必须以 `/` 开头、相对 `root`/`alias`、不含 `.`/`..` 或空段(否则 error,报错点名是哪一项);没有 `root`/`alias` → error;空列表 → error;根在而**一个都不在** → warn。顺序 `index` → `autoindex` → `fallback`,整条链只走一遍,不递归 | 热加载 |
+| `fallback` | 路径或列表 | 未配 | 静态 location 的 `try_files`:请求没有落上任何文件时改发这个入口文件(深链 `/deep/route` 拿到 SPA 外壳)。也可以给一个列表,按写下的顺序逐级试,第一个存在的文件答复(`[/en/index.html, /index.html]`)。每一项都必须以 `/` 开头、相对 `root`/`alias`、不含 `.`/`..` 或空段(否则 error,报错点名是哪一项);没有 `root`/`alias` → error;空列表 → error;根在而**一个都不在** → warn。顺序 `index` → `autoindex` → `fallback`,整条链只走一遍,不递归。**哪些 miss 才有资格吃这个外壳**见下一行 | 热加载 |
+| `fallback_scope` | `routes` / `all` | `routes` | 外壳发给哪一类 miss。`routes`(默认):最后一个 `/` 之后那一段里带「不在段首的点」的路径算资源(`/assets/app.js`、`/favicon.ico`),缺了由这个站点直接 `404`;深链、目录、`/.well-known/x`、`/v1.2/users` 照旧吃外壳。`all` = nginx 的 `try_files` 原样,任何 miss 都吃外壳(客户端路由里带点的站点用它)。取值拼错 → error(报错列出两个取值);配了这一格但没有 `fallback` → warn(没东西可管)。见 [04-features.md](04-features.md) 的「SPA 回退」 | 热加载 |
 | `rewrite` | 字符串 或 映射 | 未配 | 字符串 = 内部重写;映射 = `{to, status}` 跳转。目标非空且 `/` 开头或含 `://`;内部重写含 `://` → error;`status` 只能 301/302/303/307/308;相对目标 → warn | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 用站点值 | `parse_byte_size`;`0` = 解除站点上限;查法同站点级 | 热加载 |
 | `min_send_rate` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限。**键名借自 nginx `limit_rate`,口径不是它**:它把「单次往客户端写」的期限算成 `max(本次字节, 速率)/速率` 秒(下限 1s),而每一次有进展的写之后预算重置 —— 压的是「卡住写」那一段,不是整条响应按 `已发字节/速率` 结算。**响应塞得进内核发送缓冲时一次都不卡写,它就不触发。**只作用于 HTTP/1:h2 那边 pingora 不实现,但 h2 有流控,写立刻停住,`server.downstream_write_timeout` 已构成期限。口径与实测见 [04-features.md](04-features.md) 的「往客户端写:慢客户端与黑洞读端」 | 热加载 |
@@ -643,6 +644,7 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | `autoindex` 没有 `root`/`alias` | ``site `app` location #3: `autoindex` needs `root` or `alias` `` |
 | `fallback` 形状不对 | ``site `app` location #3: `fallback` must be an absolute path inside the base without `.`, `..` or empty segments (got `../outside.html`)``(一条链里逐环查,`got` 里是那一环) |
 | `fallback` 是空列表 | ``site `app` location #2: `fallback` is an empty list, there is nothing to fall back to`` |
+| `fallback_scope` 取值拼错 | ``sites[0].locations[0].fallback_scope: unknown variant `asset`, expected `routes` or `all` at line 7 column 73``(它是普通 enum 不是 `untagged`,所以点名到键路径与实际取值,见本文「报错形状」的口径) |
 | `fallback` 配在不发文件的 location | ``site `app` location #1: `fallback` needs `root` or `alias` `` |
 | `cache.default_ttl` > `cache.max_ttl` | ``site `app` location #1: `cache.default_ttl` 7200s exceeds `cache.max_ttl` 3600s, entries will live at most the shorter of the two`` |
 | `alias` 配 `match: regex` | ``site `app` location #3: `alias` cannot be used with `match: regex`, the matched pattern is not a prefix to replace; use `root` `` |
@@ -715,6 +717,7 @@ warning 不拦启动,`check` 也照样退出 0,但每一条都意味着「配置
 | `auto_tls` 站点在 HTTP-01 下没有明文 listener | ``site `app`: `auto_tls` needs one plain (non-TLS) listener for the HTTP-01 validation, and every listener it names terminates TLS`` |
 | `fallback` 指的入口文件不在(根在) | ``site `app` location #0: `fallback` `/var/www/dist/index.html` is not a file, every miss here will still 404`` |
 | `fallback` 一条链一个都不在(根在) | ``site `app` location #1: no `fallback` file exists, every miss here will still 404: /var/www/dist/de/index.html, /var/www/dist/index.html``(链里缺几环是常态,只有全缺才说) |
+| `fallback_scope` 配在没有 `fallback` 的 location | ``site `app` location #2: `fallback_scope` has nothing to scope -- this location has no `fallback` `` |
 | `redirect_https` 的站点没挂明文 listener | ``site `app`: `redirect_https` has nothing to redirect: every listener it names terminates TLS, so no plaintext request ever reaches this site`` |
 | `redirect_https` 的 location 所在站点没挂明文 listener | ``site `app` location #0: `redirect_https` has nothing to redirect: every listener the site names terminates TLS, so no plaintext request ever reaches this location`` |
 | `ai_proxy` 两个密钥字段都不写(透传模式) | ``site `ai` location #0 `ai_proxy`: no `client_api_key_env`, so the client's own `Authorization` is handed to the upstream and this location does not restrict who may use it`` |

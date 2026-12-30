@@ -17,7 +17,7 @@ cd web && pnpm lint              # oxlint
 # 脚本跑起来生成的东西不入库:配置(`m2.yaml`、`m3-live.yaml`、`*.last-good/`、`*.d/`)、日志、
 # `.out`、`.png`、htpasswd、生成的 web 根与证书
 # 每行后面的条数是**某一次实测**的快照,功能一加就会漂;要对数字,以 WORKLOG.md 最近一条为准
-./tmp/m2_check.sh                # 端到端:327 项 curl 断言,约 90 秒
+./tmp/m2_check.sh                # 端到端:336 项 curl 断言,约 90 秒
 ./tmp/cache_check.sh             # 响应缓存:173 项断言,约 70 秒
 ./tmp/watch_check.sh             # 配置 watcher:31 项断言(Linux 与 macOS 各 31),约 70 秒
 ./tmp/m3_check.sh                # Admin API、浏览器登录、运行时改后端、站点增删改与启停、页面挂在自己的站点后面:353 项断言,约 3 分钟

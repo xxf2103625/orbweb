@@ -9,12 +9,13 @@
 - **兜底是这一步的结果,不是路径或状态码的退路**。命中站点之后,后面任何一步失败都不回头重选:每个站点自带根 location(`router.rs:773`),`match_location` 不会空手而回;全仓没有 `error_page` / `intercept_errors`(命中 0 行),上游回的 4xx/5xx 原样透传。所以已配置的域名,它对应的服务回 `404` 也好回 `500` 也好,访问行仍然是 `site=<那个站点>`,并带 `upstream=` / `backend=`。路径要到 `:781` 才第一次被看,与归属无关。
 - **站点之前那三步答的请求根本没有站点** —— 头块字节 `:631`、头字段个数 `:647`、ACME challenge `:664`(challenge 走在站点之前,所以不会被任何站点的 429/401/301/404 挡掉)。它们的访问行是 `site=- location=-` 且落全局 `access.log`(见「访问日志」)。这不是「落到了兜底」,是**还没走到分配那一步**。
 - **没配兜底站点时不存在 catchall**:`find_match` 返回 `None` → 边缘直接 `404`(`:743`),`site=-`,正文点名客户端送的那个串(`no site serves host=…`)。
+- **兜底只有一个介入入口,就是「这个名字在本口没人配」**:`SiteTable::find_match`(`src/router.rs:358`)按 exact → wildcard → regex → 名字 `*` → `default_site` 走,前三类算「名字自己命中」,只有后两条算「兜底接走」;这个区分存进请求上下文,访问行的 `hostmatch=name|catchall|-` 写的就是它(上面那条「不回头重选」是它的另一面)。以后要加「404 再给一次机会」这类二次兜底,得先越过这一格 —— 别加。
 - **只有「按 host 选不中」这一种落法**,`server.unknown_host_action` 就是为它准备的三档答法(取值与校验见 [03-config-reference.md](03-config-reference.md)):
   | 档 | 谁答 | 访问行 |
   | --- | --- | --- |
-  | `default_site`(默认) | 本口的兜底站点;本口没配兜底就边缘回 404 | `site=<兜底站点>` / `site=-` |
-  | `reject` | 边缘直接 404,正文 `no site serves host=<客户端送的名字>` | `site=- upstream=-` |
-  | `redirect_https` | 这个名字在**别的监听口**上被认领且那些口**全是 TLS** → 边缘 `301 https://$host$request_uri`;否则退回 `default_site` | `site=-` / `site=<兜底站点>` |
+  | `default_site`(默认) | 本口的兜底站点;本口没配兜底就边缘回 404 | `site=<兜底站点> hostmatch=catchall` / `site=- hostmatch=-` |
+  | `reject` | 边缘直接 404,正文 `no site serves host=<客户端送的名字>` | `site=- hostmatch=- upstream=-` |
+  | `redirect_https` | 这个名字在**别的监听口**上被认领且那些口**全是 TLS** → 边缘 `301 https://$host$request_uri`;否则退回 `default_site` | `site=- hostmatch=-`(301)/ `site=<兜底站点> hostmatch=catchall` |
 
   判据是**按提问的监听口**算的:同一个名字在 `:80` 与 `:443` 都服务时,对 `:80` 它是「别处也服务」(不重定向,否则绕圈),对 `:443` 它是「按名字命中」(根本不走这一档)。正则 `server_names` 也算认领。请求本来就在 TLS 上时永不重定向。
 
@@ -278,28 +279,41 @@ sites:
 
 ### SPA 回退:`fallback`
 
-`fallback: /index.html` 就是 `try_files $uri $uri/ /index.html` 里 SPA 真正需要的那一格:静态 location 在运行期发现「这个路径没有落上任何文件」(文件不存在,或目录里没有 `index`),就改发根目录下的入口文件,答复是 **200** 加上入口文件自己的 `ETag`/`Content-Type`。
+`fallback: /index.html` 就是 `try_files $uri $uri/ /index.html` 里 SPA 真正需要的那一格:静态 location 在运行期发现「这个路径没有落上任何文件」(文件不存在,或目录里没有 `index`),就改发根目录下的入口文件,答复是 **200** 加上入口文件自己的 `ETag`/`Content-Type`。**哪些 miss 才有这个待遇**由 `fallback_scope` 划,默认只发给「不像要一个文件」的路径,见下。
 
 它也可以是一条**列表**,那就是 `try_files` 的逐级试:`fallback: [/en/index.html, /index.html]` 先试 `/en/index.html`,不在就交给 `/index.html`,第一个存在的文件答复;一个都不在才是原来的 404。多页站、按语言分入口的站、想要占位图的资源目录用的是同一格 —— 顺序就是写下来的顺序,不是「谁存在谁先」。
 
 ```yaml
 locations:
-  - path: /assets/
-    root: /srv/app/dist          # 没有 fallback:缺掉的前端资源还是 404,不会被外壳顶替
   - path: /
     root: /srv/app/dist
     fallback: /index.html
+    fallback_scope: routes       # 不写就是这个默认:缺掉的资源文件 404,深链才吃外壳
 ```
 
 规则:相对同一个 `root`/`alias`,只试一次(入口文件自己不在就是原来的 404,不递归),排在 `index` 与 `autoindex` 之后;`index`/`autoindex` 给出的答复不会被它顶掉,真实文件永远优先。回落到哪个路径**不进解析缓存** —— 文件后来落盘,同一个请求路径要立刻是自己的。
 
-三条要认的:
+`fallback_scope` 划的是「什么样的 miss 才算路由」,只看**路径形状**,不看磁盘也不看 mime 表:最后一个 `/` 之后那一段里有一个**不在段首的点**,就是客户端在要一个文件,缺了由这个站点直接 **404**,不发外壳。
 
-- **缺掉的文件也会回外壳**。`/theme.css` 没有这个文件 → 200 加 HTML,和 nginx `try_files` 一模一样;不想让资源吃外壳,就给资源单独一条没有 `fallback` 的 location(上面 `/assets/` 那条)。
+| 请求 | 判定 | 缺文件时的答复 |
+| --- | --- | --- |
+| `/assets/app-9f3c.js`、`/theme.css`、`/favicon.ico` | 资源 | **404**(2026-12-31 之前:200 + HTML) |
+| `/deep/route`、`/user/42`、`/blog/`、`/` | 路由 | 200 + 外壳 |
+| `/v1.2/users` | 路由(点不在最后一段) | 200 + 外壳 |
+| `/.well-known/x`、`/.hidden` | 路由(点在段首) | 200 + 外壳 |
+| `/sub/`(目录无 `index`、未开 `autoindex`) | 路由(最后一段为空) | 200 + 外壳 |
+
+- **为什么默认要改**:浏览器拿到 200 的 HTML 当脚本解析,控制台只有 `Uncaught SyntaxError: Unexpected token '<'`,状态码里根本没有 404 这回事 —— 一个没部署上去的 `.js` 与一个正常页面在日志里长得一样,排障只能一个个猜。
+- **代价**:客户端路由里带点的深链(`/user/ye.min` 这种)会从 200 变 404。这一格给整条 location 写 `fallback_scope: all` 就回到旧行为(nginx 的 `try_files` 原样:任何 miss 都吃外壳),热加载生效,不必回滚二进制。
+- 不想让某一类路径吃外壳又不想整条 location 改回去,仍然可以用老办法:给资源单独一条不带 `fallback` 的 location(前缀更长,优先级更高)。
+
+要认的还有三条:
+
 - **被拒绝的路径不回落**:`.`/`..` 段是明确拒绝(见上面的路径解析),不是「没找到」,照样 404;`POST` 照样 405;不带斜杠的目录照样先 301。
 - 深链拿到的是外壳的字节,搜索引擎与 `curl` 看到的都是同一份 HTML —— 要 SSR/预渲染得换别的办法。
+- **外壳不进响应缓存**:静态 location 上配 `cache: true` 也不会把外壳按缺资源的 URL 存住(实测两次都无 `X-Cache` 头),真文件上线后不需要清缓存。
 
-在此之前只能拿 location 优先级近似:把「看起来像前端路由」的路径先内部重写到入口文件,让它落回静态 location。
+`fallback` 出现之前只能拿 location 优先级近似,用的正是同一条规则 —— 没有点号的路径当前端路由,先内部重写到入口文件,再让它落回静态 location:
 
 ```yaml
 locations:
@@ -310,7 +324,7 @@ locations:
     root: /srv/app/dist
 ```
 
-`rewrite` 之后会重做整个站点的 location 匹配(`index.html` 有点号,不再命中上面那条),于是落到静态 location,`/index.html` 被真正读出来。代价两条,都要认:
+`rewrite` 之后会重做整个站点的 location 匹配(`index.html` 有点号,不再命中上面那条),于是落到静态 location,`/index.html` 被真正读出来。代价两条,都要认(这两条 `fallback` + `fallback_scope` 都没有,所以别再这么写):
 
 - **根目录下没有扩展名的真实文件会被当成路由**(比如 `/LICENSE`、`/nginx`),拿不到文件本体 —— 静态 location 是 `prefix`,优先级低于 `regex`,没法「先试文件、找不到再回退」。
 - `/foo/` 命中不了 `/foo/index.html`:重写把路径整个换掉了,不像 `try_files` 那样逐级试。目录本身仍然能开(请求带斜杠会先走 `index` 查找,见上),丢掉的是「路由路径恰好也是个目录」那种结构。
@@ -776,7 +790,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 ### text 格式
 
 ```text
-[2026-12-23 10:11:12 +0800] 203.0.113.7:52413 - alice "GET /a?b=1 HTTP/1.1" 200 1043 "https://ref/" "curl/8.9" rid=0123456789abcdef listener=web host=app.example.com site=app location=/api upstream=app backend=10.0.0.11:8080 rt=0.014 ut=0.011 recv=17 attempts=1
+[2026-12-23 10:11:12 +0800] 203.0.113.7:52413 - alice "GET /a?b=1 HTTP/1.1" 200 1043 "https://ref/" "curl/8.9" rid=0123456789abcdef listener=web host=app.example.com hostmatch=name site=app location=/api upstream=app backend=10.0.0.11:8080 rt=0.014 ut=0.011 recv=17 attempts=1
 ```
 
 **时间在最前面,而且写成 `2026-12-23 10:11:12 +0800`**,这两处是这一行偏离 nginx `combined` 的地方:JSON 格式的第一个键也是 `time`(RFC 3339,同样是年月日在前),两种格式同一个口径;而日志文件是按时间读、`tail`、`sort` 的,时间打头之后 `cut -d' ' -f1-3` 和裸 `sort` 都不用先算字段位置,月份名也不用去查那张只有英文的表。其余前段仍是 `combined` 的形状,后段是 `key=value` 尾巴:
@@ -795,6 +809,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `raw_target=` | **只在归一化改过请求路径时出现**:客户端原样发的 `path?query`(`//admin`、`/%2e/admin` 这类)。正文里引号那一格是归一化之后、rewrite 之前的形式,那才是门禁、文件映射与后端真正读到的;这一格保留原样,免得排障时看不见客户端到底发了什么 |
 | `listener=` | listener 的 `id` |
 | `host=` | **客户端要的那个名字**:`Host` 头原值(h2 没有 `Host` 时取绝对 URI 的 authority),不折叠大小写、不去端口,超过 253 字节截断;两者都没有是 `-`。站点是按它选的,所以 `site=catchall` 只有配上这一列才知道是谁要的。值里的**空格写成 `\x20`** —— `Host: a b` 是合法报文,而空格是这一行的分隔符,原样写出去会把后面每一格都往后挪一位 |
+| `hostmatch=` | 站点是**怎么**选中的:`name` = `server_names` 里 exact/wildcard/regex 命中;`catchall` = 本口的 `default_site`(或名字写成 `*` 的站点)接走;`-` = 根本没有站点答这一发(站点之前就被答掉,或 `unknown_host_action: reject` 在边缘拒了)。兜底站点的职责是「没人认领的名字」,所以「已配置的域名自己回了 404」与「这个名字根本没人配」必须分得开 —— 光看 `site=` 分不开 |
 | `site=` | 站点名,未命中站点是 `-` |
 | `location=` | 生效 location 的 `path`(**配置里的模式本身**,不是命中后的路径),未选是 `-`;与 `host=` 同一条:空格写成 `\x20`,配置里写 `path: /sub dir/` 也不会多占一列 |
 | `upstream=` | upstream 组名,没走上游是 `-` |
@@ -809,7 +824,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 
 ### JSON 格式
 
-一个对象,无缩进,固定 23 个键;可选字段缺失时是 `null`(每行形状一致,便于采集端建映射)。
+一个对象,无缩进,固定 24 个键;可选字段缺失时是 `null`(每行形状一致,便于采集端建映射)。
 
 | 键 | 类型 | 含义 |
 | --- | --- | --- |
@@ -867,7 +882,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `stale-if-error` | 已实现 | 上游报错时按窗口发过期体,`X-Cache: STALE`;上游的 `Cache-Control` 优先,location 的 `cache.stale_if_error` 兜底,`must-revalidate`/`proxy-revalidate`/`s-maxage` 关掉它。见响应缓存一节 |
 | `Vary` 变体键 | 已实现 | location 用 `cache.vary` 声明它按哪些请求头分档:声明齐了才存带 `Vary` 的响应,键里带上这些头的取值,同一 URL 的各变体互不覆盖;`Vary: *` 与没覆盖到的字段仍不存。见响应缓存一节 |
 | 按站点配证书路径 | 已实现 | `sites[].tls: {cert, key}` 把一个站点自己的证按 `server_names` 装进 SNI 仓库,热加载跟着换、撤掉就收回;`listen.tls.cert/key` 退回它该有的角色(这个地址的默认那一份)。已有证书也可以按 `server.auto_tls.dir` 的目录形态预置,区别是续期归谁,见 [08-tls-acme.md](08-tls-acme.md) |
-| `try_files` | 候选列表有了,`$uri/` 与 `=404` 没有 | `fallback: /index.html` 或 `fallback: [/en/index.html, /index.html]`:文件没落上就按顺序试候选(顺序 `index` → `autoindex` → `fallback`),见静态文件一节。没有的是 nginx 的 `$uri/`(把请求路径当目录再试)与 `=404`/`@named` 那两种收尾 |
+| `try_files` | 候选列表有了,`$uri/` 没有(`=404` 不需要写) | `fallback: /index.html` 或 `fallback: [/en/index.html, /index.html]`:文件没落上就按顺序试候选(顺序 `index` → `autoindex` → `fallback`),见「SPA 回退」一节。`fallback_scope: routes`(默认)比 nginx 严:资源路径缺文件回 404,`fallback_scope: all` 才是 nginx 那条 `try_files`。没有的是 nginx 的 `$uri/`(把请求路径当目录再试)与 `@named` 收尾 —— `=404` 在这里是**链的默认收尾**,一个候选都不在就是 404,写它等于不写 |
 | location 级超时 | 已实现 | `connect_timeout`/`read_timeout`/`write_timeout` 写在 location 上就盖过 upstream 的那一份,没写的仍用 upstream 的;`0s` 被 `check` 拒,写在 `return`/静态 location 上 warn(不会被花掉)。见 [03-config-reference.md](03-config-reference.md) 的 location 表 |
 | scheme / 协议条件 | 整站与按路径都有 | 站点级 `redirect_https: true` 顶掉「明文/TLS 两个站点各写一遍」;location 级同名的键只管落进那条 location 的明文请求,按路径挑跳转不必再拆站点,见 rewrite 一节。别的「仅当…」条件(按方法、按头)仍没有 |
 | OCSP stapling | M4 | 取决于 TLS 后端能力 |

@@ -227,6 +227,7 @@ sites:
         index: [index.html, index.htm]  # 目录请求依次试这些文件
         autoindex: false                # 都没有时是否列目录
         fallback: /index.html           # 找不到文件时改发这个(要真实存在)
+        fallback_scope: routes          # routes(默认)= 只有「不像要一个文件」的 miss 吃外壳,缺的 .js/.css 直接 404;all = 任何 miss 都吃(nginx try_files)
         response_headers:
           Cache-Control: "public, max-age=86400"
 

@@ -275,6 +275,9 @@ pub struct Ctx {
     /// itself, in the client's `X-Orbweb-Request-Id`. See [`next_rid`].
     rid: u64,
     site: Option<Arc<Site>>,
+    /// How the site was picked: the client's name matched, or this listener's catchall took it.
+    /// `None` means the request was answered before the lookup ran (header limits, ACME challenge).
+    name_match: Option<NameMatch>,
     location: Option<usize>,
     group: Option<Arc<UpstreamView>>,
     runtime: Option<Arc<RuntimeGeneration>>,
@@ -338,6 +341,7 @@ impl Default for Ctx {
         Ctx {
             rid: 0,
             site: None,
+            name_match: None,
             location: None,
             group: None,
             runtime: None,
@@ -741,12 +745,13 @@ impl ProxyHttp for Orbweb {
                 }
             }
         }
-        let Some((site, _)) = matched else {
+        let Some((site, name_match)) = matched else {
             ctx.status = 404;
             respond_no_site(session, &host, ctx.rid).await?;
             return Ok(true);
         };
         ctx.site = Some(site.clone());
+        ctx.name_match = Some(name_match);
 
         // Who the request is *from*, settled before anything can act on it. Behind a proxy named
         // in `real_ip_from` that is the address the proxy forwarded, not the proxy itself;
@@ -1753,6 +1758,11 @@ impl ProxyHttp for Orbweb {
             client: &client,
             host: &host,
             site: ctx.site.as_ref().map(|s| s.name.as_ref()).unwrap_or("-"),
+            hostmatch: match ctx.name_match {
+                Some(NameMatch::Named) => "name",
+                Some(NameMatch::Default) => "catchall",
+                None => "-",
+            },
             location: ctx
                 .location
                 .and_then(|i| ctx.site.as_ref().map(|s| s.locations[i].path.as_str()))

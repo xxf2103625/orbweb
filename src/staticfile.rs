@@ -43,6 +43,14 @@ pub struct StaticSite {
     /// and only once through the list: 请求没命中文件时按顺序试的那几个名字,空 = 不回落。
     /// 见 [`Self::fallback_decision`]。
     pub fallback: Vec<PathBuf>,
+    /// 外壳只发给「像路由」的 miss(`fallback_scope: routes`,默认这一档)。
+    ///
+    /// `true` 时,最后一段带「不在段首的点」的路径(`/assets/app-9f3c.js`、`/favicon.ico`)缺了就是
+    /// 这个站点的 404,不发给入口文件 —— 浏览器拿 200 的 HTML 当脚本解析,控制台只会说
+    /// `Unexpected token '<'`,而状态码里根本没有 404 这回事。`false` 是 nginx 的
+    /// `try_files $uri $uri/ /index.html`:任何 miss 都吃外壳,留给客户端路由里带点的站点。
+    /// 判定只看路径形状,不看磁盘、不看 mime 表,见 [`Self::looks_like_asset`]。
+    pub fallback_routes_only: bool,
     /// 这个 location 的「请求路径 → 磁盘上的哪个文件」缓存,见 [`ResolveCache`]。
     pub resolve_cache: ResolveCache,
     /// 同一个文件的响应头排版,见 [`HeaderTemplate`]。
@@ -409,7 +417,7 @@ impl StaticSite {
         }
 
         let Some(meta) = inside(base_canon, &path) else {
-            return self.fallback_decision(base, base_canon);
+            return self.fallback_decision(base, base_canon, Self::looks_like_asset(tail));
         };
         let resolved = if !meta.is_dir {
             Resolved::Serve(path)
@@ -425,7 +433,9 @@ impl StaticSite {
             // 目录里没有 index、也没开 autoindex,或者干脆没有这个路径:能回落就回落。
             // 两种答案都不进缓存 —— 新建出来的文件或 index.html 要立刻看得见,
             // 而「回落到的那个文件」记在请求路径名下就会把它盖住。
-            return self.fallback_decision(base, base_canon);
+            // 走到这里的路径必带尾斜杠(`.`/`..` 与无斜杠的目录各有自己的答复),最后一段是空的,
+            // `looks_like_asset` 恒为假 —— 传进去只为把规则写全。
+            return self.fallback_decision(base, base_canon, Self::looks_like_asset(tail));
         };
         self.resolve_cache.put(resolve_key, resolved.clone());
         resolved.into_decision(req.path)
@@ -435,7 +445,13 @@ impl StaticSite {
     ///
     /// 一条链也不递归(回落到的文件自己不会再回落一次)。逃出门外(`.`/`..`)与不是 GET/HEAD
     /// 的请求不走这里:前者是 orbweb 明确拒绝的路径,后者 nginx 也一样回 405。
-    fn fallback_decision(&self, base: &Path, base_canon: &Path) -> Decision {
+    ///
+    /// `asset` 是调用方从请求路径算出来的「这一段像不像要一个文件」;`fallback_routes_only` 为真时
+    /// 它直接就是 404,连链都不试。
+    fn fallback_decision(&self, base: &Path, base_canon: &Path, asset: bool) -> Decision {
+        if asset && self.fallback_routes_only {
+            return Decision::NotFound;
+        }
         for rel in &self.fallback {
             let path = base.join(rel);
             if let Some(meta) = inside(base_canon, &path)
@@ -445,6 +461,20 @@ impl StaticSite {
             }
         }
         Decision::NotFound
+    }
+
+    /// 「这个路径看起来是要一个文件」:`/` 之后那一段里有一个不在段首的点。
+    ///
+    /// 只看形状,不看磁盘也不看 mime 表:改一张为了 `Content-Type` 的表不该顺带改变路由语义。
+    /// 段首的点不算 —— `/.well-known/x`、`/.hidden` 是路由或隐藏文件,不是 `name.ext`;
+    /// `/v1.2/users` 的点不在最后一段,也不算。尾斜杠的目录最后一段为空,还是路由。
+    /// 传进来的是解码后的字节,所以编码过的点(`%2e`)解码之后才算数。
+    fn looks_like_asset(tail: &[u8]) -> bool {
+        let last = match tail.iter().rposition(|byte| *byte == b'/') {
+            Some(at) => &tail[at + 1..],
+            None => tail,
+        };
+        !last.starts_with(b".") && last.contains(&b'.')
     }
 
     /// 这份字节的响应头排版:命中就用,对不上(文件换了)就重排并顶掉旧的。
@@ -1311,6 +1341,8 @@ mod tests {
             autoindex,
             index: indexed(index),
             fallback: Vec::new(),
+            // 生产默认那一档:`fallback_scope` 不写就是资源缺了 404。
+            fallback_routes_only: true,
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1441,6 +1473,7 @@ mod tests {
             autoindex: false,
             index: Vec::new(),
             fallback: Vec::new(),
+            fallback_routes_only: true,
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1479,6 +1512,7 @@ mod tests {
             autoindex: false,
             index: Vec::new(),
             fallback: Vec::new(),
+            fallback_routes_only: true,
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1536,6 +1570,7 @@ mod tests {
             autoindex: true,
             index: Vec::new(),
             fallback: Vec::new(),
+            fallback_routes_only: true,
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1660,6 +1695,7 @@ mod tests {
             autoindex: true,
             index: indexed(&index),
             fallback: Vec::new(),
+            fallback_routes_only: true,
             resolve_cache: ResolveCache::default(),
             header_cache: Default::default(),
             mime: MimeTable::builtin_arc(),
@@ -1712,10 +1748,34 @@ mod tests {
             fallback: vec![PathBuf::from("index.html")],
             ..site_at(&sandbox.dir, false, &["index.html"])
         };
-        // 深链与缺掉的文件都落到入口文件,存在的文件仍然优先。
-        for path in ["/deep/route", "/assets/missing.css", "/empty/"] {
+        // 深链与空目录落到入口文件,存在的文件仍然优先。
+        for path in ["/deep/route", "/empty/"] {
             assert!(
                 matches!(&site.decide("/x", &request(path, &none)), Decision::Serve { path: hit } if *hit == entry),
+                "{path}"
+            );
+        }
+        // 默认那一档:看着像要一个文件的 miss 不吃外壳,就是这个站点的 404。
+        for path in [
+            "/assets/missing.css",
+            "/theme.css",
+            "/favicon.ico",
+            "/user/ye.min",
+        ] {
+            assert!(
+                matches!(site.decide("/x", &request(path, &none)), Decision::NotFound),
+                "{path} must 404, not wear the shell"
+            );
+        }
+        // `fallback_scope: all` 是旧行为:任何 miss 都吃外壳(nginx 的 try_files 原样)。
+        let everything = StaticSite {
+            fallback: vec![PathBuf::from("index.html")],
+            fallback_routes_only: false,
+            ..site_at(&sandbox.dir, false, &["index.html"])
+        };
+        for path in ["/assets/missing.css", "/user/ye.min"] {
+            assert!(
+                matches!(&everything.decide("/x", &request(path, &none)), Decision::Serve { path: hit } if *hit == entry),
                 "{path}"
             );
         }
@@ -1776,7 +1836,7 @@ mod tests {
             fallback: vec![PathBuf::from("de/index.html"), PathBuf::from("index.html")],
             ..site_at(&sandbox.dir, false, &["index.html"])
         };
-        for path in ["/de/deep", "/assets/missing.css", "/empty/"] {
+        for path in ["/de/deep", "/empty/"] {
             assert!(
                 matches!(&second.decide("/x", &request(path, &none)), Decision::Serve { path: hit } if *hit == shared),
                 "{path}"
@@ -1793,6 +1853,32 @@ mod tests {
         ));
     }
 
+    /// 边界只看最后一段:段首的点不算,点不在最后一段也不算,尾斜杠的目录还是路由。
+    #[test]
+    fn only_a_dot_inside_the_last_segment_makes_a_path_look_like_a_file() {
+        for path in [
+            "/assets/app-9f3c.js",
+            "/theme.CSS",
+            "/favicon.ico",
+            "/a.b/c.d",
+            "/%65.x",
+        ] {
+            assert!(StaticSite::looks_like_asset(path.as_bytes()), "{path}");
+        }
+        for path in [
+            "/",
+            "/deep/route",
+            "/sub/",
+            "/.well-known/acme-challenge/tok",
+            "/.hidden",
+            "/v1.2/users",
+            "/a.b/c",
+            "",
+        ] {
+            assert!(!StaticSite::looks_like_asset(path.as_bytes()), "{path}");
+        }
+    }
+
     #[test]
     fn fallback_never_shadows_a_file_that_shows_up_later() {
         let sandbox = Sandbox::new("fallback-late");
@@ -1800,6 +1886,9 @@ mod tests {
         let none = HeaderMap::new();
         let site = StaticSite {
             fallback: vec![PathBuf::from("index.html")],
+            // 这一条要验的是「回落的答案不进 resolve_cache」,与外壳发给谁无关;`/app.js` 在默认
+            // 那一档根本不吃外壳,所以这一格显式写 `all`。
+            fallback_routes_only: false,
             ..site_at(&sandbox.dir, false, &["index.html"])
         };
         let entry = sandbox.dir.join("index.html");
