@@ -3387,14 +3387,17 @@ clientsim/
 ├── hosts.txt            demo.local / h2.demo.local / h2c.demo.local / bad-sni.demo.local
 ├── hosts_install.sh     写 /etc/hosts 的那条路(要 root);免 root 走 curl --resolve
 ├── sim/origin.py        可控源站:/echo /big /drip /stall /stall-read /close-after-headers
-│                        /upload /early-413 /slow-body,并自己报告何时察觉对端没了
+│                        /upload /early-413 /slow-body /ws(裸写 101 再回显),并自己报告何时察觉对端没了
 ├── sim/h1raw.py         裸 h1:abort-after / blackhole / slow-read / send / pipeline / upload-abort / upgrade
 └── sim/h2raw.py         自己拼帧的 h2:22 个 scenario,发规矩客户端发不出的东西
 ```
 
-**19 条用例、59 条断言,macOS 全绿**(`clientsim/harness.sh` → `59 passed, 0 failed`,39.5 s)。
-每条用例都同时钉三件事:客户端真收到的东西、访问行的状态与 `err=`、日志级别(客户端方向不许刷
-ERROR,真故障必须留)。
+**21 条用例、66 条断言,两边全绿**(macOS `66 passed / 0 failed` 39.5 s;Linux 容器 release 二进制
+同数,41 s)。每条用例都同时钉三件事:客户端真收到的东西、访问行的状态与 `err=`、日志级别(客户端
+方向不许刷 ERROR,真故障这一类必须留得上过 ERROR)。最后两条是补的:**`Upgrade` 隧道**(源站裸写 101
+之后字节原样回显、访问行记 101、ERROR 0 —— 这是 `docs/04:544` 那条「没有开关」的口径第一次有夹具钉住)
+与 **TLS 上 ALPN 与报文不一致**(谈成 h2 却发 h1 报文 -> 回一帧协议通知并收口,不当 h1 服务;不给
+ALPN -> 按 h1 回 200)。
 
 **用例改写了三处原先写错或没核实的口径**:
 
@@ -3446,8 +3449,7 @@ ERROR,真故障必须留)。
    `wait_up` 探到端口有人应答就当起来了 —— 于是每一发打在旧实例上,它写的日志在别的文件里。
    `harness.sh` 现在起手预检四个端口,并在端口通了但自家进程已退出时直接报错。
 
-**跑了什么**:`clientsim/harness.sh` 全量两边都绿 —— macOS(debug 二进制)**59 passed / 0 failed**
-(39.5 s),Linux 容器 release 二进制 **59 passed / 0 failed**(41.1 s)。每条用例都同时钉客户端收到的
-东西、访问行的状态与 `err=`、日志级别。
+**跑了什么**:`clientsim/harness.sh` 全量两边都绿 —— macOS(debug 二进制)**66 passed / 0 failed**
+(39.5 s),Linux 容器 release 二进制同数(41 s)。
 
 **没跑**:`tmp/` 那套既有夹具本轮未重跑(没有改 Rust 代码,只改了夹具与文档);部署机(生产机,只读)。

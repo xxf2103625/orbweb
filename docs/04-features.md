@@ -541,7 +541,10 @@ htpasswd 在**启动与 reload 时**读进内存,所以 `orbweb reload` 也会�
 
 ## WebSocket 与其它 `Upgrade` 隧道
 
-没有开关:请求带 `Connection: Upgrade` + `Upgrade: <协议>`,后端回 **101**,orbweb 之后把这条连接双向原样搬过去。所以 WebSocket 之外,任何走 `Upgrade` 的协议都是同一条路。
+没有开关:请求带 `Connection: Upgrade` + `Upgrade: <协议>`,后端回 **101**,orbweb 之后把这条连接双向原样搬过去。
+本地夹具 `clientsim/` 第 20 条钉住这一条(2026-12-30 实测):后端裸写 `HTTP/1.1 101 Switching Protocols` 之后,
+升级再发的字节原样回显、访问行 `status=101`、不刷 ERROR;后端不回 101 时就是一次普通请求(实测 404,
+不会有半个 101)。所以 WebSocket 之外,任何走 `Upgrade` 的协议都是同一条路。
 
 orbweb **不解析帧** —— 不看 opcode、不解掩码、不重组分片,它搬的是字节。帧的规矩是客户端与后端之间的事;代价是 orbweb 也就不用懂某个具体版本的 WebSocket。
 
