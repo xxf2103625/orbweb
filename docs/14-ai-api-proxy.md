@@ -1,6 +1,6 @@
 # OpenAI 兼容 AI API 代理(规划)
 
-**状态:设计已定,实现方案已定(见文末「实现方案」一节,2026-12-31)。落地进度:第 1-4 步已落 —— 域名后端与刷新、`ai_proxy` 字段与校验与回源池、客户端 `Bearer` 闸门、去前缀映射与凭据替换,端到端实测过(见文末「第 3、4 步的落地进度」)。未落:第 5 步的失败路径夹具(静默超时、途中断流、客户端取消)、第 6 步的管理口与 UI、第 7 步的仓库内夹具 `tmp/ai_check.sh`。** 本文是功能设计,不是当前配置参考:下面的 `ai_proxy` 及其字段目前不能使用,现有 `orbweb check` 会拒绝它们(`LocationConfig` 带 `deny_unknown_fields`,`src/config.rs:829`)。目标是在既有站点的一个 location 中,用少量配置把 OpenAI 兼容客户端的 HTTP 请求转发给指定服务商或自建服务,而不是实现模型服务。
+**状态:设计已定,实现方案已定(见文末「实现方案」一节,2026-12-31)。落地进度:第 1-4 步已落 —— 域名后端与刷新、`ai_proxy` 字段与校验与回源池、客户端 `Bearer` 闸门、去前缀映射与凭据替换,端到端实测过(见文末「第 3、4 步的落地进度」)、第 5 步的失败路径(静默超时、途中断流、客户端取消,见「第 5 步的落地进度」)。未落:第 6 步的管理口与 UI、第 7 步的仓库内夹具 `tmp/ai_check.sh`。** 本文是功能设计,不是当前配置参考:下面的 `ai_proxy` 及其字段目前不能使用,现有 `orbweb check` 会拒绝它们(`LocationConfig` 带 `deny_unknown_fields`,`src/config.rs:829`)。目标是在既有站点的一个 location 中,用少量配置把 OpenAI 兼容客户端的 HTTP 请求转发给指定服务商或自建服务,而不是实现模型服务。
 
 ## 最简配置草案
 
@@ -224,3 +224,29 @@ sites:
 单测:macOS **416 passed / 0 failed**,容器 **419 passed / 0 failed**(新增:`bearer_token` 的读法、缺值
 不退化、透传不校验、错误体是合法 JSON、去前缀映射的接缝七种写法)。**没跑**:静默超时 / 途中断流 /
 客户端取消三种失败路径(第 5 步);部署机真机。
+
+### 第 5 步的落地进度(2026-12-31)
+
+三种失败形态在容器里各测一遍(上游是夹具自己写的流式服务,`read_timeout` 在 location 上写 `2s`):
+
+| 形态 | 客户端看到 | 网关侧 |
+| --- | --- | --- |
+| 上游接了连接却静默 | 2.02 s 后 `504`,空体 | `err="Upstream ReadTimedout … while reading response headers"`,`rt=2.009 ut=2.008 attempts=1` |
+| 流式途中上游掐断(不写结束块) | 0.33 s 后连接结束,只拿到上游真发过的那 13 字节(`curl` 报 18) | `Upstream ConnectionClosed … prematurely closed without the termination chunk, read 13 bytes, status: 502, tries: 1, retry: false`;访问日志状态仍是已写出的 `200 13`,`err=` 里是真实原因 |
+| 客户端提前取消 | `curl` 报 28,取消前收到 30 字节 | 访问日志一条,`attempts` 只 +1;进程存活,下一个请求照样 200 |
+
+- 总账:到达上游 5 条请求,`orbweb_upstream_attempts_total{upstream="ai#ai#0"} = 5`,整轮 `retry: true` 出现 0 次。
+- 静默超时之后同一站点立刻恢复(200)—— 一次超时没把后端判死。
+- `location` 上写 `read_timeout: 2s` 实测 2.02 s 触发:合成池那个 5 分钟只是默认值,写了就覆盖。
+- 「响应已经开始之后不伪造」这条是 `error_while_proxy` 的构造结果(POST 非幂等且没开 `non_idempotent` →
+  `set_retry(false)`),端到端看到了它应有的日志。
+
+夹具踩到的坑值得单独记:**测「对端掐断」必须拿直连对照**。第一版上游用 `self.connection.close()` 掐断,
+python 的 `makefile` 还拽着那个 fd,FIN 根本没发出去 —— 直连 curl 也挂满超时,于是「网关 20 秒才发现」被
+当成网关的毛病。改成让 `finish()` 去关连接之后,直连 0.32 s、经过网关 0.33 s,两边一致。
+
+已知粗糙处:上游静默到 `read_timeout` 时客户端拿到的是**空体** 504。那时响应还没开始,补一个 OpenAI
+`error` 形状的错误体是允许的,现在没做 —— 要新写 `fail_to_upstream`,而重试判定已经住在
+`error_while_proxy` 里,同一件事不该有两处口径。
+
+**没跑**:部署机真机(本轮全部在容器里)。

@@ -3019,3 +3019,19 @@ localhost 回环、`.invalid` 失败有消息),`pool` 4 条(域名展开成数�
 - 容器端到端(数字都来自实际输出):无 `Authorization` 与错密钥都是 `401` + `application/json` + `code":"invalid_api_key"`;**上游侧记录文件不存在**,被拒的请求一个字节都没打出去;对密钥时上游收到 `Bearer sk-upstream-secret-1234`(网关的上游密钥,不是客户端的)与 `/v1/chat/completions?x=1`(去前缀 + query 保留);SSE `starttransfer=0.001 s` 而 `total=2.004 s`(第一个事件 1 ms 内到、第二个 2 s 后到 → 没有整包缓冲);透传模式上游收到 `Bearer sk-from-client`;`orbweb_upstream_attempts_total{upstream="ai#ai#0"} 2` 正好等于到达上游的两个请求,502 那条日志里 `retry: false, tries: 1`;对两个密钥值 `grep -c` 日志 = `0`。
 - 夹具踩到的真实行为:`localhost` 解析出两个地址、`::1` 排序在前,上游只绑 v4 就 `ConnectRefused` —— 域名后端的双栈就是这个语义(两个地址两个后端),夹具改成双栈监听。
 - **没跑**:静默到 `read_timeout`、途中断流、客户端取消三种失败路径(第 5 步);管理口/UI 对这个内部上游名的展示(第 6 步);部署机真机。
+
+## 6.112 AI 代理第 5 步:失败路径实测(静默超时 / 途中断流 / 客户端取消)
+
+**没有改代码** —— 这一笔是把第 3、4 步的失败路径跑实,并把测出来的行为写进文档(`docs/03` 的 `ai_proxy` 行为清单加两条、`docs/14` 加「第 5 步的落地进度」)。夹具在容器 `/work/aifail.sh`、`/work/abprobe2.sh`(本机副本 `tmp/aifail.sh`、`tmp/abprobe2.sh`,`tmp/` 不入库)。
+
+**实测**(上游是夹具自己写的流式服务,`location` 上写 `read_timeout: 2s`):
+- 上游接了连接却静默 → 客户端 2.02 s 后拿到 `504` 空体;日志 `err="Upstream ReadTimedout … while reading response headers"`,`rt=2.009 ut=2.008 attempts=1`。顺带证明合成池的 5 分钟只是默认值,location 写了就覆盖。
+- 流式途中上游掐断(不写结束块)→ 客户端 0.33 s 后看到连接结束,只拿到上游真发过的那 13 字节(`curl` 报 18);网关侧 `Upstream ConnectionClosed … prematurely closed without the termination chunk, read 13 bytes, status: 502, tries: 1, retry: false`,访问日志状态仍是已经写出去的 `200 13`,`err=` 里是真实原因 —— 没有伪造成功结尾,也没有在半个流后面接 JSON 错误体。
+- 客户端提前取消(`curl --max-time 1`)→ 取消前收到 30 字节,访问日志一条,`attempts` 只 +1,进程存活,下一个请求 200。
+- 总账:到达上游 5 条请求,`orbweb_upstream_attempts_total{upstream="ai#ai#0"} = 5`,整轮 `retry: true` 出现 0 次;静默超时之后同一站点立刻 200,一次超时没把后端判死。
+
+**夹具的坑(要记,因为脚本本身不入库)**:第一版用 `self.connection.close()` 掐断上游,python 的 `makefile` 还拽着 fd,FIN 没发出去 —— 直连 curl 也挂满超时,于是「网关 20 秒才发现」被当成网关的毛病。加一次直连对照(0.32 s)之后才定位到夹具,改成让 `finish()` 关连接,经过网关 0.33 s,两边一致。教训:测「对端掐断」必须拿直连对照。
+
+**已知粗糙处**(写进文档而不是偷偷修):上游静默到 `read_timeout` 给的是空体 504。响应还没开始,补 OpenAI 形状的错误体是允许的,但要做就得新写 `fail_to_upstream`,而重试判定已经住在 `error_while_proxy` 里 —— 同一件事不该两处口径,等有真需求再一起收。
+
+**没跑**:部署机真机(本轮全部在容器里);第 6 步的管理口与 UI、第 7 步的仓库内夹具。
