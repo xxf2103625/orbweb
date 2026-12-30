@@ -387,8 +387,10 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
   缺失或不符 → `401`,响应体是 OpenAI 的 `error` 形状(`application/json`,带 `code: invalid_api_key`),
   上游一个字节都收不到,因此不产生计费。`match: regex` 的 location 不能用它(没有可去掉的前缀)。
 - 替换模式下发往上游的 `Authorization` 是 `upstream_api_key_env` 的值,客户端那一份不会替它带给上游。
-- 路径映射:去掉命中的本地前缀,接在 `base_url` 的路径前缀之后,接缝处恰好一个 `/`,query 原样
-  (`/openai/chat/completions?x=1` → `/v1/chat/completions?x=1`,不会变成 `/v1/v1/…`)。访问日志里留的是
+- 路径映射**只在 `base_url` 写了路径前缀时才发生**:去掉命中的本地前缀,接在那个前缀之后,接缝处
+  恰好一个 `/`,query 原样(`/openai/chat/completions?x=1` + `base_url: …/v1` → `/v1/chat/completions?x=1`,
+  不会变成 `/v1/v1/…`)。**`base_url` 不带前缀就原样转发** —— 挂在 `/v1/` 上、上游就是 OpenAI 的 `/v1`
+  是最常见的形状(OpenAI SDK 的 basePath 就是 `/v1`),剥掉命中的前缀只会让上游 404。访问日志里留的是
   **客户端打的那一条**路径,不是上游那一条。
 - 替换模式但环境变量在编译时没有值 → `503`(OpenAI `error` 形状)+ 一条 error 日志点名变量名。绝不
   退化成透传:那等于把「谁都能用」当成配置意图。

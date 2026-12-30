@@ -1,6 +1,6 @@
 # OpenAI 兼容 AI API 代理(规划)
 
-**状态:已实现。** 七步全落(2026-12-31):域名后端与刷新、`ai_proxy` 字段与校验与由 `base_url` 编译出的回源池、客户端 `Bearer` 闸门、去前缀映射与凭据替换、失败路径实测、管理口与页面(第四个选项「AI 网关」)、端到端夹具 `tmp/ai_check.sh`(31 项断言,macOS 与 Linux 各跑过一遍)。各步的实测数字在文末「落地进度」几节。**没跑过的**:部署机真机(部署机上跑的还是旧 schema 的构建,不认 `ai_proxy`;那台机器没有 cargo/x86 编译环境,要验得先送一个新二进制过去,而那是部署动作);回源走 HTTP/2 —— 合成池现在**固定 h1**,通用反代路径的 h2 四格倒是测过了(WORKLOG 6.117:orbweb 静态 h2 比 h1 慢 10.3%、反代慢 6.7%),但那不是 ai 网关回源的数字。 本文是功能设计,不是当前配置参考:下面的 `ai_proxy` 及其字段目前不能使用,现有 `orbweb check` 会拒绝它们(`LocationConfig` 带 `deny_unknown_fields`,`src/config.rs:829`)。目标是在既有站点的一个 location 中,用少量配置把 OpenAI 兼容客户端的 HTTP 请求转发给指定服务商或自建服务,而不是实现模型服务。
+**状态:已实现。** 七步全落(2026-12-31):域名后端与刷新、`ai_proxy` 字段与校验与由 `base_url` 编译出的回源池、客户端 `Bearer` 闸门、前缀映射(`base_url` 不写路径前缀就原样转发)与凭据替换、失败路径实测、管理口与页面(第四个选项「AI 网关」)、端到端夹具 `tmp/ai_check.sh`(36 项断言,macOS 与 aarch64 / x86_64 容器各跑过一遍)、回源协议夹具 `tmp/aih2_check.sh`(10 项)、域名刷新夹具 `tmp/dnsrefresh_check.sh`(12 项,只在容器里跑)。各步的实测数字在文末「落地进度」几节。**没跑过的**:部署机真机(部署机上跑的还是旧 schema 的构建,不认 `ai_proxy`;那台机器没有 cargo/x86 编译环境,要验得先送一个新二进制过去,而那是部署动作)。回源**默认提议 HTTP/2**(`ALPN h2,h1`),网关不选 h2 就回退 h1,两边都由源站的访问日志作证(`tmp/aih2_check.sh`);通用反代路径的 h2 四格见 WORKLOG 6.117(orbweb 静态 h2 比 h1 慢 10.3%、反代慢 6.7%),那是吞吐口径,不是 ai 网关回源的数字。 本文是功能设计与实测记录;字段的权威口径见 [03-config-reference.md](03-config-reference.md) 的 `ai_proxy` 一节。
 
 ## 最简配置草案
 
@@ -91,7 +91,7 @@ sites:
 - 缺失、为空、两个字段只配一个,都在 `check` 阶段拒绝;诊断只打印变量名。轮换 = 用新环境重启进程(进程环境不会自己变)。
 - 闸门放在 `run_gates` 里 limits 之后、basic_auth 旁边(同一相位族:先限流再做密钥比较,免得拿慢比较当放大面);401 的响应体用 OpenAI 风格的 `error` 对象,并且**在联系上游之前**返回。
 
-**3. 前缀映射。** `rewrite` 的模板只有 `$host`/`$scheme`/`$uri`/`$path`/`$query`/`$request_uri`(`src/proxy.rs:2124-2164`),没有「去掉命中的 location 前缀」这一档,所以 `/openai/` → 上游 `/v1/` 表达不出来。方案是给 `ai_proxy` 自己做这一步(复用 `routing_path` 的归一化结果,拼接处恰好一个 `/`,query 原样保留),**不扩 `rewrite` 的变量表** —— 那张表是 nginx 口径,塞一个非 nginx 变量会让文档更难解释。
+**3. 前缀映射(默认不改写)。** `rewrite` 的模板只有 `$host`/`$scheme`/`$uri`/`$path`/`$query`/`$request_uri`(`src/proxy.rs:2124-2164`),没有「去掉命中的 location 前缀」这一档,所以 `/openai/` → 上游 `/v1/` 表达不出来。方案是给 `ai_proxy` 自己做这一步(复用 `routing_path` 的归一化结果,拼接处恰好一个 `/`,query 原样保留),**不扩 `rewrite` 的变量表** —— 那张表是 nginx 口径,塞一个非 nginx 变量会让文档更难解释。
 
 ### 三、由构造保证、而不是由配置保证的几条
 
@@ -179,7 +179,9 @@ sites:
    `cmd_run`(`Config::ai_key_env_missing`),继续跑要么退化成匿名转发、要么把客户端密钥原样发给上游,
    两种都不许起。
 2. **`base_url` 的主机必须是域名**,IP 字面量直接拒(方案只说「严格解析」)。
-3. **回源先走 HTTP/1.1**,`h2` 不默认打开:SSE 在 h1 的分块传输上是确定的,h2 等真机验过再说。
+3. **回源提议 HTTP/2,谈不成回退 h1**:合成池写 `h2: endpoint.tls`,`src/pool.rs` 把它映射成 ALPN
+   `h2,h1` —— 网关在握手里有决定权,它不选 h2 就照旧走 h1;明文 `base_url` 连 ALPN 都没有,永远是 h1。
+   所以打开 h2 不是赌上游支持什么,回退是握手谈出来的。
 4. **回源池的 `read_timeout` 取 5 分钟**而不是继承上游默认的 30 秒 —— 推理模型能在第一个字节之前静默
    一分钟以上,30 秒会把一次正常的长思考判成超时。
 
@@ -193,12 +195,12 @@ sites:
 
 ### 第 3、4 步的落地进度(2026-12-31)
 
-闸门与凭据替换、去前缀映射一起落 —— 只做闸门会留下「验完客户端密钥再把客户端密钥原样发给上游」这种半套状态。
+闸门与凭据替换、前缀映射一起落 —— 只做闸门会留下「验完客户端密钥再把客户端密钥原样发给上游」这种半套状态。
 
 - 闸门在 `run_gates` 里 limits 之后、basic_auth 旁边:先限流再做密钥比较,不给人拿慢比较当放大面的机会。
   比较用 `admin::secret_matches`(常量时间,和会话令牌同一把尺子)。401 的响应体是 OpenAI 的 `error` 形状
   + `application/json`:纯文本会让 SDK 抛「期望 JSON」,把真正的原因埋在解析失败底下。
-- 凭据替换在 `upstream_request_filter`;去前缀映射**不在**那里 —— 回源的请求行是从交给上游的那份
+- 凭据替换在 `upstream_request_filter`;前缀映射**不在**那里 —— 回源的请求行是从交给上游的那份
   `RequestHeader` 建的,在 filter 里改 `session` 的 URI 不影响发出去的请求行(第一版实测就是这样,上游
   收到的是 `/openai/…`)。映射落在闸门之后、进入上游之前,和 `rewrite` 同一个位置;同时把客户端原路径
   存进 `ctx.orig_target`,访问日志留的是客户端打的那一条。
@@ -212,7 +214,7 @@ sites:
 | 无 `Authorization` / 错密钥 | `401` + `application/json`,`{"error":{"code":"invalid_api_key",…}}` |
 | 被拒的请求有没有打到上游 | 上游侧记录文件不存在 —— 零请求 |
 | 对密钥时上游收到的凭据 | `Bearer sk-upstream-secret-1234`(上游密钥,不是客户端的) |
-| 上游收到的路径 | `/v1/chat/completions?x=1`(去前缀 + query 保留,没有 `/v1/v1`) |
+| 上游收到的路径 | `/v1/chat/completions?x=1`(`base_url` 写了 `/v1`,换前缀 + query 保留,没有 `/v1/v1`);`base_url` 不写前缀时原样转发 `/openai/chat/completions?x=1` |
 | SSE 是否整包缓冲 | `starttransfer=0.001 s` 而 `total=2.004 s`:第一个事件 1 ms 内到,第二个 2 s 后到 |
 | 透传模式 | 上游收到 `Bearer sk-from-client`(客户端自己那一份) |
 | 不重试 | `orbweb_upstream_attempts_total{upstream="ai#ai#0"} 2`,对应两个到达上游的请求;502 那条日志里 `retry: false, tries: 1` |
@@ -222,7 +224,7 @@ sites:
 `ConnectRefused` —— 域名后端的双栈就是这么用的(两个地址就是两个后端),夹具因此改成双栈监听。
 
 单测:macOS **416 passed / 0 failed**,容器 **419 passed / 0 failed**(新增:`bearer_token` 的读法、缺值
-不退化、透传不校验、错误体是合法 JSON、去前缀映射的接缝七种写法)。**没跑**:静默超时 / 途中断流 /
+不退化、透传不校验、错误体是合法 JSON、前缀映射的接缝八种写法)。**没跑**:静默超时 / 途中断流 /
 客户端取消三种失败路径(第 5 步);部署机真机。
 
 ### 第 5 步的落地进度(2026-12-31)
@@ -269,7 +271,7 @@ python 的 `makefile` 还拽着那个 fd,FIN 根本没发出去 —— 直连 cu
 
 **夹具** `tmp/ai_check.sh`(31 项断言,`tmp/` 不入库):一个按路径分四种形态的流式上游(正常 / 静默 /
 半途中断 / 慢慢流),macOS(debug)与 Linux 容器(release)各 **31 ok / 0 bad**。断言的是:被拒的请求上游零
-请求、上游收到的是网关的凭据而不是客户端的、路径去前缀且 query 原样、SSE 第一个字节不等第二个事件、
+请求、上游收到的是网关的凭据而不是客户端的、路径按 `base_url` 的前缀映射(不写就原样)且 query 不动、SSE 第一个字节不等第二个事件、
 静默到 `read_timeout` 回 504 且只尝试一次、断流之后客户端只拿到上游真发过的那点、客户端取消后进程与站点
 都还在、`orbweb_upstream_attempts_total` 与到达上游的请求数相等、日志里 grep 不到两把密钥的值。
 

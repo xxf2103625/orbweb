@@ -247,6 +247,8 @@ sites:
       - path: /v1/
         read_timeout: 5m                # 等上游下一个字节;推理模型能在第一个字节前静默一分钟以上
         ai_proxy:
+          # 带路径前缀才改写路径:客户端的 /v1/chat/completions → 上游 /v1/chat/completions。
+          # 写成 https://api.example.com(不带前缀)就原样转发,OpenAI 的 /v1 前缀由客户端保留。
           base_url: https://api.example.com/v1
           upstream_api_key_env: ORBWEB_AI_UPSTREAM_KEY  # 发往上游的 Bearer 取它的值
           client_api_key_env: ORBWEB_AI_CLIENT_KEY      # 校验客户端 Bearer;两个字段同给或同不给

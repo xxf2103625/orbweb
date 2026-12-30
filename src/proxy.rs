@@ -733,8 +733,8 @@ impl ProxyHttp for Orbweb {
         };
 
         let location = route.location;
-        // `ai_proxy` 的去前缀映射:本地命中的前缀换成 `base_url` 的路径前缀,接缝处恰好一个 `/`,
-        // query 一个字节都不动。放在这里而不是 `upstream_request_filter`:回源的请求行是从交给
+        // `ai_proxy` 的前缀映射:`base_url` 写了路径前缀才改写(剥掉命中的本地前缀、换上它),
+        // 没写就原样转发;接缝处恰好一个 `/`,query 一个字节都不动。放在这里而不是 `upstream_request_filter`:回源的请求行是从交给
         // 上游的那份 `RequestHeader` 建的,到那一步再改 `session` 的 URI 已经不影响发出去的请求行
         // (`rewrite` 同样是在进入上游之前改的)。也放在闸门之后:被拒的请求不该动过任何东西。
         // `rewrite` 的模板里没有「去掉本地前缀」这一档 —— 那张表是 nginx 口径,塞一个非 nginx 变量
@@ -2129,12 +2129,20 @@ fn content_length(session: &Session) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-/// `ai_proxy` 的路径映射:把本地命中的 `location_path` 前缀换成上游的 `prefix`,剩下的一段接在它后面。
+/// `ai_proxy` 的路径映射:只有 `base_url` 写了路径前缀时才改写 —— 把本地命中的 `location_path`
+/// 前缀换成那个前缀,剩下的一段接在它后面。
 ///
-/// 接缝处恰好一个 `/`,两头都不许多出一个:客户端打 `/openai/chat/completions` 打到的是
+/// **`base_url` 不带前缀就一个字节都不改。** 挂在 `/v1/` 上、上游就是 OpenAI 的 `/v1` 是最常见的
+/// 形状(OpenAI SDK 的 basePath 就是 `/v1`),把命中的本地前缀剥掉等于把上游要的那段前缀弄丢,
+/// 上游只会回 404。要换前缀就得在 `base_url` 里把目标前缀写出来 —— 改写永远是显式的。
+///
+/// 改写时接缝处恰好一个 `/`,两头都不许多出一个:客户端打 `/openai/chat/completions` 打到的是
 /// `base_url` 的 `/v1` 时,要的是 `/v1/chat/completions`,不是 `/v1/v1/…`,也不是 `/v1chat/…`。
 /// query 不在这里出现 —— `replace_path` 原样带着它。
 fn ai_mapped_path(location_path: &str, prefix: &str, request_path: &str) -> String {
+    if prefix.is_empty() {
+        return request_path.to_string();
+    }
     let rest = request_path
         .strip_prefix(location_path)
         .unwrap_or(request_path);
@@ -3349,8 +3357,17 @@ mod tests {
         assert_eq!(ai_mapped_path("/openai/", "/v1", "/openai/"), "/v1");
         // 本地前缀没写尾斜杠,请求也没尾斜杠:同一个端点。
         assert_eq!(ai_mapped_path("/openai", "/v1", "/openai"), "/v1");
-        // `base_url` 不带路径前缀时,本地前缀就是被去掉的那一段。
-        assert_eq!(ai_mapped_path("/openai/", "", "/openai/models"), "/models");
+        // `base_url` 不带路径前缀:一个字都不改。挂在 `/v1/` 上而上游就是 OpenAI 的 `/v1` 是最常见的
+        // 形状,剥掉命中的本地前缀只会让上游 404。
+        assert_eq!(
+            ai_mapped_path("/openai/", "", "/openai/models"),
+            "/openai/models"
+        );
+        assert_eq!(
+            ai_mapped_path("/v1/", "", "/v1/chat/completions"),
+            "/v1/chat/completions",
+            "SDK 的默认 basePath 要原样到上游"
+        );
         // 本地前缀与上游前缀同名(客户端直接打 `/v1/`):不能变成 `/v1/v1/…`。
         assert_eq!(
             ai_mapped_path("/v1", "/v1", "/v1/responses"),

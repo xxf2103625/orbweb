@@ -199,8 +199,10 @@ pub(crate) fn synthesize_upstream(endpoint: &AiEndpoint) -> UpstreamConfig {
         verify_cert: true,
         ca_file: None,
         ca_pem: None,
-        // 回源先走 HTTP/1.1:SSE 在 h1 的分块传输上是确定的,而 h2 要等真机验过再默认打开。
-        h2: false,
+        // 回源开 HTTP/2,但这是 ALPN 的提议而不是要求:池里 `h2: true` 映射成 `ALPN::H2H1`,网关
+        // 不在 ALPN 里选 h2 就照旧走 h1(明文 `base_url` 更是连 ALPN 都没有,永远是 h1)。所以
+        // 「不支持 h2 就回退」不需要这里做什么,握手谈不成就是 h1。
+        h2: endpoint.tls,
         connect_timeout: Some(Duration::from_secs(5)),
         read_timeout: Some(AI_READ_TIMEOUT),
         write_timeout: Some(Duration::from_secs(30)),
@@ -431,6 +433,9 @@ mod tests {
         assert!(up.verify_cert);
         assert!(up.tls);
         assert_eq!(up.sni.as_deref(), Some("api.openai.com"));
+        // 回源提议 h2,但这是 ALPN 里的一个提议:`pool.rs` 把它映射成 `ALPN::H2H1`,上游不选 h2
+        // 就照旧 h1 —— 打开它不需要赌上游支持什么。
+        assert!(up.h2, "https 的回源要提议 h2");
         assert_eq!(up.servers.len(), 1);
         assert_eq!(up.servers[0].addr(), "api.openai.com:443");
         // 供应商没有 /healthz;主动探测是在花别人的配额。
@@ -444,6 +449,7 @@ mod tests {
         let endpoint = parse_base_url("http://localhost:9999/v1").expect("valid");
         let up = synthesize_upstream(&endpoint);
         assert!(!up.tls, "明文就是明文,不假装 TLS");
+        assert!(!up.h2, "没有 ALPN 可谈,h2 提议也就无从谈起");
         assert_eq!(up.servers[0].addr(), "localhost:9999");
         assert_eq!(up.retries, 0, "明文也不重试:重试的代价由上游付");
     }
