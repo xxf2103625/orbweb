@@ -1883,6 +1883,25 @@ mod tests {
         );
     }
 
+    /// 预检不许把域名后端当成非法地址:6.109 的域名后端与 `ai_proxy` 合成的池都写名字,
+    /// 而管理口的每一次写入都过 `validate_candidate`。这条测试不碰 DNS:名字解不解开都不该报错。
+    #[test]
+    fn validate_candidate_takes_name_based_backends() {
+        let named = upstream("servers:\n  - rotating.test:41199\n");
+        assert!(validate_candidate(&config(&[("named", &named)])).is_ok());
+        let numeric = upstream("servers:\n  - 192.0.2.9:8080\n");
+        assert!(validate_candidate(&config(&[("numeric", &numeric)])).is_ok());
+        // 真的写坏了还是要说:形状错误在预检就拦下,不必等到建池(`parse_server_addr` 先查 `/`,
+        // 所以带 scheme 的写法先撞上「不许带路径」那一条)
+        let schemed = upstream("servers:\n  - https://192.0.2.9:8080\n");
+        let errors = validate_candidate(&config(&[("schemed", &schemed)])).unwrap_err();
+        assert!(
+            errors[0].contains("https://192.0.2.9:8080")
+                && errors[0].contains("must not contain a path"),
+            "{errors:?}"
+        );
+    }
+
     /// An `upstreams:` entry written the way an operator writes it, so the tests exercise the
     /// same fields the configuration file does.
     fn upstream(text: &str) -> UpstreamConfig {
