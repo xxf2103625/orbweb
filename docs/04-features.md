@@ -356,8 +356,9 @@ locations:
 **明文口只收 h1。** pingora 的 `HttpServerOptions.h2c` 默认关,`src/main.rs` 没有打开它,所以明文口收到 h2
 连接预置(`PRI * HTTP/2.0…`)时按坏请求行处理:实测回 `HTTP/1.1 400 Bad Request`(2026-12-30 本地实测,
 本地夹具 `clientsim/` 的第 17 条钉住它)。这一条 `tmp/grpc_check.sh` 早就记过,是这里的表先前写错了。要真支持 h2c 得显式 `options.h2c = true`,那是一个功能决定,不是文档能补的。
-`/status.listeners[].h2` 在明文口上固定 `false` 是对的(没有 ALPN 这回事);但监听口页对明文口显示
-`h1 + h2c` 与上面的实测不符,该跟着改(见 TODO)。
+`/status.listeners[].h2` 在明文口上固定 `false` 是对的(没有 ALPN 这回事)。监听口页原先对明文口显示
+`h1 + h2c`,那是页面在声称一个监听口不收的能力 —— 已改成 `h1`(`web/src/listeners.ts` 的 `protocolOf`,
+测试钉在 `web/src/listeners.test.ts`)。
 
 **后端侧的 `h2` 只在 TLS 上有意义。** ALPN 是 TLS 的一部分,明文后端没有这一步,`upstreams.<name>.h2: true` 配在明文后端上不改任何行为(后端页把这种组合标黄)。orbweb 也没有 h2c 客户端:对明文后端只有 h1。想省掉内网 TLS 握手又想要多路复用,现在做不到 —— 这是一个真实缺口,不是文档没写。
 

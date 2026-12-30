@@ -3453,3 +3453,19 @@ ALPN -> 按 h1 回 200)。
 (39.5 s),Linux 容器 release 二进制同数(41 s)。
 
 **没跑**:`tmp/` 那套既有夹具本轮未重跑(没有改 Rust 代码,只改了夹具与文档);部署机(生产机,只读)。
+
+## 6.127 监听口页不再对明文口声称 h2c:页面不许说一个监听口不收的能力
+
+`docs/04` 的协商表原先写「明文口收 h1 + h2c」,6.126 那一轮用夹具实测推翻:明文口收到
+`PRI * HTTP/2.0` 回的是 `HTTP/1.1 400 Bad Request`(pingora 的 `HttpServerOptions.h2c` 默认关,
+`src/main.rs` 从未打开)。表订正了,页面还留着同一句错话 —— `web/src/listeners.ts` 的 `protocolOf`
+对 `tls:false` 直接返回 `"h1 + h2c"`,监听口页那一列与它的提示语都在替一个不收的能力做承诺。
+
+改成 `"h1"`;`/status.listeners[].h2` 在明文口上固定 `false` 这一点不动(没有 ALPN 这回事,字段本来
+就是对的,错的是页面的解读)。同步改口的还有 `api/types.ts` 里那段字段注释与 `docs/09` 的监听口行。
+
+**跑了什么**:`cd web && pnpm test` **255 passed**(新增两条 `protocolOf` 的断言:明文口给 `h2:true`
+也不能变成承诺;TLS 口 `tls.h2` 没写按默认开算)、`pnpm lint`(oxlint)无输出、`pnpm build`
+(`tsc -b && vite build`)通过。
+
+**没跑**:浏览器里的实际页面(管理口要凭据,夹具没起管理口);Rust 侧没改,所以 `cargo` 那套没重跑。

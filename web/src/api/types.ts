@@ -49,8 +49,8 @@ export interface ListenerRow {
   /** 这个口是不是 TLS 口(`listen[].tls`);新建站点靠它说「勾 https」是勾哪个口 */
   tls: boolean;
   /**
-   * 这个口在 ALPN 里给不给 `h2`(`listen[].tls.h2`)。`tls:false` 时没有意义 —— 明文口没有 ALPN
-   * 可谈,h1 与 h2c(prior knowledge)两种客户端都收,而且没有开关
+   * 这个口在 ALPN 里给不给 `h2`(`listen[].tls.h2`)。`tls:false` 时没有意义 —— 明文口没有 ALPN 可谈,
+   * 而 pingora 的 `h2c` 又没打开,所以明文口只收 h1(实测收到 h2 连接预置回 `HTTP/1.1 400`)
    */
   h2: boolean;
   /**

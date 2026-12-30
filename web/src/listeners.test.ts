@@ -6,6 +6,7 @@ import {
   listenerOption,
   parseListeners,
   pendingListeners,
+  protocolOf,
   setListenAddr,
   setListenH2,
   setListenThreads,
@@ -412,5 +413,20 @@ describe("threads(每口的 worker 线程数)", () => {
     expect(listenerOption({ listen: "80端口", addr: "0.0.0.0:80", sites: 2, tls: false, h2: false, threads: 1 })).toBe(
       "80端口 · 1 线程",
     );
+  });
+});
+
+describe("protocolOf", () => {
+  it("明文口只说 h1:pingora 的 h2c 没打开,别声称一个它不收的能力", () => {
+    // 实测:明文口收到 h2 连接预置回 `HTTP/1.1 400 Bad Request`(clientsim 第 17 条)
+    expect(protocolOf({ tls: false })).toBe("h1");
+    // `h2` 在明文口上没有意义,给了也不能变成页面承诺
+    expect(protocolOf({ tls: false, h2: true })).toBe("h1");
+  });
+
+  it("TLS 口看 tls.h2,没写按默认开算", () => {
+    expect(protocolOf({ tls: true })).toBe("h2 + h1");
+    expect(protocolOf({ tls: true, h2: true })).toBe("h2 + h1");
+    expect(protocolOf({ tls: true, h2: false })).toBe("只有 h1");
   });
 });

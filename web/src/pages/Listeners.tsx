@@ -168,7 +168,7 @@ export default function Listeners() {
                             ? `在听的是 ${liveProto},文件里写的是 ${fileProto} —— \`tls.h2\` 与 \`listen:\` 一起算结构性,要升级或重启服务`
                             : file.tls
                               ? "ALPN 里给不给 `h2`(`tls.h2`,没写 = 默认给);客户端不接 h2 自己退回 h1"
-                              : "明文口没有 ALPN 可谈:h1 与 h2c(prior knowledge)两种客户端都收,没有开关"
+                              : "明文口没有 ALPN 可谈,pingora 的 h2c 也没打开:只收 h1(送 h2 连接预置会被当成坏请求行,回 400)"
                         }
                       >
                         <Tag color={stale ? "warning" : undefined}>{stale ? liveProto : fileProto}</Tag>

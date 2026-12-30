@@ -375,9 +375,13 @@ export function setListenThreads(text: string, id: string, threads: number | nul
   return lines.join("\n");
 }
 
-/** 那一条对外讲什么协议:明文口两种都收且不可配,TLS 口看 `tls.h2`(没写 = 默认开) */
+/**
+ * 那一条对外讲什么协议。明文口**只收 h1**:pingora 的 `HttpServerOptions.h2c` 默认关,orbweb 从未
+ * 打开它,所以明文口收到 h2 连接预置是按坏请求行处理(实测回 `HTTP/1.1 400 Bad Request`,夹具
+ * `clientsim/` 第 17 条钉住)。TLS 口看 `tls.h2`(没写 = 默认开)。
+ */
 export const protocolOf = (source: { tls: boolean; h2?: boolean }): string =>
-  !source.tls ? "h1 + h2c" : (source.h2 ?? true) ? "h2 + h1" : "只有 h1";
+  !source.tls ? "h1" : (source.h2 ?? true) ? "h2 + h1" : "只有 h1";
 
 /**
  * 那一条的 worker 线程数该怎么念。摊出来的那个数只有后端知道(`Config::worker_shares`),所以这里
