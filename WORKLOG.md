@@ -3812,6 +3812,11 @@ text 贴在 `listener=` 之后 `site=` 之前,JSON 同位置加 `host` 键。取
 所以**选站之前被拒的那一发(431)也带 host** —— 夹具第 25 条钉的就是这一格。**偏离原方案:不折叠大小写、
 不去端口**(要的是客户端原始域名),`sort | uniq -c` 之前得先 `tr A-Z a-z` 才能并组。
 
+**值里的空格写成 `\x20`**(实测出来的:`Host: a b` 是合法报文,原样落到 `host=a b` 会把这一行后面每一格
+都往后挪一位,`awk '{print $9}'` 与 `cut -d' ' -f…` 一起读错列)。`push_kv_oneshot` 只给两个可能带空格的格子
+用 —— `host=`(对端写的)与 `location=`(配置里 `path: /sub dir/` 写得出来),其余格子走原来的 `push_kv`。
+JSON 那边空格本来就在引号里,不受影响。
+
 **`server.unknown_host_action` = `default_site` | `reject` | `redirect_https`**(默认 `default_site`,即现状)。
 判据是 `SiteTable::find` 改成 `find_match` 之后多回来的 `NameMatch`:exact/wildcard/regex 命中是 `Named`,
 `*` 与 `default_site` 接走的是 `Default` —— 只有 `Default`(以及本口根本没兜底的 `None`)才走这一档,所以
@@ -3836,15 +3841,16 @@ snake_case,与仓库里所有枚举一致(`least_conn`、`auto_tls`、站点的 
 分组键(`services/listening.rs:297` 按 `contains` 判),一个字都不能动;名字对端自报,所以非可打印字节换 `?`、
 253 封顶。`src/tls.rs` 的 `EOF_BEFORE` / `EOF_AFTER` 两条常量跟着改。
 
-**验证**:`cargo fmt --check` 干净;`cargo test --offline --locked` **433 passed / 0 failed**(本轮新增 6 条:
+**验证**:`cargo fmt --check` 干净;`cargo test --offline --locked` **434 passed / 0 failed**(本轮新增 7 条:
 rid 两种格式、`unknown_host_action` 三值与拼错、`find_match` 的 Named/Default 与 `claimed_elsewhere` 三态、
-`*` 也算兜底、回显 Host 的清洗、号不重复);`cargo clippy --all-targets --all-features -- -D warnings` 0 warning
-(顺带删掉因此变成 dead code 的 `SiteTable::find`,调用点全迁到 `find_match`)。夹具 macOS 全量
-**147 passed / 0 failed**(从 130 长上来:第 25 条 +1「431 也记着送来的名字」、第 26 条 +5(三条 `host=` +
-超长 Host 截到 253 且只占一个物理行)、新增第 27 条 11 条)。第 27 条按 `UNKNOWN_HOST_ACTION` 分档各跑一遍:
-`default_site` 11、`reject` 12、`redirect_https` 12,全绿 —— 301 的 `location` 是 `https://h2.demo.local/…`
-(Host 写成 `H2.Demo.Local:18801` 也跳这个,`$host` 是归一化后的串),`reject` 下 TLS 口上明文口的名字不再被
-`edge-tls` 接走(`site=-`、正文点名 `demo.local`)。Linux 容器(release 二进制)`cargo test --locked --release`
-**437 passed / 0 failed**、夹具全量 **147 passed / 0 failed**。
+`*` 也算兜底、回显 Host 的清洗、号不重复、空格不改变列数);`cargo clippy --all-targets --all-features
+-- -D warnings` 0 warning(顺带删掉因此变成 dead code 的 `SiteTable::find`,调用点全迁到 `find_match`)。
+夹具 macOS 全量 **149 passed / 0 failed**(从 130 长上来:第 25 条 +1「431 也记着送来的名字」、第 26 条 +7
+(三条 `host=` + 超长 Host 截到 253 且只占一个物理行 + 空格写成 `\x20` 且不改变列数)、新增第 27 条 11 条)。
+第 27 条按 `UNKNOWN_HOST_ACTION` 分档各跑一遍:`default_site` 11、`reject` 12、`redirect_https` 12,全绿 ——
+301 的 `location` 是 `https://h2.demo.local/…`(Host 写成 `H2.Demo.Local:18801` 也跳这个,`$host` 是归一化后的
+串),`reject` 下 TLS 口上明文口的名字不再被 `edge-tls` 接走(`site=-`、正文点名 `demo.local`)。
+Linux 容器(release 二进制)`cargo test --locked --release` **438 passed / 0 failed**、夹具全量
+**149 passed / 0 failed**。
 
 **没跑**:部署机(生产,只读)—— 升级之后要在现网确认兜底行里出现 `host=` 与 `rid=`。

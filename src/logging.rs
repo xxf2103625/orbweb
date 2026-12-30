@@ -154,6 +154,33 @@ fn push_kv(dst: &mut String, key: &str, value: &str) {
     push_escaped(dst, value);
 }
 
+/// `src` with the space written as `\x20` on top of [`push_escaped`]'s escapes -- for a value that
+/// has to stay *one* field.
+fn push_escaped_oneshot(dst: &mut String, src: &str) {
+    for (i, part) in src.split(' ').enumerate() {
+        if i > 0 {
+            dst.push_str("\\x20");
+        }
+        push_escaped(dst, part);
+    }
+}
+
+/// ` key=<value>` where the value must occupy exactly one field: the escapes of [`push_kv`] plus the
+/// space -- the field separator itself -- as `\x20`.
+///
+/// `host=` is why this exists: a `Host` header may legally carry a space (`Host: a b` reaches us
+/// verbatim, and it is not a name any site serves), so an unescaped one would shift every field
+/// after it for anything reading the line by position -- `awk '{print $9}'` and `cut -d' ' -f…`
+/// both silently start reading the wrong column. `location=` shares the treatment because a
+/// configured path may contain a space too (`/sub dir/`), and the format is only worth reading
+/// positionally if no field ever does this.
+fn push_kv_oneshot(dst: &mut String, key: &str, value: &str) {
+    dst.push(' ');
+    dst.push_str(key);
+    dst.push('=');
+    push_escaped_oneshot(dst, value);
+}
+
 /// `[time] client - user "METHOD path proto" status sent "referer" "ua"`, then a `key=value`
 /// tail (`rid= raw_target= listener= host= site= location= upstream= backend= rt= ut= recv=
 /// attempts=`, plus `err="…"` when the request failed). `raw_target=` is only there when
@@ -199,9 +226,9 @@ fn text_line(f: &AccessFields<'_>, clock: bool) -> String {
     push_kv(&mut line, "listener", f.listener);
     // Next to the entrance it came through: this is the name the client asked for, and the site
     // two fields later is what we made of it.
-    push_kv(&mut line, "host", f.host);
+    push_kv_oneshot(&mut line, "host", f.host);
     push_kv(&mut line, "site", f.site);
-    push_kv(&mut line, "location", f.location);
+    push_kv_oneshot(&mut line, "location", f.location);
     push_kv(&mut line, "upstream", f.upstream);
     push_kv(&mut line, "backend", f.backend);
     line.push_str(" rt=");
@@ -1025,6 +1052,30 @@ mod tests {
         let text = line(LogFormat::Text, &f);
         assert!(!text.contains("\r\n"), "{text}");
         assert!(text.contains(r#" host=a\r\nb\"c site=catchall "#), "{text}");
+    }
+
+    /// 名字与 location 里的空格写成 `\x20`:空格是这一行的分隔符,原样写出去会把后面每一格都往后挪
+    /// 一位(`Host: a b` 是合法报文,而且多半是个没配的名字,正好落在要读 `host=` 的那一类行上)。
+    #[test]
+    fn a_space_in_a_value_stays_inside_its_own_field() {
+        let mut spaced = fields();
+        spaced.host = "a b";
+        spaced.location = "/sub dir/";
+        let line = format_text(&spaced);
+        assert!(line.contains(r" host=a\x20b site="), "raw: {line}");
+        assert!(
+            line.contains(r" location=/sub\x20dir/ upstream="),
+            "raw: {line}"
+        );
+        // 按空格切出来的格数不变:多一个空格就多一列,那才是这条断言要拦的东西。
+        let mut plain = fields();
+        plain.host = "plain";
+        plain.location = "/sub/";
+        assert_eq!(
+            line.split(' ').count(),
+            format_text(&plain).split(' ').count(),
+            "带空格的两格不许改变列数"
+        );
     }
 
     /// `rid=` 是这一发请求的编号,也是客户端拿到的那个响应头的值:十六进制 16 位定宽,前导零不能丢
