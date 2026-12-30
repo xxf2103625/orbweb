@@ -1370,6 +1370,27 @@ impl ProxyHttp for Orbweb {
         e: &Error,
         ctx: &mut Self::CTX,
     ) -> FailToProxy {
+        // 客户端在收的方向上没了,而 pingora 没把这个方向贴出来(见 `downstream_context`):我们
+        // 已经决定要回的那个状态优先 —— 静态文件未命中的 404 就存在 `ctx.status` 里,别让它被记成
+        // 500。也不再回第二条错误响应:对着一条已经断掉的流再写一份响应,只会再失败一次。
+        if *e.esource() == ErrorSource::Unset && downstream_context(e) {
+            let code = if matches!(e.etype(), pingora::prelude::ReadTimedout) {
+                408 // 读超时是还能回话的客户端,这条要真发出去
+            } else if (100..600).contains(&ctx.status) {
+                ctx.status
+            } else {
+                0
+            };
+            if code == 408 {
+                let _ = respond_error(session, code).await;
+            }
+            account_upstream_time(ctx);
+            ctx.status = code;
+            return FailToProxy {
+                error_code: code,
+                can_reuse_downstream: false,
+            };
+        }
         let code = match e.etype() {
             pingora::prelude::HTTPStatus(code) => *code,
             _ => match e.esource() {
@@ -1665,7 +1686,46 @@ fn opt_str(value: &str) -> Option<&str> {
 /// header that never arrived -- the `H2Error … Client closed H2` a browser leaves behind when it
 /// walks away from `/logs/stream` is one of them.
 fn is_client_side(error: &Error) -> bool {
-    *error.esource() == ErrorSource::Downstream
+    *error.esource() == ErrorSource::Downstream || downstream_context(error)
+}
+
+/// 这个错误是「朝客户端写/读」时出的,只是 `pingora` 没把方向贴到 `esource` 上。
+///
+/// 为什么要顺着 context 认:出站方向的一整排错误都是裸 `or_err`,只贴 etype 不贴 esource,
+/// `esource` 停在 `Unset` ——
+/// - h2 服务端 `pingora-core/src/protocols/http/v2/server.rs`:`"while writing h2 response to
+///   downstream"`(:655)、`"…response body to downstream"`(:743)、`"…trailers to downstream"`
+///   (:715)、`"while reading downstream request body"`(:526)、`"while accepting new downstream
+///   requests"`(:434)、`"downstream error while idling"`(:265);
+/// - h1 服务端 `pingora-core/src/protocols/http/v1/server.rs` 更狠,连方向词都没有:
+///   `"flushing response header"`(:671)、`"flushing response"`(:1585)。
+///
+/// 认不出方向的话这些全掉进 `Internal | Unset => 500`:客户端把响应读到一半走掉,访问日志却记一个
+/// 5xx,还要对着已经断掉的连接再回一条 500,外加一行 ERROR(部署机上实测到的就是这个形状)。
+///
+/// 已经贴了方向的以贴的为准,`Upstream` 直接判否。h1 的 `"flushing body"` 因此**故意不认**:它出站
+/// (`v1/server.rs:1090`)和回源(`v1/client.rs:198`、`v1/body.rs` 好几处)同词,认了会把真上游写失败
+/// 降成 debug —— 那比多记一个 500 糟。其余三个词只出现在出站侧。
+fn downstream_context(error: &Error) -> bool {
+    if *error.esource() == ErrorSource::Upstream {
+        return false;
+    }
+    const MARKS: [&str; 3] = [
+        "downstream",
+        "flushing response",
+        "serializing response header",
+    ];
+    let mut node = Some(error);
+    while let Some(e) = node {
+        if e.context.as_ref().is_some_and(|ctx| {
+            let ctx = ctx.as_str();
+            MARKS.iter().any(|mark| ctx.contains(mark))
+        }) {
+            return true;
+        }
+        node = e.cause.as_deref().and_then(|c| c.downcast_ref::<Error>());
+    }
+    false
 }
 
 fn compressor(codings: Codings, req: &RequestHeader) -> Option<Encoder> {
@@ -2979,9 +3039,9 @@ mod tests {
     #[test]
     fn a_client_hanging_up_is_not_reported_as_our_failure() {
         use pingora::prelude::{H2Error, InternalError};
-        // What pingora stamps `Downstream` is what the hook drops to WARN: the reset stream a
-        // browser leaves when it walks away from `/logs/stream`, the write into a connection that
-        // already closed, the request header that never arrived.
+        // What points at the client is what the hook drops to `debug`: the reset stream a browser
+        // leaves when it walks away from `/logs/stream`, the write into a connection that already
+        // closed, the request header that never arrived.
         let mut reset = Error::new(H2Error);
         reset.as_down();
         assert!(
@@ -2998,6 +3058,83 @@ mod tests {
             !is_client_side(&upstream),
             "an upstream fault keeps its ERROR too"
         );
+    }
+
+    /// h2 的出站写**不贴 esource**(`pingora-core .../http/v2/server.rs:654` 用 `or_err`),所以
+    /// 「给客户端写响应写坏了」在 `esource` 上是 `Unset`。这条钉住方向仍然认得出来 —— 认不出来的
+    /// 话,一个静态文件未命中的 404 会被记成 500 并刷一行 ERROR(部署机上实测到的形状)。
+    #[test]
+    fn an_h2_write_failure_to_the_client_is_still_the_clients_side() {
+        use pingora::prelude::WriteError;
+        let h2_write = Error::because(
+            WriteError,
+            "while writing h2 response to downstream",
+            std::io::Error::other("user error: unexpected frame type"),
+        );
+        assert!(
+            is_client_side(&h2_write),
+            "没贴 esource 的出站写也要按客户端方向算"
+        );
+        assert!(downstream_context(&h2_write));
+        // 上游那一侧同样的写失败不能被判成客户端方向:它的 context 是 upstream 那一路。
+        let mut up_write = Error::because(
+            WriteError,
+            "while writing request body to upstream",
+            std::io::Error::other("Broken pipe (os error 32)"),
+        );
+        up_write.as_up();
+        assert!(!downstream_context(&up_write), "上游的写失败不算客户端方向");
+        // h1 的响应冲刷连方向词都不写,只有 "flushing ..." 这一组用词。
+        let h1_flush = Error::because(
+            WriteError,
+            "flushing response header",
+            std::io::Error::other("Broken pipe (os error 32)"),
+        );
+        assert!(
+            downstream_context(&h1_flush),
+            "h1 冲刷响应也要认成客户端方向"
+        );
+        // 连接级的 h2 错误(idle / accept)也是同一批,etype 不是 WriteError。
+        let idle = Error::explain(pingora::prelude::H2Error, "downstream error while idling");
+        assert!(
+            downstream_context(&idle),
+            "按 etype 筛会把 H2Error 那两条漏掉"
+        );
+        // 回源读响应体的用词里有 "response",但不是上面那几个词。
+        let up_read = Error::because(
+            pingora::prelude::ReadError,
+            "while read h2 response body",
+            std::io::Error::other("connection reset"),
+        );
+        assert!(
+            !downstream_context(&up_read),
+            "回源读响应体不能被判成客户端方向"
+        );
+        // "flushing body" 两侧同词(出站 `v1/server.rs:1090`,回源 `v1/client.rs:198`),没贴方向的
+        // 故意不认:宁可多记一个 500,也不能把上游写失败降成 debug。
+        let ambiguous = Error::because(
+            WriteError,
+            "flushing body",
+            std::io::Error::other("Broken pipe (os error 32)"),
+        );
+        assert!(
+            !downstream_context(&ambiguous),
+            "同词的 flushing body 不算客户端方向"
+        );
+        // 已经贴了 Upstream 的,即使用词像出站,也以贴的为准。
+        let mut tagged = Error::because(
+            WriteError,
+            "flushing response header",
+            std::io::Error::other("Broken pipe (os error 32)"),
+        );
+        tagged.as_up();
+        assert!(
+            !downstream_context(&tagged),
+            "贴了 Upstream 的方向不按用词翻案"
+        );
+        assert!(!downstream_context(&Error::new(
+            pingora::prelude::InternalError
+        )));
     }
 
     /// Matching runs on the decoded path, once per request plus once per `rewrite` hop. A path with

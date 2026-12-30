@@ -3236,3 +3236,77 @@ curl -sS -m 2 -H 'Host: one.test' "$BASE/" >/dev/null 2>&1 && break
 写进文档的位置:`docs/03` 的 `ai_proxy` 注意里加一条(含逃生口:自签/私有 CA 的服务改用普通 `upstreams:` + `upstream:` 自己带 `ca_file`,代价是没有闸门与凭据替换);`docs/14` 那张能力对照表标出 `ai_proxy` 只带 `tls`/`sni`/`h2` 与强制的 `verify_cert`。
 
 **没跑**:这一条只是口径,没有可跑的东西。真供应商网关的 h2 仍未实测(夹具里的「网关」是另一个 orbweb 实例,证书靠 `SSL_CERT_FILE` 喂 —— 那是测试脚手架,不是产品能力,别当成 `ca_file` 的替代)。
+
+## 6.124 静态未命中被记成 500:出站方向的错误 pingora 不贴 esource,只能顺着 context 认
+
+**现象**(部署机 journald,2026-12-30,同类 7 条):
+
+```
+ERROR pingora_proxy] Fail to filter request:  WriteError context: while writing h2 response to
+downstream cause: user error: unexpected frame type, status: 500, GET /favicon.svg, Host: …
+```
+
+一个静态文件未命中,本该在访问行与站点计数里留一个 404,结果记成 500 并打一行 ERROR。
+
+**根因链**(逐层核实;行号是 `pingora-0.9.1` 与本仓当前代码):
+
+1. 静态未命中是「先记下状态再写响应」:`src/proxy.rs:611`(另两处 `:730`、`:809`)
+   `ctx.status = 404; respond_error(session, 404).await?;`,`respond_error`(`:2044`)就是
+   `write_error_response(...).await`,`?` 把写失败直接抛给 pingora。
+2. h2 的出站写**只贴 etype 不贴 esource**:`pingora-core/src/protocols/http/v2/server.rs:655` 是
+   `.or_err(ErrorType::WriteError, "while writing h2 response to downstream")`,而 `or_err` 走
+   `Error::because`,`esource` 停在 `ErrorSource::Unset`。
+3. `pingora-proxy/src/lib.rs:1211` 把我们 `request_filter` 抛出的错误交给 `handle_error`,前缀就是
+   那句 `Fail to filter request:` —— 所以这条 ERROR 是**我们自己的写失败**,不是 pingora 写坏。
+4. `handle_error`(`lib.rs:1378`-`1386`)先调 `fail_to_proxy`,再按 `suppress_error_log` 决定要不要
+   `error!`,打印的 `status:` 就是我们返回的 `error_code`。
+5. `fail_to_proxy` 里 `ErrorSource::Internal | Unset => 500` 吃掉这一类:`ctx.status` 被从 404 改写成
+   500,还 `respond_error(session, 500)` 对着已经断掉的流再写一份。
+6. `is_client_side` 当时只认 `esource == Downstream`,降 debug 没兜住 → ERROR 落进 journald。
+
+**修法**:新增 `downstream_context()` 顺着错误的 context 链认方向;`fail_to_proxy` 在
+`esource == Unset && downstream_context` 时保留已经决定要回的状态(什么都没写出去就记 0),
+`ReadTimedout` 仍真回 408,其余不再回第二条错误响应;`is_client_side` 改用它,这一路降 `debug`。
+
+**同类扩散面**(h2 出站有,h1 出站也有,回源没有):
+
+| 位置 | etype | context | 贴 esource | 现在认不认 |
+| --- | --- | --- | --- | --- |
+| `v2/server.rs:265` | H2Error | `downstream error while idling` | 否 | 认(按 etype 筛会漏这条) |
+| `v2/server.rs:434` | H2Error | `while accepting new downstream requests` | 否 | 认 |
+| `v2/server.rs:526` | ReadError | `while reading downstream request body` | 否 | 认 |
+| `v2/server.rs:655/715/743` | WriteError | `… h2 response[/body/trailers] to downstream` | 否 | 认 |
+| `v1/server.rs:671/1585` | WriteError | `flushing response header` / `flushing response` | 否 | 认 |
+| `v1/server.rs:1090` | WriteError | `flushing body` | 否 | **故意不认**:回源同词 |
+| 回源 `v1/v2` client | 各类 | `while read h2 response body` 等 | `pingora-proxy/src/lib.rs:480` 统一 `as_up()` | 本来就对 |
+
+`"flushing body"` 出站(`v1/server.rs:1090`)与回源(`v1/client.rs:198`、`v1/body.rs` 好几处)同词,
+认了会把真上游写失败降成 debug —— 那比多记一个 500 糟,所以让它继续记 500,`docs/05` 里写明。
+判方向也**不看 etype**:连接级的两条是 `H2Error`,按 etype 筛正好漏掉它们。
+
+回源方向是实测出来的,不是读代码读出来的:`tmp/h2uprobe.sh` 里上游不回话 → 访问行
+`504 … err="Upstream ReadTimedout …"`;上游回完头就断 → `200 … err="Upstream ConnectionClosed …"`
+(头已写出,记的是客户端真收到的状态)。`tmp/h2chain.sh` 顺带验了 h2/TLS 回源链路通:后端访问行
+`GET /x HTTP/2.0`。
+
+**跑了什么**:macOS `cargo test --offline --locked` 420 passed(基线 419,新增
+`an_h2_write_failure_to_the_client_is_still_the_clients_side`)、`clippy --all-targets
+--all-features -- -D warnings` 0 warning、`fmt --check` 干净;Linux 容器
+`cargo test --bin orbweb -- --test-threads=1` 424 passed(基线 423);夹具 `h2_check` 27/0、
+`metrics_check` 61/0、`ai_check` 36/0、`logs_check` 105/0;`tmp/statusrepro.sh`(h2 打一个不存在的
+文件)客户端 404、进程日志 ERROR 0 行。
+
+**顺手修掉两个夹具坑**(都在 `tmp/`,按口径不入库):
+
+- `logs_check` 的撤流检查打的是 1 MB 静态文件,容器里 1 ms 就全塞进了 h2 发送缓冲(实测访问行
+  `rt=0.001`、无 `err=`),客户端掐断时请求早就结束了 —— 这条检查测不到它要测的那条路。换成每
+  150 ms 滴 4 KB 的 origin,撤流时服务端正卡在写响应体上。
+- 同一脚本的「长行截断」用 bash `${#}` 量长度:`LANG` 没设的容器数的是字节(8195),UTF-8 的 shell
+  数的是字符(8193),同一个断言在两台机器上差 2。改成用 python 量字节(`live::LINE_LIMIT` 本来就是
+  字节上限,`…` 是 3 个字节)。
+
+**没跑**:部署机那条 `user error: unexpected frame type` 没在本地复现 —— 手搓 h2 在同一 stream 上重发
+HEADERS,服务端 recv 侧在写响应之前就把连接判死了,走不到 `fail_to_proxy`(`tmp/statusrepro.sh` 的
+B 段)。所以没贴 esource 这一路靠单测按原样形状钉住(`Error::because(WriteError, "while writing h2
+response to downstream", …)`),加上部署机日志里那 7 条同类 ERROR 的原文。实测到的撤流路径报的是
+`Downstream H2Error … downstream error while idling`(贴了方向的),`logs_check` 现在钉的是它。

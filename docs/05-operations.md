@@ -119,9 +119,16 @@ ring**,第三方 target 的 debug 只写 stderr/journal —— 分块追踪本�
 `info`(实测 1.31.6:`client closed connection while SSL handshaking`、`client prematurely closed connection
 while sending response to client`、`client terminated stream 1 with status 5 …` 全是 `[info]`),默认阈值
 `error` 之下那些行根本不落盘;留在 `[error]` 的是 `connect() failed … while connecting to upstream` 这类
-服务端能动手的事。orbweb 对应两处:① 代理最终错误由 `src/proxy.rs` 的 `suppress_error_log` 按 `ErrorSource`
-分流,`Downstream`(客户端撤流)降 `debug` 并加 `(client side)` 前缀 —— 同一件事在访问行的 `err=` 那一格里本来
-就有,状态码也在,所以这一路默认不打;`Upstream`/`Internal` 留 `ERROR`;
+服务端能动手的事。orbweb 对应两处:① 代理最终错误由 `src/proxy.rs` 的 `suppress_error_log` 分流,方向按
+`ErrorSource` 判,`esource` 是 `Unset` 时再顺着错误的 context 用词判(`downstream_context`:h2 服务端的
+「while writing h2 response to downstream」那一排与 h1 服务端的「flushing response header」那一排都只
+`or_err` 不贴 `esource`,`Unset` 里既有真内部故障也有客户端撤流)。客户端撤流那一路降 `debug` 并加
+`(client side)` 前缀 —— 同一件事在访问行的 `err=` 那一格里本来就有,状态码也在,所以这一路默认不打;
+`Upstream`/`Internal` 留 `ERROR`。同一个方向在 `fail_to_proxy` 里还保住**已经决定要回的那个状态**:静态
+文件未命中先 `ctx.status = 404` 再写响应,写失败时访问行仍然记 404(以前记 500,站点计数因此白多一个
+5xx),并且不再对着已经断掉的流回第二条错误响应。认不出来的那一类是 h1 的 `"flushing body"`:这个词
+出站(`v1/server.rs`)与回源(`v1/client.rs`、`v1/body.rs`)都在用,认了会把真上游写失败降成 debug,
+所以宁可让它继续记 500;
 ② 监听阶段的握手失败(`services::listening` 的 `Downstream handshake error` / `Downstream handshake timeout`、
 `apps` 的 `H2 handshake error`)每事件 `debug`,每分钟每相位放行一条 `warn`(键 `tls:before` / `tls:after` /
 `tls:timeout` / `h2`,相位看句子里那句 `before|after the certificate callback`);同一段里的 `Accept() failed`、
