@@ -34,6 +34,7 @@ server:
   downstream_body_timeout: 60s          # 读完请求体的上限
   downstream_write_timeout: 30s         # 往客户端写的上限
   downstream_idle_timeout: 65s          # 保活连接空闲多久关掉
+  max_request_header_size: 1m           # 请求头块上限:超了边缘回 431 并留访问行,不转发
   keepalive_requests: 1000              # 一条保活连接最多服务多少个请求
   keepalive_time: 1h                    # 一条保活连接最长活多久
   watch_config: 5s                      # 配置文件与 include 目录变了自动 reload;0 = 关

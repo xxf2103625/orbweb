@@ -87,6 +87,18 @@ pub struct ServerConfig {
     /// Maximum downstream keepalive idle time.
     #[serde(with = "humantime_serde")]
     pub downstream_idle_timeout: Duration,
+    /// Largest request header block accepted, on every listener -- nginx's
+    /// `client_header_buffer_size` and `large_client_header_buffers` collapsed into one number.
+    /// Over it the request is answered `431 Request Header Fields Too Large` with a line in the
+    /// access log, ahead of any site, rate limit or upstream: a header this big is not something a
+    /// site can decide anything about, and forwarding it only moves the failure to whoever is
+    /// behind (their own cap answers with a 502 the client cannot read as "your headers are too
+    /// big"). Absent means [`DEFAULT_MAX_REQUEST_HEADER_SIZE`].
+    ///
+    /// The parser is deliberately let read [`HEADER_PARSE_HEADROOM`] further. A header refused
+    /// *while it is being read* has no request behind it, so it gets the framework's bare 400 and
+    /// writes nothing in the access log -- a limit nobody can see fire is a limit nobody has.
+    pub max_request_header_size: Option<String>,
     /// Close a downstream keepalive connection after this many requests on it, sending
     /// `Connection: close` on the last one -- the same count as nginx's `keepalive_requests`. The
     /// point is not the connection but what it holds: a downstream connection keeps its read buffer
@@ -135,6 +147,7 @@ impl Default for ServerConfig {
         ServerConfig {
             threads: DEFAULT_THREADS,
             file_cache: None,
+            max_request_header_size: None,
             daemon: false,
             pid_file: None,
             upgrade_sock: None,
@@ -557,6 +570,25 @@ pub struct NextUpstreamConfig {
 /// One TLS record, so the TLS path is unaffected by the choice and a plain listener stops paying
 /// 64 KiB for every idle connection a front proxy keeps open. Measured, in `TODO.md` 6.17.
 pub const DEFAULT_CONNECTION_READ_BUFFER: usize = 16 * 1024;
+
+/// What `server.max_request_header_size` is when it is not written: 1 MiB, which is also what the
+/// vendored parser hard-codes (`MAX_HEADER_SIZE = 1048575`), so writing nothing keeps today's
+/// behaviour exactly.
+pub const DEFAULT_MAX_REQUEST_HEADER_SIZE: u64 = 1024 * 1024;
+
+/// How far above the policy limit the parser still reads, per connection that is mid-header.
+///
+/// The limit itself is answered by the proxy, which can pick the status (`431`) and write the
+/// access line. A header refused by the parser cannot: no request exists yet, so pingora answers
+/// `400` and logs nothing. The headroom is what buys the difference, and it is bounded by the
+/// number of connections reading a header at once, not by traffic.
+pub const HEADER_PARSE_HEADROOM: u64 = 64 * 1024;
+
+/// Largest value `server.max_request_header_size` accepts. The header buffer is allocated per
+/// connection and grows as the client sends, so this key is also a memory budget; 8 MiB is already
+/// far past any real client (nginx's defaults are a 4 KiB buffer plus `large_client_header_buffers
+/// 4 8k`).
+pub const MAX_REQUEST_HEADER_SIZE: u64 = 8 * 1024 * 1024;
 
 /// A listening endpoint; sites attach to it by `id`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1340,6 +1372,24 @@ pub struct Report {
 }
 
 impl Config {
+    /// The byte count `server.max_request_header_size` asks for, or
+    /// [`DEFAULT_MAX_REQUEST_HEADER_SIZE`] when it is not written.
+    ///
+    /// [`check`] has already run the written string through the same parser, so a parse failure
+    /// here means the two drifted apart; the raw value then falls back to the default rather than
+    /// opening a listener with no limit at all.
+    pub fn max_request_header_size(&self) -> u64 {
+        match self
+            .server
+            .max_request_header_size
+            .as_deref()
+            .map(|raw| byte_size("server", "max_request_header_size", raw))
+        {
+            Some(Ok(bytes)) => bytes,
+            _ => DEFAULT_MAX_REQUEST_HEADER_SIZE,
+        }
+    }
+
     /// Worker threads per listener, in `listen` order: `listen[].threads` where it is written, and
     /// the rest of `server.threads` split evenly over the listeners that did not name a number
     /// (remainder to the first of them).
@@ -2908,6 +2958,20 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
     {
         errors.push(e);
     }
+    if let Some(raw) = cfg.server.max_request_header_size.as_deref() {
+        match byte_size("server", "max_request_header_size", raw) {
+            Ok(bytes) if bytes < 1024 => errors.push(format!(
+                "server: `max_request_header_size` must be at least 1024 bytes, `{raw}` is {bytes}"
+            )),
+            Ok(bytes) if bytes > MAX_REQUEST_HEADER_SIZE => errors.push(format!(
+                "server: `max_request_header_size` `{raw}` is {bytes} bytes, above the {} bytes \
+                 the per-connection header buffer is budgeted for",
+                MAX_REQUEST_HEADER_SIZE
+            )),
+            Ok(_) => {}
+            Err(e) => errors.push(e),
+        }
+    }
     if let Err(e) = byte_size("server.cache", "max_bytes", &cfg.server.cache.max_bytes) {
         errors.push(e);
     }
@@ -3354,6 +3418,63 @@ fn valid_host_value(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `server.max_request_header_size` is a byte size like the others, and its range is judged
+    /// where it is written: 512 bytes would refuse every real request, and 16 MiB is a buffer per
+    /// connection nobody sat down to budget.
+    #[test]
+    fn the_header_limit_is_parsed_and_bounded() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("orbweb-hdrlimit-{nonce}"));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let entry = dir.join("orbweb.yaml");
+        let head = "\
+listen:
+  - id: web
+    addr: 127.0.0.1:18080
+sites:
+  - name: t
+    listen: [web]
+    server_names: [t.test]
+    locations:
+      - path: /
+        return:
+          status: 200
+";
+        let write = |extra: &str| {
+            fs::write(&entry, format!("{head}{extra}")).expect("write entry file");
+        };
+
+        write("server:\n  max_request_header_size: 16k\n");
+        let cfg = Config::load(&entry).expect("16k is a legal limit");
+        assert_eq!(cfg.max_request_header_size(), 16 * 1024);
+
+        // 没写就是 1 MiB —— 与 vendored 解析器原先写死的数一致,不写等于不改行为。
+        write("");
+        let cfg = Config::load(&entry).expect("an unwritten limit loads");
+        assert_eq!(
+            cfg.max_request_header_size(),
+            DEFAULT_MAX_REQUEST_HEADER_SIZE,
+            "默认必须正好是原先那个数"
+        );
+
+        write("server:\n  max_request_header_size: 512\n");
+        let errors = Config::load(&entry).expect_err("512 bytes would refuse every request");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("max_request_header_size") && e.contains("at least 1024")),
+            "{errors:?}"
+        );
+
+        write("server:\n  max_request_header_size: 16m\n");
+        let errors = Config::load(&entry).expect_err("16 MiB is past the buffer budget");
+        assert!(errors.iter().any(|e| e.contains("budgeted")), "{errors:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_warning_is_said_once_per_process() {
         let first = "unique sentence 3f9a for this test";

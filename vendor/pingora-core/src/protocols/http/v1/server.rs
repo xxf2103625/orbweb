@@ -108,6 +108,8 @@ pub struct HttpSession {
     header_timeout: Option<Duration>,
     header_idle_timeout: Option<Duration>,
     header_reused: bool,
+    /// Largest request header block accepted; see [`set_max_header_size`](Self::set_max_header_size).
+    max_header_size: usize,
     /// How long to wait to make downstream session reusable, if body needs to be drained.
     total_drain_timeout: Option<Duration>,
     /// A copy of the response that is already written to the client
@@ -198,6 +200,7 @@ impl HttpSession {
             header_timeout: None,
             header_idle_timeout: None,
             header_reused: false,
+            max_header_size: MAX_HEADER_SIZE,
             total_drain_timeout: None,
             body_bytes_sent: 0,
             body_bytes_read: 0,
@@ -332,13 +335,13 @@ impl HttpSession {
                     return Error::e_explain(ReadTimedout, "reading request header timed out");
                 }
             }
-            if already_read > MAX_HEADER_SIZE {
+            if already_read > self.max_header_size {
                 /* NOTE: this check only blocks second read. The first large read is allowed
                 since the buf is already allocated. The goal is to avoid slowly bloating
                 this buffer */
                 return Error::e_explain(
                     InvalidHTTPHeader,
-                    format!("Request header larger than {MAX_HEADER_SIZE}"),
+                    format!("Request header larger than {}", self.max_header_size),
                 );
             }
 
@@ -1478,6 +1481,12 @@ impl HttpSession {
         self.header_timeout = header;
         self.header_idle_timeout = idle;
         self.header_reused = reused;
+    }
+
+    /// Raise or lower the request header cap for this connection. `None` keeps the built-in
+    /// [`MAX_HEADER_SIZE`].
+    pub fn set_max_header_size(&mut self, max: Option<usize>) {
+        self.max_header_size = max.unwrap_or(MAX_HEADER_SIZE);
     }
 
     /// Gets the downstream read timeout.

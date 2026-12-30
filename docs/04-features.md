@@ -452,8 +452,8 @@ h2 上没有 `Transfer-Encoding: chunked` 这个头,「没声明长度」就是�
 | --- | --- | --- |
 | 慢请求头(slowloris) | 旧版本每 2 秒发一个字节时连接持续打开 | 现有限期覆盖 HTTP/1 头及 h2 前言;活跃 h2 兄弟流的部分头帧仍有缺口 |
 | 空闲连接不放手 | 旧版本完整请求后空闲 100 秒仍不关 | 现有可配置下游空闲期限 |
-| 超大请求头(h1) | 700 KiB 单头通过;2 MiB 连接被断;头数量 253 个通过、**254 个 → `400` + `Connection: close`** | **有**,但是别人的常量 |
-| 超大请求头(h2) | 40 KiB 单头 → 200;3000 个小头(78 KiB)→ **`431`**;100 KiB 单头 → **整条连接 GOAWAY** | **有**(解码后 64 KiB,HPACK 放大被挡住) |
+| 超大请求头(h1) | 默认限额 1 MiB:700 KiB 单头 → **`502`**(在限内,转发出去了,是源站自己的 128 KiB 上限拒的);1 MiB 与 1 MiB+64 KiB 单头 → **`431`** 并留访问行;2 MiB → `400`(超护栏,没有访问行)。头数量 254 个(加 `Host` 共 255)通过、**255 个 → `400`** | **有**,而且是自己旋钮(`server.max_request_header_size`);头数量那条仍是 pingora 的常量 |
+| 超大请求头(h2) | 服务端公告 `SETTINGS_MAX_HEADER_LIST_SIZE` = 限额 + 64 KiB(实测公告 81920 / 1114112);限额 `16k` 时 40 KB 单头 → **`431`** 并留访问行 | **有**,跟着同一条旋钮。curl/nghttp2 自己在 64 KiB 上就停止发送(客户端的事),那条边界要用能分 CONTINUATION 的客户端才量得到 |
 | 超大请求体 | `max_body_size: 1m` 时 2 MiB 带 `Content-Length` → **`413`**;同一份走 chunked → 改之前是 200,现在也是 **`413`**(在流式路径上量到) | **有** |
 | 流量放大 | 404 = 151 B 响应头 + **0 B body**(请求 36 B);8 MiB 请求体流式转发,内存不涨 | 放大倍数低 |
 | HTTP/2 Rapid Reset | 4 条连接打出 **775,000 条流 / 6 秒(12.9 万流每秒)**:RSS 40,048 → 40,928 KiB,四条连接全被切 | **已防住** |
@@ -469,8 +469,9 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 | 参数 | 默认 | 可配 | 对应 nginx |
 | --- | --- | --- | --- |
 | h1 头数量 | 253 个客户端头(不含 `Host`),超出 `400` | 否(pingora `MAX_HEADERS = 256`) | `max_headers 1000`(**1.29.8 才有**) |
-| h1 头大小 | 1 MiB − 1(`MAX_HEADER_SIZE`) | 否 | `large_client_header_buffers 4 8k` |
-| h2 头(解码后) | 64 KiB(`default_h2_options`) | 否(orbweb 传 `h2_options: None`) | 同量级 |
+| 请求头上限 | `server.max_request_header_size` = `1m`;超了边缘回 **`431`** 并留访问行,**不转发** | **是** | `large_client_header_buffers 4 8k`(nginx 那是缓冲上限,这一条是策略上限) |
+| h1 解析器护栏 | 限额 + 64 KiB(`HEADER_PARSE_HEADROOM`);再超 → `400` 且没有访问行 | 跟着上一条走(vendor 的 `HttpServerOptions.max_header_size`) | — |
+| h2 解析器护栏 | 公告 `SETTINGS_MAX_HEADER_LIST_SIZE` = 限额 + 64 KiB(实测:限额 `16k` 时公告 81920,默认时公告 1114112) | 跟着上一条走(`h2_options`) | 同量级 |
 | h2 并发流 | 100 | 否 | `http2_max_concurrent_streams 128` |
 | h2 待接流被 RST 上限 | 20 条,超出断连 | 否 | 1.25.3 的每迭代新流上限 + 拒绝计数 |
 | h2 畸形流预算 | 32 条/连接,有效流不重置计数 | 否 | 1.15.6 的控制帧上限 |

@@ -104,6 +104,16 @@ pub struct HttpServerOptions {
     pub downstream_write_timeout: Option<Duration>,
     /// Maximum time waiting for a new request on an HTTP/1 keepalive connection.
     pub downstream_idle_timeout: Option<Duration>,
+
+    /// Largest HTTP/1 request header block this side will parse, in bytes. The read buffer grows as
+    /// the client sends, and this is what bounds that growth: a header over the cap is refused with
+    /// [`InvalidHTTPHeader`](pingora_error::ErrorType::InvalidHTTPHeader) before another read.
+    ///
+    /// `None` keeps the built-in 1 MiB − 1 (`MAX_HEADER_SIZE`). Set it above the application's own
+    /// policy limit when the application wants to answer an oversized header itself -- with a
+    /// status of its own and a line in its access log -- instead of inheriting the framework's
+    /// bare `400`, which is written before any request exists and therefore logs nothing.
+    pub max_header_size: Option<usize>,
 }
 
 /// Settings persisted across HTTP/1.x keepalive requests on the same downstream connection.
@@ -408,6 +418,7 @@ where
                         options.downstream_idle_timeout,
                         false,
                     );
+                    h1.set_max_header_size(options.max_header_size);
                 }
                 session.set_read_timeout(options.downstream_body_timeout);
                 session.set_write_timeout(options.downstream_write_timeout);
@@ -437,6 +448,7 @@ where
                             options.downstream_idle_timeout,
                             true,
                         );
+                        h1.set_max_header_size(options.max_header_size);
                     }
                     session.set_read_timeout(options.downstream_body_timeout);
                     session.set_write_timeout(options.downstream_write_timeout);

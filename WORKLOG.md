@@ -3414,9 +3414,12 @@ ALPN -> 按 h1 回 200)。
 (`vendor/pingora-core/src/protocols/http/v1/common.rs:27,30`),h2 `DEFAULT_MAX_HEADER_LIST_SIZE = 64 * 1024`
 (`v2/server.rs:57`,`HttpServerOptions` 没暴露)。实测三档:9 KB / 60 KB 正常回;**128 KB ~ 1 MiB 这一档最坏**
 —— 边缘收下并原样转发,源站(python `http.server` 自己 128 KB 上限)断连报 `reason=head_too_large`,客户端
-拿到 **502**(不是 500);超过上限的反而是干净的 —— h1 回 `HTTP/1.1 400`、h2c 带 100 KB 头连状态行都没有
-(curl `000`),但两种都**不留访问行**(头没解析成请求,走 `InvalidHTTPHeader` 那条 debug),等于悄悄拒。
+拿到 **502**(不是 500);超过 h1 解析器上限的反而是干净的 —— 回 `HTTP/1.1 400` 但**不留访问行**
+(头没解析成请求,走 `InvalidHTTPHeader` 那条 debug),等于悄悄拒。
 夹具第 10 条现在把这三档一起钉住(5 条断言)。
+（当时这一条还写着「h2c 带 100 KB 头连状态行都没有」,是**误读**:明文口本来就不收 h2,收到连接预置直接
+`HTTP/1.1 400`(第 17 条用例钉着),curl 报的 `000` 是它自己没等到 SETTINGS,与请求头上限无关。6.130 重测时
+才发现,`docs/04` 那两格也按 6.130 的数订正过。）
 
 **一条被实测推翻的推断**(记下来免得再犯):我先前写「回源写超时只有 WARN,默认阈值下不可见」。
 单独跑那一发(`clientsim/harness.sh 09`)看到的是 **WARN 与 ERROR 都有**
@@ -3525,3 +3528,47 @@ release 构建 + `cargo test --offline --locked --release --bin orbweb -- --test
 
 **没跑**:部署机(生产机,只读)。vendor 里那条 `only_a_first_request_outlives_the_shutdown_broadcast` 仍
 是直接调 `await_drop(false)`,绕开判据本身 —— 走真实 duplex 流的测试还没补(见 TODO 第 6 条)。
+
+## 6.130 请求头上限成了配置项:`server.max_request_header_size`,超限回 431 并留访问行
+
+先前记下的缺口(6.126)是:边缘不收也不拒,**转发出去** —— 128 KB ~ 1 MiB 这一档由源站自己的上限拒,
+客户端拿到 `502`(读起来是「后端坏了」,不是「你的头太大」),`fail_to_proxy` 还每请求刷一行 ERROR,
+而每个后端都要重收同样的几百 KB。上限本身存在,但是 pingora 写死的常量(h1 `MAX_HEADER_SIZE = 1048575`、
+h2 `DEFAULT_MAX_HEADER_LIST_SIZE = 64 KiB`),运营方调不动。
+
+**形状**:`server.max_request_header_size`(字节数,默认 `1m` —— 正是 pingora 原先那个数,不写就不改行为),
+在 `request_filter` 最前面判,ACME 挑战、站点查找、限速、回源都在它后面:能发这种头的请求,站点没什么可
+决定的。数的是**线上形状**(`header_block_size`:请求行 + 每个 `Name: value\r\n` + 收尾空行),也就是 nginx
+`client_header_buffer_size` 数的那个东西;h2 不数 HPACK 压缩后的字节,注释里写明「同一个数在 h2 上略宽」,
+好过同一个数在两个协议上指两件事。超限回 **431**、访问行有记录、`upstream=-`。
+
+**为什么要留 64 KiB 护栏**(`HEADER_PARSE_HEADROOM`):解析期被拒的请求**还没有请求**,pingora 只能回一个
+裸 `400` 并且一行日志都不写 —— 一个看不见触发的上限等于没有上限。让解析器多读 64 KiB,请求就存在了,
+状态码与访问行都由代理来给。护栏的代价是「正在读头的每条连接」多 64 KiB,与流量无关。
+`check` 把可写范围卡在 `1k..=8m`,超过就报错而不是悄悄开一个没上限的监听口。
+
+**vendor 改了什么**:只有 h1 那一侧需要 —— `HttpServerOptions.max_header_size: Option<usize>`
+(`apps/mod.rs`)+ `HttpServerV1::set_max_header_size`(`v1/server.rs`,`None` 仍是 `MAX_HEADER_SIZE`)+
+`new_stream` 里两条接线(首请求与复用请求各一处)。h2 **不用改**:`HttpProxy` 本来就有
+`pub h2_options`,`main.rs` 拿 `default_h2_options()` 改掉 `max_header_list_size` 即可。
+
+**实测**(默认 1m 那份实例,`tmp/hdrlimit_probe.sh`):h1 700 KiB 单头 → `502`(限内,转发出去了);
+1 MiB 与 1 MiB+64 KiB 单头 → `431` 并留访问行;2 MiB → `400` 无访问行(超护栏)。头数量 254 个客户端头
+(加 `Host` 共 255)通过、255 个 → `400`,仍是 pingora 的常量,没做成配置。h2 侧公告
+`SETTINGS_MAX_HEADER_LIST_SIZE` = 限额 + 64 KiB:夹具 `16k` 时公告 **81920**,默认时公告 **1114112**
+(改之前恒为 65536)。夹具里 `16k` 限额下:20 KB 与 40 KB 单头 → `431` + 访问行(h1 与 h2 各一发)、
+`upstream=-`、不刷 ERROR。
+
+**两处踩坑记下来**:① **curl/nghttp2 自己在 64 KiB 上就停止发送**(报 `(55) Failed sending data to the peer`),
+所以「h2 上更大的头」用 curl 量不到 —— 量到的「没状态」是客户端不发了。给 `h2raw.py` 加了 `big-header`
+scenario 与 `--header-bytes`,并让它把对端 SETTINGS 的公告值打出来(`settings=0x03=100,0x06=81920`),
+公告值才是服务端那侧的证据;裸客户端要发超过 16 KiB 的 HEADERS 还得自己切 CONTINUATION,没做。
+② 夹具里 `curl` 必须带 `"${RESOLVE[@]}"`,少了它 `h2.demo.local` 会走真 DNS,TLS 报错看起来像服务端坏了。
+
+**跑了什么**:`cargo fmt --check` 干净;`cargo test --offline --locked` **424 passed**(新增
+`the_header_limit_is_parsed_and_bounded`、`the_header_size_counts_the_block_as_it_arrives`);
+`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 0 warning;
+Linux 容器 release 构建 + `cargo test --offline --locked --release --bin orbweb -- --test-threads=1`
+**428 passed**(基线 426);客户端夹具 `clientsim/harness.sh` 全量 **72 passed / 0 failed**(第 10 条从
+5 条断言长到 9 条,新增的都在里面)。
+**没跑**:部署机(生产机,只读)。

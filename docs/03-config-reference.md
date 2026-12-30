@@ -88,6 +88,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `downstream_body_timeout` | 时长 | `60s` | 非零;请求体读取无进展期限,应用背压暂停读取期间不计时 | 正常重启 |
 | `downstream_write_timeout` | 时长 | `60s` | 非零;下游写无进展期限,包括 HTTP/2 共享连接的 socket 写入 | 正常重启 |
 | `downstream_idle_timeout` | 时长 | `60s` | 非零;下游空闲连接期限,与请求头期限分开 | 正常重启 |
+| `max_request_header_size` | 字节数 | `1m` | 写法同 `parse_byte_size`(`16k`、`1m`);`< 1024` 或 `> 8m` → error。请求头块(请求行 + 每个 `Name: value` + 收尾空行)超过它就在边缘回 **`431`** 并留访问行,**不转发**给源站。解析器自己还留 64 KiB 护栏:超过护栏的那一发由 pingora 挡下(h1 → `400`,h2 → 流复位),那时还没有请求可记,所以**没有访问行**。h2 侧数的是解码后的头列表,不含 HPACK 压缩 | 正常重启 |
 | `keepalive_requests` | 整数 | `1000` | 无校验;`0` = 不限(pingora 自己的默认)。数的是**下游**一条连接总共服务多少个请求,与 nginx 的 `keepalive_requests` 同义:第 N 个响应带 `Connection: close`。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | 正常重启 |
 | `keepalive_time` | 时长 | `1h` | 无校验;`0` = 不限。一条**下游**连接的总寿命,从 `accept()` 算起:跨过这条线的请求正常答完,响应带 `Connection: close`,连接随后收尾 —— 与 nginx 的 `keepalive_time` 同义,也是它的默认值。判的是年龄而不是空闲:一条连接安静坐了一小时再来一个请求,那个请求就是最后一个。只有 HTTP/1 生效(HTTP/2 那边 pingora 没有 GOAWAY 的入口,`set_keepalive` 是空操作)。为什么要封顶见 [11-roadmap.md](11-roadmap.md) 的「下游空闲连接不超时」 | 正常重启 |
 | `watch_config` | 时长 | 未配 = 关 | `>= 250ms`,否则 error | 正常重启 |

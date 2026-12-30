@@ -57,6 +57,7 @@ use pingora::apps::HttpServerOptions;
 use pingora::listeners::tls::TlsSettings;
 use pingora::listeners::{L4BufferSettings, ListenerConfig};
 use pingora::prelude::{Opt, Server, background_service};
+use pingora::protocols::http::v2::server::default_h2_options;
 use pingora::proxy::http_proxy_service;
 use pingora::server::ShutdownWatch;
 use pingora::server::configuration::ServerConf;
@@ -64,8 +65,8 @@ use pingora::services::background::BackgroundService;
 
 use crate::admin::AdminService;
 use crate::config::{
-    Config, DEFAULT_CONNECTION_READ_BUFFER, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK, TlsConfig,
-    byte_size,
+    Config, DEFAULT_CONNECTION_READ_BUFFER, DEFAULT_PID_FILE, DEFAULT_UPGRADE_SOCK,
+    HEADER_PARSE_HEADROOM, TlsConfig, byte_size,
 };
 use crate::limits::{Limiters, MAX_BUCKETS};
 use crate::pool::{Pools, build_pools};
@@ -757,6 +758,7 @@ fn build_listeners(
             shared.challenge_answers.clone(),
             shared.logs.clone(),
             cfg.server.keepalive_time,
+            cfg.max_request_header_size(),
         );
         let mut service = http_proxy_service(&server.configuration, app);
         service.threads = Some(shares[idx]);
@@ -780,7 +782,21 @@ fn build_listeners(
             0 => None,
             requests => Some(requests.saturating_sub(1)),
         };
+        // The header cap the *parser* enforces is one headroom above the limit the proxy answers:
+        // a header refused while it is still being read has no request behind it, so it would get
+        // pingora's bare `400` and write nothing in the access log. Read a little further and the
+        // limit is answered by `request_filter` as `431`, with the line that says who asked.
+        let parse_cap = cfg
+            .max_request_header_size()
+            .saturating_add(HEADER_PARSE_HEADROOM);
+        options.max_header_size = Some(parse_cap as usize);
         app.server_options = Some(options);
+        // Same ceiling on the h2 side, where the equivalent knob is the decoded header-list limit:
+        // left at pingora's 64 KiB, an h2 client whose headers pass the configured limit would be
+        // reset by the protocol layer before any status could be written.
+        let mut h2 = default_h2_options();
+        h2.max_header_list_size(parse_cap as u32);
+        app.h2_options = Some(h2);
         // `ListenerConfig` rather than `add_tcp`/`add_tls_with_settings` because it is the only way
         // in to the per-connection L4 buffer: pingora sizes it when the connection is initialised
         // (`UninitializedStream::handshake` -> `set_buffer`) and the stream keeps it while the

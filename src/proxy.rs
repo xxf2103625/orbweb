@@ -221,6 +221,9 @@ pub struct Orbweb {
     logs: Arc<logging::LogFiles>,
     /// Total age a downstream keepalive connection may reach; see `server.keepalive_time`.
     keepalive_time: Duration,
+    /// Largest request header block served; see `server.max_request_header_size`. Over it the
+    /// request is answered `431` here, before a site, a limit or an upstream can react.
+    max_request_header_size: u64,
 }
 
 impl Orbweb {
@@ -234,12 +237,14 @@ impl Orbweb {
         challenges: Option<Arc<Challenges>>,
         logs: Arc<logging::LogFiles>,
         keepalive_time: Duration,
+        max_request_header_size: u64,
     ) -> Self {
         let active = metrics::listener(&listen_id);
         let unmatched = metrics::site(&listen_id, "-");
         Orbweb {
             listen_id,
             table,
+            max_request_header_size,
             limits,
             default_log,
             cache,
@@ -561,6 +566,26 @@ impl ProxyHttp for Orbweb {
     /// files and `return` rules.
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         ctx.start = Instant::now();
+
+        // A header block over the configured cap ends the request here, ahead of the ACME challenge,
+        // the site lookup and every gate. Two reasons it is ours to answer and not the upstream's:
+        // forwarding it moves the failure somewhere the client cannot read (the upstream's own cap
+        // answers `502`, which says nothing about headers), and it lets one client make every
+        // backend re-receive the same kilobytes. And it is answered *after* parsing rather than
+        // during it on purpose: the parser's own cap is one [`HEADER_PARSE_HEADROOM`] higher, so the
+        // request exists here -- a status of `431` instead of a bare `400`, and a line in the access
+        // log instead of silence.
+        let header_bytes = header_block_size(session.req_header());
+        if header_bytes > self.max_request_header_size {
+            ctx.status = 431;
+            log::debug!(
+                "request header of {header_bytes} bytes over the limit of {} on listener `{}`",
+                self.max_request_header_size,
+                self.listen_id
+            );
+            respond_error(session, 431).await?;
+            return Ok(true);
+        }
 
         // ACME validation, ahead of the site lookup and therefore ahead of everything a site can
         // configure. A challenge must not be answered with a 429 from `limits`, a 401 from
@@ -1659,6 +1684,27 @@ impl ProxyHttp for Orbweb {
 /// The marker [`ProxyHttp::persist_connection_context`] leaves; nothing reads its value, only its
 /// presence matters (it is what tells pingora this connection has been served).
 struct ConnectionServed;
+
+/// Size of a request header block as it sits on the wire: the request line, every header as
+/// `Name: value\r\n`, and the blank line that closes it -- what nginx's
+/// `client_header_buffer_size` counts, and so what `server.max_request_header_size` means.
+///
+/// HTTP/2 carries the same fields HPACK-compressed, and the compression is deliberately *not*
+/// counted: a limit written for h1 is then slightly generous on h2, which is a smaller surprise
+/// than one number meaning two different things depending on how the client arrived.
+fn header_block_size(req: &RequestHeader) -> u64 {
+    let target = req
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    // `METHOD SP TARGET SP HTTP/1.1 CRLF` -- 8 for `HTTP/1.1`.
+    let mut bytes = req.method.as_str().len() + 1 + target.len() + 1 + 8 + 2;
+    for (name, value) in req.headers.iter() {
+        bytes += name.as_str().len() + 2 + value.len() + 2;
+    }
+    (bytes + 2) as u64
+}
 
 /// Whether a response `Content-Type` is `text/event-stream`: the one content type whose request
 /// length is the stream's lifetime rather than a latency. Parameters (`; charset=utf-8`) and case
@@ -2985,6 +3031,28 @@ async fn serve_file(
 
 #[cfg(test)]
 mod tests {
+    /// The limit counts the header block as it arrives on the wire -- request line, one
+    /// `Name: value\r\n` per header, the closing line -- so a fixture can predict exactly which
+    /// request trips it. Counting something else (the buffer, the HPACK form) would make the
+    /// configured number mean one thing in the docs and another at the boundary.
+    #[test]
+    fn the_header_size_counts_the_block_as_it_arrives() {
+        let mut req = RequestHeader::build(http::method::Method::GET, b"/a", None).unwrap();
+        req.insert_header("host", "one.test").unwrap();
+        req.insert_header("cookie", "a=1").unwrap();
+        // `GET /a HTTP/1.1` 17 + `host: one.test` 16 + `cookie: a=1` 13 + the blank line 2.
+        assert_eq!(super::header_block_size(&req), 17 + 16 + 13 + 2);
+
+        // One long value is what the limit is actually about: it has to count at its own length,
+        // not per header.
+        let mut big = RequestHeader::build(http::method::Method::GET, b"/", None).unwrap();
+        big.insert_header("x-blob", "a".repeat(4096)).unwrap();
+        assert!(
+            super::header_block_size(&big) > 4096,
+            "一个 4 KiB 的头值本身就该贡献 4 KiB"
+        );
+    }
+
     #[test]
     fn static_io_routing_walks_to_the_worker_and_back_without_chattering() {
         // Cold: the first sample decides, and a slow first read keeps the blocking pool.
