@@ -113,8 +113,8 @@
 | `cargo test --offline --locked` | **440 passed / 0 failed**(改前 438,新增两条) |
 | `tmp/m2_check.sh` | **335 passed / 1 failed** —— 唯一那条是既有的「多区间也是,而且每一段都在」(与本轮无关,已记 TODO) |
 | `clientsim/harness.sh` | 见 WORKLOG 6.143 |
-| Linux 容器 release 复跑 | **没跑** |
+| Linux 容器 release 复跑 | `cargo test --locked --release --bin orbweb -- --test-threads=1` **444 passed / 0 failed**;`BIN=/target-linux/release/orbweb clientsim/harness.sh` **151 passed / 0 failed**(2026-12-31) |
 | 部署机:带 `all` 换件 | 缺资源仍 `200 text/html`(两站各测 `/`、深链、缺的 `.js`)—— 与今天一致 |
 | 部署机:逐站去掉 `all`(热加载) | 真资源 `200`(`text/css` / `text/javascript`)、`/` 与深链 `200`、缺资源 **`404`** 空正文;`MainPID` 全程未变 |
-| 部署机:404 观察窗 | 切换后新增的 404 全是扫描器路径(`/.env*`、`/.git/config`、`/login.asp`、`/owa/auth/logon.aspx`),浏览器 UA 的 404 只有另一站点切换前就有的 `/favicon.ico` —— **没有像被新默认打断的深链**;窗口只有约 4 分钟、两站流量薄,这条要继续看 |
+| 部署机:404 观察窗 | 两站切换后**真实流量的 404 = 0 条**(共 25 发,404 只有探针那两条);全量 404 top 仍是扫描器路径(`/.env*`、`/.git/config`、`/login.asp`、`/owa/auth/logon.aspx`),浏览器 UA 的 404 只有另一站点切换前就有的 `/favicon.ico` —— **没有像被新默认打断的深链**。窗口只有约 10 分钟、两站流量薄,这条要继续看 |
 | 部署机:公网探针 | 换件前后共 230 次/条 ×5 条,只有 `pui` 采到 **1 次 502**(管理口不是 socket activation,重启那一下 `orbweb-ui` 的反代没人接),其余全中 |
