@@ -1020,6 +1020,46 @@ mod tests {
         assert!(pattern.is_match("API.EXAMPLE.COM"));
     }
 
+    /// `min_send_rate` is nginx `limit_rate` in bytes/s: the same size grammar as every other
+    /// byte-size key, and a rejected value has to name both the location and the key.
+    #[test]
+    fn a_locations_send_rate_is_parsed_as_bytes_per_second() {
+        let loc = |raw: Option<&str>| LocationConfig {
+            path: "/dl/".into(),
+            upstream: Some("x".into()),
+            min_send_rate: raw.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(
+            build(&gated_site(vec![loc(Some("256k"))])).locations[0].min_send_rate,
+            Some(256 * 1024)
+        );
+        // 不写 = 不限;写 `0` 也是不限(下游那边只有 `> 0` 才生效),两者都留给运营方写得通。
+        assert_eq!(
+            build(&gated_site(vec![loc(None)])).locations[0].min_send_rate,
+            None
+        );
+        assert_eq!(
+            build(&gated_site(vec![loc(Some("0"))])).locations[0].min_send_rate,
+            Some(0)
+        );
+        let err = build_site(
+            &gated_site(vec![loc(Some("256x"))]),
+            &AccessLog::default(),
+            "web",
+            Arc::new(RealIp::default()),
+            &MimeTable::builtin_arc(),
+        )
+        .err()
+        .expect("`256x` is not a size");
+        assert!(
+            err.contains("min_send_rate")
+                && err.contains("unknown size unit")
+                && err.contains("/dl/"),
+            "{err}"
+        );
+    }
+
     fn rule(kind: &str, value: &str) -> crate::config::AccessRule {
         crate::config::AccessRule {
             allow: (kind == "allow").then(|| value.to_owned()),
