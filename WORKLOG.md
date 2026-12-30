@@ -3495,3 +3495,28 @@ Linux 容器 release 构建通过、`cargo test --offline --locked --bin orbweb 
 客户端夹具 `clientsim/harness.sh` 用新二进制重跑 **66 passed / 0 failed**。
 
 **没跑**:部署机(生产机,只读)。
+
+## 6.129 `first_request` 的判据恢复:orbweb 给 h1 keepalive 留一个「这条连接服务过」的标记
+
+`65686ff` 在 `process_new_http` 里加了 `first_request`,判据是 `session.take_connection_user_context().is_none()`
+—— 而那个槽**只有** `ProxyHandler::persist_connection_context` 返回 `Some` 时才会被填。orbweb 没实现这个钩子
+(默认 `None`),于是每条连接看起来都是「第一条请求」,`await_drop` 那一对分支只剩一条:被广播退役的连接一律
+多付 `FIRST_REQUEST_SETTLE = 250 ms`。
+
+补上钩子:返回一个不读值的标记 `ConnectionServed`,让 pingora 看见「这条 h1 连接服务过请求」。h2 不调这个
+钩子(流不是连接),所以 h2 那一半仍然漏 —— 那是 pingora 的限制,不是省掉 h1 这一半的理由,keepalive 池本来就
+在 h1 这一侧。
+
+**影响比评审当初想的小,这一点先前已经实测过**(记在 TODO 第 6 条):停在 keepalive 上没在出请求的连接根本
+不经过 `await_drop`(在 `read_request` 里被广播直接丢),所以这次改动的实际收益是「广播那一刻正好在复用连接上
+发第 N 条请求」这一类不再多拿 250 ms 宽容,方向上对停机有利、对客户端略严。
+
+**跑了什么**:`cargo fmt --check` 干净;`cargo test --offline --locked` **422 passed**;
+`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` **0 warning**;Linux 容器
+release 构建 + `cargo test --offline --locked --release --bin orbweb -- --test-threads=1` **426 passed**;
+停机夹具 `tmp/shutdown_check.sh` **13 条全过** —— 闲着的 keepalive 停机 **0.05 s**,广播之后才到的第一个请求
+照旧 200 且沉降窗口仍在(**0.22 s**,说明该宽容的那一半没被改坏),超 grace 的在途请求照旧被切;
+客户端夹具 `clientsim/harness.sh` **66 passed / 0 failed**。
+
+**没跑**:部署机(生产机,只读)。vendor 里那条 `only_a_first_request_outlives_the_shutdown_broadcast` 仍
+是直接调 `await_drop(false)`,绕开判据本身 —— 走真实 duplex 流的测试还没补(见 TODO 第 6 条)。

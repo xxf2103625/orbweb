@@ -1636,7 +1636,29 @@ impl ProxyHttp for Orbweb {
             log::warn!(target: "slow", "{copy}");
         }
     }
+
+    /// Leave a marker on the connection so pingora's `first_request` means what its name says.
+    ///
+    /// pingora derives it as `session.take_connection_user_context().is_none()`
+    /// (`pingora-proxy/src/lib.rs::process_new_http`), and this hook is the only thing that ever
+    /// fills that slot. With the default `None` every connection looks like a first request, so a
+    /// connection retired *after* being served still gets held for `FIRST_REQUEST_SETTLE` (250 ms)
+    /// at shutdown instead of being dropped the moment the broadcast fires.
+    ///
+    /// HTTP/2 never calls this hook (a stream is not a connection), so h2 streams keep looking
+    /// "first" -- pingora's limitation. The h1 half is where the pool actually sits.
+    fn persist_connection_context(
+        &self,
+        _session: &Session,
+        _ctx: &Self::CTX,
+    ) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        Some(Box::new(ConnectionServed))
+    }
 }
+
+/// The marker [`ProxyHttp::persist_connection_context`] leaves; nothing reads its value, only its
+/// presence matters (it is what tells pingora this connection has been served).
+struct ConnectionServed;
 
 /// Whether a response `Content-Type` is `text/event-stream`: the one content type whose request
 /// length is the stream's lifetime rather than a latency. Parameters (`; charset=utf-8`) and case
