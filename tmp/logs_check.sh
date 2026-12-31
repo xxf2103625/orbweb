@@ -678,6 +678,29 @@ has "an earlier process id receives new-process lines" "$(body_of <<<"$reset")" 
 want "a new process says the configuration warning again" \
   "$(grep -o "$warn_line" <<<"$(api GET '/logs?kind=error&tail=500' | body_of)" | wc -l | tr -d ' ')" "1"
 
+# 写端点被拒也开窗:一个脚本反复 PUT 坏配置,系统日志一分钟只需要一条。开窗的根据不是「刷不出来」,
+# 是信息不丢 —— 被拒的全文在 HTTP 响应体里,每一次尝试也都在审计行里。放在凭据那一轮之前:那之后这个
+# 来源的凭据窗口就满了。
+etag=$(curl -sS -m 10 -D - -o /dev/null -H "$AUTH" "$ADMIN/config" | tr -d '\r' \
+  | awk -F': ' 'tolower($1)=="etag"{print $2}')
+before_refused=$(api GET '/logs?kind=error&tail=500' | body_of | grep -c 'PUT /config refused' || true)
+put_codes=""
+for _ in 1 2 3 4; do
+  put_codes="$put_codes$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X PUT \
+    -H "$AUTH" -H "If-Match: $etag" -H 'Content-Type: text/plain' \
+    --data 'server: { threads: 0 }' "$ADMIN/config") "
+done
+sleep 0.6
+ring=$(api GET '/logs?kind=error&tail=500' | body_of)
+rf=$(grep -c 'PUT /config refused' <<<"$ring" || true)
+rf=$((rf - before_refused))
+case "$put_codes" in
+  *429*) bad "four refused writes reached the credential gate" "$put_codes" ;;
+  *) [ "$rf" -le 1 ] && ok "four refused writes leave at most one warn line" \
+       || bad "four refused writes leave at most one warn line" "$rf lines ($put_codes)" ;;
+esac
+has "and the refused line says which endpoint said no" "$ring" 'admin PUT /config refused'
+
 # 管理口的凭据失败同理:刷口令的脚本不该每请求留一条 warn(认证本身另有 10 次/分的闸)。
 # 放在最后:刷完这一轮,这个来源的凭据窗口就满了,再要登录的断言都会被 429 挡掉。
 before_lr=$(api GET '/logs?kind=error&tail=500' | body_of | grep -c 'credential attempts throttled' || true)
