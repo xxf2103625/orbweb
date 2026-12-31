@@ -679,8 +679,8 @@ want "a new process says the configuration warning again" \
   "$(grep -o "$warn_line" <<<"$(api GET '/logs?kind=error&tail=500' | body_of)" | wc -l | tr -d ' ')" "1"
 
 # 写端点被拒也开窗:一个脚本反复 PUT 坏配置,系统日志一分钟只需要一条。开窗的根据不是「刷不出来」,
-# 是信息不丢 —— 被拒的全文在 HTTP 响应体里,每一次尝试也都在审计行里。放在凭据那一轮之前:那之后这个
-# 来源的凭据窗口就满了。
+# 是信息不丢 —— 被拒的全文在 HTTP 响应体里,每事件那条照旧进 debug(审计行只记被接受的改动,帮不上)。
+# 放在凭据那一轮之前:那之后这个来源的凭据窗口就满了。
 etag=$(curl -sS -m 10 -D - -o /dev/null -H "$AUTH" "$ADMIN/config" | tr -d '\r' \
   | awk -F': ' 'tolower($1)=="etag"{print $2}')
 before_refused=$(api GET '/logs?kind=error&tail=500' | body_of | grep -c 'PUT /config refused' || true)

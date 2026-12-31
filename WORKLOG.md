@@ -1403,7 +1403,7 @@ TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立�
 ## 6.150 `H2 handshake error` 补上对端,管理口四处「写端点被拒」开窗;顺带作废两条错话
 
 - **`apps` 的 `H2 handshake error` 到底能不能带对端**:那一处注释断言「流已被握手吃掉,连地址都没有」,但 `process_new` 在握手之前(`vendor/pingora-core/src/apps/mod.rs:331-337`)就已经建好连接的 `Digest`,而 `SocketDigest::peer_addr()` 是拿 fd 现算的(`protocols/digest.rs:117-122`),走到错误分支时 fd 还没关 —— 地址拿得到,注释站不住。改成 `H2 handshake error from <对端>: <错误>`(无地址写 `-`,与本轮前几句同形,不用 `{:?}`);**键仍是 `h2`**,因为 `process_new` 手上没有监听口,这一类是每分钟全局一条而不是每口一条。
-- **管理口四处「写端点被拒」开窗**:`apply_config`(`src/admin.rs:1910`)、单站点写(`:2006`)、`PUT /config`(`:2244`)、`POST /certs/issue`(`:2989`)改成「每事件 `debug` + 键 `admin:refused:<端点>` 一分钟一条」。开窗的根据不是「刷不出来」而是**信息不丢**:被拒的全文在 HTTP 响应体里,每一次尝试也都在审计行里,系统日志只需要说「这一分钟还有人在被拒」。按端点分键,所以在一个端点上打循环不会把另一个端点的第一次被拒吃掉。
+- **管理口四处「写端点被拒」开窗**:`apply_config`(`src/admin.rs:1910`)、单站点写(`:2006`)、`PUT /config`(`:2244`)、`POST /certs/issue`(`:2989`)改成「每事件 `debug` + 键 `admin:refused:<端点>` 一分钟一条」。开窗的根据不是「刷不出来」而是**信息不丢**:被拒的全文在 HTTP 响应体里,~~每一次尝试也都在审计行里~~ —— 这半句是错的,审计行只记**被接受**的改动,更正见 6.152。按端点分键,所以在一个端点上打循环不会把另一个端点的第一次被拒吃掉。
 - **作废两条先前的说法**(都是我这边的错,已改进 TODO):① 「访问行分不出站点内 miss 与 catchall 兜住」是错的 —— `hostmatch=`(6.143 加的)区分 `name` / `catchall` / `-`,`raw_target=` 只在归一化改过目标时才写,捞法已写进待决策那一行,**因此不加新字段**;② 「明文回源要 h2 得动 vendor 的协议选择」也是错的 —— 连接器已支持明文 h2c(见 6.149),缺的只是配置键。
 - **文档**:`docs/05` 的 ② 补 h2 那句的对端与「键不带端口」的理由,④ 补 `admin:refused:<端点>`;TODO 的已知未修三条(管理口 refused、gRPC 明文回源、明文口 h2c)按上述事实改掉。
 - **跑过**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 0 warning;`cargo test --locked --all-features` **443 passed / 0 failed**;`./tmp/logs_check.sh` **108 passed / 0 failed**,新增那条断言是 `H2 handshake error from 127.0.0.1:`。
@@ -1420,3 +1420,11 @@ TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立�
 - **开窗算术在现网对得上**(键 `tls:before:0.0.0.0:443`):22:32:53 连打 4 发裸关,写出来的那条(22:32:55)带 `(+9 more in the last 60s, not written)` —— 它替同一分钟里的另外 9 发说话,我的 4 发在其中(计数只报条数,不点名来源);窗口滚过之后 22:33:58 再发一发,22:34:37 那条带 `(+4 more …)`。**精确算术是夹具钉的**:`tmp/logs_check.sh` 里那条 `(+5 more in the last 60s, not written)` 的 5 = 第一段裸关吞掉的 2 + 重新攒窗口那三条吞掉的 3,是夹具自己造的数,对不上就红。
 - **补上管理口被拒的夹具断言**:bearer 认证 + 真 `If-Match` 连打 4 发 `PUT /config`(`server: { threads: 0 }`),断言窗口内 ≤1 条 `admin PUT /config refused` 且行里点名端点,撞上凭据闸(429)另有单独报法。`./tmp/logs_check.sh` **110 passed / 0 failed**。
 - **没跑**:管理口那四处被拒在现网没验(要真凭据 + 真坏配置,不该拿现网做这个实验);`tmp/handover8.sh` 见上。
+
+## 6.152 自查:6.150 那句「审计行记每一次尝试」是错的,四处措辞一起改
+
+- **错在哪**:6.150 给管理口开窗找的理由里写了「每一次尝试也都在审计行里」。审计行**不记被拒的尝试**:`Applier::record` 的签名是 `record(&self, actor, version, source, note)`(`src/reload.rs:2162`),要拿一个**已经花掉的版本号**,所以它只在改动被接受之后被叫到;字段表上方的注释也写着「Append-only log of **accepted** changes」(`src/reload.rs:669-670`)。
+- **结论不变,依据要换**:开窗仍然站得住,但依据只有两条 —— 被拒的全文回到 HTTP 响应体里(操作者一定看得见),以及每事件那一条照旧写 `debug`(要查细节把级别降下去)。审计行不能当依据。
+- **改了四处**:`src/admin.rs:1911-1915` 与 `:2008-2009` 的注释、`docs/05` ④ 那一条、TODO 已知未修那一行、`tmp/logs_check.sh` 的注释;6.150 原文里划掉那半句并指到这里(不改写历史,只标注)。
+- **顺带核实**:键 `admin:refused:<端点>` 的 `<端点>` 全部来自调用点字面量 —— `apply_config` 两处(`PUT /config`、`POST /reload`)+ `write_file` 四处(`PUT /sites/{name}`、`PUT /sites/{name}/enabled`、`DELETE /sites/{name}`、`PUT /upstreams/{name}/servers`),**没有用户可控字符串进键**,基数上限 6,离 `log_window` 的 4096 清理闸很远。
+- **跑过**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 0 warning(纯注释/文档改动,行为未变,故未重跑夹具)。

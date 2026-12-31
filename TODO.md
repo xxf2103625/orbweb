@@ -105,7 +105,7 @@
 - `orbweb_log_dropped_total{reason="disk"}` **按事件计数,一次最多丢一整块 ≤64 KiB 缓冲**;盘满恢复后拿它对账会看到个位数而实际丢了几百行。已按「失败事件次数」的口径写 docs/10。
 - `server.log_flush` 只是写线程空闲时的唤醒节拍,**没有 nginx `buffer=… flush=…` 的缓冲上限语义**(每轮排空后无条件 `flush_all`);文档已按事实订正。真要那语义得让 flush 只在「本轮确实排空且不在饱和」时发生,并复测 `logged` 那一格。
 - `vendor/pingora-core/src/protocols/tls/rustls/server.rs:104` 那句 `TLS shutdown failed` 没开日志窗:当前只编 `openssl` feature,该路径不编译,先不动。
-- ~~管理口那几条**需要凭据才会到**的 `refused`(写配置被拒)没开窗~~ **已开窗**(2026-12-31,见 [WORKLOG.md](WORKLOG.md) 6.150):`apply_config`、单站点写、`PUT /config`、`POST /certs/issue` 四处改成「每事件 `debug` + 键 `admin:refused:<端点>` 一分钟一条」;被拒的全文在 HTTP 响应里,审计行也记每一次尝试,系统日志只需要说「这一分钟还有人在被拒」。
+- ~~管理口那几条**需要凭据才会到**的 `refused`(写配置被拒)没开窗~~ **已开窗**(2026-12-31,见 [WORKLOG.md](WORKLOG.md) 6.150):`apply_config`、单站点写、`PUT /config`、`POST /certs/issue` 四处改成「每事件 `debug` + 键 `admin:refused:<端点>` 一分钟一条」,键的取值是调用点的六个字面量,基数有界。开窗的根据:被拒的全文在 HTTP 响应体里、每事件那条照旧进 `debug`。**注意审计行不记被拒的尝试**(`Applier::record` 要拿已花掉的版本号,只看得见被接受的改动)。
 - **管理口不参与 fd 交接**,socket activation 也没把它接进去(`deploy/orbweb.socket` 只管 80/443):普通 restart 之后要重登,空窗是 restart 本身那 0.2 s 量级。管理会话只在进程内存里,跨进程会话是独立议题,未排期。
 - **gRPC 必须 `tls: true` + `h2: true`**:明文回源没有 h2 —— 但**不需要动 vendor**:pingora 的连接器已经支持明文 h2c(`connectors/http/v2.rs:360-374`,走 `PeerOptions.alpn` 的最小版本 = 2),缺的只是 `src/config.rs` 里那个键,已立为未收口第 9 条;`h2: false` 配 gRPC 是**静默损坏**(h1 的 trailer pingora 不读,`grpc-status` 丢了,客户端分不清成败)。已写进 docs/01 与 docs/03。
 - **明文监听口不收 h2c**(`HttpServerOptions.h2c` 没开,实测回 `HTTP/1.1 400`):**已定不开**,前置条件与三笔账见未收口第 7 条与 [docs/04](04-features.md)。

@@ -154,8 +154,9 @@ trailers、body 三处。回源方向(朝后端写)贴 `into_up()`(`v1/client.rs
 TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malformed-streams`)、错误应答写不回
 (`error-response`)、上游重试与最终代理错误(`upstream-retry`、`proxy-final:<状态码>`、`proxy-noupstream:<状态码>`)、
 缓存路径的下游撤流(`cache-downstream-gone`)、管理口凭据失败(`admin:throttled`、`admin:bearer-refused`、
-`admin:login-refused`)、管理口写端点被拒(`admin:refused:<端点>`,每个端点一分钟一条:被拒的全文在 HTTP 响应里,
-审计行也记每一次尝试,系统日志只需要说「这一分钟还有人在被拒」)、后端被标记 down(`pool:down:<后端>`)、
+`admin:login-refused`)、管理口写端点被拒(`admin:refused:<端点>`,每个端点一分钟一条:被拒的全文在 HTTP 响应体里,
+每事件那一条也照旧进 `debug`;审计行**不记**被拒的尝试(`Applier::record` 要拿一个已花掉的版本号,只看得见
+被接受的改动),所以这里不能拿它当依据)、后端被标记 down(`pool:down:<后端>`)、
 rewrite 链不收散(`rewrite:<站点>`)、
 缓存盘读写(`cache:*`)。
 

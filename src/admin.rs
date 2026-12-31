@@ -1908,10 +1908,11 @@ async fn apply_config(
             applied.version
         ),
         Err(error) => {
-            // A script retrying one bad file makes this a per-request line. The operator still gets
-            // the whole refusal in the HTTP response, and the audit row keeps every attempt, so the
-            // system log only has to say once a minute that refusals are happening -- keyed per
-            // endpoint, so a loop on one endpoint cannot hide a first refusal on another.
+            // A script retrying one bad file makes this a per-request line. Nothing is lost by
+            // windowing it: the whole refusal goes back in the HTTP response body, and the per-event
+            // line still goes to `debug` (the audit log is not what covers this -- `Applier::record`
+            // takes a spent version, so it only ever sees accepted changes). Keyed per endpoint, so a
+            // loop on one endpoint cannot hide a first refusal on another.
             let line = format!("admin {what} refused: {}{tail}", error.message());
             log::debug!("{line}");
             if let Some(note) = pingora::utils::log_window::note(&format!("admin:refused:{what}")) {
@@ -2005,7 +2006,7 @@ async fn write_file(
         }
         Err(error) => {
             // The same window as the other refusal lines: one warning per endpoint per minute, the
-            // count of the suppressed ones in the tail.
+            // count of the suppressed ones in the tail, every event still in `debug`.
             let line = format!("admin {what} refused: {}{tail}", error.message());
             log::debug!("{line}");
             if let Some(note) = pingora::utils::log_window::note(&format!("admin:refused:{what}")) {
