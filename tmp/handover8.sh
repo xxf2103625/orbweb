@@ -4,10 +4,16 @@ set -e
 OLD=$(systemctl show -p MainPID --value orbweb)
 PIDF=$(awk -F': *' '/^  pid_file:/{print $2}' /etc/orbweb/orbweb.yaml)
 echo "=== 交接前:MainPID=$OLD 进程数=$(pgrep -xc orbweb) 装好的二进制=$(sha256sum /usr/local/bin/orbweb | cut -c1-16)"
+# `Restart=no` 不是可选项。旧 MainPID 交接完就退出,`Restart=on-failure` 会让 systemd 抢在第二跳
+# 之前自己重启,而它用的是当时那份 ExecStart:2026-12-31 那次实测,NRestarts 涨到 2,脚本等不到
+# 第二跳就把 drop-in 删了,systemd 随后用**不带 `--upgrade`** 的干净命令行把服务拉起(04:53:51),
+# 手工那一跳的进程于是留在场上,与 systemd 实例同时持有 :80/:443(监听 fd 由 orbweb.socket 共享,
+# 所以两边都在听)。
 cat > /etc/systemd/system/orbweb.service.d/upgrade.conf <<'DROP'
 [Service]
 ExecStart=
 ExecStart=/usr/local/bin/orbweb run -c /etc/orbweb/orbweb.yaml --upgrade
+Restart=no
 DROP
 systemctl daemon-reload
 T0=$(date +%s.%N)
@@ -22,6 +28,9 @@ done
 T1=$(date +%s.%N)
 echo "  旧进程 $OLD 退出耗时 $(python3 -c "print('%.1f'%($T1-$T0))")s  现在进程数=$(pgrep -xc orbweb)"
 echo "=== 第二跳(systemd 接管)…"
+# 手工那一跳的进程:场上除了旧 MainPID 之外那一个。第二跳要等的就是它退场。
+MANUAL=$(pgrep -x orbweb | grep -v "^${OLD}$" | head -1 || true)
+echo "  手工接棒进程=$MANUAL"
 RC=3
 for _ in $(seq 1 40); do
   if systemctl start orbweb; then RC=0; break; fi
@@ -31,11 +40,27 @@ echo "  systemctl start rc=$RC"
 for _ in $(seq 1 160); do
   N=$(pgrep -xc orbweb || true)
   M=$(systemctl show -p MainPID --value orbweb)
-  if [ "$N" = "1" ] && ! kill -0 "$OLD" 2>/dev/null && [ "$M" != "$OLD" ] && [ "$M" != "0" ]; then break; fi
+  # 场上只剩一个进程、旧 MainPID 与手工接棒的那个都退了、systemd 的 MainPID 换了人 —— 只剩的那
+  # 一个就只能是 MainPID。第二跳是「systemd 起的新进程去接手工进程的 fd」,活下来的**不是** $MANUAL。
+  if [ "$N" = "1" ] && ! kill -0 "$OLD" 2>/dev/null \
+     && { [ -z "$MANUAL" ] || ! kill -0 "$MANUAL" 2>/dev/null; } \
+     && [ "$M" != "$OLD" ] && [ "$M" != "0" ]; then break; fi
   sleep 0.5
 done
 T2=$(date +%s.%N)
 echo "  第二跳耗时 $(python3 -c "print('%.1f'%($T2-$T1))")s  总交接 $(python3 -c "print('%.1f'%($T2-$T0))")s"
+# 第二跳真的发生了吗:活下来的那个必须是 systemd 的 MainPID,而且命令行必须还带着 `--upgrade`。
+M=$(systemctl show -p MainPID --value orbweb)
+CMD=$(tr '\0' ' ' < "/proc/$M/cmdline" 2>/dev/null)
+case "$CMD" in
+  *--upgrade*) echo "  第二跳成立:MainPID=$M 命令行带 --upgrade" ;;
+  *) echo "  !! 第二跳没成立:MainPID=$M 命令行是「$CMD」,没有 --upgrade"; FAIL=1 ;;
+esac
+LEFT=$(pgrep -x orbweb | grep -v "^${M}$" || true)
+if [ -n "$LEFT" ]; then
+  echo "  !! 场上还有不归 systemd 管的 orbweb:$LEFT(它仍持有监听口,要单独退掉)"
+  FAIL=1
+fi
 rm -f /etc/systemd/system/orbweb.service.d/upgrade.conf
 systemctl daemon-reload
 echo "=== 交接后核对:"
@@ -43,3 +68,4 @@ echo "  进程数=$(pgrep -xc orbweb)  MainPID=$(systemctl show -p MainPID --val
 echo "  is-active=$(systemctl is-active orbweb)"
 echo "  监听口:$(ss -ltnp 2>/dev/null | grep -c 'orbweb')"
 tail -5 /var/log/orbweb/handover8.log
+[ "${FAIL:-0}" = 1 ] && { echo "=== 交接没走通,见上面两条 !!"; exit 1; } || echo "=== 交接走通"
