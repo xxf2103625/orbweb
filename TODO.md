@@ -40,7 +40,7 @@
 
 - [x] **管理口 18080 已收进 `orbweb.socket`(2026-12-31,WORKLOG 6.145)**:orbweb 现在会认领 supervisor 递来的管理口(`socket_activation::claim` → `AdminService::take_listener`),不再自己 bind;部署机 unit 加了 `ListenStream=127.0.0.1:18080`。实测重启期间每 20 ms 一发 `/healthz` **400 发全 200**(最慢 0.560 s 是排队),公网 `pui` 从 169/170 变 **200/200**;`ss -ltnp` 上 18080 与 80/443 一样是「orbweb + systemd」两个持有者。切换要一次性真空窗(停 orbweb → 重启 socket unit → 起 orbweb)。
 - [ ] **(2026-12-31 问过:待定 —— 要先定「每连接的头内存预算」那个数)** h2 的字段数上限只写进了 `src/main.rs` 的注释(`max_header_list_size` 是字节闸,连带把 h2 的字段数抬到默认策略下约 3.4 万,对 h1 的 320 槽),**没有改行为**;要收紧得先定「每连接头内存预算」的口径。
-- [ ] 未收口表第 5 / 6 / 7 条的残留:静态选路在**慢盘**上的 A/B(否则「就地做会不会在 NFS 上把 worker 全占住」只是推测)、h2 会话仍拿不到 `first_request` 判据、明文口要不要真开 h2c。
+- [ ] 未收口表第 5 / 6 条的残留:静态选路在**慢盘**上的 A/B(否则「就地做会不会在 NFS 上把 worker 全占住」只是推测)、h2 会话仍拿不到 `first_request` 判据(h2 不调那个钩子,是 pingora 的限制)。第 7 条(下行 h2c)**已定不开**,前置条件写在那一行;新立的第 9 条(上行 h2c)方向已定、待做。
 
 ### 验证欠账(跑过就划掉,数字进 WORKLOG)
 
@@ -49,6 +49,7 @@
 - [x] **`tmp/m2_check.sh` 那条红的已修(2026-12-31,WORKLOG 6.146):是夹具的错,不是 orbweb 的错。** 根因:断言用 `grep -c '^X$\|^Z$'`,BSD grep 的 BRE 里这种交替**只有最后一支生效**(`printf 'X\nZ\n' | /usr/bin/grep -c '^X$\|^Z$'` 得 1,只匹配 `Z`),而「落盘再数一遍得 2」的那次复现用的是支持 `\|` 的 GNU 兼容 grep —— 两边一直差在这一发上。响应本身逐字节正确(`206` + `Content-Length: 183` = 实发字节,两段 `X`/`Z`、`Content-Range` 与边界都对)。改成 `grep -cE '^X$|^Z$'` 之后 **338 项全过**;顺带把这一发做成能自己说话的(留原始正文/响应头/curl 退出码与 `size_download`,不再 `2>/dev/null`),并补两条更硬的断言:信封逐字节比对、`Content-Length` 与实发字节一致。同一类 BRE 交替在 `tmp/ai_check.sh`、`tmp/aih2_check.sh`、`tmp/aie2e.sh`、`tmp/aifail.sh` 里也有,全改成 `-E`(其中 `ai_check.sh` 那条是「日志里 grep 不到密钥」,以前在 BSD 下**会漏数第一把钥匙**,是假绿方向);两个 ai 夹具复跑 **36 ok / 0 bad**、**10 passed / 0 failed**。
 - [x] Linux 容器 release 复跑**已跑**(2026-12-31,WORKLOG 6.144):`cargo test --locked --release --bin orbweb -- --test-threads=1` → **444 passed / 0 failed**(10.71 s),`BIN=/target-linux/release/orbweb clientsim/harness.sh` → **151 passed / 0 failed**;444 对 440 多出的四条按名字核对过,全是只有 Linux 跑得动的(`fswatch` 两条、交接口哑对端、非 UTF-8 文件名 autoindex)。数字已进 docs/11 的验证方案表。
 - [x] 现网核对第二件**已跑**(2026-12-31,WORKLOG 6.144):部署机上把 `server.max_request_header_size: 2mb` 写进入口配置后 `POST /reload` → **`409`**,`MainPID` 未变、站点继续答;改回后 `POST /reload` → `200`。**措辞要收一下**:409 点名的是**部件** `server`(`changed_parts` 的粒度 = `structural_parts` 的条目名,`src/reload.rs:398`),不是键名 —— 6.139 说的「点名拒绝」在 server 级键上只到部件级。
+- [ ] **`tmp/handover8.sh` 仍未跑**(2026-12-31 记):它不是容器夹具 —— 内容是在部署机上做一次**真两跳交接**(写 `orbweb.service.d/upgrade.conf`、`systemctl daemon-reload`、`--upgrade`),所以要的是点头不是工时。普通 `systemctl restart` 那条路 6.145 已实测(重启期 400 发全 200),`--upgrade` 的「旧进程排空 + 新进程接 fd」在这台机器上目前只有旁证:容器里 `tmp/upgrade_check.sh` **11 项全过**(2026-12-31,WORKLOG 6.151)。
 
 ### 夹具入库口径
 
