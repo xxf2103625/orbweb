@@ -4,6 +4,20 @@ set -e
 OLD=$(systemctl show -p MainPID --value orbweb)
 PIDF=$(awk -F': *' '/^  pid_file:/{print $2}' /etc/orbweb/orbweb.yaml)
 echo "=== 交接前:MainPID=$OLD 进程数=$(pgrep -xc orbweb) 装好的二进制=$(sha256sum /usr/local/bin/orbweb | cut -c1-16)"
+# 这台机器接了 socket activation 之后,两跳交接**不适用**,别在这儿跑(2027-01-01 实测踩过):
+#   · 第二跳 systemd 起来的那个进程会同时拿到 supervisor 递来的 fd 和 `--upgrade`,orbweb 见到这个
+#     组合就直接 fatal 退出(`seed_inherited_listeners`,`src/main.rs:1200-1213`:"supervisor already
+#     passed this process its own ... restart the service instead")。
+#   · 服务失败会连带把 orbweb.socket 打成 failed,systemd 交还监听 fd;而第一跳手工起来的那个进程
+#     还攥着从旧进程接来的 socket,于是 :80/:443 只剩一个**不归 systemd 管**的进程在听,18080 直接
+#     没人听。恢复要退掉那个进程再 reset-failed + 起 socket,实测有 0.49 s 真空窗(排空 0.36 + 起
+#     服务 0.14),期间 51 发里丢 1 发。
+#   · 接了 socket unit 之后无空窗的口径本来就是 `systemctl restart`(6.145:重启期 400 发全 200)。
+# 要验两跳,请在没接 socket unit 的部署上跑。
+if [ "$(systemctl is-active orbweb.socket 2>/dev/null)" = active ]; then
+  echo "!! orbweb.socket 在跑:这台机器不适用两跳交接,已中止(原因见脚本里的注释)。"
+  exit 1
+fi
 # `Restart=no` 不是可选项。旧 MainPID 交接完就退出,`Restart=on-failure` 会让 systemd 抢在第二跳
 # 之前自己重启,而它用的是当时那份 ExecStart:2026-12-31 那次实测,NRestarts 涨到 2,脚本等不到
 # 第二跳就把 drop-in 删了,systemd 随后用**不带 `--upgrade`** 的干净命令行把服务拉起(04:53:51),

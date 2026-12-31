@@ -34,6 +34,7 @@
 - `check` 会解析证书但不绑端口;`run --test` 才绑端口。
 - **`--test` 是 orbweb 自己实现的预检**(`main.rs::preflight`):解析每个 listener 的 cert/key,`--test` 时再逐个 `TcpListener::bind` 试一遍,然后退出。原因是 pingora 的 `Opt.test` 在 `bootstrap()` 里建 socket 之前就 `exit(0)`,端口占用与证书解析错误都测不出来,详见 [02-architecture.md](02-architecture.md) 的「已知取舍」。
 - Linux 上 `--test --upgrade` 跳过绑端口,只做配置与证书预检,不发信号;非 Linux 不支持 `--upgrade`。
+- **`--upgrade` 与 socket activation 互斥**:supervisor 已经把监听 fd 递进来(`LISTEN_FDS`)时再叠 `--upgrade`,orbweb 直接 fatal 退出并让你改用正常重启(`seed_inherited_listeners`,`src/main.rs:1200-1213`)—— 两条路都要那份 fd,并存就是换个地方 `EADDRINUSE`。所以**接了 `orbweb.socket` 的部署上没有两跳交接**,无空窗的口径就是 `systemctl restart`(监听口由 socket unit 持有,重启期间不关)。`--upgrade` 的适用面是没接 socket unit 的部署。别在接了 socket unit 的机器上手工跑 `--upgrade`:第二跳那个进程会当场退出 1,服务失败连带把 socket unit 打成 `failed`、systemd 交还 fd,而手工起来的那个进程还攥着从旧进程接来的 socket,端口于是只剩一个不归 supervisor 管的持有者,管理口没人听 —— 现网踩过,恢复要 0.49 s 真空窗(WORKLOG 6.154)。
 - `reload` 的退出码只表示「信号发出去了」:配置读不出 pid_file、pid 文件缺失/内容不是数字、进程不存在 → 退出 1;信号已送达但运行中的进程**拒绝**应用新配置 → 仍然退出 0,原因写在 error log 里(见「热加载」)。唯一提前拦下的一种:发信号之前 `reload` 会先在入口文件旁边试写一个探针再删掉,写不进去就退 1 并说明原因 —— 那种 reload 是注定被拒的,不该让人去 error log 里找。
 
 上线前的推荐顺序:

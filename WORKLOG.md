@@ -1441,3 +1441,23 @@ TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立�
 - **跑过**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 0 warning;`cargo test --locked --all-features` 443 passed(删掉那条单测后回到 443);`./tmp/logs_check.sh` **110 passed / 0 failed**,而且那两条「≤1 条」现在是按出现次数算的。
 - **现网**:本轮改的不进日志行(只有开窗键的取值变),**不重编也不影响行为**;但还是把现网推到 `c6fe048` 免漂移 —— 构建 **5m08s**、产物 sha1 `3c77c2cbcf8b…`、旧件备份 `orbweb.prev-20261231-2308`(`8b565dc381ec`)、`systemctl restart` **0.14 s**(MainPID 3568999 → 3572198,`/proc/3572198/exe` 与新件一致),五条探针各 **30/30**,`ERROR` 0 条。留着 `6d4c1c8` 那件的话,现网的开窗键仍是「每资源名一键」,那是唯一的行为差。
 - **恒真的实证**:同一份紧凑 JSON body 里写四次 `PUT /config refused`,`grep -c` 给 **1**、`grep -o … | wc -l` 给 **4**。
+
+## 6.154 现网跑 `handover8.sh`:两跳交接在接了 socket unit 的部署上不适用(代价是把服务搞停过一次,已恢复)
+
+用户点头后在部署机上跑的,两次实跑加一次恢复,数字都来自当场输出。
+
+- **前置快照**:`MainPID=3572198`、进程数 1、`/usr/local/bin/orbweb` sha256 `2f81dc9af5be1667`、drop-in 目录只有 `socket-activation.conf`、`Restart=on-failure`、`Type=simple`、监听口持有者 3、`orbweb.socket` active、近 10 分钟 `ERROR` 0。
+- **第一次(04:53,原脚本)**:第一跳旧进程 **5.6 s** 排空退场;第二跳 `systemctl start` 回 `rc=0`,但脚本等的那个条件(只剩一个进程 + MainPID 换人)始终没成立,80 s 循环走完就把 drop-in 删了 —— systemd 随后在 **04:53:51** 用**不带 `--upgrade`** 的干净命令行把服务拉起(`NRestarts=2`)。交接期间公网 https 每 120 ms 一发:**700 发全 200**,最慢一发 1.196 s。代价是手工那一跳的进程 **3596788 活得好好的**,与 systemd 实例同时出现在 `:80`/`:443` 的持有者名单里(那是从 systemd 那份 socket 继承的 dup,同一个 socket 三个持有者);`kill -TERM` 它 **0.5 s** 退,退它期间再打 **400 发全 200**。
+- **修脚本(`79b6fae`)**:drop-in 里加 `Restart=no`(否则 `Restart=on-failure` 抢在第二跳之前自己重启,用的是当时那份 ExecStart);第二跳改成等「手工接棒那个进程退场」;结尾两条硬判据 —— 活下来的 MainPID 命令行必须带 `--upgrade`、场上不得有不归 systemd 管的 orbweb,不成立就 `exit 1`,不再让残留悄悄留下。
+- **第二次(05:06,修好的脚本;ssh 断了,改成机器上 detach 跑)**:第一跳旧进程 3596936 **5.6 s** 排空,手工进程 3598236 接上;第二跳 systemd 起来的那个进程**当场退出 1**,journal 里就是 orbweb 自己的拒绝:
+
+  ```
+  orbweb: --upgrade receives listening sockets from the process being replaced, but the
+  supervisor already passed this process its own: restart the service instead
+  (with a socket unit the ports do not close during a restart).
+  ```
+
+  代码位置 `src/main.rs:1200-1213`:`LISTEN_FDS` 非空 **且** `--upgrade` 就是 fatal,这是设计(两者并存等于换个地方 `EADDRINUSE`,doc 注释写在 `main.rs:1197-1199`)。连带后果:`orbweb.socket` 一起进 `failed`(`Result=resources`),systemd 不再持有监听 fd,而手工进程还攥着从旧进程接来的那份 socket —— 于是 **:80/:443 只剩一个不归 systemd 管的进程在听,`:18080` 直接没人听**。脚本自己死在 `/proc/0/cmdline`(`MainPID=0`,`set -e`),drop-in 留在场上。
+- **恢复(05:09)**:删 drop-in + `daemon-reload` + `reset-failed`;systemd 想重新 bind 报 `resources`(EADDRINUSE,因为手工进程还持有那个 socket),只能先 `kill -TERM 3598236`:排空 **0.36 s**,`reset-failed` + 起 socket + 起 service **0.14 s**,**合计 0.49 s 真空窗**,每 20 ms 一发的探针 **51 发丢 1 发**。恢复后 `MainPID=3599659`、`is-active=active`、`orbweb.socket=active`、三个口又是「orbweb + systemd」两个持有者,本机 `/healthz=200`,五条公网探针各 **20/20**,近 20 分钟 `ERROR` 0,drop-in 目录回到只有 `socket-activation.conf`。
+- **口径**:**接了 `orbweb.socket` 之后,这台机器没有两跳交接这回事。** 无空窗的口径就是 `systemctl restart`(6.145:重启期 400 发全 200;本轮 restart 0.14 s),`--upgrade` 的适用面是**没接 socket unit** 的部署。`handover8.sh` 因此加了前置守卫:`orbweb.socket` 在跑就 `exit 1`,并把上面这段写进脚本注释,免得下一个人再踩出 0.49 s 的窗。
+- **仍未正面验到的**:`--upgrade` 的「旧进程排空 + 新进程接 fd」在这台机器上依然没有直接证据,只有容器里 `tmp/upgrade_check.sh` 11 项全过(6.151)那条旁证。TODO 那条欠账按「本部署不适用」改写。
