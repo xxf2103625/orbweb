@@ -1389,3 +1389,13 @@ TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立�
   超时那两条是本轮自己造的(连上不作声 33 s ×2,间隔 63 s 各占一个窗口);裸关那条来自自然扫描器 —— 新句对现网流量即刻生效,不用等人去踩。
 - **换件后到 21:52**:`ERROR` **0 条**,warn 共 5 条(握手 3、读头 1、`audit logging is fail-open` 1,后者是既有那条去重告警,与本轮无关);访问行照常(access.log 224 行、orbweb-ui.log 146 行)。
 - **没跑**:现网机(4 核)没跑 `cargo test --release`,本地 debug 443 项已绿;`(+N more)` 计数在新键下这一窗口没被触发(流量太低,0 次),它的算术由夹具 `tmp/logs_check.sh` 钉住。
+
+## 6.149 h2c 算清两半:下行不开(前置是 peek 那一跳先有超时),上行立项
+
+- **起因**:分析剩余任务时,「要不要开 h2c」是待决清单里唯一一句话问得完、但代价没人算过的一条。逐行读完 pingora 的判定路径之后才落口径。
+- **pingora 的 h2c 只有 prior knowledge**:`vendor/pingora-core/src/apps/mod.rs:295-330` —— TLS 上强制关掉(不然 h2c 在 TLS 流上恒为真,把 h1 客户端硬按进 h2),明文口 `try_peek(24)` 与预置逐字节比,不等退回 h1;没有 `Upgrade: h2c` / `HTTP2-Settings`。另记一笔:**不支持 peek 的流走 trait 默认实现(`protocols/mod.rs:79` 返回 `Ok(false)`),`if peeked` 不成立 → h2c 保持 true**,将来真开要处理这一支。
+- **下行的三笔账**:① `try_peek` 的真身是 `read_exact(buf).await` + `rewind`(`protocols/l4/stream.rs:746-752`),**这一层没有超时**,而 `downstream_header_timeout` 装在它之后的会话上(h1 `set_request_header_timeouts` / h2 `H2DeadlineStream`)→ 连上只挤不到 24 字节的客户端不再受 30 s 那套管(此条**未实测**,已写成重开前置的第一步);② `read_exact` 对「发 16 字节就 FIN」返回 `UnexpectedEof`,调用点 `.map_err(debug).ok()?` 直接丢连接 —— 今天那条 `header-read:ConnectionClosed` 的 warn 与那个 400 都会消失;③ h2 没有槽位数组,`max_header_list_size` 就是它的字段数上限(默认 1 MiB ≈ 3.4 万字段,对 h1 的 320 槽,算账在 `src/main.rs:815-826`),开 h2c 等于把这条不对称搬到明文口。
+- **上行那一半便宜得多**:`connectors/http/v2.rs:360-374` 已支持(明文 + `PeerOptions.alpn` 最小版本 = 2 → 直接 h2c,回源是我们主动建连,不需要 peek),orbweb 缺的只是 `src/config.rs` 里那个键(grep `min_http_version` / `alpn` 只命中 ACME 的 `alpn01`)—— 这正是 gRPC 必须 `tls: true` + `h2: true` 回源的原因。代价是明文回源的信任模型,要配「只在受控网段用」的口径。
+- **落笔**:`docs/04` 新增「下行 h2c 为什么不开」(三笔账 + 重开前置)与「上行 h2c 是另一件事,已定方向、待做」两段;TODO 未收口第 7 条改成**已定:不开**并写死前置条件,新增第 9 条**上行 h2c**。
+- **跑过**:本轮纯文档,无代码改动;引用的每一处 `path:line` 都是本轮读过的。
+- **没跑**:没实测「开了 h2c 之后连上不作声的连接挂多久」—— 文档与 TODO 里都标了未实测,量它就是前置条件的第一步。

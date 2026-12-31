@@ -385,12 +385,46 @@ locations:
 
 **明文口只收 h1。** pingora 的 `HttpServerOptions.h2c` 默认关,`src/main.rs` 没有打开它,所以明文口收到 h2
 连接预置(`PRI * HTTP/2.0…`)时按坏请求行处理:实测回 `HTTP/1.1 400 Bad Request`(2026-12-30 本地实测,
-本地夹具 `clientsim/` 的第 17 条钉住它)。这一条 `tmp/grpc_check.sh` 早就记过,是这里的表先前写错了。要真支持 h2c 得显式 `options.h2c = true`,那是一个功能决定,不是文档能补的。
+本地夹具 `clientsim/` 的第 17 条钉住它)。这一条 `tmp/grpc_check.sh` 早就记过,是这里的表先前写错了。要真支持 h2c 得显式 `options.h2c = true` —— 口径见下面「下行 h2c 为什么不开」。
 `/status.listeners[].h2` 在明文口上固定 `false` 是对的(没有 ALPN 这回事)。监听口页原先对明文口显示
 `h1 + h2c`,那是页面在声称一个监听口不收的能力 —— 已改成 `h1`(`web/src/listeners.ts` 的 `protocolOf`,
 测试钉在 `web/src/listeners.test.ts`)。
 
+**下行 h2c 为什么不开(2026-12-31 定)。** pingora 的 h2c 只有 **prior knowledge** 一条路:没有 `Upgrade: h2c`
+与 `HTTP2-Settings`,客户端第一字节起就得是完整的 24 字节预置。判定发生在
+`vendor/pingora-core/src/apps/mod.rs:295-330`:TLS 上强制关掉(不然 h2c 恒为真,把 h1 客户端硬按进 h2),
+明文口用 `try_peek(24)` 与预置逐字节比,不等就退回 h1。三笔账因此而来:
+
+1. **慢客户端的占用没有上界。** `try_peek` 的真身在 `vendor/pingora-core/src/protocols/l4/stream.rs:746-752`,
+   是 `read_exact(buf).await` + `rewind`:**等满 24 字节才返回,这一层没有超时**。而 `server.downstream_header_timeout`
+   是装在**会话**上的(h1 走 `set_request_header_timeouts`,h2 走 `H2DeadlineStream`),都在这个 peek 之后。
+   今天现网实测三种慢节奏都在 30.0 s 整被切(见 [05-operations.md](05-operations.md) 的开窗一节);开了 h2c,
+   连上只挤不到 24 字节的客户端就不归这条管了 —— 任务挂在 peek 上,连接还没进任何会话,访问行与 `/logs` 里都没有它。
+   (这一条是从代码读出来的,**没实测**:真要考虑重开,第一步就是临时打开 `options.h2c` 拿夹具量一发到底挂多久。)
+2. **半截连接失败得更静。** `read_exact` 对「发 16 字节就 FIN」返回 `UnexpectedEof`,调用点是
+   `.map_err(debug).ok()?` → 直接 `return None`:没有 400、没有访问行,连今天那条 `header-read:ConnectionClosed`
+   的 warn 都没有(那条要 h1 会话存在才写得出来)。今天 `curl --http2-prior-knowledge` 打明文口至少拿得到一个 400。
+3. **头闸的不对称搬到明文。** h2 没有 h1 的槽位数组,`max_header_list_size`(= 字节闸 + headroom)就是它的字段数
+   上限:默认 1 MiB 策略约 34 000 字段,对 h1 的 320 槽;`request_filter` 的 431 在 h2 是「先把 map 建出来再拒」,
+   上界是字节闸 × `max_concurrent_streams`(100)—— 算账见 `src/main.rs:815-826` 的注释。今天这些只在 443 的
+   ALPN h2 上存在,开 h2c 就是原样搬到明文口。
+
+**要重开下行 h2c 的前置条件**:先给 peek 那一跳套上 `downstream_header_timeout`(要动 vendor,并让夹具钉住
+「连上不作声的明文连接在 N 秒被切」),否则上面第 1 条就是把 header 闸绕过去。另外要一起改的还有:访问行 `proto`、
+`clientsim` 第 17 条与 `tmp/grpc_check.sh` 钉的那条 400 断言、`web/src/listeners.ts` 的 `protocolOf`(它现在
+按事实显示 `h1`)、以及本页上面的协商表。浏览器这一头用不上它(h2c 在浏览器实现里基本不存在,RFC 9113 也只把
+h2c 列为可选并劝不要在公网用),它只服务机器客户端。
+
 **后端侧的 `h2` 只在 TLS 上有意义。** ALPN 是 TLS 的一部分,明文后端没有这一步,`upstreams.<name>.h2: true` 配在明文后端上不改任何行为(后端页把这种组合标黄)。orbweb 也没有 h2c 客户端:对明文后端只有 h1。想省掉内网 TLS 握手又想要多路复用,现在做不到 —— 这是一个真实缺口,不是文档没写。
+
+**上行 h2c 是另一件事,已定方向、待做。** pingora 支持它,而且**没有下行那三笔账里的第 1、2 条**:回源的
+h2 连接是我们主动建的,直接发预置,不需要 peek(`vendor/pingora-core/src/connectors/http/v2.rs:360-374`:
+明文 + `min_http_version == 1` 退回 h1;只有 `PeerOptions.alpn` 的最小版本 = 2 才对明文后端直接上 h2c,注释原话
+"we trust the caller that the server speaks h2c")。orbweb 的 `src/config.rs` 里没有这个键,所以 gRPC 现在必须
+`tls: true` + `h2: true` 回源(见 [01-overview.md](01-overview.md) 的 gRPC 行)。要做的范围很小:让
+`upstreams.<name>.h2` 在明文后端上从「忽略」变成「h2c」,加校验、加文档、把后端页那个标黄改成有含义的状态。
+**动手前要认的代价是信任模型**:明文回源意味着内网谁都能冒充那个后端,而 h2 的多路复用会把多个请求混在同一条
+连接上,`proxy_set_header` 那类注入面也跟着混 —— 所以它该配一句「只在受控网段用」的口径,而不是默默可配。
 
 **没有 HTTP/3。** `grep -c quinn Cargo.lock` 是 0,依赖树里没有 QUIC,`HttpServerOptions` 也没开 h3:只有 TCP。
 
