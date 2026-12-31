@@ -139,7 +139,8 @@ trailers、body 三处。回源方向(朝后端写)贴 `into_up()`(`v1/client.rs
 `Downstream handshake timeout on <监听地址> from <对端>`:这一刻请求还不存在,host 与 path 无从取值,连接身份就是
 唯一写得出的定位,而超时那句以前连对端都没有(地址在握手拿走 stream 之前就读好了,只是先前只有失败分支用它);
 `apps` 的 `H2 handshake error` 同形带上对端(`H2 handshake error from <对端>: …`):流被握手吃掉之后地址仍然拿得到,
-它来自连接的 `SocketDigest`(按 fd 现算,走到这个分支时 fd 还没关)。它的键仍是 `h2` 而不带监听地址 ——
+它来自连接的 `SocketDigest`(`accept()` 时就把对端填进那个 OnceCell,`peer_addr()` 只是读它;TLS 流的
+`get_socket_digest` 委托给内层 L4 流,所以这个值与「fd 还在不在」无关)。它的键仍是 `h2` 而不带监听地址 ——
 `process_new` 手上没有端口,这一类每分钟全局一条,不是每口一条。
 同一段里的 `Accept() failed`、
 `shutdown_signal error` 仍是每事件 `ERROR` —— 这不是把整个 target 静音,真故障照打;
@@ -154,7 +155,10 @@ trailers、body 三处。回源方向(朝后端写)贴 `into_up()`(`v1/client.rs
 TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malformed-streams`)、错误应答写不回
 (`error-response`)、上游重试与最终代理错误(`upstream-retry`、`proxy-final:<状态码>`、`proxy-noupstream:<状态码>`)、
 缓存路径的下游撤流(`cache-downstream-gone`)、管理口凭据失败(`admin:throttled`、`admin:bearer-refused`、
-`admin:login-refused`)、管理口写端点被拒(`admin:refused:<端点>`,每个端点一分钟一条:被拒的全文在 HTTP 响应体里,
+`admin:login-refused`)、管理口写端点被拒(`admin:refused:<路由模板>` —— 模板写在调用点(`PUT /config`、
+`POST /reload`、`PUT /sites/*`、`PUT /sites/*/enabled`、`DELETE /sites/*`、`PUT /upstreams/*/servers`、
+`POST /certs/issue`),**不是**日志里那个 `what`:后者带资源名,名字是 URL 里的字符串,进键就等于让调用方
+决定键数;每个模板一分钟一条:被拒的全文在 HTTP 响应体里,
 每事件那一条也照旧进 `debug`;审计行**不记**被拒的尝试(`Applier::record` 要拿一个已花掉的版本号,只看得见
 被接受的改动),所以这里不能拿它当依据)、后端被标记 down(`pool:down:<后端>`)、
 rewrite 链不收散(`rewrite:<站点>`)、

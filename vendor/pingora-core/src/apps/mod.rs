@@ -371,10 +371,12 @@ where
                     // The peer chose h2 and closed before writing the preface: a probe, a health
                     // checker, a client that gave up. The server did nothing wrong. The stream is
                     // consumed by the handshake, but the connection digest built above still names
-                    // the peer (`SocketDigest::peer_addr` resolves it from the fd, which is open
-                    // until this branch returns), so the line says who -- the same shape as the
-                    // handshake lines in `services::listening`. Per event `debug`, one warning per
-                    // window carrying the count: see `crate::utils::log_window`.
+                    // the peer: the acceptor fills `SocketDigest::peer_addr` in from `accept()`
+                    // (`protocols/l4/listener.rs`), and TLS streams delegate `get_socket_digest` to
+                    // the inner L4 stream, so the value is there whether or not the fd still is.
+                    // The line therefore says who -- the same shape as the handshake lines in
+                    // `services::listening`. Per event `debug`, one warning per window carrying the
+                    // count: see `crate::utils::log_window`.
                     let peer = digest
                         .socket_digest
                         .as_ref()

@@ -1882,11 +1882,16 @@ enum Write {
 ///
 /// `on` is what the caller's `If-Match` asked for; the `Applier` checks it again with the apply lock
 /// in hand, which is the half that makes it a precondition rather than a hint.
+///
+/// `key` is the log-window key for a refusal: a route template written at the call site, never the
+/// built `what` -- that one carries the resource name, and a name is the caller's string, so keying
+/// per name hands the caller the number of windows.
 async fn apply_config(
     state: &Arc<AdminState>,
     write: Write,
     on: IfMatch,
     what: &str,
+    key: &str,
     actor: &str,
     note: Option<&str>,
 ) -> Result<Response, ApiError> {
@@ -1915,7 +1920,7 @@ async fn apply_config(
             // loop on one endpoint cannot hide a first refusal on another.
             let line = format!("admin {what} refused: {}{tail}", error.message());
             log::debug!("{line}");
-            if let Some(note) = pingora::utils::log_window::note(&format!("admin:refused:{what}")) {
+            if let Some(note) = pingora::utils::log_window::note(&format!("admin:refused:{key}")) {
                 log::warn!("{line}{note}");
             }
         }
@@ -1949,6 +1954,10 @@ enum Written {
 /// somebody will go looking for.
 ///
 /// `on` is the caller's `If-Match`, re-checked by the `Applier` under the apply lock.
+///
+/// `key` is the log-window key for a refusal, a route template written at the call site: `what` here
+/// is built by `format!("PUT /sites/{name}")`, and a name is the caller's string -- keying per name
+/// would write one warning per name per minute, which is the flood the window exists to stop.
 #[allow(clippy::too_many_arguments)]
 async fn write_file(
     state: &Arc<AdminState>,
@@ -1957,6 +1966,7 @@ async fn write_file(
     text: &str,
     on: IfMatch,
     what: &str,
+    key: &str,
     actor: &str,
     note: Option<&str>,
     extra: &[(&str, serde_json::Value)],
@@ -2009,7 +2019,7 @@ async fn write_file(
             // count of the suppressed ones in the tail, every event still in `debug`.
             let line = format!("admin {what} refused: {}{tail}", error.message());
             log::debug!("{line}");
-            if let Some(note) = pingora::utils::log_window::note(&format!("admin:refused:{what}")) {
+            if let Some(note) = pingora::utils::log_window::note(&format!("admin:refused:{key}")) {
                 log::warn!("{line}{note}");
             }
             return Err(error);
@@ -2219,6 +2229,7 @@ async fn put_config(
             Write::Entry(body),
             on,
             "PUT /config",
+            "PUT /config",
             &actor(&headers),
             note.text(),
         )
@@ -2363,6 +2374,7 @@ async fn put_servers(
         &edited,
         on,
         &format!("PUT /upstreams/{name}/servers"),
+        "PUT /upstreams/*/servers",
         &actor(&headers),
         note.text(),
         &[
@@ -2476,6 +2488,7 @@ async fn put_site(
         &edited,
         on,
         &format!("PUT /sites/{name}"),
+        "PUT /sites/*",
         &actor(&headers),
         note.text(),
         &[
@@ -2518,6 +2531,7 @@ async fn delete_site(
         &edit::splice(&text, &span.span, ""),
         on,
         &format!("DELETE /sites/{name}"),
+        "DELETE /sites/*",
         &actor(&headers),
         note.text(),
         &[
@@ -2780,6 +2794,7 @@ async fn put_site_enabled(
         &edited,
         on,
         &format!("PUT /sites/{name}/enabled"),
+        "PUT /sites/*/enabled",
         &actor(&headers),
         note.text(),
         &[
@@ -3227,6 +3242,7 @@ async fn reload(
         // No precondition on purpose: "apply what is on the disk" is what the operator asked for,
         // and there is no copy of the file the caller could have read stale.
         IfMatch::Any,
+        "POST /reload",
         "POST /reload",
         &actor(&headers),
         note.text(),

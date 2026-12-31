@@ -1426,5 +1426,17 @@ TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立�
 - **错在哪**:6.150 给管理口开窗找的理由里写了「每一次尝试也都在审计行里」。审计行**不记被拒的尝试**:`Applier::record` 的签名是 `record(&self, actor, version, source, note)`(`src/reload.rs:2162`),要拿一个**已经花掉的版本号**,所以它只在改动被接受之后被叫到;字段表上方的注释也写着「Append-only log of **accepted** changes」(`src/reload.rs:669-670`)。
 - **结论不变,依据要换**:开窗仍然站得住,但依据只有两条 —— 被拒的全文回到 HTTP 响应体里(操作者一定看得见),以及每事件那一条照旧写 `debug`(要查细节把级别降下去)。审计行不能当依据。
 - **改了四处**:`src/admin.rs:1911-1915` 与 `:2008-2009` 的注释、`docs/05` ④ 那一条、TODO 已知未修那一行、`tmp/logs_check.sh` 的注释;6.150 原文里划掉那半句并指到这里(不改写历史,只标注)。
-- **顺带核实**:键 `admin:refused:<端点>` 的 `<端点>` 全部来自调用点字面量 —— `apply_config` 两处(`PUT /config`、`POST /reload`)+ `write_file` 四处(`PUT /sites/{name}`、`PUT /sites/{name}/enabled`、`DELETE /sites/{name}`、`PUT /upstreams/{name}/servers`),**没有用户可控字符串进键**,基数上限 6,离 `log_window` 的 4096 清理闸很远。
+- **顺带核实**:~~键的取值全部来自调用点字面量,没有用户可控字符串进键,基数上限 6~~ —— 这句是错的,`write_file` 的 `what` 是 `format!` 拼的、带 URL 里的资源名;更正见 6.153。
 - **跑过**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 0 warning(纯注释/文档改动,行为未变,故未重跑夹具)。
+
+## 6.153 评审轮:开窗的键不能借调用方的字符串;夹具那条「≤1 条」是恒真
+
+评审(`reviewer` 子代理,审 `333d84c..HEAD`)提了三条,都改:
+
+- **发现 1(中)—— 夹具恒真**:`/logs` 的 body 是 axum 的紧凑 JSON,**整个响应就一行**,而我新加的两处计数用 `grep -c`(数的是**行数**)→ 结果恒 ∈ {0,1},`rf - before ≤ 1` 永远成立,「4 发被拒只留一条」根本没钉住(开窗全删也照样绿)。改成 `grep -o … | wc -l | tr -d ' '`,同文件上面那段既有的凭据断言(`login refused`、`credential attempts throttled`)是同一个坏模式(早于本轮),一并改掉并在注释里写明为什么 —— 数出现次数才是这件事的意思。
+- **发现 2(低)—— 我 6.152 的「顺带核实」是错的**:`apply_config` 两处确实是字面量,但 `write_file` 四处传的是 `&format!("PUT /sites/{name}")` 一类,`name` 是 URL 路径段(`src/admin.rs:2387`、`:2501`、`:2544`、`:2807`),**是调用方可控字符串**。所以键基数不是 6。
+- **发现 3(低)—— 塌缩函数假设资源名恰为一段**:先写了一版 `refusal_window_key`(把第二段折成 `*`、尾巴保留),但 `SiteConfig.name` 是无字符集校验的 `String`(`src/config.rs:1365`),名字叫 `a/b` 时键会变成 `PUT /sites/*/b`,注释里「键的形状由路由定」就不成立。
+- **最终做法**:不猜字符串 —— **窗口键改成调用点传进来的独立参数 `key`**,`what` 继续做给人看的行(带资源名)。七个模板:`PUT /config`、`POST /reload`、`PUT /sites/*`、`PUT /sites/*/enabled`、`DELETE /sites/*`、`PUT /upstreams/*/servers`、`POST /certs/issue`;`refusal_window_key` 与它的单测一起删掉(没有解析就没有可猜的形状)。`docs/05` ④ 与 TODO 已知未修那行按此改写,6.152 那句划掉指到这里。
+- **评审核过、无问题的**:h2 那句的借用与生命周期(`digest` 是握手前建的 `Arc<Digest>`,`peer_addr` 在 accept 时就被 `protocols/l4/listener.rs:87-98` 填进 OnceCell,与 fd 在不在无关;服务端 TLS 流走的是 `boringssl_openssl/client.rs:115-125` 那个针对共享类型 `SslStream<S>` 的 impl,委托内层 L4 流);审计行只记被接受的改动(`Applier::record` 只在版本号花掉之后被叫到);新夹具块与凭据段互不吃窗口(成功请求会释放预留,4 发坏配置回 422 不是 429,`apply_on` 先 `parse_text` 后落盘,不污染夹具配置);docs/04 两节引用的 path:line 全部可核。
+- **跑过**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 0 warning;`cargo test --locked --all-features` 443 passed(删掉那条单测后回到 443);`./tmp/logs_check.sh` 见本节末。
+- **没跑**:现网不需要重编 —— 本轮只动 `src/admin.rs` 的签名/注释与夹具,日志行的**文本**没变(变的只有开窗键的取值),而开窗键不进日志。

@@ -683,7 +683,8 @@ want "a new process says the configuration warning again" \
 # 放在凭据那一轮之前:那之后这个来源的凭据窗口就满了。
 etag=$(curl -sS -m 10 -D - -o /dev/null -H "$AUTH" "$ADMIN/config" | tr -d '\r' \
   | awk -F': ' 'tolower($1)=="etag"{print $2}')
-before_refused=$(api GET '/logs?kind=error&tail=500' | body_of | grep -c 'PUT /config refused' || true)
+# 数出现次数,不是数行数:/logs 的 body 是紧凑 JSON,整个响应就一行,grep -c 恒等于 1。
+before_refused=$(api GET '/logs?kind=error&tail=500' | body_of | grep -o 'PUT /config refused' | wc -l | tr -d ' ')
 put_codes=""
 for _ in 1 2 3 4; do
   put_codes="$put_codes$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X PUT \
@@ -692,7 +693,7 @@ for _ in 1 2 3 4; do
 done
 sleep 0.6
 ring=$(api GET '/logs?kind=error&tail=500' | body_of)
-rf=$(grep -c 'PUT /config refused' <<<"$ring" || true)
+rf=$(grep -o 'PUT /config refused' <<<"$ring" | wc -l | tr -d ' ')
 rf=$((rf - before_refused))
 case "$put_codes" in
   *429*) bad "four refused writes reached the credential gate" "$put_codes" ;;
@@ -703,15 +704,16 @@ has "and the refused line says which endpoint said no" "$ring" 'admin PUT /confi
 
 # 管理口的凭据失败同理:刷口令的脚本不该每请求留一条 warn(认证本身另有 10 次/分的闸)。
 # 放在最后:刷完这一轮,这个来源的凭据窗口就满了,再要登录的断言都会被 429 挡掉。
-before_lr=$(api GET '/logs?kind=error&tail=500' | body_of | grep -c 'credential attempts throttled' || true)
+# 同上的老毛病,一并改成数出现次数:紧凑 JSON 是一整行,grep -c 数行数会恒等于 1,「≤1 条」就成了恒真。
+before_lr=$(api GET '/logs?kind=error&tail=500' | body_of | grep -o 'credential attempts throttled' | wc -l | tr -d ' ')
 for _ in $(seq 1 20); do
   curl -s -o /dev/null -X POST -H 'Content-Type: application/json' \
     -d '{"password":"not-the-password"}' "$ADMIN/login"
 done
 sleep 0.6
 ring=$(api GET '/logs?kind=error&tail=500' | body_of)
-lr=$(grep -c 'login refused' <<<"$ring" || true)
-th=$(($(api GET '/logs?kind=error&tail=500' | body_of | grep -c 'credential attempts throttled' || true) - before_lr))
+lr=$(grep -o 'login refused' <<<"$ring" | wc -l | tr -d ' ')
+th=$(($(api GET '/logs?kind=error&tail=500' | body_of | grep -o 'credential attempts throttled' | wc -l | tr -d ' ') - before_lr))
 [ "$lr" -le 1 ] && ok "20 wrong passwords leave at most one login-refused line" \
   || bad "20 wrong passwords leave at most one login-refused line" "$lr lines"
 [ "$th" -le 1 ] && ok "and at most one throttled line" \
