@@ -138,6 +138,9 @@ trailers、body 三处。回源方向(朝后端写)贴 `into_up()`(`v1/client.rs
 `listening` 那两句都带**监听地址与对端地址** —— `Downstream handshake error on <监听地址> from <对端>: …`、
 `Downstream handshake timeout on <监听地址> from <对端>`:这一刻请求还不存在,host 与 path 无从取值,连接身份就是
 唯一写得出的定位,而超时那句以前连对端都没有(地址在握手拿走 stream 之前就读好了,只是先前只有失败分支用它);
+`apps` 的 `H2 handshake error` 同形带上对端(`H2 handshake error from <对端>: …`):流被握手吃掉之后地址仍然拿得到,
+它来自连接的 `SocketDigest`(按 fd 现算,走到这个分支时 fd 还没关)。它的键仍是 `h2` 而不带监听地址 ——
+`process_new` 手上没有端口,这一类每分钟全局一条,不是每口一条。
 同一段里的 `Accept() failed`、
 `shutdown_signal error` 仍是每事件 `ERROR` —— 这不是把整个 target 静音,真故障照打;
 ③ 请求头就没读完的那一路(`Fail to proxy: … while reading request headers`,出自 `vendor/pingora-proxy`
@@ -151,7 +154,9 @@ trailers、body 三处。回源方向(朝后端写)贴 `into_up()`(`v1/client.rs
 TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malformed-streams`)、错误应答写不回
 (`error-response`)、上游重试与最终代理错误(`upstream-retry`、`proxy-final:<状态码>`、`proxy-noupstream:<状态码>`)、
 缓存路径的下游撤流(`cache-downstream-gone`)、管理口凭据失败(`admin:throttled`、`admin:bearer-refused`、
-`admin:login-refused`)、后端被标记 down(`pool:down:<后端>`)、rewrite 链不收散(`rewrite:<站点>`)、
+`admin:login-refused`)、管理口写端点被拒(`admin:refused:<端点>`,每个端点一分钟一条:被拒的全文在 HTTP 响应里,
+审计行也记每一次尝试,系统日志只需要说「这一分钟还有人在被拒」)、后端被标记 down(`pool:down:<后端>`)、
+rewrite 链不收散(`rewrite:<站点>`)、
 缓存盘读写(`cache:*`)。
 
 **同一句话不重复说,同一件事不重复写。** 两处:

@@ -369,13 +369,21 @@ where
             let h2_conn = match handshake_result {
                 Err(e) => {
                     // The peer chose h2 and closed before writing the preface: a probe, a health
-                    // checker, a client that gave up. The server did nothing wrong, and the stream
-                    // is already consumed by the handshake, so there is not even an address to
-                    // name. Per event `debug`, one warning per window carrying the count: see
-                    // `crate::utils::log_window`.
-                    debug!("H2 handshake error {e}");
+                    // checker, a client that gave up. The server did nothing wrong. The stream is
+                    // consumed by the handshake, but the connection digest built above still names
+                    // the peer (`SocketDigest::peer_addr` resolves it from the fd, which is open
+                    // until this branch returns), so the line says who -- the same shape as the
+                    // handshake lines in `services::listening`. Per event `debug`, one warning per
+                    // window carrying the count: see `crate::utils::log_window`.
+                    let peer = digest
+                        .socket_digest
+                        .as_ref()
+                        .and_then(|d| d.peer_addr())
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    debug!("H2 handshake error from {peer}: {e}");
                     if let Some(note) = crate::utils::log_window::note("h2") {
-                        warn!("H2 handshake error {e}{note}");
+                        warn!("H2 handshake error from {peer}: {e}{note}");
                     }
                     return None;
                 }

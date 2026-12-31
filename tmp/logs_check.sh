@@ -267,13 +267,18 @@ has "an h2 connection closed before the preface is a WARN" "$handshake" \
 hasnt "and no longer an ERROR" "$handshake" 'ERROR pingora_core::apps] H2 handshake error'
 want "an error threshold hides both, a warn one still shows them" \
   "$(api GET '/logs?kind=error&level=error&tail=400' | body_of | grep -cE 'Downstream handshake|H2 handshake')" "0"
-# 每源每分钟一条,不是每连接一条:三次裸关同一个地址只留第一条;两次 preface 前断开没有可记的地址
-# (流已被握手吃掉),共用聚合窗口,也只留一条。限流要保的不是磁盘,是 ring 的 500 条容量 ——
+# 每源每分钟一条,不是每连接一条:三次裸关同一个地址只留第一条;两次 preface 前断开共用 `h2` 那个
+# 聚合窗口(`process_new` 手上没有监听口,键里带不了端口),也只留一条。限流要保的不是磁盘,是 ring
+# 的 500 条容量 ——
 # 实测一次扫描能把真日志全挤出去。
 m=$(grep -o 'WARN  pingora_core::services::listening] Downstream handshake error' <<<"$handshake" | wc -l | tr -d ' ')
 want "three hang-ups from one address leave one line" "$m" "1"
 n=$(grep -o 'WARN  pingora_core::apps] H2 handshake error' <<<"$handshake" | wc -l | tr -d ' ')
 want "two preface-less h2 probes leave one line" "$n" "1"
+# 流被握手吃掉之后地址还是拿得到:那句 `from <对端>` 来自连接的 `SocketDigest`(按 fd 现算,这一刻
+# fd 还没关)。没有它,现网那几条 `H2 handshake error` 只能告诉你「有人在 443 上选了 h2 又不发 preface」。
+has "and the h2 line names the peer that skipped the preface" "$handshake" \
+  'H2 handshake error from 127.0.0.1:'
 # 那一句的两个定位:哪个口、谁。握手这一刻请求还不存在(Host 在 TLS 之内),连接身份就是唯一
 # 写得出的定位;端口同时是开窗键的一部分(`tls:<相位>:<监听地址>`),否则多监听口的机器每分钟那
 # 一条只写先开窗的那个口,另外两个口在被扫这件事只剩一个 `(+N more)`。

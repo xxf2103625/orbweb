@@ -1399,3 +1399,13 @@ TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立�
 - **落笔**:`docs/04` 新增「下行 h2c 为什么不开」(三笔账 + 重开前置)与「上行 h2c 是另一件事,已定方向、待做」两段;TODO 未收口第 7 条改成**已定:不开**并写死前置条件,新增第 9 条**上行 h2c**。
 - **跑过**:本轮纯文档,无代码改动;引用的每一处 `path:line` 都是本轮读过的。
 - **没跑**:没实测「开了 h2c 之后连上不作声的连接挂多久」—— 文档与 TODO 里都标了未实测,量它就是前置条件的第一步。
+
+## 6.150 `H2 handshake error` 补上对端,管理口四处「写端点被拒」开窗;顺带作废两条错话
+
+- **`apps` 的 `H2 handshake error` 到底能不能带对端**:那一处注释断言「流已被握手吃掉,连地址都没有」,但 `process_new` 在握手之前(`vendor/pingora-core/src/apps/mod.rs:331-337`)就已经建好连接的 `Digest`,而 `SocketDigest::peer_addr()` 是拿 fd 现算的(`protocols/digest.rs:117-122`),走到错误分支时 fd 还没关 —— 地址拿得到,注释站不住。改成 `H2 handshake error from <对端>: <错误>`(无地址写 `-`,与本轮前几句同形,不用 `{:?}`);**键仍是 `h2`**,因为 `process_new` 手上没有监听口,这一类是每分钟全局一条而不是每口一条。
+- **管理口四处「写端点被拒」开窗**:`apply_config`(`src/admin.rs:1910`)、单站点写(`:2006`)、`PUT /config`(`:2244`)、`POST /certs/issue`(`:2989`)改成「每事件 `debug` + 键 `admin:refused:<端点>` 一分钟一条」。开窗的根据不是「刷不出来」而是**信息不丢**:被拒的全文在 HTTP 响应体里,每一次尝试也都在审计行里,系统日志只需要说「这一分钟还有人在被拒」。按端点分键,所以在一个端点上打循环不会把另一个端点的第一次被拒吃掉。
+- **作废两条先前的说法**(都是我这边的错,已改进 TODO):① 「访问行分不出站点内 miss 与 catchall 兜住」是错的 —— `hostmatch=`(6.143 加的)区分 `name` / `catchall` / `-`,`raw_target=` 只在归一化改过目标时才写,捞法已写进待决策那一行,**因此不加新字段**;② 「明文回源要 h2 得动 vendor 的协议选择」也是错的 —— 连接器已支持明文 h2c(见 6.149),缺的只是配置键。
+- **文档**:`docs/05` 的 ② 补 h2 那句的对端与「键不带端口」的理由,④ 补 `admin:refused:<端点>`;TODO 的已知未修三条(管理口 refused、gRPC 明文回源、明文口 h2c)按上述事实改掉。
+- **跑过**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 0 warning;`cargo test --locked --all-features` **443 passed / 0 failed**;`./tmp/logs_check.sh` **108 passed / 0 failed**,新增那条断言是 `H2 handshake error from 127.0.0.1:`。
+- **踩到一次记下来**:`tmp/logs_check.sh` 用的是 `BIN`(默认 `target/debug/orbweb`)而**不自己编译** —— 改完 vendor 不重编就跑,会得到 107 passed / 1 failed 的假失败(本轮第一次就是这样),`cargo build` 之后 108 全过。
+- **没跑**:现网(要先编到部署机,见下一节);Linux 容器的 release 复跑与 `tmp/upgrade_check.sh` 正在跑,数字进 6.151。

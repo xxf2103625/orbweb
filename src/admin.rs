@@ -1907,7 +1907,17 @@ async fn apply_config(
             "admin {what}: configuration {} applied by `{actor}`{tail}",
             applied.version
         ),
-        Err(error) => log::warn!("admin {what} refused: {}{tail}", error.message()),
+        Err(error) => {
+            // A script retrying one bad file makes this a per-request line. The operator still gets
+            // the whole refusal in the HTTP response, and the audit row keeps every attempt, so the
+            // system log only has to say once a minute that refusals are happening -- keyed per
+            // endpoint, so a loop on one endpoint cannot hide a first refusal on another.
+            let line = format!("admin {what} refused: {}{tail}", error.message());
+            log::debug!("{line}");
+            if let Some(note) = pingora::utils::log_window::note(&format!("admin:refused:{what}")) {
+                log::warn!("{line}{note}");
+            }
+        }
     }
     let applied = outcome?;
     Ok(accepted(
@@ -1994,7 +2004,13 @@ async fn write_file(
             return Err(error);
         }
         Err(error) => {
-            log::warn!("admin {what} refused: {}{tail}", error.message());
+            // The same window as the other refusal lines: one warning per endpoint per minute, the
+            // count of the suppressed ones in the tail.
+            let line = format!("admin {what} refused: {}{tail}", error.message());
+            log::debug!("{line}");
+            if let Some(note) = pingora::utils::log_window::note(&format!("admin:refused:{what}")) {
+                log::warn!("{line}{note}");
+            }
             return Err(error);
         }
     }
@@ -2225,7 +2241,14 @@ async fn put_config(
             applied.version,
             applied.staged.join("、")
         ),
-        Err(error) => log::warn!("admin PUT /config refused: {}{tail}", error.message()),
+        Err(error) => {
+            // Windowed under the same key as `apply_config`'s refusal for this endpoint.
+            let line = format!("admin PUT /config refused: {}{tail}", error.message());
+            log::debug!("{line}");
+            if let Some(note) = pingora::utils::log_window::note("admin:refused:PUT /config") {
+                log::warn!("{line}{note}");
+            }
+        }
     }
     let applied = outcome.map_err(ApiError::Reject)?;
     let extra: Vec<(&str, serde_json::Value)> = if applied.staged.is_empty() {
@@ -2964,7 +2987,14 @@ async fn issue_cert(
             Ok(Json(summary).into_response())
         }
         Err(e) => {
-            log::warn!("admin POST /certs/issue refused: {e}{tail}");
+            // Same window as the write endpoints: an operator retrying an order in a loop is the
+            // only way to produce these, and the loop's answer is in the response body anyway.
+            let line = format!("admin POST /certs/issue refused: {e}{tail}");
+            log::debug!("{line}");
+            if let Some(note) = pingora::utils::log_window::note("admin:refused:POST /certs/issue")
+            {
+                log::warn!("{line}{note}");
+            }
             Err(ApiError::Issue(e))
         }
     }
