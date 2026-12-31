@@ -1373,3 +1373,19 @@ TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立�
 - **跑过**:`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features -- -D warnings` 0、`cargo test --locked --all-features` **443 passed / 0 failed**、`./tmp/logs_check.sh` **107 passed / 0 failed**(新增两条断言:握手句里的 `on <监听地址> from`、放行那条 warn 里的 `client: 127.0.0.1:`)。
 - **单独验超时那一句**:夹具不造它(要等满握手超时),所以用 `downstream_header_timeout: 1s` 的一次性配置连上不作声 → `WARN pingora_core::services::listening] Downstream handshake timeout on 127.0.0.1:56289 from 127.0.0.1:56291`。
 - **没跑**:部署机没动(本轮只改本地二进制与夹具);`vendor/` 那两个文件 rustfmt 本来就不干净(4 处先前就有的 diff,都不在改动行上),没顺手格式化,`cargo fmt` 也不覆盖 path 依赖。
+
+## 6.148 现网升到 `168ac32`:三条新句在 xg 上落地,`systemctl restart` 1.04 s、五条公网探针横跨重启全绿
+
+- **源码过去**:bundle `4763d07..168ac32`(20,662 字节,`git bundle verify` 通过)→ `git fetch <bundle> main` + `merge --ff-only`,`/root/orbweb-src` 落地 `168ac32`,工作区干净。
+- **编译**:`cargo build --release --locked --offline` **5m03s**,产物 27,944,624 字节,`sha1 = 59d021cb…`(旧件 `6af6861e…`,备份成 `orbweb.prev-20261231-2130`)。换件前先用**新二进制**跑 `orbweb check`:`9 site(s), 4 upstream(s), 2 listener(s): configuration is valid`。
+- **换件**:`install -m 0755` → `systemctl restart` **1.04 s**(含 ssh 往返),`MainPID` 3507378 → 3563437,`/proc/<pid>/exe` 的 sha1 就是新件;80/443/18080 三个口的 fd 全程在 systemd 手上(socket activation,没人松手)。
+- **公网探针**(`tmp/deploy_probe.sh`,`IP=`/`DOMAIN=` 走环境变量,110 发 ×5 条并行,横跨重启前后):`p80host` 301 **110/110**、`p80ip` 404 **110/110**、`p443` 200 **110/110**、`pui` 200 **110/110**、`p18080` 000 **110/110** —— 没有 000,没有 5xx。
+- **三条新句的现网实样**(21:44–21:47):
+  ```text
+  WARN pingora_core::services::listening] Downstream handshake error on 0.0.0.0:443 from 167.71.133.68:46578:  TLSHandshakeFailure context: TLS accept() failed before the certificate callback (no sni): error:0A00009C:SSL routines:tls_validate_record_header:http request:ssl/record/methods/tlsany_meth.c:61:
+  WARN pingora_core::services::listening] Downstream handshake timeout on 0.0.0.0:443 from 104.234.86.83:34366
+  WARN pingora_proxy] Fail to proxy: Downstream ConnectionClosed context: while reading request headers, bytes already read: 34, downstream session type: h1, client: 104.234.86.83:14582
+  ```
+  超时那两条是本轮自己造的(连上不作声 33 s ×2,间隔 63 s 各占一个窗口);裸关那条来自自然扫描器 —— 新句对现网流量即刻生效,不用等人去踩。
+- **换件后到 21:52**:`ERROR` **0 条**,warn 共 5 条(握手 3、读头 1、`audit logging is fail-open` 1,后者是既有那条去重告警,与本轮无关);访问行照常(access.log 224 行、orbweb-ui.log 146 行)。
+- **没跑**:现网机(4 核)没跑 `cargo test --release`,本地 debug 443 项已绿;`(+N more)` 计数在新键下这一窗口没被触发(流量太低,0 次),它的算术由夹具 `tmp/logs_check.sh` 钉住。
