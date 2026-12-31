@@ -234,6 +234,17 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
         mut stack: TransportStack,
         mut shutdown: ShutdownWatch,
     ) {
+        // Which port this endpoint serves: the same string `Shutting down {}` below writes. A peer
+        // that dies in the handshake has no request to name -- no SNI acted on, no Host, no path --
+        // so on a box that listens on more than one port the port *is* the location, and it belongs
+        // in the window key as much as in the line: keyed without it, three ports share one line a
+        // minute and that line names whichever port opened the window, while the other two being
+        // scanned ride along inside `(+N more)`. Keyed with it the ceiling is one line per phase per
+        // port per minute, still a constant under any flood.
+        //
+        // `Arc<str>` because the task needs `'static` and `stack` does not outlive it: the clone per
+        // accepted connection is a refcount bump, not an allocation.
+        let endpoint: Arc<str> = stack.as_str().into();
         // the accept loop, until the system is shutting down
         loop {
             // `biased`, shutdown branch first. Polled fairly (the default), two ready branches are
@@ -267,6 +278,7 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                     note_accept();
                     let app = app_logic.clone();
                     let shutdown = shutdown.clone();
+                    let endpoint = Arc::clone(&endpoint);
                     current_handle().spawn(async move {
                         let peer_addr = io.peer_addr();
                         match timeout(app.handshake_timeout(), io.handshake()).await {
@@ -288,10 +300,16 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                                         // full, address included. Per window: one warning for the
                                         // phase this failure belongs to, so a scan across a
                                         // thousand addresses still writes one line a minute.
+                                        // Both halves of the identity, in the order a reader wants
+                                        // them: which port, then who. `from <addr>` stays where it
+                                        // was so a grep for that phrase still lands.
                                         let line = match peer_addr {
-                                            Some(addr) =>
-                                                format!("Downstream handshake error from {addr}: {e}"),
-                                            None => format!("Downstream handshake error: {e}"),
+                                            Some(addr) => format!(
+                                                "Downstream handshake error on {endpoint} from {addr}: {e}"
+                                            ),
+                                            None => format!(
+                                                "Downstream handshake error on {endpoint}: {e}"
+                                            ),
                                         };
                                         debug!("{line}");
                                         let phase = if line.contains("after the certificate callback")
@@ -300,9 +318,9 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                                         } else {
                                             "before"
                                         };
-                                        if let Some(note) =
-                                            crate::utils::log_window::note(&format!("tls:{phase}"))
-                                        {
+                                        if let Some(note) = crate::utils::log_window::note(&format!(
+                                            "tls:{phase}:{endpoint}"
+                                        )) {
                                             warn!("{line}{note}");
                                         }
                                     }
@@ -311,9 +329,25 @@ impl<A: ServerApp + Send + Sync + 'static> Service<A> {
                             Err(_) => {
                                 // Same class: a peer that started a handshake and went silent. One
                                 // line per window, as above.
-                                debug!("Downstream handshake timeout");
-                                if let Some(note) = crate::utils::log_window::note("tls:timeout") {
-                                    warn!("Downstream handshake timeout{note}");
+                                //
+                                // And the same identity as the branch above, which is the point of
+                                // reading `io.peer_addr()` before the handshake takes the stream:
+                                // until now only the failure branch used it, so the timeout wrote a
+                                // bare line that says *someone* started a handshake and stopped
+                                // talking, on a port nobody can name, from an address nobody can
+                                // look up. That is the least informative line this file writes and
+                                // the only field it was missing was already in hand.
+                                let line = match peer_addr {
+                                    Some(addr) => format!(
+                                        "Downstream handshake timeout on {endpoint} from {addr}"
+                                    ),
+                                    None => format!("Downstream handshake timeout on {endpoint}"),
+                                };
+                                debug!("{line}");
+                                if let Some(note) = crate::utils::log_window::note(&format!(
+                                    "tls:timeout:{endpoint}"
+                                )) {
+                                    warn!("{line}{note}");
                                 }
                             }
                         }

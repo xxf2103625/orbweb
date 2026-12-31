@@ -274,6 +274,12 @@ m=$(grep -o 'WARN  pingora_core::services::listening] Downstream handshake error
 want "three hang-ups from one address leave one line" "$m" "1"
 n=$(grep -o 'WARN  pingora_core::apps] H2 handshake error' <<<"$handshake" | wc -l | tr -d ' ')
 want "two preface-less h2 probes leave one line" "$n" "1"
+# 那一句的两个定位:哪个口、谁。握手这一刻请求还不存在(Host 在 TLS 之内),连接身份就是唯一
+# 写得出的定位;端口同时是开窗键的一部分(`tls:<相位>:<监听地址>`),否则多监听口的机器每分钟那
+# 一条只写先开窗的那个口,另外两个口在被扫这件事只剩一个 `(+N more)`。
+# `Downstream handshake timeout` 走同一套措辞,但夹具不造它:要等满握手超时。
+has "and it names the port the handshake died on" "$handshake" \
+  "Downstream handshake error on 127.0.0.1:$TLS_PORT from 127.0.0.1:"
 
 # ---- the two write paths, one stream ----------------------------------------------------------
 curl -s -o /dev/null -H 'Host: nofile.test' "$BASE/one"       # access log has no file: stderr only
@@ -575,6 +581,12 @@ PY
 sleep 0.8
 after_fp=$(api GET '/logs?kind=error&tail=500' | body_of | grep -c 'Fail to proxy' || true)
 want "30 half-sent requests write one warning, not 30" "$((after_fp - before_fp))" "1"
+# 放行那一条要带 `client:`:这一路在 `Session` 建起来之前就返回(`handle_new_request` → `None`),
+# `logging` 不跑,访问日志里一行都没有 —— 没有地址时默认级别只知道「有客户端读不出请求头」,
+# 不知道是谁,要查得先把级别降到 debug 再等下一次。地址是裸的 `1.2.3.4:5`(`-` = 这条会话没有
+# 地址可写),`src/proxy.rs` 那句 `client side` 同形。
+has "and the window's line names the client that never finished a header" \
+  "$(api GET '/logs?kind=error&level=warn&tail=500' | body_of)" 'client: 127.0.0.1:'
 # 提到 debug 才看得见每一条,但它们不进日志页(第三方 debug 不入环形缓冲,src/logger.rs::ring_worthy)。
 curl -sS -m 5 -o /dev/null -X PUT -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"level":"debug","target":"pingora_proxy"}' "$ADMIN/log/level"

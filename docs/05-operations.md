@@ -98,7 +98,7 @@ ring**,第三方 target 的 debug 只写 stderr/journal —— 分块追踪本�
 `PUT /log/level {"level":"debug","target":"h2::codec::framed_write"}`(同理,查客户端撤流用
 `{"level":"debug","target":"orbweb::proxy"}`,别动全局)。
 
-**客户端能随便刷的流量,不进系统日志的 warn。** 一条日志值不值得 warn,看的是**服务端有没有做错事**;而「客户端能不能按自己的意愿刷出来」决定的是另一件事:它会不会把真日志挤掉。`GET /logs` 那个 ring 只有 500 条,一次扫描能把真日志全挤出去 —— 所以这一类的口径是:**每事件 `debug`(默认阈值之下,连求值都不求值),每类每分钟一条 `warn` 带上被吞掉的条数**。开窗的键是「发生了什么」(`tls:before`、`tls:after`、`h2`、`header-read:<错误类型>`、`admin:login-refused`…),**不是谁干的**:按来源开窗时,分布式扫描仍然是每个来源一条(部署机 24 小时 958 条握手 warn 就是这么来的),按事件开窗时,一万个来源仍然是一分钟一条。机制在 `vendor/pingora-core/src/utils/log_window.rs`(`note(key) -> Option<后缀>`),行尾挂 `(+N more in the last 60s, not written)`。
+**客户端能随便刷的流量,不进系统日志的 warn。** 一条日志值不值得 warn,看的是**服务端有没有做错事**;而「客户端能不能按自己的意愿刷出来」决定的是另一件事:它会不会把真日志挤掉。`GET /logs` 那个 ring 只有 500 条,一次扫描能把真日志全挤出去 —— 所以这一类的口径是:**每事件 `debug`(默认阈值之下,连求值都不求值),每类每分钟一条 `warn` 带上被吞掉的条数**。开窗的键是「发生了什么」(`tls:before:<监听地址>`、`tls:after:<监听地址>`、`h2`、`header-read:<错误类型>`、`admin:login-refused`…),**不是谁干的**:按来源开窗时,分布式扫描仍然是每个来源一条(部署机 24 小时 958 条握手 warn 就是这么来的),按事件开窗时,一万个来源仍然是一分钟一条。握手那三个键后面挂的是**监听地址**而不是来源:那一刻请求还不存在,端口是那一行唯一写得出的定位,不带它时多监听口的机器每分钟只放行一条、而那条只写先开窗的那个口,另外两个口正在被扫这件事只剩一个 `(+N more)`;带上它上限变成「每相位每口每分钟一条」,仍是常数。机制在 `vendor/pingora-core/src/utils/log_window.rs`(`note(key) -> Option<后缀>`),行尾挂 `(+N more in the last 60s, not written)`。
 服务端/上游造成的(`Accept() failed`、后端被标记 down、缓存盘读写失败、最终代理错误)级别不动,但同样开窗:故障成立时是**每个请求**一条,而请求量是客户端定的。
 
 部署机实测「客户端刷 60 发,系统日志涨几行」(同一台机器、同一个一次性脚本,收口前后各跑一遍;那个脚本属于
@@ -133,12 +133,20 @@ trailers、body 三处。回源方向(朝后端写)贴 `into_up()`(`v1/client.rs
 一个 5xx),并且不再对着已经断掉的流回第二条错误响应;`ReadTimedout` 是还能回话的客户端,记 408 并且
 真把这条发出去;还没决定状态的客户端错误(坏请求行那类)照旧走状态表,活连接上真回 400。
 ② 监听阶段的握手失败(`services::listening` 的 `Downstream handshake error` / `Downstream handshake timeout`、
-`apps` 的 `H2 handshake error`)每事件 `debug`,每分钟每相位放行一条 `warn`(键 `tls:before` / `tls:after` /
-`tls:timeout` / `h2`,相位看句子里那句 `before|after the certificate callback`);同一段里的 `Accept() failed`、
+`apps` 的 `H2 handshake error`)每事件 `debug`,每分钟每相位放行一条 `warn`(键 `tls:before:<监听地址>` /
+`tls:after:<监听地址>` / `tls:timeout:<监听地址>` / `h2`,相位看句子里那句 `before|after the certificate callback`);
+`listening` 那两句都带**监听地址与对端地址** —— `Downstream handshake error on <监听地址> from <对端>: …`、
+`Downstream handshake timeout on <监听地址> from <对端>`:这一刻请求还不存在,host 与 path 无从取值,连接身份就是
+唯一写得出的定位,而超时那句以前连对端都没有(地址在握手拿走 stream 之前就读好了,只是先前只有失败分支用它);
+同一段里的 `Accept() failed`、
 `shutdown_signal error` 仍是每事件 `ERROR` —— 这不是把整个 target 静音,真故障照打;
 ③ 请求头就没读完的那一路(`Fail to proxy: … while reading request headers`,出自 `vendor/pingora-proxy`
 读请求的那段,`suppress_error_log` 钩子根本收不到它 —— 那时还没有可判断的会话)同样每事件 `debug` + 键
 `header-read:<错误类型>` 的窗口:那个分支按构造只可能是客户端侧,头没来、连接断了、流被撤了,服务端还没开始动手。
+这一句带 `client: <对端>`,而且它比握手那一路更需要地址:这条路径在 `Session` 建起来之前就返回
+(`handle_new_request` → `None`),`logging` 不跑,**访问日志里一行都没有** —— 部署机 2026-12-31 一个 15 小时窗口
+15 条这类 warn,同窗口 1 496 行访问日志里 `err=` 0 行、408 0 行;没有地址时默认级别只知道「有客户端慢到读不出
+请求头」,不知道是谁,要查就得先把级别降到 `debug` 再等下一次。
 ④ 同一把窗口还套在这些点上:`Content-Length` 畸形三种(键 `cl:negative`/`cl:invalid`/`cl:encoding`)、
 TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malformed-streams`)、错误应答写不回
 (`error-response`)、上游重试与最终代理错误(`upstream-retry`、`proxy-final:<状态码>`、`proxy-noupstream:<状态码>`)、
@@ -171,6 +179,7 @@ TLS 收尾(`tls:shutdown`、`tls:dirty-stack`)、h2 畸形流拆连接(`h2:malfo
   其余只计数,下一条放行时带上 `(+N more in the last 60s, not written)`;每事件那条改 `debug`,默认阈值之下
   不产生任何写入。键是事件类别而不是来源地址 —— 按来源开窗挡不住分布式扫描(实测一次突发峰值 453 条/分、
   24 小时 958 条),按事件开窗把它压成一分钟一条。要保的不是磁盘,是 `GET /logs` 那个 ring 的 500 条容量。
+  (`tls:*` 那三个键带的是**监听地址**不是来源:那一行的对端还没交出请求,端口是它唯一的定位,见上面「客户端能随便刷的流量」。)
   表膨胀也有闸:键数超过 4096 就清掉窗口已过期的那些。`header-read` 这一路**按错误类型分键**(`header-read:ReadTimedout`
   之类):同一个出口既收慢请求头的超时也收扫描器的半路 FIN,共用一键时一分钟只有一条出得去,而那条写的是「谁先开窗」的
   原文、其余只留 `(+N more)` —— 慢请求头的风暴就可能被记成一次 `unexpected eof`。分键之后每类各有一分钟一条,
@@ -472,7 +481,7 @@ panic,而且 **panic 之后进程不退出**(panic 落在服务工作线程里,�
 TLS 1.3 的会话票让客户端下次连接少一个来回,但票是用 openssl 建 `SSL_CTX` 时**随机生成的密钥**加密的,orbweb 没有把它交给后继进程的通道 —— 换进程之后,老进程发的票全部解不开。而这个 openssl 遇到解不开的 PSK **不退回全握手**,直接判 ClientHello 里的 PSK 扩展不合法并掐断连接:
 
 ```
-WARN  pingora_core::services::listening] Downstream handshake error from <对端>:
+WARN  pingora_core::services::listening] Downstream handshake error on <监听地址> from <对端>:
   TLSHandshakeFailure context: TLS accept() failed before the certificate callback:
   error:0A00006E:SSL routines:tls_parse_ctos_psk:bad extension:ssl/statem/extensions_srvr.c:1610:
 ```

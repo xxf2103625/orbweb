@@ -74,7 +74,12 @@ openssl-sys = "0.9"
 # And it names the phase a downstream
 # handshake died in -- before or after the certificate callback -- because openssl's
 # `unexpected eof while reading` covers both the peer that never sent a byte and the CDN that read
-# our certificate and walked away, which are different populations to read off a log. And on the
+# our certificate and walked away, which are different populations to read off a log. And it writes
+# the two halves of the *connection's* identity on the lines a client causes before a request
+# exists -- the port the handshake died on (also in the window key, so a second listener's scan is
+# not swallowed as `(+N more)` behind the first one's) and the peer address, on the timeout branch
+# and on the request-header read alike: neither of those paths has a Host or a path to name, and the
+# header-read one returns before a `Session` exists, so nothing reaches the access log either. And on the
 # proxy side it demotes `Upstream body is already finished. Nothing to write`: when a backend
 # answers before reading the request body, the end-of-stream marker reaches the h1 upstream session
 # after the declared bytes were already written, and that trailing chunk has nowhere to go -- one

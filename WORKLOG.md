@@ -1359,3 +1359,17 @@ TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立�
 - **跑过**:`./tmp/m2_check.sh` **338 passed / 0 failed**(改前 336 项 335 过 1 红;新增两条断言)、`./tmp/ai_check.sh` **36 ok / 0 bad**、`./tmp/aih2_check.sh` **10 passed / 0 failed**。本轮没动一行 Rust,`cargo test` / clippy / fmt 无需重跑(上一轮 443 / 0 warning / 干净)。
 - **顺带纠正入库文字**:docs/11 集成行原来写「断言那一发拿到被截断的正文」—— 那是错的,已换成真实根因;单元行的数字补成 443(本机)/ 447(Linux 容器 release);docs/06 的 m2 那行标上「断言里的正则一律用 `-E`」。
 - **没跑**:`tmp/aie2e.sh`(容器夹具,macOS 上出不了结论)只做了 `bash -n`;它那条断言在 Linux 的 GNU grep 下语义不变。
+
+## 6.147 握手与读头那两句补上**连接身份**:监听地址 + 对端地址(而不是 host/path)
+
+起因是部署机 xg 的一问:`05:17:03` 之后 journald 里 `pingora_core` / `pingora_proxy` 的 warn 该不该带上访问的 host 与路径。**结论:该带的不是请求身份,是连接身份。**
+
+- **先把 141 条 warn 分类数清**(窗口 05:17:03 → 21:02,ERROR 0 条):`services::listening` 握手 120、`apps` 的 H2 握手 4、`pingora_proxy`「reading request header timed out」15、`proxy_h1`「send error, draining read buf」2。**139 条在打日志那一刻请求还不存在** —— Host 在 TLS 之内、路径在请求头之内,硬加只能写出两个 `-`。
+- **唯一「请求已存在」那 2 条本来就能定位**:同秒的 `orbweb-ui.log` 里有 `POST /` → 405、`backend=127.0.0.1:18080`、`recv=12770`(后端没读请求体就抢答 405,剩下的 body 写进已关的 socket);ERROR 级的最终代理错误也一直带 `request_summary()` 的 `METHOD path, Host: host`。
+- **改三处**:① `Downstream handshake timeout` 以前连对端都没有(`io.peer_addr()` 在握手拿走 stream 之前就取好了,只有隔壁失败分支用它)—— 现在两句都是 `… on <监听地址> from <对端>`;② 读头那一句加 `client: <对端>`;③ `tls:before` / `tls:after` / `tls:timeout` 三个开窗键后面挂监听地址(`Arc<str>`,每连接一次引用计数,不是分配)。
+- **读头那一句为什么最需要地址**:这条路在 `Session` 建起来之前就返回(`handle_new_request` → `None`),`logging` 不跑,**访问日志一行都没有** —— 同窗口 1 496 行访问日志里 `err=` 0 行、408 0 行。没有地址时默认级别只知道「有客户端慢到读不出请求头」,不知道是谁。
+- **端口进键的理由**:不带它,多监听口机器每分钟只放行一条、而那条只写先开窗的那个口,另外两个口在被扫这件事只剩 `(+N more)`;带上它上限是「每相位每口每分钟一条」,仍是常数,键仍不是来源地址(开窗口径不变,见 docs/05「客户端能随便刷的流量」)。
+- **地址形状统一**:`{:?}` 打 `Option<SocketAddr>` 会带出 `Some(Inet(..))` 那个枚举标签,读的人得先剥一层 —— 新句与 `src/proxy.rs` 的 `Fail to proxy (client side)` 一起改成裸地址,`-` 表示「这条会话没有地址可写」。
+- **跑过**:`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features -- -D warnings` 0、`cargo test --locked --all-features` **443 passed / 0 failed**、`./tmp/logs_check.sh` **107 passed / 0 failed**(新增两条断言:握手句里的 `on <监听地址> from`、放行那条 warn 里的 `client: 127.0.0.1:`)。
+- **单独验超时那一句**:夹具不造它(要等满握手超时),所以用 `downstream_header_timeout: 1s` 的一次性配置连上不作声 → `WARN pingora_core::services::listening] Downstream handshake timeout on 127.0.0.1:56289 from 127.0.0.1:56291`。
+- **没跑**:部署机没动(本轮只改本地二进制与夹具);`vendor/` 那两个文件 rustfmt 本来就不干净(4 处先前就有的 diff,都不在改动行上),没顺手格式化,`cargo fmt` 也不覆盖 path 依赖。

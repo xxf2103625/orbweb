@@ -1642,11 +1642,17 @@ impl ProxyHttp for Orbweb {
             .get(header::HOST)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("-");
+        // 地址按地址写:`{:?}` 打 `Option<SocketAddr>` 会带出 `Some(Inet(..))` 那个枚举标签,
+        // 读的人得先剥一层。`-` 是「这条会话没有地址可写」,与「没写这个字段」是两件事 ——
+        // `vendor/pingora-proxy` 里请求头没读完那一句也是这个形状。
+        let client = match session.client_addr() {
+            Some(addr) => addr.to_string(),
+            None => "-".to_string(),
+        };
         log::debug!(
-            "Fail to proxy (client side): {e}, {} {} Host: {host}, client: {:?}",
+            "Fail to proxy (client side): {e}, {} {} Host: {host}, client: {client}",
             request.method.as_str(),
             request.uri,
-            session.client_addr(),
         );
         true
     }

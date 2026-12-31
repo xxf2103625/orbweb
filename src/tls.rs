@@ -1488,7 +1488,7 @@ mod tests {
 
     // ---- What a peer that never finishes the handshake leaves in the log -------------------
     //
-    // `WARN pingora_core::services::listening] Downstream handshake error from <addr>:
+    // `WARN pingora_core::services::listening] Downstream handshake error on <listen addr> from <addr>:
     // TLSHandshakeFailure context: TLS accept() failed before|after the certificate callback:
     // error:0A000126:SSL routines::unexpected eof while reading:ssl/record/rec_layer_s3.c:697:` is
     // the loudest line a public TLS listener writes. The probes below measure, against the acceptor

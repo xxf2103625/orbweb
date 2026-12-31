@@ -410,9 +410,26 @@ where
                     // 60 of every other client-caused class wrote 0 or 1. So the per-event line is
                     // `debug` and one warning per window carries the count -- see
                     // `pingora_core::utils::log_window`.
+                    // The peer is the one field this line can still add. Host and path are not
+                    // available -- the header read is what failed, so there is no header to read
+                    // them off -- and this exit returns before a `Session` exists at all (the caller
+                    // turns `None` into `return None`), so `logging` never runs and the request is
+                    // in no access log either. Measured on a deploy host: 15 warnings of this class
+                    // in a 15-hour window, and the same window's 1 496 access lines held 0 lines
+                    // with `err=` and 0 with 408. Without the address the default log level says
+                    // that clients were too slow to finish a header and never says which.
+                    // Written as an address, not as `{:?}` of an `Option<SocketAddr>`: that prints
+                    // `Some(Inet(1.2.3.4:5))`, and `Inet` is the enum tag of a standard library type
+                    // rather than anything a reader is looking for. `-` is the unknown case, so a
+                    // bare `-` says "this session had no peer address" instead of "nothing was
+                    // written" -- `src/proxy.rs`'s `client side` line prints it the same way.
+                    let client = match downstream_session.client_addr() {
+                        Some(addr) => addr.to_string(),
+                        None => "-".to_string(),
+                    };
                     let line = format!(
-                        "Fail to proxy: {e}, downstream session type: {}",
-                        downstream_session.session_type()
+                        "Fail to proxy: {e}, downstream session type: {}, client: {client}",
+                        downstream_session.session_type(),
                     );
                     debug!("{line}");
                     // One window per cause, not one for the whole exit: a slow-header storm and a
