@@ -188,7 +188,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `sni` | 字符串 | 未配 | TLS 校验启用时须显式配置有效 DNS 名称;明文连接配置它会告警 | 热加载 |
 | `verify_cert` | bool | `true` | TLS 默认验证证书链与名称;校验启用时须显式配置 `sni`。显式关闭校验不安全,会产生警告 | 热加载 |
 | `ca_file` | 路径 | 未配 = 系统信任根 | 可选的上游 TLS 私有 CA PEM;路径相对声明它的配置文件解析,不可用或无效时拒绝配置 | 热加载 |
-| `h2` | bool | `false` | 允许对后端讲 HTTP/2(ALPN `h2,h1`)。ALPN 只在 TLS 上存在,所以 `tls: false` 时这个开关只是不改行为 —— **不是**「明文上讲 h2」:回源协议是按协商到的 ALPN 选的,没有 TLS 就一定是 h1(实测 `tmp/grpc_check.sh`:h2-only 的明文后端收到的是 h1 请求行,回 `invalid HTTP version`)。要 gRPC 就必须给这个后端配 `tls: true`。另一半的坑在 `h2: false`:h1 的 trailer pingora 不读(`proxy_cache.rs:757` 自己写着 "h1 trailer is not supported yet"),而后端的响应**照样 200、body 照样到**,只有 `grpc-status` 静悄悄没了 —— 客户端分不清成功失败。后端页的「协议」列会把这种组合标黄,「改协议」按钮写的就是它 | 热加载 |
+| `h2` | bool | `false` | 对后端讲 HTTP/2。`tls: true` 时是 ALPN `h2,h1`:后端接就走 h2(一条连接上多路复用),不接自己退回 h1。`tls: false` 时是 **h2c 预置知识**:明文没有 ALPN 可谈,orbweb 直接把 h2 前导发出去,**不协商也不回退** —— 后端不讲 h2 就是连接层失败(502),不会悄悄退回 h1(实测 `tmp/h2_check.sh`:同一个 h1-only 后端,`h2: true` 失败、`h2: false` 正常;`tmp/grpc_check.sh` 里整套 gRPC 用例走的就是明文 h2c 这一跳)。**信任模型要认**:明文回源等于内网谁都能冒充这个后端,h2 的多路复用又把多个请求混在同一条连接上,`proxy_set_header` 那类注入面跟着一起混 —— 所以这一格**只在受控网段用**,`check` 会为 `tls: false` + `h2: true` 出一条告警,方向是让你知道,不是拦你。另一半的坑在 `h2: false`:h1 的 trailer pingora 不读(`proxy_cache.rs:757` 自己写着 "h1 trailer is not supported yet"),而后端的响应**照样 200、body 照样到**,只有 `grpc-status` 静悄悄没了 —— 客户端分不清成功失败。后端页的「协议」列会写清这一格是 ALPN 协商还是 h2c 预置,「改协议」按钮写的是同一件事 | 热加载 |
 | `connect_timeout` | 时长 | `3s` | `0s` → error | 热加载 |
 | `read_timeout` | 时长 | `30s` | `0s` → error;`Upgrade` 隧道也受它管(空闲超过就断),WebSocket 站点必须设得大于客户端 ping 间隔,见 [04-features.md](04-features.md) 的隧道一节 | 热加载 |
 | `write_timeout` | 时长 | `30s` | `0s` → error | 热加载 |

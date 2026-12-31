@@ -507,8 +507,31 @@ fn peer_with_options(backend: &Backend, opts: &UpstreamOptions) -> HttpPeer {
     peer.options.verify_hostname = opts.verify_cert;
     peer.options.ca = opts.ca.clone();
     peer.group_key = opts.trust_generation;
-    peer.options.alpn = if opts.h2 { ALPN::H2H1 } else { ALPN::H1 };
+    peer.options.alpn = upstream_alpn(opts.tls, opts.h2);
     peer
+}
+
+/// The wire protocol this group asks its backends for.
+///
+/// TLS keeps the negotiation: `ALPN::H2H1` offers `h2,h1` and the backend may decline into h1.
+/// Plaintext has no negotiation to be had, so `h2: true` has to mean **h2c with prior knowledge**,
+/// which in pingora is `ALPN::H2` — min http version 2. That is the whole switch: the connector
+/// routes a peer whose min version is 2 to the h2 pool and skips the h1 reuse pool
+/// (`connectors/http/mod.rs:106-133`), and the h2 connector, seeing plaintext with no ALPN, keeps
+/// the h2 handshake anyway — "we trust the caller that the server speaks h2c"
+/// (`connectors/http/v2.rs:350-373`). `ALPN::H2H1` would not do: its min version is 1, so a
+/// plaintext peer with it lands on h1, which is what `h2: true` used to mean on a plaintext
+/// backend, silently.
+///
+/// There is no fallback in this direction. An h1-only backend gets the h2 preface it cannot parse
+/// and the connection fails at the transport; that is the point of the start-up warning
+/// `src/config.rs` attaches to `tls: false` + `h2: true`.
+fn upstream_alpn(tls: bool, h2: bool) -> ALPN {
+    match (tls, h2) {
+        (true, true) => ALPN::H2H1,
+        (false, true) => ALPN::H2,
+        (_, false) => ALPN::H1,
+    }
 }
 
 #[derive(Clone)]
@@ -752,9 +775,9 @@ pub struct UpstreamStatus {
     pub algorithm: &'static str,
     /// Whether this group reaches its backends over TLS (`upstreams.<name>.tls`).
     pub tls: bool,
-    /// Whether this group may speak HTTP/2 to its backends (`upstreams.<name>.h2`, ALPN `h2,h1`).
-    /// Only meaningful with `tls` -- ALPN is a TLS thing, so a plaintext backend is reached over
-    /// HTTP/1.1 whatever this says.
+    /// Whether this group speaks HTTP/2 to its backends (`upstreams.<name>.h2`). With `tls` it is
+    /// ALPN `h2,h1` and the backend may decline into h1; on a plaintext backend it is h2c with
+    /// prior knowledge, which the backend cannot decline -- see [`upstream_alpn`].
     pub h2: bool,
     pub backends: Vec<BackendStatus>,
 }
@@ -1654,6 +1677,29 @@ mod tests {
     use pingora::lb::selection::RoundRobin;
     use pingora::upstreams::peer::Peer as _;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_plaintext_h2_backend_is_asked_for_h2c_prior_knowledge() {
+        // 断的是两个版本号,不是枚举本身:pingora 的分流就看这两个数
+        // (`connectors/http/mod.rs:106-133` 把 min=2 的 peer 交给 h2 池并跳过 h1 复用池,
+        // `connectors/http/v2.rs:350-373` 对明文且 min=2 的连接照做 h2 握手)。
+        let versions = |tls: bool, h2: bool| {
+            let a = upstream_alpn(tls, h2);
+            (a.get_min_http_version(), a.get_max_http_version())
+        };
+        assert_eq!(
+            versions(false, true),
+            (2, 2),
+            "明文 + h2 = h2c 预置知识,没有退路"
+        );
+        assert_eq!(
+            versions(true, true),
+            (1, 2),
+            "TLS + h2 还是 ALPN h2,h1:后端不接就自己退回 h1"
+        );
+        assert_eq!(versions(false, false), (1, 1), "没开 h2 就是 h1");
+        assert_eq!(versions(true, false), (1, 1), "TLS 没开 h2 也是 h1");
+    }
 
     #[test]
     fn a_named_backend_becomes_its_resolved_numeric_addresses() {

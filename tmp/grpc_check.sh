@@ -163,19 +163,23 @@ else
   bad "a plaintext listener answers the h2 preface in HTTP/1.1 (h2c is not offered downstream)" "no HTTP/1.1 answer"
 fi
 
-# --- gRPC to a cleartext backend with `h2: true`: not h2c ----------------------
+# --- gRPC to a cleartext backend with `h2: true`: h2c, prior knowledge ---------
 # This is the case a cluster-side gRPC backend lands in -- cleartext, `h2: true`, no ALPN to
-# negotiate with. pingora picks the upstream protocol from the negotiated ALPN
-# (pingora-proxy/src/lib.rs:512, `is_none_or(min_http_version == 1)`), so with no TLS the hop is
-# HTTP/1.1 whatever the flag says, and an h2-only backend answers the h1 request line with a
-# SETTINGS frame. Pin what actually happens rather than what the flag implies: 502 upstream, and
-# the access log says `invalid HTTP version`.
+# negotiate with. `upstreams.*.h2` on a plaintext group means h2c with prior knowledge
+# (`src/pool.rs::upstream_alpn` hands pingora ALPN::H2, min http version 2, which is exactly what
+# `connectors/http/v2.rs:350-373` asks for on a plaintext connection). The origin is an h2 server
+# that refuses h1 outright, so an arrival in its log is an arrival over h2 with no ALPN to explain
+# it away -- trailers and streaming included, since the whole suite runs over this hop.
 h2cup=$(run_suite via-h2c-upstream --url "$FRONT_TLS" --authority grpc2.test)
 h2cup_cases=$(printf '%s' "$h2cup" | sed -n 's/^FAILED_CASES=//p')
-if [ "${h2cup_cases:-0}" != "0" ] && grep -q 'site=grpc-h2cfront.*invalid HTTP version' $DIR/access.log 2>/dev/null; then
-  ok "h2: true on a plaintext backend still speaks HTTP/1.1 ($h2cup_cases cases fail, log says invalid HTTP version)"
+want "every gRPC case passes through a cleartext h2c backend" "${h2cup_cases:-0}" "0"
+printf '%s\n' "$h2cup" | grep -v '^FAILED_CASES=0$' | sed 's/^/       /'
+# The origin logs one line per call with the gRPC method kind in `"method"` (e.g. `"Unary"`), so a
+# non-empty count is the arrival proof -- this origin refuses h1 outright, nothing h1 got here.
+if [ "$(grep -c '"method":"' $DIR/backend-plain.log 2>/dev/null || true)" -gt 0 ]; then
+  ok "the cleartext h2-only origin logged the calls (no ALPN involved)"
 else
-  bad "h2: true on a plaintext backend still speaks HTTP/1.1" "failed cases ${h2cup_cases:-0}; $(grep -a 'site=grpc-h2cfront' $DIR/access.log 2>/dev/null | tail -1)"
+  bad "the cleartext h2-only origin logged the calls" "arrivals=$(grep -c '"method":"' $DIR/backend-plain.log 2>/dev/null || echo 0); $(tail -3 $DIR/backend-plain.log 2>/dev/null)"
 fi
 
 # --- the negative control: same client, h1 upstream ----------------------------

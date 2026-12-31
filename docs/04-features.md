@@ -415,16 +415,32 @@ locations:
 按事实显示 `h1`)、以及本页上面的协商表。浏览器这一头用不上它(h2c 在浏览器实现里基本不存在,RFC 9113 也只把
 h2c 列为可选并劝不要在公网用),它只服务机器客户端。
 
-**后端侧的 `h2` 只在 TLS 上有意义。** ALPN 是 TLS 的一部分,明文后端没有这一步,`upstreams.<name>.h2: true` 配在明文后端上不改任何行为(后端页把这种组合标黄)。orbweb 也没有 h2c 客户端:对明文后端只有 h1。想省掉内网 TLS 握手又想要多路复用,现在做不到 —— 这是一个真实缺口,不是文档没写。
+**后端侧的 `h2` 在两种后端上是两种语义。** TLS 后端上是 ALPN 协商(`h2,h1`),后端不接就退回 h1;明文后端上是 **h2c 预置知识**,没有 ALPN 可谈,也就没有协商与退路。这一格的来龙去脉、要认的信任代价,以及它为什么配一条告警而不是一个新键,写在下一节。
 
-**上行 h2c 是另一件事,已定方向、待做。** pingora 支持它,而且**没有下行那三笔账里的第 1、2 条**:回源的
-h2 连接是我们主动建的,直接发预置,不需要 peek(`vendor/pingora-core/src/connectors/http/v2.rs:360-374`:
-明文 + `min_http_version == 1` 退回 h1;只有 `PeerOptions.alpn` 的最小版本 = 2 才对明文后端直接上 h2c,注释原话
-"we trust the caller that the server speaks h2c")。orbweb 的 `src/config.rs` 里没有这个键,所以 gRPC 现在必须
-`tls: true` + `h2: true` 回源(见 [01-overview.md](01-overview.md) 的 gRPC 行)。要做的范围很小:让
-`upstreams.<name>.h2` 在明文后端上从「忽略」变成「h2c」,加校验、加文档、把后端页那个标黄改成有含义的状态。
-**动手前要认的代价是信任模型**:明文回源意味着内网谁都能冒充那个后端,而 h2 的多路复用会把多个请求混在同一条
-连接上,`proxy_set_header` 那类注入面也跟着混 —— 所以它该配一句「只在受控网段用」的口径,而不是默默可配。
+**上行 h2c 已做(2027-01-01),而且没有下行那三笔账里的第 1、2 条。** 回源的 h2 连接是我们主动建的,直接发
+预置,不需要 peek(`vendor/pingora-core/src/connectors/http/v2.rs:350-373`:明文 + `min_http_version == 1`
+退回 h1;只有 `PeerOptions.alpn` 的最小版本 = 2 才对明文后端直接上 h2c,注释原话 "we trust the caller that the
+server speaks h2c")。所以口径就是**让 `upstreams.<name>.h2` 在明文后端上从「忽略」变成「h2c 预置知识」**:
+`src/pool.rs::upstream_alpn` 按 `(tls, h2)` 给三个值 —— `(true, true)` 是 `ALPN::H2H1`(min 1,后端可退回 h1),
+`(false, true)` 是 `ALPN::H2`(min 2,这正是 pingora 要的开关:连接器把 min=2 的 peer 交给 h2 池并跳过 h1
+复用池,`connectors/http/mod.rs:106-133`),`h2: false` 是 `ALPN::H1`。
+
+**「受控网段」的口径是让它直接生效并 warn,不是加一个新键。** `tls: false` + `h2: true` 就是「我知道这是明文,
+我要 h2c」,`check` 与启动都会为它出一条告警(`src/config.rs` 的 upstream 校验),内容是三件事:预置知识、
+**不协商也不回退**、后端在明文里不可信,结论是只在受控网段用。为什么不再加一个开关:能写出 `tls: false` +
+`h2: true` 的人已经表了态,再加一层只会让人以为默认那一层是安全的。
+
+**代价要认全**:明文回源意味着内网谁都能冒充那个后端,而 h2 的多路复用会把多个请求混在同一条连接上,
+`proxy_set_header` 那类注入面也跟着混。另一面是**没有退路**:后端不讲 h2 就是连接层失败(访问行里 502),
+不是悄悄退回 h1 —— 这是好事(明文 h1 与 h2c 混在一个后端池里才是没法查的状态),但把 `h2: true` 从
+「不改行为」改成「会改行为」意味着旧配置里那些白写的 `h2: true` 从此有意义,升级配置时要看告警。
+并发流数沿用 pingora 的 `max_h2_streams` 默认 **1**(一条连接同一时刻一个流,不够就再建连接,
+`vendor/pingora-core/src/upstreams/peer.rs:599`),这一条本轮没动,TLS h2 回源一直是这个口径。
+
+验到哪儿:`tmp/grpc_check.sh` 里整套 gRPC 用例(unary、服务端流、双向流、trailer、4 MiB、取消、重试预算)
+走的是明文 h2c 这一跳,后端是一个只讲 h2 的 Node origin —— 它拒绝 h1,所以到达即 h2c;`tmp/h2_check.sh`
+钉住反面:同一个 h1-only 后端,`h2: true` 失败、`h2: false` 正常。单测两条:`src/pool.rs` 断三个版本号,
+`src/config.rs` 断这条告警只落在 `tls: false` + `h2: true` 那一格。
 
 **没有 HTTP/3。** `grep -c quinn Cargo.lock` 是 0,依赖树里没有 QUIC,`HttpServerOptions` 也没开 h3:只有 TCP。
 

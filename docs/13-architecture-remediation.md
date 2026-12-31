@@ -392,6 +392,8 @@
 
 **结果(2026-12-30,部分收口):**`tmp/grpc_check.sh` 用真 gRPC 帧(长度前缀消息 + trailer 里的 `grpc-status`)跑通九项,并与「直连后端」的同一套结果逐格相同 —— unary、服务端流(到达时刻按后端节奏散开,证明代理不缓冲响应)、客户端流、双向流锁步(证明请求体是流式转发)、`grpc-status: 5` 与 `grpc-message` 原样、`grpc-timeout` 透传、4 MiB 消息、客户端挂断在后端记成被 reset、`retries: 2` 不重放调用。**边界同时量清了**:回源只有 TLS+ALPN 这一条 h2 路(明文后端写 `h2: true` 仍走 h1);`h2: false` 时 h1 trailer 被丢而后端响应照常 200,是静默损坏;明文监听口不收 h2c。三条都写进 [03](03-config-reference.md) 的 `upstreams.*.h2` 与 `tls.h2` 两格和 [01](01-overview.md) 的能力矩阵,过程见 [WORKLOG.md](../WORKLOG.md) 6.103。上游 h2c 与下行 h2c 属「不支持」而非「未验」,要做得动 pingora 的回源协议选择与监听侧 preface 识别。
 
+**2027-01-01 更正(6.155):**上面那句「上游 h2c 属不支持」已经翻篇 —— `upstreams.<name>.h2` 在明文后端上现在就是 **h2c 预置知识**(`src/pool.rs::upstream_alpn` 给 `ALPN::H2`,min http version 2),不协商也不回退,`check` 为 `tls: false` + `h2: true` 出告警,口径是只在受控网段用;`tmp/grpc_check.sh` 的整套 gRPC 用例现在走的就是明文 h2c 这一跳。**下行** h2c 仍然不开(三笔账与前置条件见 [04](04-features.md)),那一条没变。
+
 ## 建议执行顺序与完成标准
 
 1. **先隔离风险:**R01–R04、S01–S03。修复前按部署条件限制公开访问、受影响 rewrite/缓存和管理口,不能把临时前置配置写成代码已修复。

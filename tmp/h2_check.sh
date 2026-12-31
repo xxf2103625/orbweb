@@ -250,11 +250,15 @@ want "an 80 KB POST body arrives whole" "$(printf '%s' "$LARGE" | body_len)" "${
 # --- the switch actually switches ----------------------------------------------
 front_get h1-front.test /probe-h1 >/dev/null
 has "with h2: false the origin logs HTTP/1.1" "$(log_line origin '/probe-h1')" '"GET /probe-h1 HTTP/1.1"'
-want "h2: true on a plaintext backend still proxies" \
-  "$(front_get plain-front.test /probe2 -o /dev/null -w '%{http_code}')" "200"
-# There is no ALPN without TLS, so the most that can be claimed here is that the flag did not
-# turn a working backend into a broken one: the request reached the address it was given.
-has "and the plaintext backend was reached, not skipped" "$(log_line front-plain-h2 '/probe2')" "backend=127.0.0.1:19101"
+# `h2: true` on a plaintext backend is h2c with prior knowledge, and prior knowledge has no
+# fallback: this backend is tmp/echo.py (h1 only), so the hop has to fail rather than pretend.
+# Pinning the failure is the point -- a silent degrade to h1 would look like success here.
+want "h2: true against an h1-only plaintext backend fails instead of falling back" \
+  "$(front_get plain-front.test /probe2 -o /dev/null -w '%{http_code}')" "502"
+has "and it still names the backend it tried" "$(log_line front-plain-h2 '/probe2')" "backend=127.0.0.1:19101"
+want "with h2: false the same h1-only backend proxies normally" \
+  "$(front_get plain-h1.test /probe3 -o /dev/null -w '%{http_code}')" "200"
+has "and the request reached that address" "$(log_line front-plain-h1 '/probe3')" "backend=127.0.0.1:19101"
 
 # --- what the front says about its own hop -------------------------------------
 want "an origin 500 crosses the h2 hop as a 500" \

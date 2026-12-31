@@ -98,7 +98,9 @@ function UpstreamProtocolModal({
         result.applied === false
           ? `已把后端「${row.name}」的协议写进 ${configPath};它要升级或重启服务才生效`
           : h2
-            ? `已让后端「${row.name}」可以走 h2(ALPN \`h2,http/1.1\`)`
+            ? row.tls
+              ? `已让后端「${row.name}」可以走 h2(ALPN \`h2,http/1.1\`)`
+              : `已让后端「${row.name}」按 h2c(预置知识)回源:不协商,也不回退 h1`
             : `已让后端「${row.name}」只走 h1`,
       );
       await client.invalidateQueries({ queryKey: ["status"] });
@@ -137,8 +139,8 @@ function UpstreamProtocolModal({
             <Alert
               type="warning"
               showIcon
-              title="这个后端是明文的,h2 改的是个不改行为的键"
-              description="ALPN 只存在于 TLS 握手里,明文后端没有这一步,写了 `h2: true` 也还是 h1。要真走 h2,先给这个后端开 `tls: true`(通常还要 `sni`)。"
+              title="这个后端是明文的,开着就是 h2c(预置知识)"
+              description="明文没有 ALPN 可谈,所以 `h2: true` 是按预置知识直接建 h2 连接:不协商,后端不讲 h2 也不会退回 h1,而是连不上。另外明文回源等于后端不可信 —— 内网里谁都能冒充它,h2 的多路复用还会把多个请求混在同一条连接上。只在受控网段这么用。"
             />
           )}
           <Space size={8}>
@@ -227,15 +229,15 @@ export default function Upstreams() {
                       title={
                         !row.tls
                           ? row.h2
-                            ? "文件里写了 `h2: true`,可这个后端是明文的:ALPN 是 TLS 握手里的东西,明文后端走不了 h2 —— 这个键不改行为"
+                            ? "明文后端直上 h2c(预置知识):没有 ALPN 可谈,所以不协商也不回退 h1 —— 后端不讲 h2 就是连不上。明文回源等于后端不可信,只在受控网段这么用(`upstreams.<name>.h2`)"
                             : "明文后端(`tls` 没开),只能 h1"
                           : row.h2
                             ? "与后端握手时 ALPN 给 `h2,http/1.1`,后端接就走 h2(`upstreams.<name>.h2`)"
                             : "与后端只讲 h1(`h2: false`)"
                       }
                     >
-                      <Tag color={!row.tls && row.h2 ? "warning" : row.tls && row.h2 ? "green" : undefined}>
-                        {row.tls && row.h2 ? "h2 + h1(ALPN)" : "只有 h1"}
+                      <Tag color={!row.tls && row.h2 ? "warning" : row.h2 ? "green" : undefined}>
+                        {!row.tls && row.h2 ? "h2c(预置知识)" : row.h2 ? "h2 + h1(ALPN)" : "只有 h1"}
                       </Tag>
                     </Hint>
                   ),

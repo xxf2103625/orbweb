@@ -124,7 +124,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 | `error_log` 只在 daemon 模式生效 | 前台运行时日志在 stderr,启动时会告警提示 |
 | `--test` 是自建预检 | pingora 的 `Opt.test` 在建 socket 之前就 `exit(0)`;orbweb 的 `preflight()` 才测端口占用与证书解析 |
 | 静态文件的阻塞与枚举边界 | 安全打开逐段拒绝软链接,目录枚举使用已打开的描述符。解析及首次读取按近期读耗时在「就地做」与 64 槽门禁之间选路(EWMA ≤ 25 µs 就地做,≥ 250 µs 走门禁);大文件后续读取由 Tokio 阻塞池处理,目录列表仍无独立内存上限 |
-| gRPC 只在 TLS 回源这一条路上 | `tmp/grpc_check.sh` 用真 gRPC 帧验过九项(见 WORKLOG 6.103),前提是 `tls: true` + `h2: true`。剩下的边界不是「没验」而是「不支持」:明文后端写了 `h2: true` 也讲 h1(pingora 按协商到的 ALPN 选回源协议,没有 TLS 就没有 h2),明文监听口也不收 h2c(pingora 的 `HttpServerOptions.h2c` 没开)。要支持这两条得动 pingora 的回源协议选择与监听侧的 preface 识别,不是配置层能补的 |
+| gRPC 的明文回源这一路(**已收口 2027-01-01**,6.155) | `tmp/grpc_check.sh` 用真 gRPC 帧验过九项(见 WORKLOG 6.103),现在两条回源路都过:TLS 走 ALPN `h2,h1`,明文走 **h2c 预置知识**(`upstreams.<name>.h2` + `tls: false`,不协商也不回退,`check` 为这一格告警)。剩下的只有下行:明文监听口不收 h2c(pingora 的 `HttpServerOptions.h2c` 没开),要开得动 vendor 里 peek 那一跳并给它套上超时,前置条件与三笔账在 [04](04-features.md) |
 | 部分行为只能在 macOS 开发机上单测 | APFS 拒绝非法 UTF-8 文件名(`EILSEQ`),这类用例(如 autoindex 的非 UTF-8 文件名)只能单元验 |
 | 页面的会话只活在一个进程里 | 登录屏输密码换会话 cookie(登录限速与 CSRF 都已就位),但会话不写盘:进程重启之后页面会再要一次密码,这是「会话不落盘」的直接后果(密码要么写在配置里,要么是本次进程生成的,`admin-account.txt` 那个凭据文件已经删了),见 [09-web-ui.md](09-web-ui.md) 的认证 |
 | 指标图的历史在浏览器里 | `/ui/metrics` 的曲线是页面自己每 5 秒抓一次 `/metrics` 差分出来的(见 [09-web-ui.md](09-web-ui.md)):刷新就重新开始,标签页切走会停采样。orbweb 不存时间序列,长期历史、告警、跨进程的窗口交给 Prometheus 抓同一份文本 |

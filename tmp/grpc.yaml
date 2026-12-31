@@ -1,0 +1,82 @@
+# gRPC through orbweb: the client reaches the front over TLS with ALPN h2 (a second plaintext
+# listener exists only to show that h2c is *not* offered downstream), and the front reaches the
+# origin over h2 -- negotiated with ALPN on the TLS group, with prior knowledge on the cleartext
+# one. The origin is a Node gRPC server that refuses to speak anything but h2.
+#
+# Three things make the set of upstreams worth having: `h2: true` is what lets the trailer with
+# `grpc-status` through at all, `h2: false` on a backend that also speaks h1 is the negative control
+# proving the hop decides it (not the client, which speaks the same h2 either way), and the
+# cleartext `h2: true` group is the h2c path where nothing is negotiated at all.
+
+server:
+  threads: 4
+  daemon: false
+  pid_file: /tmp/orbweb_grpc.pid
+  upgrade_sock: /tmp/orbweb_grpc.sock
+  access_log:
+    format: text
+    file: grpc/access.log
+
+listen:
+  - id: front-tls
+    addr: "127.0.0.1:18750"
+    tls:
+      cert: grpc/grpc.test.crt
+      key: grpc/grpc.test.key
+  - id: front-plain
+    addr: "127.0.0.1:18752"
+
+upstreams:
+  grpc-h2:
+    servers: ["127.0.0.1:18751"]
+    tls: true
+    sni: grpc.test
+    ca_file: grpc/grpc.test.crt
+    h2: true
+    # Retrying a gRPC call is a double-execute waiting to happen, and the HTTP status is 200 either
+    # way, so the default retry budget stays configured and the backend counts the attempts.
+    retries: 2
+  # `h2: false` against a backend that also speaks h1 over TLS: the hop completes, and the trailer
+  # with `grpc-status` is what goes missing. Pointing this at the h2-only origin instead would fail
+  # the TLS handshake and teach nothing about trailers.
+  grpc-h1:
+    servers: ["127.0.0.1:18754"]
+    tls: true
+    sni: grpc.test
+    ca_file: grpc/grpc.test.crt
+    h2: false
+  # Cleartext backend with `h2: true`: no ALPN exists on a plaintext hop, so this is the case where
+  # the flag has to mean "speak h2 with prior knowledge" -- which is how gRPC backends are usually
+  # deployed inside a cluster.
+  grpc-h2c:
+    servers: ["127.0.0.1:18753"]
+    h2: true
+
+sites:
+  - name: grpc-tls
+    server_names: [grpc.test]
+    listen: [front-tls]
+    locations:
+      - path: /
+        upstream: grpc-h2
+
+  - name: grpc-plain
+    server_names: [grpc.test]
+    listen: [front-plain]
+    locations:
+      - path: /
+        upstream: grpc-h2
+
+  - name: grpc-h1front
+    server_names: [grpc1.test]
+    listen: [front-tls]
+    locations:
+      - path: /
+        upstream: grpc-h1
+
+  - name: grpc-h2cfront
+    server_names: [grpc2.test]
+    listen: [front-tls]
+    locations:
+      - path: /
+        upstream: grpc-h2c

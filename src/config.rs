@@ -825,7 +825,11 @@ pub struct UpstreamConfig {
     /// CA bytes captured with the configuration; never accepted from YAML.
     #[serde(skip)]
     pub ca_pem: Option<Arc<str>>,
-    /// Allow HTTP/2 to the backends.
+    /// Talk HTTP/2 to the backends. Over TLS (`tls: true`) this is ALPN `h2,h1`: the backend may
+    /// decline and the hop falls back to h1. On a plaintext backend it is **h2c with prior
+    /// knowledge** — nothing is negotiated and there is no fallback, so an h1-only backend fails the
+    /// connection instead of being spoken to in h1. Cleartext also means the backend is
+    /// unauthenticated; the combination earns a start-up warning for that reason.
     pub h2: bool,
     #[serde(with = "humantime_serde")]
     pub connect_timeout: Option<Duration>,
@@ -2167,6 +2171,17 @@ impl Config {
             if !u.tls && u.sni.is_some() {
                 warnings.push(format!(
                     "upstream `{name}`: `sni` is ignored unless `tls: true`"
+                ));
+            }
+            // `h2: true` on a plaintext backend is not a no-op any more: it is h2c with prior
+            // knowledge (`src/pool.rs::upstream_alpn`), with no negotiation, no fallback, and no
+            // authenticated peer. The key was silently inert here before, so the combination reads
+            // as safe to anyone who has not been told what it now does.
+            if !u.tls && u.h2 {
+                warnings.push(format!(
+                    "upstream `{name}`: `h2: true` on a plaintext backend speaks HTTP/2 with prior \
+                     knowledge (h2c): no negotiation and no fallback to HTTP/1.1, and the backend is \
+                     unauthenticated in cleartext; use it only on a controlled network"
                 ));
             }
             if u.retries > 10 {
@@ -4190,6 +4205,50 @@ sites:
                 .any(|m| m.contains(var) && m.contains("location #0")),
             "{:?}",
             cfg.ai_key_env_missing()
+        );
+    }
+
+    #[test]
+    fn h2_on_a_plaintext_backend_is_h2c_and_says_so() {
+        // 走真正的加载路径而不是手搓结构体:三格后端要一起过预检,手搓的 Config 会先撞在
+        // 「没有 sites」「addr 不是数字地址」上,那条断言就成了在测夹具。
+        let yaml = "listen:\n  - id: web\n    addr: 127.0.0.1:18099\nupstreams:\n  \
+                    plain-h2c:\n    servers: ['127.0.0.1:9100']\n    h2: true\n  \
+                    plain-h1:\n    servers: ['127.0.0.1:9100']\n  \
+                    tls-h2:\n    servers: ['127.0.0.1:9101']\n    tls: true\n    \
+                    sni: backend.example.test\n    h2: true\n\
+                    sites:\n  - name: s\n    server_names: [s.test]\n    listen: [web]\n    \
+                    locations:\n      - path: /\n        upstream: plain-h1\n";
+        let entry = PathBuf::from("/tmp/orbweb-h2c-test.yaml");
+        let c = Config::load_with(&entry, &|path: &Path| {
+            if path == entry.as_path() {
+                Ok(yaml.to_string())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "nothing else is included",
+                ))
+            }
+        })
+        .expect("三份后端的配置要过预检");
+        let Report { errors, warnings } = c.validate();
+        assert!(errors.is_empty(), "{errors:#?}");
+        let named = |name: &str| {
+            warnings
+                .iter()
+                .any(|w| w.contains(name) && w.contains("h2c"))
+        };
+        assert!(
+            named("plain-h2c"),
+            "明文 + h2 要把 h2c、无退路、后端不可信这三件事说出来: {warnings:#?}"
+        );
+        assert!(
+            !named("plain-h1"),
+            "没开 h2 的后端不该被点名: {warnings:#?}"
+        );
+        assert!(
+            !named("tls-h2"),
+            "TLS + h2 是协商出来的,不是预置知识,不该吃这条告警: {warnings:#?}"
         );
     }
 }
