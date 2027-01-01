@@ -593,6 +593,9 @@ INFO orbweb] admin api reuses the listening socket held by the supervisor (fd 5)
 | 80 探测 | 同上一并失败 | 75 次里 74×301,0 次被拒 |
 | 空窗里那条连接的代价 | 直接被拒 | 排队,最慢一次 0.54 s 后正常答 |
 
+上表是 2026-12-31 那一天的量法。**2027-01-02 在部署机(`grace_period: 5s` + `shutdown_drain: 2s`)再量一次,窗口比这张表长得多,口径要按下面这条改**:四路探针无间隔连打(443 上两个站、80 上一发、管理页那一发),`systemctl restart` 前后各约 45 s —— **0 次 `ConnectionRefused`、0 次被硬切**,但时间线是 `Stopping 08.259 → Stopped 10.329`(**旧进程退场 2.07 s**)→ `Started 10.438` → 新进程 10.53 认领继承的 fd、10.92 起服务,**约 2.6 s 之内没人 accept**,连接全排在 accept 队列里等。探针里那 4 发 `000` 是量法自己的:curl 的 `-m` 设成 2 s,正好有一发卡在窗口里,是客户端超时,不是服务端错(每路各 1 发,其余全是期望码)。
+两点结论:① **`stop` 那 2.07 s 恰好等于 `shutdown_drain` 的预算**,像是把预算当成了固定睡眠 —— 要查的是「排空完成得早为什么还要等满预算」;② 这 2.07 s 是**旧进程**花掉的,与新装的那一版无关,所以它是既有配置的口径,不是某次升级带来的。所以监控侧真正要盯的是**延迟与超时**(排队最长可达 `shutdown_drain` + 新进程 bootstrap),`Connection refused` 在装了 socket unit 之后不再出现。
+
 管理口那一发也装上了(2026-12-31,部署机)。装完之后 `systemctl show orbweb.socket -p Listen` 是三条;把 orbweb 停下来时 `127.0.0.1:18080` 由 systemd 单独持有(排队长度也跟着 unit 变成 1024,进程自己 bind 时是 128),起来之后同一 socket 有两个持有者,启动日志里是这两行:
 
 ```text

@@ -33,6 +33,7 @@
 !/tmp/handover8.sh
 !/tmp/aie2e.sh
 !/tmp/deploy_probe.sh
+!/tmp/restart_window.sh
 !/tmp/static_slow_ab.sh
 !/tmp/io_delay_shim.c
 

@@ -1614,3 +1614,14 @@ TODO 里 P0 第二条。口径照 docs/19 那一行,但落地时改了三处设�
 - **部署机复跑**(2027-01-02,`xg`:Ubuntu 24.04.4 / kernel 6.8.0,x86_64,4 核 7 GiB,`cargo 1.101.0`,`curl 8.5.0 + OpenSSL 3.0.13 + nghttp2`,`python3 3.12.3`):`tmp/auth_check.sh` **62 项断言,62 过 / 0 红**;`tmp/mtls_check.sh` **26 项断言,26 过 / 0 红**。这台机的 curl 同样是 OpenSSL 栈,LibreSSL 那条在这里仍然量不到 —— 三遍(macOS / Linux 容器 / 部署机)合起来才把「行为不依赖平台」与「签名表只在 macOS 上验过」两件事分别钉住。
 - **部署机上跑夹具的三条前提**:① 树走 `git archive HEAD` 传到 `/root/orbweb-fa`,`CARGO_TARGET_DIR=/root/orbweb-fa-target`,**不碰** `/home/orbweb`(线上那份 5ac091f 的克隆)与 `/usr/local/bin/orbweb`;② `git archive` 不带构建产物,而 `build.rs` 要求 `web/dist/index.html` 与一个 JS 资源(UI feature 嵌进二进制),第一次编译就死在这一句 —— 把 mac 上同一份 `web/dist`(1.6 MB)传过去才过,依赖 232 个编译单元、`nice -n 15 -j 2` 约 8 分钟;③ 先对端口:活体在听 `80`/`443`/`127.0.0.1:18080`,两套夹具要的是 `18443`–`18446`、`18450/18451`、`18901/18902`,不重叠。跑完活体仍 `active`、`443` 答 404(裸 IP 应得)、`18080/healthz` 200、`journalctl -p err` 无新条目,夹具进程无残留。
 - **夹具自身的坑**:`cat > cfg <<YAML` 是**会展开的** heredoc,YAML 注释里的反引号被当成命令替换跑了(第一次跑刷出两行 `X-Not-Sent: command not found`,而 YAML 里那两行注释被吃掉)。要写带反引号的中文注释就换成「」。
+
+## 6.164 部署机装上 a6ee411,顺手量出 restart 的排队窗口是 2.6 s 而不是 0.25 s
+
+线上还停在 `5ac091f`,mTLS 与 forward-auth 落地了却没上线。这一节是把它装上去的过程,以及装的时候撞出来的一个口径更正。
+
+- **递代码**:`xg` 连不上 GitHub,仓库既有的做法是递 bundle —— `git bundle create … dab453b..main`(137 KB,`dab453b` 是 `/root/orbweb-src` 的 HEAD 且是 main 的祖先,`git merge-base --is-ancestor` 先确认过),在那边 `git fetch <bundle> main && git merge --ff-only FETCH_HEAD` 快进到 `a6ee411`。`web/dist` 得从 mac 递:那台机没有 `web/node_modules`,而 `build.rs` 要 `web/dist/index.html` 与一个 JS 资源(UI feature 嵌进二进制)。release 构建 5m44s(`nice -n 15 -j 2`,给活体留算力)。
+- **装机前的对照**:`新二进制 check -c /etc/orbweb/orbweb.yaml` 与旧二进制的输出 **一字不差**(现网配置没用任何新键,行为不该变);现网是 `access_log: format: text`,所以新增的 `auth=` 那一格在没配闸门的 location 上连符号都没有。
+- **换进程**:`cp -a` 备份成 `orbweb.prev-20270102-0454` → `install -m0755 … .new && mv -f`(原子替换,不原地覆盖正在执行的文件)→ `systemctl restart orbweb`。socket activation 下端口不关:MainPID 3599659 → 3703421,`sha256sum /proc/<MainPID>/exe` 等于新二进制,journal 里 err 级 0 条,继承 fd 的日志行在,访问行照旧。装完 www / book / mj / ws 四个站 200、`/readyz` 200、`18080/healthz` 200。
+- **量出来的窗口**(见 [docs/05](docs/05-operations.md) 那张表后面的更正):四路无间隔探针,**0 次 `ConnectionRefused`、0 次被硬切**,但 `Stopping → Stopped` 是 **2.07 s**(旧进程退场),`Started` 之后新进程 10.53 认领 fd、10.92 起服务 —— **约 2.6 s 没人 accept**,连接全排在 accept 队列。探针那 4 发 `000` 是量法自己的 `-m 2` 卡在窗口里,不是服务端错。
+- **两条待办**:① **`stop` 那 2.07 s 恰好等于 `shutdown_drain: 2s` 的预算**,像是把预算当固定睡眠用了 —— 要查「排空早就完成,为什么还等满预算」;② 这 2.07 s 是旧进程花的,与这一版无关。
+- **备份按 docs 的口径收成两个**(按内容去重后留最近两个不同版本):删掉 8 个 ≈ 225 MB。**新键一个都没启用**:现网没有 `auth_request`/`client_ca`,这次只是把能力装上去,要用得先定鉴权服务与客户端 CA。
