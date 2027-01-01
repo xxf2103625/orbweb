@@ -27,6 +27,9 @@ pub struct AiProxyConfig {
     /// 校验客户端 `Authorization: Bearer <值>` 用哪个环境变量的值。
     #[serde(default)]
     pub client_api_key_env: Option<String>,
+    /// 按哪种协议说话:缺省 `openai`,另一种是 `mcp`(MCP 的 Streamable HTTP 传输)。
+    #[serde(default)]
+    pub transport: AiTransport,
     /// `base_url` 解析后的结果,由 `Config::synthesize_ai_upstreams` 在造上游组的那一刻填进来。
     /// 编译 location 的时候要用它的路径前缀,而那里不该把同一段语法再解析一遍 —— 两处解析迟早会
     /// 漂开,漂移的方向恰好是「配置检查放过、请求路径拒掉」这种最难查的。
@@ -56,6 +59,20 @@ impl AiProxyConfig {
         names.sort_unstable();
         names
     }
+}
+
+/// `ai_proxy.transport`:这一条转发按哪种协议说话。
+///
+/// 只差两件事:**网关自己落笔的答话长什么样**,以及**进门先查什么**。回源那一侧完全共用 —— 单上游、
+/// `retries: 0`、证书按名校验、`AI_READ_TIMEOUT` 的长读超时、流式不缓冲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiTransport {
+    /// OpenAI 兼容:错误正文是 `{"error":{"message":…}}`,进门只查密钥。
+    #[default]
+    Openai,
+    /// MCP:错误正文是 JSON-RPC 的 `{"jsonrpc":"2.0","error":{…}}`,进门还查 HTTP 方法与 `Accept`。
+    Mcp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +249,8 @@ pub(crate) struct AiLocation {
     pub upstream_key: Option<Arc<str>>,
     /// 替换模式缺值时要点名的变量名。**只有名字**,诊断里永远不带货。
     pub missing_env: Box<str>,
+    /// 按哪种协议落笔错误答话、进门查什么。
+    pub transport: AiTransport,
 }
 
 impl AiLocation {
@@ -269,7 +288,24 @@ impl AiLocation {
             client_key,
             upstream_key,
             missing_env,
+            transport: cfg.transport,
         })
+    }
+
+    /// 网关自己落笔的错误正文,按这一条 location 的传输选形状。
+    ///
+    /// 两种形状不能互换:MCP 客户端解析的是 JSON-RPC 的 `error`,喂它 OpenAI 那一族只会得到
+    /// 「解析失败」,真正的原因(密钥不对、网关没配好)反而看不见 —— 与 AI 那边不写纯文本是同一条理由。
+    pub(crate) fn error_body(&self, message: &str, openai_code: &str, rpc_code: i64) -> String {
+        match self.transport {
+            AiTransport::Openai => error_json(message, openai_code),
+            AiTransport::Mcp => rpc_error(message, rpc_code),
+        }
+    }
+
+    /// 这一条是不是 MCP 端点(决定进门要不要查方法与 `Accept`)。
+    pub(crate) fn is_mcp(&self) -> bool {
+        self.transport == AiTransport::Mcp
     }
 
     /// 这一请求能不能过闸门。`header` 是客户端的 `Authorization` 原文。
@@ -313,6 +349,26 @@ pub(crate) fn error_json(message: &str, code: &str) -> String {
     format!(
         "{{\"error\":{{\"message\":\"{message}\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"{code}\"}}}}"
     )
+}
+
+/// JSON-RPC 2.0 的保留码:请求本身不合规范(方法不对、`Accept` 不合)。
+pub(crate) const RPC_INVALID_REQUEST: i64 = -32600;
+/// 服务端自定义区间(`-32000`..=`-32099`)里的两个:凭据不对、网关自己没配好。
+pub(crate) const RPC_UNAUTHORIZED: i64 = -32001;
+pub(crate) const RPC_UNAVAILABLE: i64 = -32002;
+
+/// JSON-RPC 2.0 的错误正文。`id` 只能是 `null` —— 网关在闸门上落笔时还没读请求体,而规范写的正是
+/// 「无法确定请求 id 时置 null」。
+pub(crate) fn rpc_error(message: &str, code: i64) -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":{code},\"message\":\"{message}\"}}}}"
+    )
+}
+
+/// `Accept` 里这一种算不算能吃。`*/*` 算数(它字面意思就是都能吃),其余按子串精确比 ——
+/// 要拒的是「OpenAI 客户端打到了 MCP 端点」那种明显的错配,不是质量参数的算术。
+pub(crate) fn accepts(accept: &str, want: &str) -> bool {
+    accept.contains("*/*") || accept.contains(want)
 }
 
 /// 环境变量名的语法。POSIX 那套:`[A-Za-z_][A-Za-z0-9_]*`。
@@ -475,6 +531,7 @@ mod tests {
             base_url: "https://x.example/v1".into(),
             upstream_api_key_env: upstream.map(str::to_string),
             client_api_key_env: client.map(str::to_string),
+            transport: AiTransport::default(),
             endpoint: None,
         }
     }
@@ -531,6 +588,60 @@ mod tests {
             AiVerdict::Pass
         ));
         assert_eq!(&*passthrough.path_prefix, "/v1", "去前缀要用的前缀在这里");
+    }
+
+    /// 两种形状不能互换:同一个「密钥不对」,OpenAI 客户端读 `error.type`,MCP 客户端读
+    /// `jsonrpc` 与 `error.code`。给错形状,SDK 报的是解析失败,原因反而看不见。
+    #[test]
+    fn an_mcp_location_answers_in_json_rpc() {
+        let openai = compiled(Some("UP"), Some("CL"));
+        let body = openai.error_body(
+            "Invalid API key provided.",
+            "invalid_api_key",
+            RPC_UNAUTHORIZED,
+        );
+        assert!(
+            body.contains("\"type\":\"invalid_request_error\""),
+            "{body}"
+        );
+        assert!(!body.contains("jsonrpc"), "{body}");
+
+        let mut cfg = ai_config(Some("UP"), Some("CL"));
+        cfg.transport = AiTransport::Mcp;
+        cfg.endpoint = Some(AiEndpoint {
+            tls: true,
+            host: "mcp.example.test".into(),
+            port: 443,
+            path_prefix: "/rpc".into(),
+        });
+        let mcp = AiLocation::compile(&cfg).expect("an endpoint is attached");
+        assert!(mcp.is_mcp());
+        let body = mcp.error_body(
+            "Invalid API key provided.",
+            "invalid_api_key",
+            RPC_UNAUTHORIZED,
+        );
+        assert!(body.contains("\"jsonrpc\":\"2.0\""), "{body}");
+        assert!(body.contains("\"id\":null"), "{body}");
+        assert!(body.contains("\"code\":-32001"), "{body}");
+        assert!(!body.contains("invalid_request_error"), "{body}");
+    }
+
+    /// `Accept` 的口径:`*/*` 算数,精确子串算数,而 OpenAI 客户端那句 `application/json`
+    /// 不算 —— 那正是「打错了端点」要拦的那一发。
+    #[test]
+    fn an_mcp_post_has_to_accept_both_shapes() {
+        assert!(accepts(
+            "application/json, text/event-stream",
+            "application/json"
+        ));
+        assert!(accepts(
+            "application/json, text/event-stream",
+            "text/event-stream"
+        ));
+        assert!(accepts("*/*", "text/event-stream"));
+        assert!(!accepts("application/json", "text/event-stream"));
+        assert!(!accepts("", "application/json"));
     }
 
     #[test]

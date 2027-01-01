@@ -306,6 +306,17 @@ sites:
           base_url: https://api.example.com/v1
           upstream_api_key_env: ORBWEB_AI_UPSTREAM_KEY  # 发往上游的 Bearer 取它的值
           client_api_key_env: ORBWEB_AI_CLIENT_KEY      # 校验客户端 Bearer;两个字段同给或同不给
+          transport: openai                             # 缺省就是 openai,写出来是为了与下面那条对照
+
+      # 同一个站上的 MCP 端点:回源那一侧与上面完全同一套骨架(单上游、不重试、证书按名校验、
+      # 流式不缓冲),换掉的只有答话形状与进门查什么。
+      - path: /mcp/
+        read_timeout: 5m
+        ai_proxy:
+          transport: mcp                    # 错误正文是 JSON-RPC;进门先查方法与 Accept
+          base_url: https://mcp.example.com/rpc
+          upstream_api_key_env: ORBWEB_MCP_UPSTREAM_KEY
+          client_api_key_env: ORBWEB_MCP_CLIENT_KEY
 
   - name: full-catchall
     server_names: []

@@ -300,3 +300,32 @@ python 的 `makefile` 还拽着那个 fd,FIN 根本没发出去 —— 直连 cu
 实测:`tmp/ai_check.sh` 里断言这三条都带着 `upstream="ai#ai#0"` 出现、失败计数为 0(34 项断言);单测
 `pool::tests::dns_status_reports_only_name_based_pools` 断言纯数字的池不进这三条,以及调用一次
 `report_dns_failure` 之后 `failures` 变成 1、地址年龄仍从上一次成功解析算起。
+
+## MCP 传输(2027-01-02)
+
+`ai_proxy.transport: mcp` 把同一条转发按 MCP 的 Streamable HTTP 说话。**回源那一侧一个字都没改**:
+`base_url` 编译出的单上游、`retries: 0`、证书按名校验、`AI_READ_TIMEOUT` 的长读超时、SSE 不缓冲、
+两把密钥的隔离与白名单,全都与 OpenAI 那一条共用。改的只有两处:
+
+- **网关自己落笔的错误正文换成 JSON-RPC 2.0**:`{"jsonrpc":"2.0","id":null,"error":{"code":…,"message":…}}`。
+  `id` 只能置 null —— 闸门落笔时还没读请求体,而规范写的正是「无法确定 id 时置 null」。码:凭据不对
+  `-32001`、网关自己没配好 `-32002`、请求不合规范 `-32600`。理由与 AI 那边不写纯文本同一条:形状不对,
+  客户端 SDK 只会报「解析失败」,把真实原因(密钥不对)埋掉。
+- **进门多查两样**(规范让服务器自己拒,所以在这里拒,而不是让每个后端各拒一遍):
+  - HTTP 方法只收 `POST`(发消息)、`GET`(读服务端主动的 SSE 流)、`DELETE`(结束会话),其余 405 带 `Allow`。
+  - `POST` 的 `Accept` 必须同时能吃 `application/json` 与 `text/event-stream`(答话可能是单个 JSON,也可能
+    是一条流),`GET` 必须能吃 `text/event-stream`;不合 → 406。`*/*` 算数 —— 要拦的是「OpenAI 客户端
+    打到了 MCP 端点」那种明显错配,不是质量参数的算术。
+
+**没做的两条,写清楚**:
+
+- **不按 JSON-RPC 方法做准入**。那要读请求体,而这个网关在请求路径上不解析正文(与「token 计量与预算」
+  没做是同一条理由,见 [11-roadmap.md](11-roadmap.md))。要按方法限制谁能调什么,现在得靠后端自己做。
+- **`Mcp-Session-Id` 不需要这里做什么**:一个 `ai_proxy` location 编译出的上游组只有一台**配置里的**
+  后端,会话天然粘在同一条连接上;头部本来就直接透传。**但「一台」不等于「一个地址」**:`base_url` 的名字
+  解析出多个地址时(双栈的 `localhost` 就是最常见的那种),这些地址各是一个后端,会话就会在它们之间跳,
+  而服务端会回「没有这个会话」。要接多地址或多后端,粘性是必须先解决的问题 —— `tmp/mcp_check.sh` 的桩件
+  因此双栈监听,两个地址都答话,否则一半请求只是夹具自己造的 502。
+
+`cache` 与响应压缩在**任何** `ai_proxy` 上都是 error(不是 mcp 专属,以前就定了):前者会把一次 JSON-RPC
+的答话发给别的会话,后者会压缩 `text/event-stream`,让客户端等缓冲而不是逐条读事件。

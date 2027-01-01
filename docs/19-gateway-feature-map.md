@@ -88,7 +88,7 @@ orbweb 的 `ai_proxy` 现在是:单个 `base_url` + 上游 key 从环境变量�
 | **token 级**限流 | **✗** | APISIX `ai-rate-limiting`(**开源**)、LiteLLM、Kong 💰 |
 | 响应缓存(相同提问直接命中) | **✗** | Cloudflare AI Gateway、LiteLLM;语义缓存只在付费侧(Kong `ai-semantic-cache`、KrakenD 💰) |
 | 护栏 / 提示词模板与脱敏 | **✗** | Kong OSS 有 `ai-prompt-guard`/`-template`/`-decorator`,语义守卫与 PII 脱敏是 💰;LiteLLM guardrails |
-| **MCP 代理** | **✗** | KrakenD **CE**、Tyk **CE** 只做「代理 + 鉴权 + 可观测」;Kong 的 `ai-mcp-proxy` 是 💰 |
+| **MCP 代理** | ✓ `ai_proxy.transport: mcp` | KrakenD **CE**、Tyk **CE** 只做「代理 + 鉴权 + 可观测」;Kong 的 `ai-mcp-proxy` 是 💰 |
 
 ## 四、缺口的落点与成本
 
@@ -101,7 +101,7 @@ orbweb 的 `ai_proxy` 现在是:单个 `base_url` + 上游 key 从环境变量�
 | ~~P1~~ **已做** | **CORS** | Kong/APISIX/KrakenD/Envoy 都当基本盘,只有 nginx 要手拼 | **已落**(2027-01-02):`location.cors: {origins, methods, headers, credentials, max_age}`,预检 204 不回源、排在凭据类闸之前,回具体源时缓存键自动带 `Origin`。见 [04-features.md](04-features.md) 的 CORS 一节与 [WORKLOG.md](../WORKLOG.md) 6.166 | 小 |
 | ~~P1~~ **已做** | **熔断(错误率开闸 + 半开)** | **已落**(2027-01-02)。Traefik/APISIX/KrakenD CE/Envoy 开源都给了,只有 Kong 收费;orbweb 以前只有「按次失败冷却」(`fail_timeout`/`fall`/`rise`),那是「一台后端」的粒度,全组都坏时每条请求仍要把整组试一遍才回 502 | **已落**:`upstreams.*.circuit: {enabled, error_rate, minimum_requests, window, open_for, probes}`,默认关。没复用 `src/limits.rs`(那张表是惰性令牌桶,按 key 记账,与「一个上游一组滚动窗口 + 开闸清零」不是一回事);半开只放 `probes` 条、低样本靠 `minimum_requests` 拦、下游方向的失败不算后端失败、不可重放请求的重试策略未动。见 [04-features.md](04-features.md) 的「熔断」与 [WORKLOG.md](../WORKLOG.md) 6.169 | 中 |
 | ~~P1~~ **已做** | **对外流量切分(灰度)** | **已落**(2027-01-02)。15 已列为 P1;以前 `weight` 只在同一 upstream 内分配后端,新版本只能靠「再建一个 upstream 但没人引用它」 | **已落**:`locations[].split: {key, salt, rules, weights}` —— 组与组之间按固定点空间(`hash(salt+身份) % 10000`)摊请求,改权重只动边界、换盐才重洗;`rules` 按精确的头/cookie 值钉桶;切不出来(身份缺失)走 location 自己的 `upstream`;缓存按桶分键。见 [04-features.md](04-features.md) 的「对外流量切分」与 [WORKLOG.md](../WORKLOG.md) 6.170 | 中 |
-| **P1** | **MCP 代理** | 别人刚起步,且开源侧只做「代理 + 鉴权 + 可观测」;orbweb 的 `ai_proxy` 骨架已经对得上 | `ai_proxy.endpoint` 加一种 `mcp`(HTTP + SSE 两种传输的转发),复用现有 key 托管与客户端 key 白名单 | 小-中 |
+| ~~P1~~ **已做** | **MCP 代理** | **已落**(2027-01-02)。别人刚起步,且开源侧只做「代理 + 鉴权 + 可观测」;orbweb 的 `ai_proxy` 骨架已经对得上 | **已落**:`ai_proxy.transport: mcp`。回源那一侧一个字没改(单上游、`retries: 0`、证书按名校验、长读超时、SSE 不缓冲、两把密钥的隔离与白名单);改的只有两处 —— 网关自己落笔的错误正文换成 JSON-RPC 2.0(`id` 置 null,码 `-32001`/`-32002`/`-32600`),进门多查 HTTP 方法(只收 GET/POST/DELETE)与 `Accept`(POST 要同时能吃 JSON 与流)。见 [14-ai-api-proxy.md](14-ai-api-proxy.md) 的 MCP 一节与 [WORKLOG.md](../WORKLOG.md) 6.172。**没做**:按 JSON-RPC 方法做准入(要读正文)、多地址下的会话粘性 | 小-中 |
 | ~~P2~~ **已做** | **自定义错误响应** | **已落**(2027-01-02)。`error_page` 机制以前不存在,403/429/404/502 的文案不可控 | **已落**:`error_page: [{statuses, file, body, content_type}]`,站点级一份、location 级整块替换。覆盖网关自己落笔的两条出口(静态那条与回源失败那条),`Retry-After` / `WWW-Authenticate` / 请求号 / CORS 这些协议要求的头换不掉;两条划线写进文档:后端自己回的码不动(nginx 默认 `proxy_intercept_errors off` 同侧)、状态码不改写(改了访问行会与客户端拿到的码分叉)。见 [04-features.md](04-features.md) 的「自定义错误响应」与 [WORKLOG.md](../WORKLOG.md) 6.171 | 中 |
 | **P2** | **OpenTelemetry 追踪** | 除 nginx(Plus 模块)外都有 | 要引 otel 依赖并定采样口径;导出失败不得阻塞请求(15 的验收重点) | 中大 |
 | **P2** | **AI:token 计量与预算 / 响应缓存 / 多模型路由** | 开源先例只有 APISIX 的 token 限流;预算与计量在别处都是付费 → 轻量版就是差异化 | 预算要落盘,**与「不引 DB」冲突,要先拍板存储**;响应缓存要先解决 SSE 边界 | 中-大 |

@@ -608,7 +608,11 @@ impl Orbweb {
                         session,
                         401,
                         &[("www-authenticate", "Bearer error=\"invalid_token\"".into())],
-                        &crate::aiproxy::error_json("Invalid API key provided.", "invalid_api_key"),
+                        &ai.error_body(
+                            "Invalid API key provided.",
+                            "invalid_api_key",
+                            crate::aiproxy::RPC_UNAUTHORIZED,
+                        ),
                         location,
                         ctx,
                     )
@@ -626,9 +630,67 @@ impl Orbweb {
                         session,
                         503,
                         &[],
-                        &crate::aiproxy::error_json(
+                        &ai.error_body(
                             "The gateway has no API key configured.",
                             "gateway_not_configured",
+                            crate::aiproxy::RPC_UNAVAILABLE,
+                        ),
+                        location,
+                        ctx,
+                    )
+                    .await?;
+                    return Ok(GateOutcome::Answered);
+                }
+            }
+            // MCP 的 Streamable HTTP 把「能说什么」写进了协议:一个端点上只有 POST(发消息)、
+            // GET(读服务端主动的 SSE 流)、DELETE(结束会话),而 POST 必须声明两种响应形态都吃得下。
+            // 规范让服务器自己拒掉不合的,所以在这里拒:让上游去拒,等于把协议合规外包给每一个后端,
+            // 而访问行上也只会留下一个来路不明的 4xx。
+            if ai.is_mcp() {
+                let req = session.req_header();
+                let method = req.method.as_str();
+                if !matches!(method, "POST" | "GET" | "DELETE") {
+                    ctx.status = 405;
+                    respond_json(
+                        session,
+                        405,
+                        &[("allow", "GET, POST, DELETE".into())],
+                        &ai.error_body(
+                            "An MCP endpoint takes GET, POST and DELETE only.",
+                            "invalid_request",
+                            crate::aiproxy::RPC_INVALID_REQUEST,
+                        ),
+                        location,
+                        ctx,
+                    )
+                    .await?;
+                    return Ok(GateOutcome::Answered);
+                }
+                let accept = req
+                    .headers
+                    .get(http::header::ACCEPT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                // POST 要两种都能吃(答话可能是单个 JSON,也可能是一条 SSE 流);GET 只要流;
+                // DELETE 没有答话,不问。
+                let fits = match method {
+                    "POST" => {
+                        crate::aiproxy::accepts(accept, "application/json")
+                            && crate::aiproxy::accepts(accept, "text/event-stream")
+                    }
+                    "GET" => crate::aiproxy::accepts(accept, "text/event-stream"),
+                    _ => true,
+                };
+                if !fits {
+                    ctx.status = 406;
+                    respond_json(
+                        session,
+                        406,
+                        &[],
+                        &ai.error_body(
+                            "An MCP POST must accept both application/json and text/event-stream.",
+                            "invalid_request",
+                            crate::aiproxy::RPC_INVALID_REQUEST,
                         ),
                         location,
                         ctx,

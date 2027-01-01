@@ -453,6 +453,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `base_url` | 字符串 | 必填 | 绝对 `http(s)://host[:port][/path]`;不得带 userinfo、query、fragment;主机必须写域名(IP 字面量没有可校验的证书名字,直接拒);端口非 0,省略取 443/80;路径前缀的尾斜杠只算一次,不得含空格、控制字符或 `%`。写成 `http` 明文 → warn(凭据在网络上裸跑) | **正常重启** |
 | `upstream_api_key_env` | 字符串 | 未配 | 环境变量名:字母或 `_` 开头,只含 `[A-Za-z0-9_]`。发往上游的 `Authorization: Bearer <值>` 从这里来 | **正常重启** |
 | `client_api_key_env` | 字符串 | 未配 | 同上。校验客户端带来的 `Bearer` | **正常重启** |
+| `transport` | `openai` 或 `mcp` | `openai` | 按哪种协议说话。`mcp` 只改两件事:网关自己落笔的错误正文换成 JSON-RPC 那一族,进门除了密钥还查 HTTP 方法与 `Accept`。见 [14-ai-api-proxy.md](14-ai-api-proxy.md) 的 MCP 一节 | **正常重启** |
 
 两个密钥字段**同给或同不给**:都给是替换模式(先验客户端,再换成上游密钥),都不给是透传模式(客户端自己的 `Authorization` 原样交给固定上游,网关不认证 —— `check` 会警告说这一条不限制谁能用)。只给一个是错误:它既不是替换也不是透传,而最坏的读法是「以为自己在替换」。
 
