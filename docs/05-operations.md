@@ -594,7 +594,19 @@ INFO orbweb] admin api reuses the listening socket held by the supervisor (fd 5)
 | 空窗里那条连接的代价 | 直接被拒 | 排队,最慢一次 0.54 s 后正常答 |
 
 上表是 2026-12-31 那一天的量法。**2027-01-02 在部署机(`grace_period: 5s` + `shutdown_drain: 2s`)再量一次,窗口比这张表长得多,口径要按下面这条改**:四路探针无间隔连打(443 上两个站、80 上一发、管理页那一发),`systemctl restart` 前后各约 45 s —— **0 次 `ConnectionRefused`、0 次被硬切**,但时间线是 `Stopping 08.259 → Stopped 10.329`(**旧进程退场 2.07 s**)→ `Started 10.438` → 新进程 10.53 认领继承的 fd、10.92 起服务,**约 2.6 s 之内没人 accept**,连接全排在 accept 队列里等。探针里那 4 发 `000` 是量法自己的:curl 的 `-m` 设成 2 s,正好有一发卡在窗口里,是客户端超时,不是服务端错(每路各 1 发,其余全是期望码)。
-两点结论:① **`stop` 那 2.07 s 恰好等于 `shutdown_drain` 的预算**,像是把预算当成了固定睡眠 —— 要查的是「排空完成得早为什么还要等满预算」;② 这 2.07 s 是**旧进程**花掉的,与新装的那一版无关,所以它是既有配置的口径,不是某次升级带来的。所以监控侧真正要盯的是**延迟与超时**(排队最长可达 `shutdown_drain` + 新进程 bootstrap),`Connection refused` 在装了 socket unit 之后不再出现。
+两点结论:① **那 2.07 s 花在 grace 窗口里,而门是提前开的** —— journal 里 `grace period 5s starts` 之后约两秒是 `Grace period ends early: the drain gate reports nothing outstanding`,随后每个 runtime 都在几毫秒内退完(`BG admin` 0.9 ms、两个 HTTP 服务 8.4 ms / 1.6 ms),没有一个撞到 `shutdown_drain` 那 2 s 的上限。**「2.07 s 恰好等于 `shutdown_drain`,所以预算被当成固定睡眠用了」这个推断已作废**(2027-01-02 复查,见 [WORKLOG.md](../WORKLOG.md) 6.168):睡满预算的停机是另一副样子(下面那三行分得很清),而本地复现里能把 grace 拖到秒级的只有一样东西 —— 一个真在途的请求。② 这 2.07 s 是**旧进程**花掉的,与新装的那一版无关,所以它是既有配置的口径,不是某次升级带来的。所以监控侧真正要盯的是**延迟与超时**(排队最长可达 grace 的剩余 + 新进程 bootstrap),`Connection refused` 在装了 socket unit 之后不再出现。
+
+### 停机为什么等了这么久:三行日志自证(2027-01-02)
+
+上面那一次只能靠猜,是因为旧版本只留下「提前离开 grace」那一句:既不说等了多久,也不说等的是谁。现在这三行会自己说清:
+
+| 日志 | 含义 |
+| --- | --- |
+| `排空门:等在这里 —— 2 个请求在途, 7 ms 前刚接过连接(还没成为请求)` | 第一次答「还欠着」时记一行,说出欠在哪。门每 100 ms 被问一次,但只在边界上说话 |
+| `排空门放行:等了 320 ms` | 从第一次答「欠」到门开。从来没欠过(空闲停机)就没有这两行 |
+| `Grace period ends early: … after 320.17ms` **对** `Grace period spent its 5s budget with the drain gate still busy: …` | 前者是门开了就走;后者是**睡满了 `grace_period` 而门还忙着**,在途的东西接着会被 runtime 预算切掉 —— 这一句才是「有人被切」的信号,值得告警 |
+
+本地实测(`tmp/shutdown_check.sh`,18 项):空闲停机 0.03 s;挂一条 4 s 的有界请求 → 3.07 s,日志说「1 个请求在途」;挂着 SSE 不停 → 0.06 s(流式自己把格子还了,见 [16-restart-semantics.md](16-restart-semantics.md) §6);`grace_period: 2s` 配 6 s 的传输 → 2.07 s 并出现那句 budget warn;**每 20 ms 连打探针时门只多等 320 ms**(沉降窗口 250 ms)—— 流量不会把 grace 拖长,能拖长它的只有在途请求。
 
 管理口那一发也装上了(2026-12-31,部署机)。装完之后 `systemctl show orbweb.socket -p Listen` 是三条;把 orbweb 停下来时 `127.0.0.1:18080` 由 systemd 单独持有(排队长度也跟着 unit 变成 1024,进程自己 bind 时是 128),起来之后同一 socket 有两个持有者,启动日志里是这两行:
 

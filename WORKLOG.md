@@ -1623,7 +1623,7 @@ TODO 里 P0 第二条。口径照 docs/19 那一行,但落地时改了三处设�
 - **装机前的对照**:`新二进制 check -c /etc/orbweb/orbweb.yaml` 与旧二进制的输出 **一字不差**(现网配置没用任何新键,行为不该变);现网是 `access_log: format: text`,所以新增的 `auth=` 那一格在没配闸门的 location 上连符号都没有。
 - **换进程**:`cp -a` 备份成 `orbweb.prev-20270102-0454` → `install -m0755 … .new && mv -f`(原子替换,不原地覆盖正在执行的文件)→ `systemctl restart orbweb`。socket activation 下端口不关:MainPID 3599659 → 3703421,`sha256sum /proc/<MainPID>/exe` 等于新二进制,journal 里 err 级 0 条,继承 fd 的日志行在,访问行照旧。装完 www / book / mj / ws 四个站 200、`/readyz` 200、`18080/healthz` 200。
 - **量出来的窗口**(见 [docs/05](docs/05-operations.md) 那张表后面的更正):四路无间隔探针,**0 次 `ConnectionRefused`、0 次被硬切**,但 `Stopping → Stopped` 是 **2.07 s**(旧进程退场),`Started` 之后新进程 10.53 认领 fd、10.92 起服务 —— **约 2.6 s 没人 accept**,连接全排在 accept 队列。探针那 4 发 `000` 是量法自己的 `-m 2` 卡在窗口里,不是服务端错。
-- **两条待办**:① **`stop` 那 2.07 s 恰好等于 `shutdown_drain: 2s` 的预算**,像是把预算当固定睡眠用了 —— 要查「排空早就完成,为什么还等满预算」;② 这 2.07 s 是旧进程花的,与这一版无关。
+- **两条待办**:① **`stop` 那 2.07 s 恰好等于 `shutdown_drain: 2s` 的预算**,像是把预算当固定睡眠用了 —— 要查「排空早就完成,为什么还等满预算」;② 这 2.07 s 是旧进程花的,与这一版无关。(**① 的推断已于 6.168 作废**:门是提前开的,那 2 s 花在 grace 里,而睡满预算会留下另一句日志,它没出现。)
 - **备份按 docs 的口径收成两个**(按内容去重后留最近两个不同版本):删掉 8 个 ≈ 225 MB。**新键一个都没启用**:现网没有 `auth_request`/`client_ca`,这次只是把能力装上去,要用得先定鉴权服务与客户端 CA。
 
 ## 6.165 给 `auth_request:` 装上可观测性:三种裁决分开数,只有 `unreachable` 该告警
@@ -1662,3 +1662,16 @@ docs/15 那行 P0 的后一半:`orbweb_backend_duration_seconds{upstream,backend
 - **单测撞出一个真错**:`connection(reused)` 里写成 `usize::from(!reused)`,把新建与复用两档记反了。夹具那条「新建 + 复用 = 尝试数」的对账断言**看不见**这个错(两档加起来不变),是 `a_backend_keeps_its_own_time_failures_and_connections` 里按档位断言具体计数的那两条把它钉住的 —— 对账类断言守得住总量,守不住标签贴错。
 - **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **477 passed / 0 failed**(新增一个每后端的单测)。`tmp/metrics_check.sh` **66 passed / 0 failed**(新增 5 条:两边对账两条、两个后端各两格连接序列、`reused="true"` 有数、杀掉两台后端后 `reason="connect"` 涨到 3);回归 `tmp/auth_check.sh` **67/0**、`tmp/cors_check.sh` **50/0**、`tmp/m2_check.sh` **338 checks/0**。**没跑**:`clientsim/harness.sh` 全量与部署机实机(这一族不改任何对外行为,只多写计数)。
 - **没做**:追踪采样与导出(docs/15 那行验收重点的第三条)—— 现在全是 Prometheus 抓取式,没有 span,一次跨过几跳的请求在指标上仍是各段独立的计数。
+
+## 6.168 「停机为什么等了 2 秒」:推断是错的,于是让日志自己说
+
+起因是 TODO 里我自己写下的那条 —— 部署机 `Stopping 08.259 → Stopped 10.329` = **2.07 s**,而 `shutdown_drain: 2s`,数字对得太整齐,于是写下「像是把预算当成固定睡眠用了」。
+
+- **同一次重启的 journal 直接否掉了它**:`Graceful shutdown: grace period 5s starts`(04:54:08)→ `Grace period ends early: the drain gate reports nothing outstanding`(04:54:10)→ 随后每一个 service runtime 都在 **8.4 ms 以内**退完(`BG admin` 0.9 ms、两个 HTTP 服务 8.4 ms / 1.6 ms)。睡满预算会留下「runtime 没在预算内退出」那一类句子,而 journal 里一条都没有。所以那 2 s 是花在 grace 循环里、门一开就走,不是睡满 `shutdown_drain`。
+- **本地把两种可能分开复现**:① 每 20 ms 连打探针再 SIGTERM → 门只多等 **320 ms** 就放行,理由是「刚接过连接」那 250 ms 沉降窗口。accept 循环在广播那一瞬就 `break`(`vendor/pingora-core/src/services/listening.rs` 的 `select!` 写着 `biased`,shutdown 分支在前),**流量按不住门**。② 挂一条 4 s 的有界请求再 SIGTERM → 停机 3.07 s,门一直等到它跑完。能把 grace 拖到秒级的只有在途请求。
+- **真正缺的是证据而不是修复**:旧日志只说「提前离开 grace」,不说等了多久、也不说等的是谁,所以「2.07 s ≈ 预算」这种巧合根本无从反驳。于是补三行:
+  - `src/onexit.rs` 的排空门只在**边界**上说话 —— 从「不欠」变「欠」时记 `排空门:等在这里 —— 2 个请求在途, 7 ms 前刚接过连接(还没成为请求)`,从「欠」变回「不欠」时记 `排空门放行:等了 320 ms`;从来没欠过(空闲停机)就一行都不记。判定拆成纯函数 `gate_reason(held, since_accept)`,为的是能在并发测试里钉住。
+  - `vendor/pingora-core/src/server/mod.rs` 的 grace 循环:提前离开那句补上 `after <dur>`;睡满预算改成 `warn!("Grace period spent its {exit_timeout}s budget with the drain gate still busy: …")` —— **这一句才是「有人要被切」的信号**,和「提前离开」是两种停机,以前只有后者会说话。
+  - 顺手删掉 `onexit::busy()`:门改读 `gate_reason` 之后它只剩测试在用。
+- **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **478 passed / 0 failed**(新增 `the_gate_names_who_it_is_waiting_for`)。`tmp/shutdown_check.sh` **18 passed / 0 failed**(13 → 18:空闲那次要求「连理由都不必有」并有带时长的 grace 行、有界在途那次要求门点名「1 个请求在途」且报出等待时长、`grace_period: 2s` 配 6 s 传输那次要求出现 budget warn)。**没跑**:实机再重启一次看新日志(等下一次上线窗口)。
+- **口径落进文档**:docs/05 新增「停机为什么等了这么久:三行日志自证」,并把 6.164 那条错误推断就地标注作废;TODO 那条划掉。

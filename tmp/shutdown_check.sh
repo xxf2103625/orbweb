@@ -135,6 +135,12 @@ else
 fi
 lines=$(wc -l < "$ACCESS" 2>/dev/null | tr -d ' ')
 want "停机后访问行不丢" "$([ "$lines" -ge 1 ] && echo yes || echo no)" "yes"
+# 空闲的那次停机没有东西可等,门一开始就是开的 —— 开着的门不该有「等在这里」那行。
+want "空闲停机连理由都不必说(门一开始就开着)" \
+  "$(grep -c '排空门:等在这里' "$DIR/run.log")" "0"
+grep -qE 'Grace period ends early.*after [0-9]' "$DIR/run.log" \
+  && ok "grace 那行带上等了多久" \
+  || bad "grace 那行没带时长" "$(grep 'Grace period' "$DIR/run.log" | head -2)"
 end_case
 
 # 2) 有界在途要保住:4 秒的慢上游请求,1 秒后 SIGTERM,客户端应收全,且停机早于 grace。
@@ -150,6 +156,13 @@ python3 -c "import sys; sys.exit(0 if $RC == 0 else 1)" && ok "curl 退出码 0"
 python3 -c "import sys; sys.exit(0 if float('$STOP') < 5.5 else 1)" \
   && ok "请求跑完就走,没睡满 grace(${STOP}s < 5.5s)" \
   || bad "停机 ${STOP}s,请求跑完后还多等了"
+# 「这次停机为什么花了 2 秒」要能从日志里读出来,不能靠猜:门说得出等谁、开了以后等了多久。
+grep -q "排空门:等在这里 —— 1 个请求在途" "$DIR/run.log" \
+  && ok "门说得出等的是谁(1 个请求在途)" \
+  || bad "门没说清等谁" "$(grep '排空门' "$DIR/run.log" | head -3)"
+grep -qE "排空门放行:等了 [0-9]+ ms" "$DIR/run.log" \
+  && ok "门开了也把等了多久说出来" \
+  || bad "门没报等待时长" "$(grep '排空门' "$DIR/run.log" | head -3)"
 end_case
 
 # 3) 流式不拖停机:SSE 挂着,停机应当在收尾预算内结束,而不是等它。
@@ -180,6 +193,10 @@ python3 -c "import sys; sys.exit(0 if '$(tail -c 5 "$DIR/body2" 2>/dev/null | tr
 python3 -c "import sys; sys.exit(0 if 1.8 <= float('$STOP') <= 3.2 else 1)" \
   && ok "停机贴着 grace 上限(${STOP}s ≈ 2s + 收尾)" \
   || bad "停机 ${STOP}s,与 grace=2s 对不上"
+# 睡满预算这件事必须自己喊出来:它是「有人在途被切」的唯一信号,和提前离开是两种停机。
+grep -q "Grace period spent its 2s budget with the drain gate still busy" "$DIR/run.log" \
+  && ok "睡满预算时日志会点名「门还忙着」" \
+  || bad "睡满预算却没有那行 warn" "$(grep -i 'grace period' "$DIR/run.log" | head -3)"
 end_case
 
 # 5) 广播那一刻「已经接下手、但还没发出请求」的连接。

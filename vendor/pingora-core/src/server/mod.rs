@@ -855,14 +855,22 @@ impl Server {
             // only allowed when the host says nothing is owed an ending, and the configured period
             // remains the hard cap either way.
             let gate = DRAIN_GATE.get();
-            let deadline = Instant::now() + Duration::from_secs(exit_timeout);
+            let grace_start = Instant::now();
+            let deadline = grace_start + Duration::from_secs(exit_timeout);
             loop {
                 if gate.is_some_and(|gate| !gate()) {
-                    info!("Grace period ends early: the drain gate reports nothing outstanding");
+                    // How long it waited belongs in this line: without it, a grace period that ends
+                    // early at 2 s is indistinguishable from one that sleeps a fixed 2 s, and the
+                    // only way to tell is to reproduce the stop under a load you choose.
+                    info!(
+                        "Grace period ends early: the drain gate reports nothing outstanding after {:?}",
+                        grace_start.elapsed()
+                    );
                     break;
                 }
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
+                    warn!("Grace period spent its {exit_timeout}s budget with the drain gate still busy: whatever is unfinished now gets cut short by the runtime budget");
                     break;
                 }
                 thread::sleep(left.min(Duration::from_millis(100)));
