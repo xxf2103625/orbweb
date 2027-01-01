@@ -11,6 +11,7 @@ mod auth;
 mod cache;
 mod config;
 mod configdocs;
+mod cors;
 mod dns;
 mod edit;
 mod filecache;

@@ -88,6 +88,8 @@ pub struct Location {
     /// 编译后的 `auth_request` 闸门。`None` 是这个 location 不问外部服务 —— 它是四道本地闸之后的
     /// 第五道,只有它会为一次请求出网。
     pub auth: Option<Arc<crate::auth::Gate>>,
+    /// 编译后的 `cors` 规则。`None` 是这个 location 不管跨源:不盖任何 CORS 头,预检也不在这里答。
+    pub cors: Option<Arc<crate::cors::Cors>>,
 }
 
 /// One configured header override.
@@ -667,6 +669,14 @@ fn build_location(
             .as_ref()
             .map(|gate| {
                 crate::auth::compile(&format!("location `{}` `auth_request`", lc.path), gate)
+                    .map(Arc::new)
+            })
+            .transpose()?,
+        cors: lc
+            .cors
+            .as_ref()
+            .map(|rules| {
+                crate::cors::Cors::compile(&format!("location `{}` `cors`", lc.path), rules)
                     .map(Arc::new)
             })
             .transpose()?,

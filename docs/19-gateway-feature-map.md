@@ -43,7 +43,7 @@
 | 请求镜像 | **✗** | 未核实 | ✓ | ✓ `mirror` | ✓ | ✓ |
 | 响应缓存 | ✓ 内存 + 磁盘 + stale 策略 | ⚙ 插件 | 💰 Hub | ✓(清除是 Plus) | 未核实 | ✓ |
 | 压缩 | ✓ gzip/brotli/zstd | ✓ 三种 | ✓ gzip | ✓ gzip(brotli 第三方) | ✓ compressor | ✓ |
-| CORS | **✗** | ⚙ | ⚙ 插件 | ✗ 手工 header | ✓ `cors` filter | ✓ |
+| **CORS** | ✓ `location.cors`(2027-01-02) | ⚙ | ⚙ 插件 | ✗ 手工 header | ✓ `cors` filter | ✓ |
 | 自定义错误页 | **✗** | ✓ | ✓ `errors` | ✓ `error_page` | ✓ `custom_response` | ✓ |
 | WAF | **✗** | ⚙ Coraza | 💰 Hub 内置 Coraza | ⚙ ModSecurity/Coraza | ⚙ | 💰 |
 | GeoIP | **✗** | ✓ matcher | ⚙ | ⚙ geoip2 | ✓ `geoip` filter | ✓ |
@@ -98,7 +98,7 @@ orbweb 的 `ai_proxy` 现在是:单个 `base_url` + 上游 key 从环境变量�
 | --- | --- | --- | --- | --- |
 | ~~P0~~ **已做** | **下游 mTLS** | 六家全有(见矩阵);内网/设备侧最常用 | 落地成 `listen[].tls.client_ca` + `client_auth: off\|optional\|required`(`src/tls.rs::apply_client_auth`,**没动 vendor** —— `TlsSettings` 是 `DerefMut<SslAcceptorBuilder>`)。subject 走 `handshake_complete_callback` 存进 `SslDigest::extension`,请求层读出来写 `X-SSL-Client-DN`/`X-SSL-Client-Verify` 与访问行 `mtls=`/`mdn=`。语义与 [04-features.md](04-features.md)「客户端证书(mTLS)」一致;比 Caddy 少两档的理由写在那一节 | —— |
 | ~~P0~~ **已做** | **forward-auth** | **已落**(2027-01-01)。六家全有;Kong 反而把它做成付费(`request-callout`)。一次外部子请求换掉整个认证生态(OIDC/OAuth2/OPA 都交给专门服务),与「不引 DB、不做控制面」一致 | 落地的是 location 级 `auth_request: URL \| {url, timeout, pass_headers, ca_file}`:2xx 放行、非 2xx 原样透传、连不上必拒。原计划里的 `headers?`/`body?` 都没做 —— 转发请求头是默认行为(只减逐跳那十格),转发请求体与流式回源、`max_body_size` 冲突;超时用自己的 `timeout`(默认 1s),不借 `read_timeout`。`tmp/auth_check.sh` 62 项断言 | —— |
-| **P1** | **CORS** | Kong/APISIX/KrakenD/Envoy 都当基本盘,只有 nginx 要手拼 | `location.cors: {origins, methods, headers, credentials, max_age}`,`OPTIONS` 直接 204 不回源 | 小 |
+| ~~P1~~ **已做** | **CORS** | Kong/APISIX/KrakenD/Envoy 都当基本盘,只有 nginx 要手拼 | **已落**(2027-01-02):`location.cors: {origins, methods, headers, credentials, max_age}`,预检 204 不回源、排在凭据类闸之前,回具体源时缓存键自动带 `Origin`。见 [04-features.md](04-features.md) 的 CORS 一节与 [WORKLOG.md](../WORKLOG.md) 6.166 | 小 |
 | **P1** | **熔断(错误率开闸 + 半开)** | Traefik/APISIX/KrakenD CE/Envoy 开源都给了,只有 Kong 收费;orbweb 现在只有「按次失败冷却」(`fail_timeout`/`fall`/`rise`) | 复用 `src/limits.rs` 的分片计数;半开探测、低样本误触发、响应已发送、不可重放请求的边界要先定(15 的「故障处理」已列) | 中 |
 | **P1** | **对外流量切分(灰度)** | 15 已列为 P1;`weight` 只在同一 upstream 内分配 | 预配置 upstream 之间按权重 + 按 `match` 命中钉桶;`split_clients` / Traefik canary 是同一形状 | 中 |
 | **P1** | **MCP 代理** | 别人刚起步,且开源侧只做「代理 + 鉴权 + 可观测」;orbweb 的 `ai_proxy` 骨架已经对得上 | `ai_proxy.endpoint` 加一种 `mcp`(HTTP + SSE 两种传输的转发),复用现有 key 托管与客户端 key 白名单 | 小-中 |

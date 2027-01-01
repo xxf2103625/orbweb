@@ -1637,3 +1637,16 @@ TODO 里 P0 第二条。口径照 docs/19 那一行,但落地时改了三处设�
 - **告警口径写进 docs/10**:`rate(orbweb_auth_request_total{verdict="unreachable"}[1m]) > 0` 是要告的那一格;p99 爬到 `timeout:` 附近是早期信号,比 502 先到。
 - **验证**:单测 `an_auth_gate_counts_its_three_verdicts_apart`(三种裁决各一格、累计桶、family 开关);`tmp/auth_check.sh` 加了 5 条断言,它现在自己起一格管理口抓 `/metrics`,**67 项全绿**;`cargo fmt --check` 干净、`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净、`cargo test --offline --locked --all-features` **469 passed / 0 failed**。
 - **没做**(docs/15 那行 P0 剩下的):每后端耗时/错误、故障转移原因、连接新建与复用。现在只有 `orbweb_upstream_duration_seconds`(按上游组)、`attempts` 之和与 `orbweb_backend_healthy` —— 「组里哪一台在慢、为什么转移到它、连接是新建还是复用」还是看不见。
+
+## 6.166 CORS:预检谁答、401 上为什么也要盖跨源头
+
+`location.cors: {origins, methods, headers, credentials, max_age}`,`src/cors.rs` 一个新模块 + `run_gates` 里一道预检闸 + 响应路径上盖头。形状照 `auth_request` 那套走:`CorsConfig`(untagged 之外的普通映射,`deny_unknown_fields`)→ `Cors::compile`(校验 + 预拼答话)→ `Location.cors: Option<Arc<Cors>>`,`check` 与运行期走同一个 `compile`。
+
+- **预检(`OPTIONS` + `Origin` + `Access-Control-Request-Method`)由 orbweb 答 204,不回源**,而且**排在 `basic_auth` / `ai_proxy` 的客户端密钥 / `auth_request` 之前**。理由不是省事:浏览器发预检时不带 `Authorization`,也不带它打算发的自定义头(只在 `Access-Control-Request-Headers` 里报名字),让预检过那道门等于每次跨源调用先撞一次 401。它仍排在限速之后、并且自己查一遍准入 —— 预检是真实请求,花真实算力,被封的地址不该白拿一份答话。
+- **实际请求盖头不看状态码,闸的拒答也盖。** 这是这一节里唯一动到既有代码的一处:`basic_auth` 的 401 与两处限速拒答原来把 `location` 传成 `None`(闸的拒答不套站点装饰头),现在传 `location`,并新增 `respond_error_cors` 给 ACL 的 403 与 `auth_request` 的 502 用。**这不是行为变更**:`apply_location_headers` 那套状态码筛选本来就会把 `response_headers`/`clear_response_headers` 挡在 401/403/429 之外,传进去只多盖了 CORS 头。少了它,一个跨源前端在 401 上只看得见「CORS 错」,永远读不到「要登录」这个答案。
+- **回具体源时 `Vary: Origin`,并且缓存键自动带上 `Origin`。** 缓存键本来是 `scheme://host/path?query`,里面没有 Origin:存下 A 源的那份就会发给 B 源,浏览器把 B 拒掉,而日志里一切正常。所以 `cache_key_callback` 里加了 `origin=` 一段(只在该 location 配了具体源时;配 `*` 的所有源同一份答话,不分份也不 Vary)。这一条不需要用户再写 `cache.vary: [Origin]`。
+- **预检被拒是 403,且不盖任何 CORS 头**(源、方法、报上来的头名有一样不在表里,或地址在准入名单之外)。回一份 204 再让浏览器自己猜为什么没有 `Access-Control-Allow-Origin`,是给自己找案子查。
+- **`check` 里就拦的写法**:`credentials: true` 与 `origins: ["*"]` 互斥(浏览器一定判失败,那种配置是死的)、源必须写全 `scheme://host[:port]` 且不带路径或尾斜杠(浏览器发来的 `Origin` 永远没有,写了就永远匹配不上)、`*` 不得与具体项并列(`origins`/`methods`/`headers` 三处同一条理由)、空列表、不是 HTTP token 的方法名或头名。
+- **一处口径是自己撞出来的**:`headers` 空表时原本会发一行空的 `Access-Control-Allow-Headers:`;现在两边都空就不发这一格。同一条断言钉住(`a_method_wildcard_mixed_with_a_list_and_an_empty_header_list_are_caught`)。
+- **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **476 passed / 0 failed**(新增 `src/cors.rs` 7 个单测,含字段全表覆盖那条 —— 新键同时进了 docs/03 的字段表和 `conf/full-example.yaml`,否则那条覆盖测试会红)。新夹具 `tmp/cors_check.sh`(已加 `!tmp/…` 白名单)**50 passed / 0 failed**:预检的六种答法、`basic_auth` 之后预检仍 204 而 401 上仍有 `Allow-Origin`、两个源各自 MISS 而同一源第二次才 HIT(缓存键的证据)、预检也吃限速、被封地址拿不到答话、五种坏配置在 `check` 里被拒。回归面跑了三套:`tmp/auth_check.sh` **67 passed / 0 failed**(闸的拒答那条路径)、`tmp/m2_check.sh` **338 checks passed / 0 failed**(基本认证与限速的既有断言,`None` → `location` 那处改动就在它们头上)、`tmp/metrics_check.sh` **61 checks passed / 0 failed**。
+- **没做**:`expose_headers`(要暴露后端响应头直接写 `response_headers`,不为跨源开第二条平行通道)、站点级 `cors` 继承(要整站就写在 `path: /` 上,与 `auth_request` 同一条理由)、非预检的 `OPTIONS` 仍回源(那是后端自己的事)。

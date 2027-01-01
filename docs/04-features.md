@@ -708,6 +708,21 @@ locations:
 
 和两个比较对象的差别值得写清:nginx 的 `auth_request` 打的是**站内**的一条 location(`auth_request /_auth`),要问外部服务得再写一条 location 指过去;orbweb 直接写绝对 URL,不做站内 subrequest,也就没有「鉴权 location 自己也配了 `auth_request`」这种递归。Traefik 的 `forwardAuth.authResponseHeaders` 把鉴权响应头转给**客户端**,这里的 `pass_headers` 转给**后端**。
 
+## 跨源请求(`cors`)
+
+键在 location 上(`locations[].cors`),没有站点级 —— 和 `auth_request` 同一条理由:要整站就写在 `path: /` 那一条上。整块不写就是**一个 CORS 头都不盖**,预检也不在这里答(照旧当成一个普通的 OPTIONS 回源)。
+
+- **预检由 orbweb 答 204,不回源。** 形状是 `OPTIONS` + `Origin` + `Access-Control-Request-Method`,三样齐全才算预检;少了后两者的 `OPTIONS` 是一个真想问 OPTIONS 的请求,该回源由后端答。答话里 `Allow-Methods` / `Allow-Headers` / `Max-Age` / `Allow-Credentials` 按配置与它报上来的名字给,体是空的。
+- **预检排在凭据类闸之前,这是功能不是省事。** `basic_auth`、`ai_proxy` 的客户端密钥、`auth_request` 都要凭据,而浏览器发预检时**不带** `Authorization`,也不带它打算发的自定义头(只在 `Access-Control-Request-Headers` 里报名字)—— 让预检过那道门,等于每次跨源调用先撞一次 401。限速与准入照算:预检是真实请求,花真实算力,而被封的地址也不该白拿一份答话。
+- **源、方法或报上来的头名有一样不在表里 → 403,且不盖任何 CORS 头。** 浏览器那边看到的是「预检被拒」,访问行上是一个能对上的 403;回一份 204 再让它自己猜为什么没有 `Access-Control-Allow-Origin`,是给自己找案子查。
+- **实际请求只在源被允许时盖头**,而且**状态码不参与判断**:401、403、502 上也照盖。少了这一条,一个跨源的前端在 401 上只看得见「CORS 错」,永远读不到「要登录」这个答案。源不在表里就一个头都不盖,状态码也不变 —— 让浏览器去拒,拒的理由写在它的控制台里。
+- **回具体源时必带 `Vary: Origin`,而且缓存键自动带上 `Origin`。** 缓存键本来是 `scheme://host/path?query`,里面没有 Origin:存下 A 源的那份就会发给 B 源,浏览器把 B 拒掉,而日志里一切正常。所以配了具体源的 location 会自动按 Origin 分份(不需要再写 `cache.vary: [Origin]`);配 `*` 的所有源同一份答话,既不 Vary 也不分份。
+- **`credentials: true` 与 `origins: ["*"]` 在 `check` 里就互斥**,不是运行期 warn:浏览器见到 `Allow-Origin: *` 又带凭证会直接判失败,那种配置写出来就是死的。同理拦:带尾斜杠或带路径的源(浏览器发来的 `Origin` 永远没有,写了就永远匹配不上)、`*` 与具体项并列(留着一个具体项只会让人以为它在收窄)、空列表、不是 token 的方法名或头名。
+- **`headers` 空表就是「预检不许任何自定义头」**,不是「不管」;要放开写 `headers: ["*"]`,那时答话回的是客户端报上来的写法。
+- 没有 `expose_headers`:要让前端读后端自己的响应头,直接写 `response_headers`(那一格管的是所有出站答话,不需要为跨源再开一条平行通道)。
+
+本地夹具 `tmp/cors_check.sh`(50 项,2027-01-02):预检的六种答法(同意、源不在表、方法不在表、头名没报过、通配方法、通配头)、`basic_auth` 之后预检仍是 204 而 401 上仍有 `Allow-Origin`、两个源各自 MISS 而同一源第二次才 HIT(这条是缓存键的证据)、预检也吃限速、被封地址拿不到答话。
+
 ## WebSocket 与其它 `Upgrade` 隧道
 
 没有开关:请求带 `Connection: Upgrade` + `Upgrade: <协议>`,后端回 **101**,orbweb 之后把这条连接双向原样搬过去。

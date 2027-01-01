@@ -498,7 +498,7 @@ impl Orbweb {
                         status,
                         &[("retry-after", after.to_string())],
                         "rate limit exceeded\n",
-                        None,
+                        location,
                         ctx.rid,
                     )
                     .await?;
@@ -516,7 +516,7 @@ impl Orbweb {
                             status,
                             &[("retry-after", configured.to_string())],
                             "too many concurrent requests\n",
-                            None,
+                            location,
                             ctx.rid,
                         )
                         .await?;
@@ -525,6 +525,66 @@ impl Orbweb {
                 }
             }
         }
+        // 跨源预检在这里答完,不回源,也不过下面三道闸。理由不是省事:`basic_auth`、`ai_proxy` 的
+        // 客户端密钥、`auth_request` 都要凭据,而浏览器发预检时**不带** `Authorization`,也不带它打算
+        // 发的那些自定义头(只在 `Access-Control-Request-Headers` 里报名字),所以过了那道门只会让
+        // 每一次跨源调用先撞一次 401。限速与 ACL 照算:预检是真实请求,花真实算力,而被封的地址也
+        // 不该白拿一份答话。
+        if let Some(cors) = location.and_then(|l| l.cors.as_deref()) {
+            let (asked, agree) = {
+                let req = session.req_header();
+                let asked = crate::cors::is_preflight(&req.method, &req.headers);
+                let agree = asked
+                    .then(|| {
+                        cors.preflight(
+                            req.headers
+                                .get(http::header::ORIGIN)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or(""),
+                            req.headers
+                                .get("access-control-request-method")
+                                .and_then(|v| v.to_str().ok()),
+                            req.headers
+                                .get("access-control-request-headers")
+                                .and_then(|v| v.to_str().ok()),
+                        )
+                    })
+                    .flatten();
+                (asked, agree)
+            };
+            if asked {
+                let blocked = ctx.client_ip.is_some_and(|ip| !acl.allows(ip));
+                let Some(fields) = agree.filter(|_| !blocked) else {
+                    // 源、方法或报上来的头名有一样不在表里,或者地址在 ACL 之外:403,不盖任何 CORS
+                    // 头。浏览器那边看到的是「预检被拒」,而访问行上是一个能对上的 403 —— 比回一份
+                    // 204 再让浏览器自己去猜为什么没有 `Access-Control-Allow-Origin` 好查。
+                    ctx.status = 403;
+                    respond_error(session, 403, ctx.rid).await?;
+                    return Ok(GateOutcome::Answered);
+                };
+                let mut header = ResponseHeader::build(204, Some(fields.len() + 3))?;
+                for (name, value) in &fields {
+                    header.append_header(name.clone(), value.clone()).ok();
+                }
+                // 这份答话随 Origin 与报上来的头名变,下游缓存与浏览器都要知道要按什么分份。
+                if cors.echoes_origin() {
+                    header.append_header("vary", "Origin").ok();
+                }
+                if cors.varies_request_headers() {
+                    header
+                        .append_header("vary", "Access-Control-Request-Headers")
+                        .ok();
+                }
+                stamp_server_header(&mut header);
+                stamp_rid(&mut header, ctx.rid);
+                ctx.status = 204;
+                session
+                    .write_response_header(Box::new(header), true)
+                    .await?;
+                return Ok(GateOutcome::Answered);
+            }
+        }
+
         // `ai_proxy` 的客户端密钥:限流之后、basic auth 旁边 —— 同一族相位,先限流再做密钥比较,
         // 免得让人拿慢比较当放大面。这一关排在联系上游之前,所以被拒的请求一个字节都不会打到供应商,
         // 也就不会产生计费。
@@ -590,7 +650,7 @@ impl Orbweb {
                         401,
                         &[("www-authenticate", auth.challenge())],
                         "authentication required\n",
-                        None,
+                        location,
                         ctx.rid,
                     )
                     .await?;
@@ -602,7 +662,7 @@ impl Orbweb {
         // socket) matches no rule, which is how nginx treats `allow`/`deny` against `unix:`.
         if ctx.client_ip.is_some_and(|ip| !acl.allows(ip)) {
             ctx.status = 403;
-            respond_error(session, 403, ctx.rid).await?;
+            respond_error_cors(session, 403, location, ctx.rid).await?;
             return Ok(GateOutcome::Answered);
         }
         // 第五道,也是唯一会出网的一道,所以排在四道本地闸之后:限速查的是表,bcrypt 是本地算,
@@ -655,7 +715,7 @@ impl Orbweb {
                     ctx.status = 502;
                     ctx.auth = Some("502".into());
                     log::error!("auth_request: {reason}");
-                    respond_error(session, 502, ctx.rid).await?;
+                    respond_error_cors(session, 502, location, ctx.rid).await?;
                     return Ok(GateOutcome::Answered);
                 }
             }
@@ -1490,6 +1550,7 @@ impl ProxyHttp for Orbweb {
                     .insert_header("X-Cache", HeaderValue::from_static(verdict))
                     .ok();
             }
+            stamp_cors(session.req_header(), location, upstream_response);
             for name in &location.clear_response_headers {
                 upstream_response.remove_header(name.as_str());
             }
@@ -1589,6 +1650,21 @@ impl ProxyHttp for Orbweb {
         ) {
             tag.push_str("accept-encoding=");
             tag.push_str(&class);
+            tag.push('\u{1}');
+        }
+        // 回具体 Origin 的答话不能跨源复用:缓存键里本来没有 Origin,存下 A 源的那份就会发给 B 源,
+        // 而浏览器只会把 B 拒掉 —— 日志里却一切正常。配 `*` 的 location 所有源同一份答话,不用带。
+        if self
+            .location(ctx)
+            .and_then(|l| l.cors.as_deref())
+            .is_some_and(|c| c.echoes_origin())
+            && let Some(origin) = req
+                .headers
+                .get(http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+        {
+            tag.push_str("origin=");
+            tag.push_str(origin);
             tag.push('\u{1}');
         }
         let version = self
@@ -2410,7 +2486,7 @@ async fn respond_local(
     // reached a client -- a `return` response went out saying `Connection: keep-alive` and the
     // connection stayed open. The lever for ending one is `session.set_keepalive(None)`, and a
     // `return` rule does not ask for that.
-    apply_location_headers(&mut header, location);
+    apply_location_headers(&mut header, location, session.req_header());
     let end = body.is_empty();
     session.write_response_header(Box::new(header), end).await?;
     if !end {
@@ -2447,7 +2523,7 @@ async fn respond_passthrough(
     stamp_rid(&mut header, rid);
     stamp_server_header(&mut header);
     if let Some(location) = location {
-        apply_location_headers(&mut header, location);
+        apply_location_headers(&mut header, location, session.req_header());
     }
     let end = body.is_empty();
     session.write_response_header(Box::new(header), end).await?;
@@ -2538,7 +2614,7 @@ async fn respond_typed(
     // it is still this proxy answering.
     stamp_server_header(&mut header);
     if let Some(location) = location {
-        apply_location_headers(&mut header, location);
+        apply_location_headers(&mut header, location, session.req_header());
     }
     let end = body.is_empty();
     session.write_response_header(Box::new(header), end).await?;
@@ -2634,14 +2710,40 @@ async fn respond_error(session: &mut Session, status: u16, rid: u64) -> Result<(
         .await
 }
 
+/// 同一份错误答话,但盖上这个 location 的 CORS 头。闸的拒答走这一条。
+///
+/// 只盖 CORS,不跑 `apply_location_headers` 的其余部分:那套状态码筛选本来就会把 `response_headers`
+/// 滤掉,而站点的装饰头也不该出现在闸的拒答上。跨源头不一样 —— 少了它,浏览器只报「CORS 错」而把
+/// 401 / 403 / 502 藏在后面,前端永远读不到真实答案。
+async fn respond_error_cors(
+    session: &mut Session,
+    status: u16,
+    location: Option<&Location>,
+    rid: u64,
+) -> Result<()> {
+    let mut header = gen_error_response(status);
+    stamp_rid(&mut header, rid);
+    stamp_server_header(&mut header);
+    if let Some(location) = location {
+        stamp_cors(session.req_header(), location, &mut header);
+    }
+    session
+        .as_downstream_mut()
+        .write_error_response(header, Bytes::new())
+        .await
+}
+
 /// A location's `response_headers` and `clear_response_headers`, applied to a response orbweb
 /// generated itself. `response_filter` only ever sees an upstream response, so without this the
 /// same setting would silently do nothing on a `root`/`alias` or `return` location. The status
 /// filter is nginx's: `add_header` applies to these codes and to nothing else.
-fn apply_location_headers(header: &mut ResponseHeader, location: &Location) {
+fn apply_location_headers(header: &mut ResponseHeader, location: &Location, req: &RequestHeader) {
     // Above the status filter, not inside it: nginx's `add_header` is for the successful codes,
     // but the identity header belongs on the 403 and the 429 too.
     stamp_server_header(header);
+    // 同样在状态码筛选之前,理由和 `Server` 不一样:一个 401 少了 CORS 头,浏览器只会报「CORS 错」
+    // 而把真实状态码藏在后面,前端永远看不见「要登录」这个答案。
+    stamp_cors(req, location, header);
     if !matches!(
         header.status.as_u16(),
         200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308
@@ -2653,6 +2755,36 @@ fn apply_location_headers(header: &mut ResponseHeader, location: &Location) {
     }
     for edit in &location.response_headers {
         header.insert_header(edit.wire.clone(), &edit.value).ok();
+    }
+}
+
+/// 实际请求(不是预检)要盖的跨源头。预检的答话在 [`run_gates`] 里直接写,不走这里。
+///
+/// 没有 `Origin` 就不是跨源请求,一个头都不盖:同源响应上挂 `Access-Control-Allow-Origin` 只会让
+/// 缓存里多出一份没用的副本。Origin 不在配置表里也不盖 —— 让浏览器去拒,拒的理由写在它的控制台里,
+/// 比 orbweb 猜一个错误码准。
+fn stamp_cors(req: &RequestHeader, location: &Location, header: &mut ResponseHeader) {
+    let Some(cors) = location.cors.as_deref() else {
+        return;
+    };
+    let Some(origin) = req
+        .headers
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return;
+    };
+    let Some(fields) = cors.actual(origin) else {
+        return;
+    };
+    for (name, value) in fields {
+        header.insert_header(name, value).ok();
+    }
+    // 回具体源时这份答话随 Origin 变,下游缓存必须按 Origin 分份(`Vary` 是给它们的,缓存键里那一
+    // 份见 `cache_key_callback`)。用 append:后端可能已经发了 `Vary: Accept-Encoding`,两条字段行
+    // 本就允许并存。
+    if cors.echoes_origin() {
+        header.append_header("vary", "Origin").ok();
     }
 }
 
@@ -3025,7 +3157,7 @@ async fn serve_static(
                 respond_error(session, 406, ctx.rid).await?;
                 return Ok(406);
             }
-            apply_location_headers(&mut header, location);
+            apply_location_headers(&mut header, location, session.req_header());
             session.write_response_header(Box::new(header), end).await?;
             if !end {
                 write_body(session, Some(Bytes::from(body)), true, &mut compress).await?;
@@ -3082,7 +3214,7 @@ async fn serve_multipart(
         .insert_header(http::header::CONTENT_LENGTH, total.to_string())
         .ok();
     let head = session.req_header().method == http::method::Method::HEAD;
-    apply_location_headers(&mut header, location);
+    apply_location_headers(&mut header, location, session.req_header());
     session
         .write_response_header(Box::new(header), head || total == 0)
         .await?;
@@ -3369,7 +3501,7 @@ async fn serve_file(
                 staticfile::describe_variant(&mut header, coding);
             }
         }
-        apply_location_headers(&mut header, location);
+        apply_location_headers(&mut header, location, session.req_header());
         session
             .write_response_header(Box::new(header), true)
             .await?;
@@ -3377,7 +3509,7 @@ async fn serve_file(
     }
     // A failed precondition has no body and no validators left to argue about.
     if header.status == StatusCode::PRECONDITION_FAILED {
-        apply_location_headers(&mut header, location);
+        apply_location_headers(&mut header, location, session.req_header());
         session
             .write_response_header(Box::new(header), true)
             .await?;
@@ -3456,7 +3588,7 @@ async fn serve_file(
         respond_error(session, 406, ctx.rid).await?;
         return Ok(406);
     }
-    apply_location_headers(&mut header, location);
+    apply_location_headers(&mut header, location, session.req_header());
     session
         .write_response_header(Box::new(header), head || length == 0)
         .await?;

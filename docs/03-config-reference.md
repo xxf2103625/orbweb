@@ -366,6 +366,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `basic_auth` | 映射 | 未配 = 用站点那份 | 校验同站点级;`file` 相对配置文件定位 | 热加载 |
 | `limits` | 映射 | 未配 = 用站点那份 | 校验同站点级;自己的 `limits` 用自己的桶(桶名 = `站点名 路径`),不花站点那份预算 | 热加载 |
 | `auth_request` | 字符串 或 映射 | 未配 = 不问任何人 | 外部鉴权:每个请求先问这个 URL,2xx 才放行。字符串就是那个 URL;映射见下。它是一道闸不是一个动作(光有它的 location 仍要写 `upstream`/`return`/`root` 之一),没有站点级写法 | 热加载 |
+| `cors` | 映射 | 未配 = 不管跨源 | 跨源响应头,以及预检(OPTIONS)由谁答。见下。整块缺省时一个 CORS 头都不盖,预检照旧回源 | 热加载 |
 | `ai_proxy` | 映射 | 未配 | OpenAI 兼容转发:回源主机只来自 `base_url`,两个密钥只从进程环境读。它自己就是这一 location 的动作,与 `upstream`/`return`/`root`/`alias`/`rewrite`/`cache`/`gzip`/`brotli`/`zstd` 互斥。见下 | **正常重启**(它要的上游组由 `base_url` 编译,`Pools::prepare` 不接受新上游名) |
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
 | `gzip` | `true`/`false` 或映射 | 未配 = 不压缩 | 见下 | 热加载 |
@@ -384,6 +385,20 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `ca_file` | 路径 | 未配 = 用系统信任库 | 仅 `https`:相对**所在文件**解析,必须读得到,内容必须是至少含一张证的 PEM(加载时建一次 store,好让重复项之类的错误出现在 `check` 而不是第一个请求);写在 `http` 的 `url` 上 → error(没有证书可验)。**没有**「不校验证书」的开关:自签的根直接写进这里 | 热加载 |
 
 映射形态之外的键名一律拒(`deny_unknown_fields`)。鉴权服务的地址在**每次新建连接**时解析,`orbweb check` 不查 DNS。
+
+### `locations[].cors`
+
+配了它,这个 location 的答话才带 `Access-Control-Allow-*`;预检(OPTIONS + `Origin` + `Access-Control-Request-Method`)由 orbweb 直接答 204,**不回源**,也不过 `basic_auth` / `ai_proxy` 的客户端密钥 / `auth_request`(浏览器发预检时不带 `Authorization`,也不带它打算发的自定义头,只在 `Access-Control-Request-Headers` 里报名字)。限速与准入照算。功能口径与那个「回具体源时缓存键自动带上 `Origin`」的理由见 [04-features.md](04-features.md) 的 CORS 一节。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `origins` | 源列表 | 必填(空 → error) | 每项写全 `scheme://host[:port]`:scheme 只能是 `http`/`https`,不得带路径或尾斜杠(浏览器发来的 `Origin` 没有,写了就永远匹配不上)、不得含空格或 `@`。`*` = 任意源,不得与具体源并列,且与 `credentials: true` 互斥(浏览器见到 `*` 带凭证会直接判失败) | 热加载 |
+| `methods` | 方法列表 | 必填(空 → error) | 每项必须是 HTTP token(字母数字与 `!` `#` `$` `%` `&` `'` `*` `+` `-` `.` `^` `_` `` ` `` `|` `~`,无空格);`*` = 预检报什么方法就应什么(答话里写报的那个名字,不写 `*`),同样不得与具体方法并列 | 热加载 |
+| `headers` | 头名列表 | 空 = 预检不许任何自定义头 | 每项必须是合法头名(同上那套 token);`*` = 报什么名字就应什么,不得与具体头名并列。比对大小写不敏感,答话里回的是客户端报的写法 | 热加载 |
+| `credentials` | 布尔 | `false` | `true` 时答话带 `Access-Control-Allow-Credentials: true`,并且 `origins` 必须是具体源 | 热加载 |
+| `max_age` | 时长 | `600s` | `humantime_serde`(`30s`、`10m`);写 `500ms` 取 0 秒,等于「别缓存预检结果」,不假装它是半秒 | 热加载 |
+
+映射形态之外的键名一律拒(`deny_unknown_fields`)。没有 `expose_headers`:要暴露后端自己的响应头,直接写 `response_headers`。
 
 ### `locations[].ai_proxy`
 

@@ -1092,6 +1092,9 @@ pub struct LocationConfig {
     /// 非 2xx 时鉴权服务的状态、头、体原样回到客户端;连不上或超时是 502 —— 不放行。
     /// 口径与它排在哪儿见 [04-features.md](../docs/04-features.md) 的外部鉴权一节。
     pub auth_request: Option<crate::auth::AuthRequestConfig>,
+    /// 跨源响应头,以及预检(OPTIONS)由谁答。整块缺省就是这个 location 不管跨源:一个 CORS
+    /// 头都不盖,预检照旧回源。口径见 [04-features.md](../docs/04-features.md) 的 CORS 一节。
+    pub cors: Option<crate::cors::CorsConfig>,
 }
 
 impl Default for LocationConfig {
@@ -1130,6 +1133,7 @@ impl Default for LocationConfig {
             basic_auth: None,
             limits: None,
             auth_request: None,
+            cors: None,
         }
     }
 }
@@ -2933,6 +2937,13 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             // 校验和运行期编译走同一个函数:URL 的严格程度、头名、CA 内容,两处的规则不可能是两套。
             if let Some(gate) = &loc.auth_request
                 && let Err(e) = crate::auth::compile(&format!("{at} `auth_request`"), gate)
+            {
+                errors.push(e);
+            }
+            // 同上:`credentials` 与 `*` 互斥、Origin 的写法、方法与头名是不是 token,校验与
+            // 运行期编译走同一个函数。
+            if let Some(rules) = &loc.cors
+                && let Err(e) = crate::cors::Cors::compile(&format!("{at} `cors`"), rules)
             {
                 errors.push(e);
             }

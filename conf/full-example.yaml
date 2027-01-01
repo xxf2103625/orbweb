@@ -208,6 +208,12 @@ sites:
           timeout: 1s                   # 连接、写、读各一段的上限;连不上与超时都是 502(fail closed)
           pass_headers: [X-Auth-User, X-Auth-Roles]  # 鉴权服务的答话转成后端请求头,客户端那份先删
           ca_file: certs/example.crt    # 只信这份根;只有 https 的 url 能写,http 上写它是错误
+        cors:                           # 跨源响应头;预检(OPTIONS)由 orbweb 直接答 204,不回源
+          origins: [https://app.example.com]   # 写全 scheme://host[:port];`*` 与 credentials 互斥
+          methods: [GET, POST, PUT, DELETE]    # 预检允许的方法;`*` = 报什么应什么
+          headers: [Content-Type, X-Token]     # 预检允许的请求头名;`*` = 报什么应什么
+          credentials: false            # true 时回 Allow-Credentials,且 origins 必须是具体源
+          max_age: 10m                  # 预检结果在浏览器里缓存多久
         cache:                          # 缓存这个 location 的响应
           default_ttl: 10m              # 源站没说新鲜度时存多久
           max_ttl: 1h                   # 存多久就必须回源
