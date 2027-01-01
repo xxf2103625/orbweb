@@ -1070,6 +1070,127 @@ pub struct SplitWeight {
     pub weight: u64,
 }
 
+/// 一条 `error_page`:某些错误码的答话由配置写,不用网关那句英文。
+///
+/// 管的是**网关自己写出的**答话 —— ACL 的 403、没文件的 404、`max_body_size` 的 413、限速的 429、
+/// 后端全死的 502。两条划线:后端自己回的码不动(那是后端的答案,与 nginx 默认
+/// `proxy_intercept_errors off` 同侧),状态码也不改写(改写会让访问行与客户端拿到的码分叉,而
+/// 「404 回首页」那种需求有 `fallback`)。见 [04-features.md](../docs/04-features.md) 的
+/// 「自定义错误响应」。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorPageConfig {
+    /// 这条接走哪些码:数字、`"4xx"` / `"5xx"` 这样的整段,或它们的列表。
+    pub statuses: ErrorStatuses,
+    /// 正文来自这个文件(相对**所在文件**解析)。与 `body` 二选一。文件在加载时读进内存,所以
+    /// 改文案要 reload —— 每次错误都去开一次盘的代价不该由请求付。
+    pub file: Option<String>,
+    /// 正文内联。与 `file` 二选一。
+    pub body: Option<String>,
+    /// 默认 `text/html; charset=utf-8`。
+    pub content_type: Option<String>,
+}
+
+/// `statuses:` 收一个码或一串码。只写一个码是常见情形,不该多打两个方括号。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ErrorStatuses {
+    One(ErrorStatus),
+    Many(Vec<ErrorStatus>),
+}
+
+impl ErrorStatuses {
+    pub fn patterns(&self) -> &[ErrorStatus] {
+        match self {
+            ErrorStatuses::One(one) => std::slice::from_ref(one),
+            ErrorStatuses::Many(many) => many,
+        }
+    }
+}
+
+/// 一个错误码,或一整段:`404`、`"404"`、`"5xx"`。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ErrorStatus {
+    Code(u16),
+    Text(String),
+}
+
+impl ErrorStatus {
+    /// 展开成具体的码。`4xx` 这类整段只认 `[1-5]xx`;码的范围钉在 400..=599 —— 错误页不该接走
+    /// 一个成功码,那等于把答话换成错误页而没人看得出来。
+    pub fn expand(&self) -> Result<Vec<u16>, String> {
+        let codes: Vec<u16> = match self {
+            ErrorStatus::Code(code) => vec![*code],
+            ErrorStatus::Text(text) => {
+                let lower = text.trim().to_ascii_lowercase();
+                if let Some(head) = lower.strip_suffix("xx") {
+                    match head.parse::<u16>() {
+                        Ok(c @ 1..=5) => ((c * 100)..(c * 100 + 100)).collect(),
+                        _ => return Err(format!("unknown status class `{text}`")),
+                    }
+                } else if let Ok(code) = lower.parse::<u16>() {
+                    vec![code]
+                } else {
+                    return Err(format!("unknown status `{text}`"));
+                }
+            }
+        };
+        for code in &codes {
+            if !(400..=599).contains(code) {
+                return Err(format!(
+                    "status `{code}` is out of range: an error page covers 400..=599"
+                ));
+            }
+        }
+        Ok(codes)
+    }
+}
+
+/// 一份错误页正文的上限:错误页是给人类看的一页字,不是一个站点。
+pub const MAX_ERROR_PAGE_BYTES: usize = 1 << 20;
+
+/// `error_page` 的账:状态码要在 400..=599,一条规则要么给文件要么给正文,文件要读得到。
+/// 读文件是认真的 —— 一份上线后才发现有问题的路径(打错的文件名、没随配置发过去的目录)在这里
+/// 就是 error,而不是等第一个 502 到来时回一份空正文。
+fn check_error_pages(pages: &[ErrorPageConfig], where_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (n, page) in pages.iter().enumerate() {
+        let at = format!("{where_id}: error_page #{n}");
+        let patterns = page.statuses.patterns();
+        if patterns.is_empty() {
+            out.push(format!("{at}: needs at least one status"));
+        }
+        for status in patterns {
+            if let Err(e) = status.expand() {
+                out.push(format!("{at}: {e}"));
+            }
+        }
+        match (&page.file, &page.body) {
+            (Some(_), Some(_)) => out.push(format!(
+                "{at}: `file` and `body` are mutually exclusive, pick one"
+            )),
+            (None, None) => out.push(format!("{at}: needs `file` or `body`")),
+            (Some(file), None) => match std::fs::read(file) {
+                Ok(bytes) if bytes.len() > MAX_ERROR_PAGE_BYTES => out.push(format!(
+                    "{at}: `{file}` is {} bytes, over the {} MiB limit",
+                    bytes.len(),
+                    MAX_ERROR_PAGE_BYTES / (1 << 20)
+                )),
+                Ok(_) => {}
+                Err(e) => out.push(format!("{at}: cannot read `{file}`: {e}")),
+            },
+            (None, Some(body)) if body.len() > MAX_ERROR_PAGE_BYTES => out.push(format!(
+                "{at}: `body` is {} bytes, over the {} MiB limit",
+                body.len(),
+                MAX_ERROR_PAGE_BYTES / (1 << 20)
+            )),
+            (None, Some(_)) => {}
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LocationConfig {
@@ -1185,6 +1306,9 @@ pub struct LocationConfig {
     pub cors: Option<crate::cors::CorsConfig>,
     /// 灰度 / 蓝绿:这条 location 的请求分到哪几个 upstream。缺省 = 不切,全部走 `upstream`。
     pub split: Option<SplitConfig>,
+    /// 这一条的错误答话。写了就**整块替换**站点那份(不是往上叠),与 nginx 的 location 覆盖 server
+    /// 同侧;空 = 用站点那份,站点也没写就用网关默认的几句英文。
+    pub error_page: Vec<ErrorPageConfig>,
 }
 
 impl Default for LocationConfig {
@@ -1196,6 +1320,7 @@ impl Default for LocationConfig {
             upstream: None,
             ai_proxy: None,
             r#return: None,
+            error_page: Vec::new(),
             request_headers: BTreeMap::new(),
             append_request_headers: BTreeMap::new(),
             clear_request_headers: Vec::new(),
@@ -1546,6 +1671,8 @@ pub struct SiteConfig {
     pub access: Vec<AccessRule>,
     pub basic_auth: Option<BasicAuthConfig>,
     pub limits: Option<LimitsConfig>,
+    /// 这个站点的错误答话。location 自己写了就用 location 那份(整块替换,不叠加)。
+    pub error_page: Vec<ErrorPageConfig>,
     /// Request body cap for the whole site, e.g. `10m`; `0` means no cap.
     pub max_body_size: Option<String>,
     /// Ask `server.auto_tls` for a certificate covering this site's names, renew it forever.
@@ -1567,6 +1694,7 @@ pub struct SiteConfig {
 impl Default for SiteConfig {
     fn default() -> Self {
         SiteConfig {
+            error_page: Vec::new(),
             name: String::new(),
             server_names: Vec::new(),
             listen: Vec::new(),
@@ -1834,6 +1962,13 @@ impl Config {
             }
             for mut s in parsed.sites {
                 // Filesystem paths in a site resolve against the file that names them.
+                for page in &mut s.error_page {
+                    if let Some(file) = &mut page.file {
+                        *file = absolutize(Path::new(file), Some(&dir))
+                            .display()
+                            .to_string();
+                    }
+                }
                 if let Some(tls) = &mut s.tls {
                     tls.cert = absolutize(&tls.cert, Some(&dir));
                     tls.key = absolutize(&tls.key, Some(&dir));
@@ -1845,6 +1980,13 @@ impl Config {
                     log.absolutize_against(Some(&dir));
                 }
                 for loc in &mut s.locations {
+                    for page in &mut loc.error_page {
+                        if let Some(file) = &mut page.file {
+                            *file = absolutize(Path::new(file), Some(&dir))
+                                .display()
+                                .to_string();
+                        }
+                    }
                     if let Some(root) = &mut loc.root {
                         *root = absolutize(root, Some(&dir));
                     }
@@ -2523,6 +2665,9 @@ impl Config {
         let mut tls_owner: HashMap<&str, &str> = HashMap::new();
         let mut acme_owner: HashMap<&str, &str> = HashMap::new();
         for s in &self.sites {
+            for m in check_error_pages(&s.error_page, &format!("site `{}`", or_unknown(&s.name))) {
+                err(m);
+            }
             if s.name.is_empty() {
                 err("a `sites` entry needs a `name`".into());
             } else if !site_names.insert(s.name.as_str()) {
@@ -2621,6 +2766,9 @@ impl Config {
             let mut seen_loc: HashSet<(MatchKind, String)> = HashSet::new();
             for (i, loc) in s.locations.iter().enumerate() {
                 let where_id = format!("site `{}` location #{i}", s.name);
+                for m in check_error_pages(&loc.error_page, &where_id) {
+                    err(m);
+                }
                 if loc.matching == MatchKind::Regex {
                     if let Err(e) = regex::Regex::new(&loc.path) {
                         err(format!("{where_id}: bad regex `{}`: {e}", loc.path));
@@ -4912,6 +5060,55 @@ sites:
             .expect_err("nothing to serve");
         assert!(
             errors.iter().any(|e| e.contains("needs one of `upstream`")),
+            "{errors:#?}"
+        );
+    }
+
+    /// `statuses` 收 `404`、`"404"` 与 `"4xx"`,而成功码不接:错误页接走一个 200,等于把答话
+    /// 换成错误页而配置上看不出来。
+    #[test]
+    fn an_error_page_status_expands_to_codes() {
+        assert_eq!(ErrorStatus::Code(404).expand().unwrap(), vec![404]);
+        assert_eq!(ErrorStatus::Text("404".into()).expand().unwrap(), vec![404]);
+        let class = ErrorStatus::Text("4xx".into()).expand().unwrap();
+        assert_eq!((class.first(), class.last()), (Some(&400), Some(&499)));
+        assert_eq!(class.len(), 100);
+        assert!(ErrorStatus::Code(200).expand().is_err());
+        assert!(ErrorStatus::Text("9xx".into()).expand().is_err());
+        assert!(ErrorStatus::Text("four-oh-four".into()).expand().is_err());
+    }
+
+    /// 一条规则要么给文件要么给正文:两个都给,给哪个?两个都不给,发空正文?
+    #[test]
+    fn an_error_page_takes_exactly_one_body_source() {
+        let errors = gated_cfg(
+            "        upstream: app\n        error_page:\n          - statuses: 502\n            \
+             file: /tmp/orbweb-error-page-test.html\n            body: \"both\"\n",
+        )
+        .expect_err("two sources");
+        assert!(
+            errors.iter().any(|e| e.contains("mutually exclusive")),
+            "{errors:#?}"
+        );
+        let errors =
+            gated_cfg("        upstream: app\n        error_page:\n          - statuses: 502\n")
+                .expect_err("no source");
+        assert!(
+            errors.iter().any(|e| e.contains("needs `file` or `body`")),
+            "{errors:#?}"
+        );
+    }
+
+    /// 文件读不到是 error 而不是 warn:等第一个 502 到来才发现路径写错,回的是空正文。
+    #[test]
+    fn an_error_page_file_has_to_be_readable() {
+        let errors = gated_cfg(
+            "        upstream: app\n        error_page:\n          - statuses: 502\n            \
+             file: /tmp/orbweb-error-page-missing-test.html\n",
+        )
+        .expect_err("unreadable page");
+        assert!(
+            errors.iter().any(|e| e.contains("cannot read")),
             "{errors:#?}"
         );
     }

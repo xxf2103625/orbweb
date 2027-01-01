@@ -195,6 +195,42 @@ Host 取值顺序:`Host` 请求头 → 请求 URI 的 authority(H2 的 `:authori
 
 `split` 整块在 location 里,所以是**热加载**:调权重、加规则、换盐都不重启。引用的组名必须已经存在(它们是结构性对象,新建组要正常重启)。
 
+## 自定义错误响应(`error_page`)
+
+网关自己写出的错误,默认答话是一句英文加一个请求号。`error_page` 把那份正文换成你写的:
+
+```yaml
+error_page:
+  - statuses: [500, 502, 503, 504]   # 也收单个码、"4xx" / "5xx" 这种整段
+    file: errors/50x.html            # 与 body 二选一
+  - statuses: 429
+    body: "慢一点再来。\n"
+    content_type: text/plain; charset=utf-8
+```
+
+**它管哪些答话**:凡是网关自己落笔的那些 —— ACL 的 403、没找到文件的 404、`max_body_size` 的 413、请求头超限的 431、限速与并发上限的 429、`auth_request` 之外各道闸的拒答、后端全死或熔断开闸的 502 / 503。
+
+**两条划线不是遗漏**:
+
+- **后端自己回的码不动**。后端答了一个 404 或 500,那份答话就是它的答案;要换它,后端自己换。这一条与 nginx 默认 `proxy_intercept_errors off` 同侧 —— 网关替后端编一句道歉,通常是排查现场的第一号破坏者。
+- **状态码不改写**。nginx 的 `error_page 404 =200` 这里没有:改写之后访问行与指标记的码、和客户端拿到的码会分叉,而「SPA 刷新 404 要回首页」那种真实需求已经有 `fallback` 了。
+
+**网关必须发的头换不掉**:`Retry-After`(429 / 503)、`WWW-Authenticate`(401)、`X-Orbweb-Request-Id`、`Server`、这个 location 的 CORS 头。一份缺了 `WWW-Authenticate` 的 401 不再是 401,而正文换成什么都无损。
+
+**正文在加载时读进内存**,所以改文案要 reload —— 每次错误都去开一次盘的代价不该由请求付。`check` 会真的去读那个文件:打错的文件名、没随配置发过去的目录,在这里就是 error,而不是等第一个 502 到来时回一份空正文。
+
+**作用域**:站点级写一份,location 级写了就**整块替换**它(不叠加,与 nginx 的 location 覆盖 server 同侧)。多条规则按写的顺序第一条接走的算,所以「先具体后一般」:
+
+```yaml
+error_page:
+  - statuses: 404          # 这一条接走 404
+    body: "没这个东西。\n"
+  - statuses: 404          # 永远轮不到
+    body: "另一句。\n"
+```
+
+没认出站点的请求(Host 在这个口上没有对应站点)没有站点级文案可用 —— 它连该用哪份都不知道,回的还是网关那句 `no site serves host=…`。
+
 ## rewrite 与内部重匹配
 
 ```yaml

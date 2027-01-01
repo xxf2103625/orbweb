@@ -44,7 +44,7 @@
 | 响应缓存 | ✓ 内存 + 磁盘 + stale 策略 | ⚙ 插件 | 💰 Hub | ✓(清除是 Plus) | 未核实 | ✓ |
 | 压缩 | ✓ gzip/brotli/zstd | ✓ 三种 | ✓ gzip | ✓ gzip(brotli 第三方) | ✓ compressor | ✓ |
 | **CORS** | ✓ `location.cors`(2027-01-02) | ⚙ | ⚙ 插件 | ✗ 手工 header | ✓ `cors` filter | ✓ |
-| 自定义错误页 | **✗** | ✓ | ✓ `errors` | ✓ `error_page` | ✓ `custom_response` | ✓ |
+| 自定义错误页 | ✓ `error_page` | ✓ | ✓ `errors` | ✓ `error_page` | ✓ `custom_response` | ✓ |
 | WAF | **✗** | ⚙ Coraza | 💰 Hub 内置 Coraza | ⚙ ModSecurity/Coraza | ⚙ | 💰 |
 | GeoIP | **✗** | ✓ matcher | ⚙ | ⚙ geoip2 | ✓ `geoip` filter | ✓ |
 | Prometheus | ✓ | ✓ | ✓ | ⚙ exporter | ✓ | ✓ |
@@ -102,7 +102,7 @@ orbweb 的 `ai_proxy` 现在是:单个 `base_url` + 上游 key 从环境变量�
 | ~~P1~~ **已做** | **熔断(错误率开闸 + 半开)** | **已落**(2027-01-02)。Traefik/APISIX/KrakenD CE/Envoy 开源都给了,只有 Kong 收费;orbweb 以前只有「按次失败冷却」(`fail_timeout`/`fall`/`rise`),那是「一台后端」的粒度,全组都坏时每条请求仍要把整组试一遍才回 502 | **已落**:`upstreams.*.circuit: {enabled, error_rate, minimum_requests, window, open_for, probes}`,默认关。没复用 `src/limits.rs`(那张表是惰性令牌桶,按 key 记账,与「一个上游一组滚动窗口 + 开闸清零」不是一回事);半开只放 `probes` 条、低样本靠 `minimum_requests` 拦、下游方向的失败不算后端失败、不可重放请求的重试策略未动。见 [04-features.md](04-features.md) 的「熔断」与 [WORKLOG.md](../WORKLOG.md) 6.169 | 中 |
 | ~~P1~~ **已做** | **对外流量切分(灰度)** | **已落**(2027-01-02)。15 已列为 P1;以前 `weight` 只在同一 upstream 内分配后端,新版本只能靠「再建一个 upstream 但没人引用它」 | **已落**:`locations[].split: {key, salt, rules, weights}` —— 组与组之间按固定点空间(`hash(salt+身份) % 10000`)摊请求,改权重只动边界、换盐才重洗;`rules` 按精确的头/cookie 值钉桶;切不出来(身份缺失)走 location 自己的 `upstream`;缓存按桶分键。见 [04-features.md](04-features.md) 的「对外流量切分」与 [WORKLOG.md](../WORKLOG.md) 6.170 | 中 |
 | **P1** | **MCP 代理** | 别人刚起步,且开源侧只做「代理 + 鉴权 + 可观测」;orbweb 的 `ai_proxy` 骨架已经对得上 | `ai_proxy.endpoint` 加一种 `mcp`(HTTP + SSE 两种传输的转发),复用现有 key 托管与客户端 key 白名单 | 小-中 |
-| **P2** | **自定义错误响应** | `error_page` 机制不存在,403/429/404/502 的文案不可控 | 要同时覆盖静态与代理两条错误出口 | 中 |
+| ~~P2~~ **已做** | **自定义错误响应** | **已落**(2027-01-02)。`error_page` 机制以前不存在,403/429/404/502 的文案不可控 | **已落**:`error_page: [{statuses, file, body, content_type}]`,站点级一份、location 级整块替换。覆盖网关自己落笔的两条出口(静态那条与回源失败那条),`Retry-After` / `WWW-Authenticate` / 请求号 / CORS 这些协议要求的头换不掉;两条划线写进文档:后端自己回的码不动(nginx 默认 `proxy_intercept_errors off` 同侧)、状态码不改写(改了访问行会与客户端拿到的码分叉)。见 [04-features.md](04-features.md) 的「自定义错误响应」与 [WORKLOG.md](../WORKLOG.md) 6.171 | 中 |
 | **P2** | **OpenTelemetry 追踪** | 除 nginx(Plus 模块)外都有 | 要引 otel 依赖并定采样口径;导出失败不得阻塞请求(15 的验收重点) | 中大 |
 | **P2** | **AI:token 计量与预算 / 响应缓存 / 多模型路由** | 开源先例只有 APISIX 的 token 限流;预算与计量在别处都是付费 → 轻量版就是差异化 | 预算要落盘,**与「不引 DB」冲突,要先拍板存储**;响应缓存要先解决 SSE 边界 | 中-大 |
 | **P3** | **HTTP/3** | Pingora 官方特性页只列「Http 1.x and Http 2」,依赖树里没有 QUIC 栈 —— 不是本层能补的;Kong 也没有 h3 | 等 pingora 上游;真要上,`quic_retry` 那类地址验证必须默认开(nginx 默认 `off`) | 不在本层 |

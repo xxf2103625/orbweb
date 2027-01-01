@@ -92,6 +92,68 @@ pub struct Location {
     pub cors: Option<Arc<crate::cors::Cors>>,
     /// 灰度 / 蓝绿的切分:编译好的钉桶规则与累计权重线段。`None` = 这一条 location 不切。
     pub split: Option<Arc<crate::split::Split>>,
+    /// 这一条写好的 `error_page`。空 = 用站点那份(整块替换,不叠加)。
+    pub error_pages: Vec<ErrorPage>,
+}
+
+/// 一条编译好的错误页:接走的码(升序去重)与那份正文。
+///
+/// 正文在加载时就读进内存:每次错误都去开一次盘的代价不该由请求付,而代价是「改文案要 reload」,
+/// 这一条写在文档里。
+pub struct ErrorPage {
+    pub statuses: Vec<u16>,
+    pub body: Bytes,
+    pub content_type: Box<str>,
+}
+
+impl ErrorPage {
+    pub fn covers(&self, code: u16) -> bool {
+        self.statuses.binary_search(&code).is_ok()
+    }
+}
+
+/// 编译 `error_page`(站点级与 location 级共用)。`Config::validate` 已经查过文件读得到,这里
+/// 再读一次是把正文放进路由表。
+pub fn compile_error_pages(
+    where_id: &str,
+    rules: &[crate::config::ErrorPageConfig],
+) -> Result<Vec<ErrorPage>, String> {
+    let mut out = Vec::with_capacity(rules.len());
+    for (n, rule) in rules.iter().enumerate() {
+        let at = format!("{where_id} error_page #{n}");
+        let mut codes: Vec<u16> = Vec::new();
+        for status in rule.statuses.patterns() {
+            codes.extend(status.expand().map_err(|e| format!("{at}: {e}"))?);
+        }
+        codes.sort_unstable();
+        codes.dedup();
+        if codes.is_empty() {
+            return Err(format!("{at}: needs at least one status"));
+        }
+        let body = match (&rule.file, &rule.body) {
+            (Some(file), None) => Bytes::from(
+                std::fs::read(file).map_err(|e| format!("{at}: cannot read `{file}`: {e}"))?,
+            ),
+            (None, Some(body)) => Bytes::copy_from_slice(body.as_bytes()),
+            (Some(_), Some(_)) => {
+                return Err(format!("{at}: `file` and `body` are mutually exclusive"));
+            }
+            (None, None) => return Err(format!("{at}: needs `file` or `body`")),
+        };
+        let content_type = rule
+            .content_type
+            .clone()
+            .unwrap_or_else(|| "text/html; charset=utf-8".to_string());
+        HeaderValue::from_str(&content_type).map_err(|e| {
+            format!("{at}: content_type `{content_type}` is not a valid header value: {e}")
+        })?;
+        out.push(ErrorPage {
+            statuses: codes,
+            body,
+            content_type: content_type.into(),
+        });
+    }
+    Ok(out)
 }
 
 /// One configured header override.
@@ -124,6 +186,8 @@ pub fn cache_fingerprint(cfg: &Config) -> String {
 }
 
 pub struct Site {
+    /// 站点级 `error_page`。location 自己写了那份就不看这里。
+    pub error_pages: Vec<ErrorPage>,
     pub name: Arc<str>,
     /// A durable publication generation, assigned before this table can serve cached responses.
     pub cache_epoch: OnceLock<String>,
@@ -526,6 +590,7 @@ fn build_site(
         .map(|raw| byte_size(&format!("site `{}`", sc.name), "max_body_size", raw))
         .transpose()?;
     Ok(Site {
+        error_pages: compile_error_pages(&format!("site `{}`", sc.name), &sc.error_page)?,
         name: sc.name.as_str().into(),
         cache_epoch: OnceLock::new(),
         patterns,
@@ -690,6 +755,7 @@ fn build_location(
                     .map(Arc::new)
             })
             .transpose()?,
+        error_pages: compile_error_pages(&format!("location `{}`", lc.path), &lc.error_page)?,
     };
     Ok((location, regex))
 }

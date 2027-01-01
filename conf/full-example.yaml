@@ -176,6 +176,12 @@ sites:
       concurrent: 64                    # 同时在跑的连接上限
       status: 429                       # 超了返回什么码
       retry_after: 2s                   # 顺便告诉客户端等多久
+    error_page:                         # 网关自己写出的错误,文案由这里定(后端自己回的码不动)
+      - statuses: [500, 502, 503, 504]  # 接走哪些码;也收单个码或 "5xx" 这种整段
+        file: errors/50x.html           # 与 body 二选一;相对本文件解析,加载时读进内存
+      - statuses: 429                   # 只接一个码时不必写列表
+        body: "慢一点再来。\n"            # 内联正文
+        content_type: text/plain; charset=utf-8
     max_body_size: 10m                  # 请求体上限
     locations:                          # 按最长前缀/精确/正则挑一条,顺序不参与匹配
       - match: exact                    # exact | prefix | prefix_stop | regex
@@ -199,6 +205,10 @@ sites:
           weights:                      # 抽签:相对份数,不必凑成 100
             - {upstream: full-backend, weight: 9}
             - {upstream: full-legacy, weight: 1}
+        error_page:                     # 这一条自己那份:写了就整块替换站点级
+          - statuses: 4xx
+            body: "这个接口答不了。\n"
+            content_type: text/plain; charset=utf-8
         proxy_headers: true             # 转发 X-Forwarded-* 与 Via
         host_rewrite: app.internal      # 改写发给后端的 Host
         request_headers:                # 覆盖同名请求头

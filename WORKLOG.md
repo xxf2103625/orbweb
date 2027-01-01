@@ -1705,3 +1705,18 @@ TODO 里那条 P1(docs/15 的灰度 / 蓝绿那一行)。以前 `weight` 只在*
   - **缓存按桶分键**。配了 `split` 的 location,缓存键自动带 `bucket=<组>`(与 6.166 的 `origin=` 同一处、同一条理由)。夹具让 canary 桶先填 `/cached/`,再由 stable 桶来读,拿别人的存体就是分键没做。
 - **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **482 passed / 0 failed**(新增 `src/split.rs` 三条:稳定性 + 只动边界 + 换盐重洗、无身份不切、规则先于抽签)。新夹具 `tmp/split_check.sh` **15 checks / 0 failed**(两台后端各自报名字,分桶看得见;9:1 的份额、同身份十次同桶、钉桶、无身份回退、缓存分桶、reload 加权重后「一个都没被挤出去」、四条 `check` 断言)。回归 `tmp/metrics_check.sh` **66 / 0**、`tmp/m2_check.sh` **338 / 0**、`tmp/cors_check.sh` **50 / 0**、`tmp/auth_check.sh` **67 / 0**。**没跑**:部署机(未上线)。
 - **文档**:docs/03 加 `split` 行与 `### locations[].split` 小节(七个键同时进 `conf/full-example.yaml`,否则字段覆盖测试会红);docs/04 新增「对外流量切分(`split`)」一节(想做什么 → 怎么配的对照表、四条口径);docs/15 那行 P1 标已落、关键语义的「分流」四条逐条回答;docs/19 矩阵与缺口表;TODO 打勾。
+
+## 6.171 自定义错误响应:换正文,但不换掉协议要求的头
+
+TODO 里那条 P2:403/429/404/502 的文案不可控。
+
+- **落点**:`error_page: [{statuses, file, body, content_type}]`,站点级一份,location 级写了就**整块替换**它(不叠加,与 nginx 的 location 覆盖 server 同侧)。编译进路由表(`src/router.rs` 的 `ErrorPage` / `compile_error_pages`),正文加载时读进内存。
+- **一次改到位的关键**:网关自己落笔的答话其实只从六个函数出去 —— `respond_error`、`respond_error_retry_after`、`respond_error_cors` 走 `gen_error_response`,`respond_with`、`respond_json`、`respond_typed` 自己拼头。静态那条出口(404/403/405)与回源失败那条出口(502/503/504)都在这六个里,闸的拒答(ACL 403、basic_auth 401、限速 429)也在。所以把这六个的最后一个参数从 `rid: u64` 换成 `ctx: &Ctx`(`error_page_for(ctx, status)` 从 `ctx.site` + `ctx.location` 取规则),40 处调用点用 `ast_edit` 一次改完 —— 不是逐处手改,也不是给每个函数加一个 `pages` 参数让调用方自己去算。
+- **三条划线,都写进文档而不是当遗漏**:
+  - **后端自己回的码不动**。后端答的 500 就是后端的答案;网关替后端编一句道歉,是排查现场的第一号破坏者。这一条与 nginx 默认 `proxy_intercept_errors off` 同侧。夹具里站点规则写成 `5xx`(故意覆盖 500),然后让后端自己答一个 500,断言正文还是后端那句 `boom`。
+  - **状态码不改写**。nginx 的 `error_page 404 =200` 没做:改写之后访问行与指标记的码和客户端拿到的码会分叉,而「SPA 刷新 404 要回首页」那种真实需求已经有 `fallback` 了。
+  - **网关必须发的头换不掉**:`Retry-After`、`WWW-Authenticate`、`X-Orbweb-Request-Id`、`Server`、这个 location 的 CORS 头。一份缺了挑战头的 401 不再是 401;而正文换成什么都无损。夹具断言 401 的 `www-authenticate` 与 429 的 `retry-after` 都还在。
+- **`check` 会真的去读那个文件**:`file` 与 `body` 二选一、限 1 MiB、码必须落在 400..=599(`"4xx"` 展开后逐个查),文件读不到是 error。理由:打错的文件名或没随配置发过去的目录,上线后才发现的话回的是**空正文**,而那时用户只会看见「502 什么都没有」。
+- **夹具两次全红的成因值得记**:第一次 17 条全空 —— 配置里的相对路径按**配置文件所在目录**解析,夹具写的 `$DIR/htdocs` 变成 `tmp/errpage-run/tmp/errpage-run/htdocs`,启动直接被新校验拦下(顺带证明那条 error 是真拦得住的);改成绝对路径后只剩两条,其中「没认出站点的那一发不该套页面」差点假绿:辅助函数 `peek` 已经带了一个 `Host:`,再 `-H 'Host: …'` 叠上去就是两个 `Host` 头,而先到的那个才算数。断言换头必须换掉原来那个,不能加。
+- **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **485 passed / 0 failed**(新增三条:码的展开、`file`/`body` 二选一、文件必须读得到)。新夹具 `tmp/error_page_check.sh` **24 checks / 0 failed**(站点级文件正文与内联正文、`Content-Length` 跟着正文换、location 级整块替换且不漏站点那份、401 保留挑战头、后端全死的 502 用配置那份、后端自己的 500 原样穿过、没认出站点不套页面、四条 `check` 断言)。回归 `tmp/m2_check.sh` **338 / 0**、`tmp/auth_check.sh` **67 / 0**、`tmp/cors_check.sh` **50 / 0**、`tmp/circuit_check.sh` **27 / 0**、`tmp/metrics_check.sh` **66 / 0**、`tmp/split_check.sh` **15 / 0**。**没跑**:部署机(未上线)。
+- **文档**:docs/03 站点表与 location 表各一行、`### error_page` 小节(四个键同时进 `conf/full-example.yaml`,并新增 `conf/errors/50x.html` 让那份示例文件真的读得到)、四条 `check` 错误进错误表;docs/04 新增「自定义错误响应(`error_page`)」一节;docs/19 矩阵与缺口表;TODO 打勾。

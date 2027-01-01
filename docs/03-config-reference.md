@@ -310,6 +310,7 @@ servers:
 | `access` | 规则列表 | `[]` = 全允许 | 每条恰好一个 `allow` 或 `deny`;值是 IP、CIDR 或 `all`/`any` | 热加载 |
 | `basic_auth` | 映射 | 未配 = 不认证 | `realm` 非空且不含控制字符;`file` 必须存在 | 热加载 |
 | `limits` | 映射 | 未配 = 不限 | 见 `limits:` | 热加载 |
+| `error_page` | 列表 | `[]` = 用网关默认那几句 | 网关自己写出的错误答话由谁写。见下 | 热加载 |
 | `max_body_size` | 字节大小 | 未配 = 不限 | `parse_byte_size`;`0` = 不限;声明的长度超了先拒,chunked 在流式转发时逐块量(见 [04-features.md](04-features.md) 的「请求体上限」) | 热加载 |
 | `redirect_https` | bool | `false` | 明文连接进来先答 `301 https://$host$request_uri`,TLS 连接照常走 `locations`;跳转跑在 `basic_auth`/`access`/location 匹配之前,方法不挑。`listen` 里一个明文 listener 都没有 → warn。TLS 不在 443 时 `$host` 去端口会跳错目标,那种部署用带 `status` 的 `rewrite` 自己写 | 热加载 |
 | `redirect_https`(location 级) | bool | `false` | 与上面站点级那格同名,**只管落进这条 location 的请求**;两边都写时站点级先跑(见上表)。明文请求在网关(`basic_auth`/`access`)之前先答 `301 https://$host$request_uri`,TLS 请求照常服务。同一条 location 上写了带 `status` 的 `rewrite` 时以那条为准(它更具体)。`listen` 里一个明文 listener 都没有 → warn | 热加载 |
@@ -382,6 +383,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `auth_request` | 字符串 或 映射 | 未配 = 不问任何人 | 外部鉴权:每个请求先问这个 URL,2xx 才放行。字符串就是那个 URL;映射见下。它是一道闸不是一个动作(光有它的 location 仍要写 `upstream`/`return`/`root` 之一),没有站点级写法 | 热加载 |
 | `cors` | 映射 | 未配 = 不管跨源 | 跨源响应头,以及预检(OPTIONS)由谁答。见下。整块缺省时一个 CORS 头都不盖,预检照旧回源 | 热加载 |
 | `split` | 映射 | 未配 = 不切 | 灰度 / 蓝绿:这一条 location 的请求分到几个已配置的 upstream。见下 | 热加载 |
+| `error_page` | 列表 | 空 = 用站点那份 | 这一条自己的错误答话;写了就**整块替换**站点那份,不叠加 | 热加载 |
 | `ai_proxy` | 映射 | 未配 | OpenAI 兼容转发:回源主机只来自 `base_url`,两个密钥只从进程环境读。它自己就是这一 location 的动作,与 `upstream`/`return`/`root`/`alias`/`rewrite`/`cache`/`gzip`/`brotli`/`zstd` 互斥。见下 | **正常重启**(它要的上游组由 `base_url` 编译,`Pools::prepare` 不接受新上游名) |
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
 | `gzip` | `true`/`false` 或映射 | 未配 = 不压缩 | 见下 | 热加载 |
@@ -428,6 +430,19 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `weights` | 列表 | `[]` | 每项 `upstream` + `weight`;`weight >= 1`(0 → error),同一组写两行 → error;相对份数,不必凑成 100 | 热加载 |
 
 `split` 与 `return` / `root`/`alias` / `ai_proxy` 互斥(切完无处可去),且必须有 `upstream` —— 它是「切不出来」时的答案:身份缺失(`key` 指向的头/cookie 不在请求上)的请求走它,而不是被哈希成一个空串灌进第一桶。`rules` 与 `weights` 都为空 → warn(一个请求都不会改道)。
+
+### `error_page`
+
+网关自己写出的那些错误答话(ACL 的 403、没文件的 404、`max_body_size` 的 413、限速的 429、后端全死的 502……)默认是一句英文加一个 `X-Orbweb-Request-Id`。`error_page` 换掉的是**正文与 `Content-Type`**;站点级写一份,location 级写了就整块替换它。语义见 [04-features.md](04-features.md) 的「自定义错误响应」。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `statuses` | 数字 / 字符串 / 列表 | 必填 | 单个 `404`、`"404"`、整段 `"4xx"`~`"5xx"`,或它们的列表;展开后必须落在 400..=599,空列表 → error | 热加载 |
+| `file` | 路径 | 未配 | 与 `body` 二选一;相对**所在文件**解析,加载时读进内存并限 1 MiB,读不到 → error | 热加载 |
+| `body` | 字符串 | 未配 | 与 `file` 二选一,同样限 1 MiB | 热加载 |
+| `content_type` | 字符串 | `text/html; charset=utf-8` | 必须是合法的报头值,否则 error | 热加载 |
+
+两条划线,都不是遗漏:**后端自己回的码不动**(那是后端的答案,要换它的话后端自己会换;这一条与 nginx 默认 `proxy_intercept_errors off` 站在同侧),**状态码也不改写**(改写会让访问行与客户端拿到的码分叉,而「404 回首页」那种需求有 `fallback`)。多条规则按写的顺序第一条接走的算,重叠不报错。
 
 ### `locations[].ai_proxy`
 
@@ -697,6 +712,10 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | --- | --- |
 | 站点 `max_body_size` 解析失败 | ``site `app`: `max_body_size` unknown size unit `x` in `10x` `` |
 | location `max_body_size` 解析失败 | ``site `app` location #3: `max_body_size` `1.5m` is not a size`` |
+| `error_page` 两个都写了 / 两个都没写 | ``site `app`: error_page #0: `file` and `body` are mutually exclusive`` / ``…: needs `file` or `body` `` |
+| `error_page` 的码不在 400..=599 | ``site `app`: error_page #0: status `200` is out of range: an error page covers 400..=599`` |
+| `error_page` 的整段写错 | ``site `app`: error_page #0: unknown status class `9xx` `` |
+| `error_page` 的文件读不到 | ``site `app`: error_page #0: cannot read `errors/50x.html`: No such file or directory`` |
 | `access` 条目不是恰好一个 `allow`/`deny` | ``site `app`: each `access` entry needs exactly one of `allow` or `deny` `` |
 | 上面三条写在 location 上 | 同一条消息,前缀变成 ``site `app` location #0: `` |
 | `access` 值不是 IP/CIDR/`all`/`any` | ``site `app`: `access` value `10.0.0/8` is not an IP, a CIDR like 10.0.0.0/8, or `all` `` |

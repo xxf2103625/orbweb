@@ -1,0 +1,7 @@
+<!doctype html>
+<!-- conf/full-example.yaml 的 site 级 error_page 指向这个文件。它随仓库分发,是因为
+     `check` 会真的去读它:一份上线后才发现的路径问题,不该等第一个 502 才暴露。 -->
+<meta charset="utf-8">
+<title>暂时不行</title>
+<p>这台网关联系不上后端,或者后端刚刚出了错。这不是你的网络问题。</p>
+<p>稍后再试;如果一直这样,请把页面上显示的那串请求号发给运维。</p>

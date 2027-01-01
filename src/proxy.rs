@@ -505,7 +505,7 @@ impl Orbweb {
                         &[("retry-after", after.to_string())],
                         "rate limit exceeded\n",
                         location,
-                        ctx.rid,
+                        ctx,
                     )
                     .await?;
                     return Ok(GateOutcome::Answered);
@@ -523,7 +523,7 @@ impl Orbweb {
                             &[("retry-after", configured.to_string())],
                             "too many concurrent requests\n",
                             location,
-                            ctx.rid,
+                            ctx,
                         )
                         .await?;
                         return Ok(GateOutcome::Answered);
@@ -565,7 +565,7 @@ impl Orbweb {
                     // 头。浏览器那边看到的是「预检被拒」,而访问行上是一个能对上的 403 —— 比回一份
                     // 204 再让浏览器自己去猜为什么没有 `Access-Control-Allow-Origin` 好查。
                     ctx.status = 403;
-                    respond_error(session, 403, ctx.rid).await?;
+                    respond_error(session, 403, ctx).await?;
                     return Ok(GateOutcome::Answered);
                 };
                 let mut header = ResponseHeader::build(204, Some(fields.len() + 3))?;
@@ -610,7 +610,7 @@ impl Orbweb {
                         &[("www-authenticate", "Bearer error=\"invalid_token\"".into())],
                         &crate::aiproxy::error_json("Invalid API key provided.", "invalid_api_key"),
                         location,
-                        ctx.rid,
+                        ctx,
                     )
                     .await?;
                     return Ok(GateOutcome::Answered);
@@ -631,7 +631,7 @@ impl Orbweb {
                             "gateway_not_configured",
                         ),
                         location,
-                        ctx.rid,
+                        ctx,
                     )
                     .await?;
                     return Ok(GateOutcome::Answered);
@@ -657,7 +657,7 @@ impl Orbweb {
                         &[("www-authenticate", auth.challenge())],
                         "authentication required\n",
                         location,
-                        ctx.rid,
+                        ctx,
                     )
                     .await?;
                     return Ok(GateOutcome::Answered);
@@ -668,7 +668,7 @@ impl Orbweb {
         // socket) matches no rule, which is how nginx treats `allow`/`deny` against `unix:`.
         if ctx.client_ip.is_some_and(|ip| !acl.allows(ip)) {
             ctx.status = 403;
-            respond_error_cors(session, 403, location, ctx.rid).await?;
+            respond_error_cors(session, 403, location, ctx).await?;
             return Ok(GateOutcome::Answered);
         }
         // 第五道,也是唯一会出网的一道,所以排在四道本地闸之后:限速查的是表,bcrypt 是本地算,
@@ -721,7 +721,7 @@ impl Orbweb {
                     ctx.status = 502;
                     ctx.auth = Some("502".into());
                     log::error!("auth_request: {reason}");
-                    respond_error_cors(session, 502, location, ctx.rid).await?;
+                    respond_error_cors(session, 502, location, ctx).await?;
                     return Ok(GateOutcome::Answered);
                 }
             }
@@ -789,7 +789,7 @@ impl ProxyHttp for Orbweb {
                 self.max_request_header_size,
                 self.listen_id
             );
-            respond_error(session, 431, ctx.rid).await?;
+            respond_error(session, 431, ctx).await?;
             return Ok(true);
         }
 
@@ -805,7 +805,7 @@ impl ProxyHttp for Orbweb {
                 self.max_request_headers,
                 self.listen_id
             );
-            respond_error(session, 431, ctx.rid).await?;
+            respond_error(session, 431, ctx).await?;
             return Ok(true);
         }
 
@@ -843,7 +843,7 @@ impl ProxyHttp for Orbweb {
             }
             if !replace_path(session, &path) {
                 ctx.status = 400;
-                respond_error(session, 400, ctx.rid).await?;
+                respond_error(session, 400, ctx).await?;
                 return Ok(true);
             }
         }
@@ -890,7 +890,7 @@ impl ProxyHttp for Orbweb {
                             &[("location", target)],
                             "redirecting\n",
                             None,
-                            ctx.rid,
+                            ctx,
                         )
                         .await?;
                         return Ok(true);
@@ -900,7 +900,7 @@ impl ProxyHttp for Orbweb {
         }
         let Some((site, name_match)) = matched else {
             ctx.status = 404;
-            respond_no_site(session, &host, ctx.rid).await?;
+            respond_no_site(session, &host, ctx).await?;
             return Ok(true);
         };
         ctx.site = Some(site.clone());
@@ -927,7 +927,7 @@ impl ProxyHttp for Orbweb {
                 &[("location", target)],
                 "redirecting\n",
                 None,
-                ctx.rid,
+                ctx,
             )
             .await?;
             return Ok(true);
@@ -959,7 +959,7 @@ impl ProxyHttp for Orbweb {
                         }
                         if !set_path(session, &target) {
                             ctx.status = 400;
-                            respond_error(session, 400, ctx.rid).await?;
+                            respond_error(session, 400, ctx).await?;
                             return Ok(true);
                         }
                         match site.match_location(&routing_path(session)) {
@@ -984,7 +984,7 @@ impl ProxyHttp for Orbweb {
                                     )) {
                                         log::warn!("{line}{note}");
                                     }
-                                    respond_error(session, 500, ctx.rid).await?;
+                                    respond_error(session, 500, ctx).await?;
                                     return Ok(true);
                                 }
                             }
@@ -1018,7 +1018,7 @@ impl ProxyHttp for Orbweb {
                 &[("location", target)],
                 "redirecting\n",
                 None,
-                ctx.rid,
+                ctx,
             )
             .await?;
             return Ok(true);
@@ -1036,7 +1036,7 @@ impl ProxyHttp for Orbweb {
         }
         let Some(route) = route else {
             ctx.status = 404;
-            respond_error(session, 404, ctx.rid).await?;
+            respond_error(session, 404, ctx).await?;
             return Ok(true);
         };
 
@@ -1055,7 +1055,7 @@ impl ProxyHttp for Orbweb {
                 ctx.orig_target = Some(request_target(session).into_boxed_str());
                 if !replace_path(session, &mapped) {
                     ctx.status = 400;
-                    respond_error(session, 400, ctx.rid).await?;
+                    respond_error(session, 400, ctx).await?;
                     return Ok(true);
                 }
             }
@@ -1068,7 +1068,7 @@ impl ProxyHttp for Orbweb {
                 &[("location", location_target)],
                 "redirecting\n",
                 Some(location),
-                ctx.rid,
+                ctx,
             )
             .await?;
             return Ok(true);
@@ -1083,7 +1083,7 @@ impl ProxyHttp for Orbweb {
                 // looked at; framing holds the rest of the promise afterwards.
                 Some(len) if len > cap => {
                     ctx.status = 413;
-                    respond_error(session, 413, ctx.rid).await?;
+                    respond_error(session, 413, ctx).await?;
                     return Ok(true);
                 }
                 // No declared length -- `Transfer-Encoding: chunked`, or neither header: the cap
@@ -1108,7 +1108,7 @@ impl ProxyHttp for Orbweb {
                 && coding_for(location, session.req_header()).is_none()
             {
                 ctx.status = 406;
-                respond_error(session, 406, ctx.rid).await?;
+                respond_error(session, 406, ctx).await?;
                 return Ok(true);
             }
             ctx.status = serve_static(session, &site, route.index, ctx).await?;
@@ -1126,7 +1126,7 @@ impl ProxyHttp for Orbweb {
             // location whose chain came back to where it started: nothing was ever going to
             // answer it. nginx answers 404 for a location without a content handler.
             ctx.status = 404;
-            respond_error(session, 404, ctx.rid).await?;
+            respond_error(session, 404, ctx).await?;
             return Ok(true);
         };
         // 灰度 / 蓝绿:这一发该去哪个组。切不出来(没配权重、身份缺失)就用 location 自己的
@@ -1158,7 +1158,7 @@ impl ProxyHttp for Orbweb {
                     log::error!("{line}{note}");
                 }
                 ctx.status = 500;
-                respond_error(session, 500, ctx.rid).await?;
+                respond_error(session, 500, ctx).await?;
                 return Ok(true);
             }
         }
@@ -1833,7 +1833,7 @@ impl ProxyHttp for Orbweb {
         // 真的是「别再来」,否则客户端的下一发就顶在闸上。
         if let Some(after) = ctx.breaker_shed {
             ctx.status = 503;
-            respond_error_retry_after(session, 503, ctx.rid, after)
+            respond_error_retry_after(session, 503, ctx, after)
                 .await
                 .unwrap_or_else(|e| log::debug!("downstream gone before the 503: {e}"));
             // 没碰过后端,下游连接干净得很,可以接着用(其余分支的 `false` 是因为请求可能只发了一半)。
@@ -1849,7 +1849,7 @@ impl ProxyHttp for Orbweb {
         if let Some(code) = downstream_error_code(e, ctx.status) {
             if code == 408 {
                 // 读超时是还能回话的客户端,这条要真发出去
-                let _ = respond_error(session, code, ctx.rid).await;
+                let _ = respond_error(session, code, ctx).await;
             }
             account_upstream_time(ctx);
             ctx.status = code;
@@ -1893,7 +1893,7 @@ impl ProxyHttp for Orbweb {
         let client_not_reading = *e.esource() == ErrorSource::Downstream
             && matches!(e.etype(), pingora::prelude::WriteTimedout);
         if code > 0 && !client_not_reading {
-            respond_error(session, code, ctx.rid)
+            respond_error(session, code, ctx)
                 .await
                 .unwrap_or_else(|e| log::debug!("downstream gone before error response: {e}"));
         }
@@ -2657,7 +2657,7 @@ async fn respond_with(
     headers: &[(&'static str, String)],
     body: &str,
     location: Option<&Location>,
-    rid: u64,
+    ctx: &Ctx,
 ) -> Result<()> {
     respond_typed(
         session,
@@ -2666,7 +2666,7 @@ async fn respond_with(
         body,
         location,
         "text/plain; charset=utf-8",
-        rid,
+        ctx,
     )
     .await
 }
@@ -2680,7 +2680,7 @@ async fn respond_json(
     headers: &[(&'static str, String)],
     body: &str,
     location: Option<&Location>,
-    rid: u64,
+    ctx: &Ctx,
 ) -> Result<()> {
     respond_typed(
         session,
@@ -2689,7 +2689,7 @@ async fn respond_json(
         body,
         location,
         "application/json",
-        rid,
+        ctx,
     )
     .await
 }
@@ -2700,9 +2700,20 @@ async fn respond_typed(
     headers: &[(&'static str, String)],
     body: &str,
     location: Option<&Location>,
-    content_type: &'static str,
-    rid: u64,
+    content_type: &str,
+    ctx: &Ctx,
 ) -> Result<()> {
+    // 错误页换走的只有正文与 `Content-Type`。`headers` 里是网关必须发的那些(`Retry-After`、
+    // `WWW-Authenticate`、限速的 `X-*`),它们照原样发:一份缺了 `WWW-Authenticate` 的 401 不再
+    // 是 401,而正文换成什么都无损。
+    let page = error_page_for(ctx, status);
+    let (body, content_type) = match page {
+        Some(page) => (
+            Cow::Borrowed(&page.body[..]),
+            Cow::Borrowed(page.content_type.as_ref()),
+        ),
+        None => (Cow::Borrowed(body.as_bytes()), Cow::Borrowed(content_type)),
+    };
     // Content-Type, Content-Length, the request id, and whatever the caller brought.
     let mut header = ResponseHeader::build(status, Some(3 + headers.len()))?;
     for (name, value) in headers {
@@ -2714,12 +2725,12 @@ async fn respond_typed(
         }
     }
     header
-        .append_header(header::CONTENT_TYPE, content_type)
+        .append_header(header::CONTENT_TYPE, content_type.as_ref())
         .ok();
     header
         .append_header(header::CONTENT_LENGTH, body.len().to_string())
         .ok();
-    stamp_rid(&mut header, rid);
+    stamp_rid(&mut header, ctx.rid);
     // A refusal made before any location was chosen has no `clear`/`response_headers` to run, but
     // it is still this proxy answering.
     stamp_server_header(&mut header);
@@ -2730,7 +2741,7 @@ async fn respond_typed(
     session.write_response_header(Box::new(header), end).await?;
     if !end {
         session
-            .write_response_body(Some(Bytes::copy_from_slice(body.as_bytes())), true)
+            .write_response_body(Some(Bytes::copy_from_slice(&body)), true)
             .await?;
     }
     Ok(())
@@ -2774,14 +2785,14 @@ fn stamp_rid(header: &mut ResponseHeader, rid: u64) {
 /// on the other end of the connection is the one who typed it -- nothing of ours is being disclosed.
 /// The generic error page threw that clue away, which is what makes a fallback 404 impossible to
 /// tell apart from any other fallback 404.
-async fn respond_no_site(session: &mut Session, host: &str, rid: u64) -> Result<()> {
+async fn respond_no_site(session: &mut Session, host: &str, ctx: &Ctx) -> Result<()> {
     respond_with(
         session,
         404,
         &[],
         &format!("no site serves host={}\n", printable_host(host)),
         None,
-        rid,
+        ctx,
     )
     .await
 }
@@ -2817,29 +2828,68 @@ fn printable_host(host: &str) -> String {
 async fn respond_error_retry_after(
     session: &mut Session,
     status: u16,
-    rid: u64,
+    ctx: &Ctx,
     after: Duration,
 ) -> Result<()> {
     let mut header = gen_error_response(status);
-    stamp_rid(&mut header, rid);
+    stamp_rid(&mut header, ctx.rid);
     stamp_server_header(&mut header);
     let secs = after.as_secs().max(1).to_string();
     if let Ok(value) = HeaderValue::from_str(&secs) {
         header.insert_header(header::RETRY_AFTER, value).ok();
     }
-    session
-        .as_downstream_mut()
-        .write_error_response(header, Bytes::new())
-        .await
+    // `Retry-After` 是网关必须发的,错误页换不掉它:一份没有 `Retry-After` 的 429 让客户端无从
+    // 判断该等多久,而正文换成什么都可以。
+    write_page_body(session, header, error_page_for(ctx, status)).await
 }
 
-async fn respond_error(session: &mut Session, status: u16, rid: u64) -> Result<()> {
+async fn respond_error(session: &mut Session, status: u16, ctx: &Ctx) -> Result<()> {
     let mut header = gen_error_response(status);
-    stamp_rid(&mut header, rid);
+    stamp_rid(&mut header, ctx.rid);
     stamp_server_header(&mut header);
+    write_page_body(session, header, error_page_for(ctx, status)).await
+}
+
+/// 这一发适用的错误页:location 写了就用它那份(整块替换,与 nginx 的 location 覆盖 server 同侧),
+/// 否则用站点那份,两处都没写就没有。取的是 `ctx` 里这一次请求实际走到的那条 location —— 闸在
+/// 选定 location 之前拒掉的请求只有站点级那份可用,这是对的:那时还不知道会是哪一条。
+fn error_page_for(ctx: &Ctx, status: u16) -> Option<&crate::router::ErrorPage> {
+    let site = ctx.site.as_ref()?;
+    let own = ctx
+        .location
+        .and_then(|i| site.locations.get(i))
+        .map(|loc| loc.error_pages.as_slice())
+        .unwrap_or(&[]);
+    let rules = if own.is_empty() {
+        site.error_pages.as_slice()
+    } else {
+        own
+    };
+    rules.iter().find(|page| page.covers(status))
+}
+
+/// 错误答话的落笔处:有错误页就把正文与 `Content-Type` 换成那份,没有就发一份空正文。
+/// `Content-Length` 是 `gen_error_response` 按 0 写好的,所以换正文必须连它一起换。
+async fn write_page_body(
+    session: &mut Session,
+    mut header: ResponseHeader,
+    page: Option<&crate::router::ErrorPage>,
+) -> Result<()> {
+    let body = match page {
+        Some(page) => {
+            header
+                .insert_header(header::CONTENT_TYPE, page.content_type.as_ref())
+                .ok();
+            header
+                .insert_header(header::CONTENT_LENGTH, page.body.len().to_string())
+                .ok();
+            page.body.clone()
+        }
+        None => Bytes::new(),
+    };
     session
         .as_downstream_mut()
-        .write_error_response(header, Bytes::new())
+        .write_error_response(header, body)
         .await
 }
 
@@ -2852,18 +2902,15 @@ async fn respond_error_cors(
     session: &mut Session,
     status: u16,
     location: Option<&Location>,
-    rid: u64,
+    ctx: &Ctx,
 ) -> Result<()> {
     let mut header = gen_error_response(status);
-    stamp_rid(&mut header, rid);
+    stamp_rid(&mut header, ctx.rid);
     stamp_server_header(&mut header);
     if let Some(location) = location {
         stamp_cors(session.req_header(), location, &mut header);
     }
-    session
-        .as_downstream_mut()
-        .write_error_response(header, Bytes::new())
-        .await
+    write_page_body(session, header, error_page_for(ctx, status)).await
 }
 
 /// A location's `response_headers` and `clear_response_headers`, applied to a response orbweb
@@ -3193,7 +3240,7 @@ async fn serve_static(
     {
         Some(decision) => decision,
         None => {
-            respond_error(session, 503, ctx.rid).await?;
+            respond_error(session, 503, ctx).await?;
             return Ok(503);
         }
     };
@@ -3212,17 +3259,17 @@ async fn serve_static(
                 &[("location", target)],
                 "redirecting\n",
                 Some(location),
-                ctx.rid,
+                ctx,
             )
             .await?;
             Ok(301)
         }
         Decision::MethodNotAllowed => {
-            respond_error(session, 405, ctx.rid).await?;
+            respond_error(session, 405, ctx).await?;
             Ok(405)
         }
         Decision::NotFound => {
-            respond_error(session, 404, ctx.rid).await?;
+            respond_error(session, 404, ctx).await?;
             Ok(404)
         }
         Decision::Autoindex { dir } => {
@@ -3242,18 +3289,18 @@ async fn serve_static(
             })
             .await;
             let Some(result) = result else {
-                respond_error(session, 503, ctx.rid).await?;
+                respond_error(session, 503, ctx).await?;
                 return Ok(503);
             };
             let body = match result {
                 Ok(body) => body,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    respond_error(session, 404, ctx.rid).await?;
+                    respond_error(session, 404, ctx).await?;
                     return Ok(404);
                 }
                 // A directory the worker may stat but not read is forbidden, not broken.
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    respond_error(session, 403, ctx.rid).await?;
+                    respond_error(session, 403, ctx).await?;
                     return Ok(403);
                 }
                 Err(e) => {
@@ -3293,7 +3340,7 @@ async fn serve_static(
                 }
             }
             if compress.is_none() && !cache::identity_allowed(&session.req_header().headers) {
-                respond_error(session, 406, ctx.rid).await?;
+                respond_error(session, 406, ctx).await?;
                 return Ok(406);
             }
             apply_location_headers(&mut header, location, session.req_header());
@@ -3579,17 +3626,17 @@ async fn serve_file(
     })
     .await;
     let Some(result) = result else {
-        respond_error(session, 503, ctx.rid).await?;
+        respond_error(session, 503, ctx).await?;
         return Ok(503);
     };
     let (opened, served, is_sidecar) = match result {
         Ok(result) => result,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            respond_error(session, 404, ctx.rid).await?;
+            respond_error(session, 404, ctx).await?;
             return Ok(404);
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            respond_error(session, 403, ctx.rid).await?;
+            respond_error(session, 403, ctx).await?;
             return Ok(403);
         }
         Err(e) => {
@@ -3672,7 +3719,7 @@ async fn serve_file(
         // header this one was built with.
         RangeOutcome::Multiple(ranges) if precompressed.is_none() => {
             if !cache::identity_allowed(&session.req_header().headers) {
-                respond_error(session, 406, ctx.rid).await?;
+                respond_error(session, 406, ctx).await?;
                 return Ok(406);
             }
             return serve_multipart(session, header, path, &meta, ranges, location, opened).await;
@@ -3724,7 +3771,7 @@ async fn serve_file(
         && compress.is_none()
         && !cache::identity_allowed(&session.req_header().headers)
     {
-        respond_error(session, 406, ctx.rid).await?;
+        respond_error(session, 406, ctx).await?;
         return Ok(406);
     }
     apply_location_headers(&mut header, location, session.req_header());
