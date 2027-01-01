@@ -123,6 +123,15 @@ pub struct AccessFields<'a> {
     pub attempts: usize,
     /// Basic auth user, when the request was authenticated.
     pub user: Option<&'a str>,
+    /// What the handshake did with a client certificate: `-` when this endpoint never asks, `none`
+    /// when it asked and nothing arrived, `ok` when a certificate that chains to the listener's
+    /// `client_ca` was accepted. A certificate that does not chain never becomes a request at all --
+    /// openssl ends the handshake -- so there is no `fail` to write: the witness is the error log.
+    pub mtls: &'static str,
+    /// The subject of that certificate in RFC 2253 form (`CN=bot,O=lab`), which is the identity
+    /// `X-SSL-Client-DN` carries to the backend. Here because a backend that logs it and a log that
+    /// does not are two different answers to "who called".
+    pub client_dn: Option<&'a str>,
     pub referer: Option<&'a str>,
     pub user_agent: Option<&'a str>,
     pub err: Option<&'a str>,
@@ -247,6 +256,14 @@ fn text_line(f: &AccessFields<'_>, clock: bool) -> String {
     line.push_str(" ut=");
     push_secs(&mut line, f.upstream_ms);
     let _ = write!(&mut line, " recv={} attempts={}", f.recv, f.attempts);
+    // Who the client certificate said this was, next to the anomaly it may explain, and only the
+    // subject when there is one: `mtls=ok` without a `mdn=` would be a contradiction, and `mtls=-`
+    // on the plain listeners would be 100 % of the traffic.
+    push_kv(&mut line, "mtls", f.mtls);
+    if let Some(dn) = f.client_dn {
+        line.push_str(" mdn=");
+        push_quoted(&mut line, dn);
+    }
     if let Some(err) = f.err {
         line.push_str(" err=");
         push_quoted(&mut line, err);
@@ -296,7 +313,7 @@ pub fn format_json(f: &AccessFields<'_>) -> String {
     }
 }
 
-/// [`AccessFields`] as the twenty-four-key object, written as it is walked.
+/// [`AccessFields`] as the twenty-six-key object, written as it is walked.
 struct Line<'a>(&'a AccessFields<'a>);
 
 impl serde::Serialize for Line<'_> {
@@ -304,7 +321,7 @@ impl serde::Serialize for Line<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
         let f = self.0;
-        let mut map = serializer.serialize_map(Some(24))?;
+        let mut map = serializer.serialize_map(Some(26))?;
         map.serialize_entry("time", &Local::now().to_rfc3339())?;
         // The id is a number here too, but a shipper maps it as text: 16 hex digits never overflow
         // and never lose leading zeroes.
@@ -328,6 +345,8 @@ impl serde::Serialize for Line<'_> {
         map.serialize_entry("recv", &f.recv)?;
         map.serialize_entry("attempts", &f.attempts)?;
         map.serialize_entry("user", &f.user)?;
+        map.serialize_entry("mtls", f.mtls)?;
+        map.serialize_entry("client_dn", &f.client_dn)?;
         map.serialize_entry("referer", &f.referer)?;
         map.serialize_entry("user_agent", &f.user_agent)?;
         map.serialize_entry("err", &f.err)?;
@@ -987,6 +1006,45 @@ mod tests {
         assert!(j.starts_with('{') && j.contains("\"time\""), "{j}");
     }
 
+    /// The client-certificate pair renders in both shapes, and the subject survives a DN full of
+    /// commas and spaces -- which is what a real DN is made of, and what would break a line if it
+    /// went in unquoted.
+    #[test]
+    fn an_accepted_client_certificate_is_written_in_both_formats() {
+        let mut f = fields();
+        f.mtls = "ok";
+        f.client_dn = Some("CN=bot,O=lab,DC=example,DC=test");
+        let text = line(LogFormat::Text, &f);
+        assert!(
+            text.contains(r#" mtls=ok mdn="CN=bot,O=lab,DC=example,DC=test" "#)
+                || text.ends_with(r#" mdn="CN=bot,O=lab,DC=example,DC=test""#),
+            "the subject has to arrive quoted: {text}"
+        );
+        let entry: Value =
+            serde_json::from_str(&line(LogFormat::Json, &f)).expect("one JSON object");
+        let entry = entry.as_object().expect("JSON object");
+        assert_eq!(entry["mtls"], "ok");
+        assert_eq!(entry["client_dn"], "CN=bot,O=lab,DC=example,DC=test");
+    }
+
+    /// A listener that never asks is the common case and must not gain a subject, and a client that
+    /// sent nothing must not look like an identity: both leave `client_dn` null rather than empty,
+    /// so a shipper's `client_dn is null` means "nobody was identified" either way.
+    #[test]
+    fn an_unasked_or_unanswered_handshake_carries_no_identity() {
+        for (mtls, dn) in [("-", None), ("none", None)] {
+            let mut f = fields();
+            f.mtls = mtls;
+            f.client_dn = dn;
+            let text = line(LogFormat::Text, &f);
+            assert!(text.contains(&format!(" mtls={mtls}")), "{text}");
+            assert!(!text.contains("mdn="), "no subject, no field: {text}");
+            let entry: Value =
+                serde_json::from_str(&line(LogFormat::Json, &f)).expect("one JSON object");
+            assert_eq!(entry["client_dn"], Value::Null);
+        }
+    }
+
     /// A fixed request: every formatting test asserts on this exact data.
     fn fields() -> AccessFields<'static> {
         AccessFields {
@@ -1009,6 +1067,8 @@ mod tests {
             sent: 1234,
             recv: 42,
             attempts: 2,
+            mtls: "-",
+            client_dn: None,
             user: Some("bob"),
             referer: Some("https://example.com/"),
             user_agent: Some("curl/8.0"),
@@ -1147,7 +1207,7 @@ mod tests {
             "203.0.113.7:52134 - bob \"GET /api/v1/items?page=2 HTTP/1.1\" 200 1234 \
              \"https://example.com/\" \"curl/8.0\" rid=0123456789abcdef listener=http \
              host=example.com hostmatch=name site=example.com location=/api \
-             upstream=api backend=10.0.0.2:8080 rt=0.123 ut=0.100 recv=42 attempts=2"
+             upstream=api backend=10.0.0.2:8080 rt=0.123 ut=0.100 recv=42 attempts=2 mtls=-"
         );
         assert!(!line.ends_with('\n'));
     }
@@ -1163,7 +1223,7 @@ mod tests {
         assert!(line.starts_with('['));
         assert!(line.contains("] 203.0.113.7:52134 - - \""));
         assert!(line.contains("\"-\" \"-\" rid=0123456789abcdef listener=http"));
-        assert!(line.ends_with(" attempts=2 err=\"upstream timed out\""));
+        assert!(line.ends_with(" attempts=2 mtls=- err=\"upstream timed out\""));
     }
 
     #[test]
@@ -1237,7 +1297,7 @@ mod tests {
         assert_eq!(entry["err"], Value::Null);
         let time = want_str("time");
         chrono::DateTime::parse_from_rfc3339(time).expect("time is RFC 3339 with an offset");
-        assert_eq!(entry.len(), 24);
+        assert_eq!(entry.len(), 26);
 
         // The keys come out in the order the field table in `docs/04-features.md` lists them, not
         // in the order a `Map` sorts them into, so the line read left to right matches the table an

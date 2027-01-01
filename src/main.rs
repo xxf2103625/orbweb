@@ -77,7 +77,9 @@ use crate::reload::{
     upgrade_sock_exposure, upgrade_source,
 };
 use crate::router::SiteTable;
-use crate::tls::{AlpnPicker, CertPair, CertStore, Origin, SniSelector, install_site_certs};
+use crate::tls::{
+    AlpnPicker, CertPair, CertStore, Origin, SniSelector, apply_client_auth, install_site_certs,
+};
 
 const DEFAULT_CONFIG: &str = "conf/orbweb.yaml";
 
@@ -1162,10 +1164,36 @@ fn tls_listener(
         Arc::clone(&store),
         Arc::clone(&pair),
         Arc::clone(&alpn),
+        tls.client_auth,
     )))
     .map_err(|e| format!("listen {id}: tls settings: {e}"))?;
     if tls.h2 {
         settings.enable_h2();
+    }
+    // Client certificates, asked for on the handshake rather than on the request: the answer lives
+    // on the connection, so one h2 connection carries one identity for all its streams.
+    //
+    // `client_auth` is the switch and `client_ca` is what it verifies against: a bundle staged next
+    // to `client_auth: off` changes nothing on the wire, which is the rollout order (lay the file
+    // down first, then turn the mode on).
+    //
+    // A resumed handshake would not ask again -- that is the bypass nginx's `ssl_verify_client`
+    // documentation warns about -- and this listener cannot offer resumption: the ticket count is
+    // set to zero below (nothing to hand out on TLS 1.3), and openssl leaves a server's session
+    // cache off unless somebody turns it on, so there is no session id to resume either. Verified
+    // end to end in `tmp/mtls_check.sh`, which reconnects twice.
+    if !tls.client_auth.is_off() {
+        let Some(ca) = &tls.client_ca else {
+            // `Config::validate` rejects this; the only way here is a `TlsConfig` built in code.
+            return Err(format!(
+                "listen {id}: `tls.client_auth: {}` needs `tls.client_ca`",
+                match tls.client_auth {
+                    crate::config::ClientAuth::Required => "required",
+                    _ => "optional",
+                }
+            ));
+        };
+        apply_client_auth(id, &mut settings, ca, tls.client_auth)?;
     }
     // No session tickets. openssl encrypts them with a key it invents when the `SSL_CTX` is built,
     // and nothing carries that key to the next process, so every ticket issued before an upgrade is
@@ -1363,32 +1391,63 @@ mod upgrade_launch_tests {
 mod tls_listener_tests {
     use super::*;
 
+    /// A listener's cert, key, and a bundle it could accept client certificates from -- whatever
+    /// `tls_listener` needs to be handed so it can be built at all.
+    fn pem_dir(tag: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("orbweb-{}-{}-{nonce}", tag, std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the probe directory");
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let params = rcgen::CertificateParams::new(vec![format!("{tag}.test")]).expect("params");
+        let cert = params.self_signed(&key).expect("a self-signed certificate");
+        std::fs::write(dir.join("cert.pem"), cert.pem()).expect("the certificate");
+        std::fs::write(dir.join("key.pem"), key.serialize_pem()).expect("the key");
+        // A self-signed certificate stands in for a client CA here: these tests read the policy off
+        // the acceptor, they do not complete a handshake with it.
+        let ca_key = rcgen::KeyPair::generate().expect("a ca key");
+        let ca_params =
+            rcgen::CertificateParams::new(vec!["client-ca.test".to_string()]).expect("ca params");
+        let ca = ca_params
+            .self_signed(&ca_key)
+            .expect("a self-signed ca certificate");
+        std::fs::write(dir.join("client-ca.pem"), ca.pem()).expect("the ca certificate");
+        dir
+    }
+
+    fn settings_for(dir: &std::path::Path, auth: crate::config::ClientAuth) -> TlsSettings {
+        tls_listener(
+            "web",
+            &TlsConfig {
+                cert: dir.join("cert.pem"),
+                key: dir.join("key.pem"),
+                h2: true,
+                client_ca: Some(dir.join("client-ca.pem")),
+                client_auth: auth,
+            },
+            Arc::new(CertStore::empty()),
+            Arc::new(tlsalpn::Answers::default()),
+        )
+        .expect("the listener's TLS settings")
+    }
+
     /// The knob above has to survive every refactor of this function: a rebuilt `TlsSettings` that
     /// forgets it hands out tickets again, and the failure it prevents is invisible in the access
     /// log (the request never exists) -- it only shows up as a visitor needing three tries at the
     /// login form after a deploy.
     #[test]
     fn a_tls_listener_issues_no_session_tickets() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("orbweb-tickets-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("the probe directory");
-        let key = rcgen::KeyPair::generate().expect("a key");
-        let params =
-            rcgen::CertificateParams::new(vec!["tickets.test".to_string()]).expect("params");
-        let cert = params.self_signed(&key).expect("a self-signed certificate");
-        std::fs::write(dir.join("cert.pem"), cert.pem()).expect("the certificate");
-        std::fs::write(dir.join("key.pem"), key.serialize_pem()).expect("the key");
-
+        let dir = pem_dir("tickets");
         let settings = tls_listener(
             "web",
             &TlsConfig {
                 cert: dir.join("cert.pem"),
                 key: dir.join("key.pem"),
                 h2: true,
+                ..Default::default()
             },
             Arc::new(CertStore::empty()),
             Arc::new(tlsalpn::Answers::default()),
@@ -1402,6 +1461,83 @@ mod tls_listener_tests {
         assert_eq!(
             left, 0,
             "tickets off means the context offers none, got {left}"
+        );
+    }
+
+    /// The three modes are two openssl bits, and those bits are the feature: `optional` asks and
+    /// forgives, `required` asks and insists. They are read off the context because the way this
+    /// breaks in a refactor is a listener that quietly stops demanding certificates -- every request
+    /// still answers 200, and the only witness is a handshake log nobody reads.
+    #[test]
+    fn the_client_certificate_modes_land_on_the_verify_bits() {
+        use crate::config::ClientAuth;
+        let dir = pem_dir("clientauth");
+        let mode = |auth| {
+            let settings = settings_for(&dir, auth);
+            // `SSL_CTX_get_verify_mode` answers with the raw bits, which is what openssl will act on.
+            let bits = unsafe { openssl_sys::SSL_CTX_get_verify_mode(settings.as_ptr()) };
+            drop(settings);
+            bits
+        };
+        let peer = openssl_sys::SSL_VERIFY_PEER;
+        let must = openssl_sys::SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+
+        let off = mode(ClientAuth::Off);
+        assert_eq!(
+            off & peer,
+            0,
+            "`off` must not send a CertificateRequest at all, got {off:#x}"
+        );
+
+        let optional = mode(ClientAuth::Optional);
+        assert_ne!(
+            optional & peer,
+            0,
+            "`optional` must ask, which is SSL_VERIFY_PEER"
+        );
+        assert_eq!(
+            optional & must,
+            0,
+            "`optional` must forgive a client that sends nothing"
+        );
+
+        let required = mode(ClientAuth::Required);
+        assert_ne!(required & peer, 0, "`required` must ask");
+        assert_ne!(
+            required & must,
+            0,
+            "`required` must end the handshake when nothing arrives"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bundle that is not a bundle has to be a start-up error with the file's name in it, not a
+    /// handshake that fails for every client -- the second shape is a down endpoint nobody can
+    /// explain from the access log, because no request ever reaches it.
+    #[test]
+    fn a_client_ca_the_acceptor_cannot_read_is_an_error_about_that_file() {
+        use crate::config::ClientAuth;
+        let dir = pem_dir("badca");
+        std::fs::write(dir.join("client-ca.pem"), "not a certificate\n").expect("the junk file");
+        let errors = match tls_listener(
+            "web",
+            &TlsConfig {
+                cert: dir.join("cert.pem"),
+                key: dir.join("key.pem"),
+                h2: true,
+                client_ca: Some(dir.join("client-ca.pem")),
+                client_auth: ClientAuth::Required,
+            },
+            Arc::new(CertStore::empty()),
+            Arc::new(tlsalpn::Answers::default()),
+        ) {
+            Ok(_) => panic!("junk in tls.client_ca must not build a listener"),
+            Err(e) => e,
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            errors.contains("client-ca.pem") && errors.contains("client_ca"),
+            "the error has to name the file and the key: {errors}"
         );
     }
 }

@@ -38,6 +38,7 @@ use crate::pool::{InflightGuard, UpstreamView};
 use crate::reload::{ReloadableTable, RuntimeGeneration};
 use crate::router::{Location, NameMatch, Site, normalize_host};
 use crate::staticfile::{self, Decision, FileMeta, Range, RangeOutcome, RequestInfo, StaticSite};
+use crate::tls::ClientTls;
 
 /// The token in `/.well-known/acme-challenge/<token>`, if this is that path.
 ///
@@ -1206,6 +1207,47 @@ impl ProxyHttp for Orbweb {
                 ),
             }
         }
+        // The client certificate is orbweb's to report. Whatever arrived under these two names is
+        // dropped first, then ours goes out -- so this is not gated on `proxy_headers` (an operator
+        // who turned on `client_auth` asked for the identity, and the IP is a different question),
+        // nor on there being a certificate: a client that sent none has to clear the forged copy out
+        // of the way too, and gets `X-SSL-Client-Verify: NONE` to say so.
+        if let Some(cert) = client_tls(session) {
+            // `HeaderName` for the removal (it matches case-insensitively and was parsed once), text
+            // for the insert (pingora lowercases a name outside its titled table, and an origin that
+            // reads these should keep seeing the spelling nginx uses).
+            upstream_request.remove_header(&header::HeaderName::from_static("x-ssl-client-dn"));
+            upstream_request.remove_header(&header::HeaderName::from_static("x-ssl-client-verify"));
+            match cert.subject() {
+                Some(dn) => match HeaderValue::from_str(dn) {
+                    Ok(value) => {
+                        upstream_request.insert_header(CLIENT_DN_HEADER, value).ok();
+                        upstream_request
+                            .insert_header(
+                                CLIENT_VERIFY_HEADER,
+                                HeaderValue::from_static("SUCCESS"),
+                            )
+                            .ok();
+                    }
+                    // A subject is only forwarded when it fits a header value. openssl's RFC 2253
+                    // bundle escapes control bytes (a `\n` in a commonName included) and anything
+                    // above ASCII, so a name printed by [`crate::tls::subject_line`] fits, and this
+                    // branch is not expected to run: it is here because the bytes come from a
+                    // certificate the client chose, and checking costs one pass. If it ever does
+                    // fire, the access line still carries the subject -- the identity is lost to the
+                    // backend and not to the operator.
+                    Err(e) => log::warn!(
+                        "client certificate subject cannot be forwarded as a header value ({e}); \
+                         the subject is {dn:?}"
+                    ),
+                },
+                None => {
+                    upstream_request
+                        .insert_header(CLIENT_VERIFY_HEADER, HeaderValue::from_static("NONE"))
+                        .ok();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1773,6 +1815,7 @@ impl ProxyHttp for Orbweb {
             .map(|b| b.addr.to_string())
             .unwrap_or_else(|| "-".into());
         let err = error.map(|e| e.to_string());
+        let cert = client_tls(session);
         let fields = AccessFields {
             rid: ctx.rid,
             listener: &self.listen_id,
@@ -1801,6 +1844,8 @@ impl ProxyHttp for Orbweb {
             recv: session.as_downstream().body_bytes_read() as u64,
             attempts: ctx.attempts,
             user: ctx.user.as_deref(),
+            mtls: cert.map(ClientTls::state).unwrap_or("-"),
+            client_dn: cert.and_then(ClientTls::subject),
             referer: opt_str(header(http::header::REFERER)),
             user_agent: opt_str(header(http::header::USER_AGENT)),
             err: err.as_deref(),
@@ -2229,6 +2274,29 @@ fn is_tls(session: &Session) -> bool {
         .digest()
         .and_then(|d| d.ssl_digest.as_ref())
         .is_some()
+}
+
+/// The two names orbweb owns when a listener asks for client certificates.
+///
+/// Owned means inbound copies are dropped before ours go out: a backend that reads
+/// `X-SSL-Client-DN` as an identity must not be able to be handed one the client typed.
+const CLIENT_DN_HEADER: &str = "X-SSL-Client-DN";
+const CLIENT_VERIFY_HEADER: &str = "X-SSL-Client-Verify";
+
+/// What the connection under this request says about a client certificate.
+///
+/// `None` means the listener never asked ([`crate::config::ClientAuth::Off`]); the report is filed
+/// on the connection at the end of the handshake by
+/// [`crate::tls::SniSelector::handshake_complete_callback`], so every stream of a multiplexed h2
+/// connection reads the same one.
+fn client_tls(session: &Session) -> Option<&ClientTls> {
+    session
+        .as_downstream()
+        .digest()?
+        .ssl_digest
+        .as_ref()?
+        .extension
+        .get::<ClientTls>()
 }
 
 /// Serve a `return` rule without touching an upstream.

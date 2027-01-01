@@ -133,6 +133,11 @@ class Handler(BaseHTTPRequestHandler):
                 # invisible to every lookup above, all of which match case-insensitively.
                 "names": list(self.headers.keys()),
                 "xa": self.headers.get("X-Alpha"),
+                # What the front said about a client certificate (`tmp/mtls_check.sh`). The values
+                # are the point: a header the proxy strips and rewrites must arrive once, with the
+                # proxy's value, not the one the client typed.
+                "ssl_dn": self.headers.get("X-SSL-Client-DN"),
+                "ssl_vfy": self.headers.get("X-SSL-Client-Verify"),
                 "upgrade": self.headers.get("Upgrade"),
             }
             if args.get("echo_body"):

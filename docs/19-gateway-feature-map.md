@@ -28,7 +28,7 @@
 | ACME 客户端 | ✓ 三种验证 + 热替换 | ✓ 默认全自动 | ✓ | ⚙ certbot | ⚙ cert-manager | ⚙ `crt-store` |
 | 内置 ACME **服务端** | **✗** | ✓ | ✗ | ✗ | ✗ | ✗ |
 | OCSP 装订 | **✗ 已定不做** | ✓ 自动 + 吊销自动换证 | ✓ | ✓ `ssl_stapling` | ✓ | ✓ `ocsp-update` |
-| **下游 mTLS** | **✗** | ✓ 四档 | ✓ + `passTLSClientCert` | ✓ `ssl_verify_client` | ✓ | ✓ |
+| **下游 mTLS** | ✓ 三档(2027-01-01) | ✓ 四档 | ✓ + `passTLSClientCert` | ✓ `ssl_verify_client` | ✓ | ✓ |
 | Basic / Digest | ✓ basic | ✓ 强制哈希密码 | ✓ + Digest | ✓ | ✓ | ✓ |
 | JWT / OIDC / OAuth2 | **✗** | ⚙ caddy-security | 💰 Hub | 💰 Plus | ✓ `jwt_authn`/`oauth2` | 💰 |
 | **forward-auth** | **✗** | ✓ `forward_auth` | ✓ `forwardAuth` | ✓ `auth_request` | ✓ `ext_authz` | ✓ |
@@ -54,7 +54,7 @@
 | 插件体系 | **✗**(编译进二进制) | ✓ 编译期模块 | ✓ Yaegi Go + WASM | ⚙ 模块 / njs | ✓ Lua + WASM + `ext_proc` | ⚙ |
 | k8s CRD / Gateway API | **✗(定位如此)** | ⚙ | ✓ | ⚙ | ✓ 原生 | ⚙ |
 
-orbweb 一列里「✗」的反证位置:`Cargo.lock` 里 `quinn`/`h3`/`quiche` 计数 0 与 [04-features.md](04-features.md)「没有 HTTP/3」;`error_page` 机制不存在(`src/config.rs` 顶部注释明写);CORS 只在 `web/vite.config.ts` 的开发代理里;OpenTelemetry 无依赖;`verify_client` 一类符号全仓没有;PROXY protocol 在 [04-features.md](04-features.md)「哪些 nginx 的洞与我们无关」里列为没有;OCSP 装订是**拍板过的不做** —— Let's Encrypt 2025-08-06 关掉 OCSP 服务、之后签发的证书里连 OCSP URL 都不写,没有可装订的答案(口径在 TODO「待决策」的 OCSP 那一行)。
+orbweb 一列里「✗」的反证位置:`Cargo.lock` 里 `quinn`/`h3`/`quiche` 计数 0 与 [04-features.md](04-features.md)「没有 HTTP/3」;`error_page` 机制不存在(`src/config.rs` 顶部注释明写);CORS 只在 `web/vite.config.ts` 的开发代理里;OpenTelemetry 无依赖;PROXY protocol 在 [04-features.md](04-features.md)「哪些 nginx 的洞与我们无关」里列为没有;OCSP 装订是**拍板过的不做** —— Let's Encrypt 2025-08-06 关掉 OCSP 服务、之后签发的证书里连 OCSP URL 都不写,没有可装订的答案(口径在 TODO「待决策」的 OCSP 那一行)。
 
 ## 二、阵营边界:同一件事,谁开源谁付费
 
@@ -96,7 +96,7 @@ orbweb 的 `ai_proxy` 现在是:单个 `base_url` + 上游 key 从环境变量�
 
 | 优先级 | 缺什么 | 证据与理由 | 落点 | 成本 |
 | --- | --- | --- | --- | --- |
-| **P0** | **下游 mTLS** | 六家全有(见矩阵);内网/设备侧最常用 | **不用动 vendor**:`TlsSettings` 是 `DerefMut<SslAcceptorBuilder>`(`vendor/pingora-core/src/listeners/tls/boringssl_openssl/mod.rs`),`set_verify` + `set_client_ca_file` 直接可用。键 `listen[].tls.client_ca` + `client_auth: request\|require\|require_and_verify`(照 Caddy 四档),DN 送进请求头与访问行 | 小 |
+| ~~P0~~ **已做** | **下游 mTLS** | 六家全有(见矩阵);内网/设备侧最常用 | 落地成 `listen[].tls.client_ca` + `client_auth: off\|optional\|required`(`src/tls.rs::apply_client_auth`,**没动 vendor** —— `TlsSettings` 是 `DerefMut<SslAcceptorBuilder>`)。subject 走 `handshake_complete_callback` 存进 `SslDigest::extension`,请求层读出来写 `X-SSL-Client-DN`/`X-SSL-Client-Verify` 与访问行 `mtls=`/`mdn=`。语义与 [04-features.md](04-features.md)「客户端证书(mTLS)」一致;比 Caddy 少两档的理由写在那一节 | —— |
 | **P0** | **forward-auth** | 六家全有;Kong 反而把它做成付费(`request-callout`)。一次外部子请求换掉整个认证生态(OIDC/OAuth2/OPA 都交给专门服务),与「不引 DB、不做控制面」一致 | location 级 `auth_request: {url, headers?, body?}`;口径照 Traefik:2xx 放行,否则原样透传鉴权服务的响应;超时借现有 `read_timeout` | 小-中 |
 | **P1** | **CORS** | Kong/APISIX/KrakenD/Envoy 都当基本盘,只有 nginx 要手拼 | `location.cors: {origins, methods, headers, credentials, max_age}`,`OPTIONS` 直接 204 不回源 | 小 |
 | **P1** | **熔断(错误率开闸 + 半开)** | Traefik/APISIX/KrakenD CE/Envoy 开源都给了,只有 Kong 收费;orbweb 现在只有「按次失败冷却」(`fail_timeout`/`fall`/`rise`) | 复用 `src/limits.rs` 的分片计数;半开探测、低样本误触发、响应已发送、不可重放请求的边界要先定(15 的「故障处理」已列) | 中 |
@@ -125,7 +125,7 @@ Caddy 的 circuit breaker 与 mirror 是否核心内置;Traefik Proxy(非 Hub)�
 
 ## 八、来源
 
-- Caddy:[功能总表](https://caddyserver.com/features) · [Caddyfile 指令与顺序](https://caddyserver.com/docs/caddyfile/directives) · [模块页的 Non-standard 标记](https://caddyserver.com/docs/modules) · [核心缺限流的 issue #7351](https://github.com/caddyserver/caddy/issues/7351) · [caddy-ratelimit](https://github.com/mholt/caddy-ratelimit)
+- Caddy:[功能总表](https://caddyserver.com/features) · [Caddyfile 指令与顺序](https://caddyserver.com/docs/caddyfile/directives) · [`tls` 的 `client_auth` 四档(request / require / verify_if_given / require_and_verify)](https://caddyserver.com/docs/caddyfile/directives/tls) · [模块页的 Non-standard 标记](https://caddyserver.com/docs/modules) · [核心缺限流的 issue #7351](https://github.com/caddyserver/caddy/issues/7351) · [caddy-ratelimit](https://github.com/mholt/caddy-ratelimit)
 - Traefik:[v3 中间件总览](https://doc.traefik.io/traefik/v3.7/middlewares/http/overview/) · [Hub 功能矩阵](https://doc.traefik.io/traefik-hub) · [forwardAuth](https://doc.traefik.io/traefik/reference/routing-configuration/http/middlewares/forwardauth) · [circuitBreaker](https://doc.traefik.io/traefik/v3.7/reference/routing-configuration/http/middlewares/circuitbreaker)
 - nginx:[ngx_http_v3_module](https://nginx.org/en/docs/http/ngx_http_v3_module.html) · [Plus 主动健康检查](https://docs.nginx.com/nginx/admin-guide/load-balancer/http-health-check) · [1.29.6/7 开源 sticky](https://blog.nginx.org/blog/nginx-oss-1-29-6-and-1-29-7-open-sourced-session-persistence-multipath-tcp-and-more) · [Plus JWT](https://docs.nginx.com/nginx/admin-guide/security-controls/configuring-jwt-authentication) · [Plus OTel 模块](https://docs.nginx.com/nginx/admin-guide/dynamic-modules/opentelemetry)
 - Envoy / Envoy Gateway:[HTTP filter 清单](https://gateway.envoyproxy.io/latest/api/extension_types) · [全局限流](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/other_features/global_rate_limiting) · [RBAC](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/rbac_filter) · [自适应并发](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/adaptive_concurrency_filter) · [HTTP/3 与 BoringSSL 约束](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/http/http3) · [升级与 Extended CONNECT](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/http/upgrades)

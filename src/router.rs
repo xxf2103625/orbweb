@@ -1303,7 +1303,7 @@ mod tests {
             tls: tls.then(|| crate::config::TlsConfig {
                 cert: "c.crt".into(),
                 key: "c.key".into(),
-                h2: true,
+                ..Default::default()
             }),
             ..Default::default()
         };

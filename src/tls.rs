@@ -19,6 +19,7 @@
 //! site's certificate while `openssl s_client` with its own defaults saw the right one: the wrong
 //! answer depended on the client's signature algorithms, not on the name it asked for.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -38,10 +39,12 @@ use openssl::x509::{X509, X509Ref};
 // is what the `openssl` feature of pingora is built on.
 use openssl::ssl::{AlpnError, select_next_proto};
 use pingora::listeners::TlsAccept;
+use pingora::listeners::tls::TlsSettings;
 use pingora::protocols::tls::TlsRef;
 use pingora::tls::ext::{ssl_add_chain_cert, ssl_use_certificate, ssl_use_private_key};
+use pingora::tls::ssl::SslVerifyMode;
 
-use crate::config::{Config, SiteConfig};
+use crate::config::{ClientAuth, Config, SiteConfig};
 use crate::router::normalize_host;
 use crate::tlsalpn::{self, Answers};
 
@@ -610,6 +613,115 @@ fn pick_from(map: &CertMap, host: &str) -> Pick {
     }
 }
 
+/// What a finished handshake says about the client's own certificate.
+///
+/// Filed on the connection by [`SniSelector::handshake_complete_callback`] -- pingora keeps whatever
+/// that callback returns in `SslDigest::extension` -- and read back per request, which is the right
+/// shape: the certificate belongs to the connection, so every request on a multiplexed h2 connection
+/// answers with the same one.
+pub enum ClientTls {
+    /// The endpoint asked and this client sent nothing.
+    NoCertificate,
+    /// A certificate that chains to the listener's `client_ca`, carrying its subject in RFC 2253
+    /// form (`CN=bot,O=lab`) -- the form nginx prints as `$ssl_client_s_dn`.
+    Accepted(String),
+}
+
+impl ClientTls {
+    /// The word for the access line's `mtls=` column.
+    pub fn state(&self) -> &'static str {
+        match self {
+            ClientTls::NoCertificate => "none",
+            ClientTls::Accepted(_) => "ok",
+        }
+    }
+
+    pub fn subject(&self) -> Option<&str> {
+        match self {
+            ClientTls::NoCertificate => None,
+            ClientTls::Accepted(subject) => Some(subject.as_str()),
+        }
+    }
+}
+
+/// Put a listener's client-certificate policy on its acceptor.
+///
+/// Four separate openssl knobs: the trust store the chain is built against (`set_ca_file`), the CA
+/// names sent in the `CertificateRequest` (`add_client_ca`), the verify mode, and the signature
+/// algorithms the request offers ([`CLIENT_SIGALGS`]). Only the third differs between `optional` and
+/// `required`, which is why a client that sends a certificate this listener cannot verify dies in
+/// both modes while a client that sends none survives one of them.
+pub fn apply_client_auth(
+    listen: &str,
+    settings: &mut TlsSettings,
+    bundle: &Path,
+    auth: ClientAuth,
+) -> Result<(), String> {
+    let at = |what: &str, e: &ErrorStack| {
+        format!(
+            "listen {listen}: tls.client_ca {} {what}: {}",
+            bundle.display(),
+            summarize(e)
+        )
+    };
+    let pem = fs::read(bundle)
+        .map_err(|e| format!("listen {listen}: tls.client_ca {}: {e}", bundle.display()))?;
+    let certs = X509::stack_from_pem(&pem).map_err(|e| at("is not a PEM bundle", &e))?;
+    if certs.is_empty() {
+        return Err(format!(
+            "listen {listen}: tls.client_ca {} holds no certificate",
+            bundle.display()
+        ));
+    }
+    // The store openssl verifies *peers* against. Nothing here touches the listener's own chain:
+    // this acceptor never verifies a server certificate, it presents one.
+    settings
+        .set_ca_file(bundle)
+        .map_err(|e| at("cannot be loaded", &e))?;
+    // Without these names a client holding several client certificates -- a browser with a smart
+    // card, an SDK with a per-service bundle -- has nothing to choose against and may answer with
+    // one this listener cannot verify. nginx sends the list for the same reason.
+    for cert in &certs {
+        settings
+            .add_client_ca(cert)
+            .map_err(|e| at("cannot be added", &e))?;
+    }
+    let mut mode = SslVerifyMode::PEER;
+    if matches!(auth, ClientAuth::Required) {
+        mode |= SslVerifyMode::FAIL_IF_NO_PEER_CERT;
+    }
+    settings.set_verify(mode);
+    set_client_sigalgs(listen, settings)?;
+    Ok(())
+}
+
+/// The signatures a listener that asks for certificates will accept, and therefore the list it
+/// writes into its `CertificateRequest`.
+const CLIENT_SIGALGS: &str = "RSA+SHA256:RSA+SHA384:RSA+SHA512:RSA-PSS+SHA256:RSA-PSS+SHA384:\
+                              RSA-PSS+SHA512:ECDSA+SHA256:ECDSA+SHA384:ECDSA+SHA512:ED25519";
+
+fn set_client_sigalgs(listen: &str, settings: &mut TlsSettings) -> Result<(), String> {
+    // A default openssl 4.x request carries its whole table -- measured 33 entries, the last twelve
+    // SLH-DSA -- and LibreSSL caps a signature-algorithm list at 32 entries: a longer one is answered
+    // with `decode_error`, so the connection dies inside the handshake and no HTTP is ever spoken. The
+    // client that hits this is the `curl` macOS ships, whose TLS stack is LibreSSL
+    // (libressl/portable#1446; the same failure seen from the client side in
+    // egao1980/http-server-protocol#91). `openssl s_server` sends 21 entries of the same table, which
+    // is why the reference server and this listener did not behave alike until this function existed.
+    //
+    // The list above is what every client of the last decade offers. Post-quantum client certificates
+    // are deliberately out: nothing issues them, and putting them back would break the clients named
+    // above. Only a listener that asks has one -- an `off` listener sends no request at all, so its
+    // own handshake keeps openssl's table.
+    settings.set_sigalgs_list(CLIENT_SIGALGS).map_err(|e| {
+        format!(
+            "listen {listen}: the client signature list `{CLIENT_SIGALGS}` was refused: {}",
+            summarize(&e)
+        )
+    })?;
+    Ok(())
+}
+
 /// The handshake callback: give this connection the one certificate it asked for.
 ///
 /// Registered on every TLS listener, whether or not anything has been issued yet: with an empty
@@ -622,6 +734,9 @@ pub struct SniSelector {
     own: Arc<CertPair>,
     /// Names a TLS-ALPN-01 validation is waiting on, which outrank the store for this handshake.
     alpn: Arc<Answers>,
+    /// Whether this listener asks for a client certificate at all; the verify mode itself is on the
+    /// acceptor ([`apply_client_auth`]), and this only decides whether a report is worth filing.
+    client_auth: ClientAuth,
 }
 
 impl SniSelector {
@@ -630,12 +745,14 @@ impl SniSelector {
         store: Arc<CertStore>,
         own: Arc<CertPair>,
         alpn: Arc<Answers>,
+        client_auth: ClientAuth,
     ) -> SniSelector {
         SniSelector {
             store,
             listen,
             own,
             alpn,
+            client_auth,
         }
     }
 }
@@ -709,6 +826,117 @@ impl TlsAccept for SniSelector {
             );
         }
     }
+
+    /// File the client-certificate answer on the connection so the request layer can read it.
+    ///
+    /// Returning `None` for a listener that never asks keeps the common path allocation-free: this
+    /// runs once per handshake on every TLS listener.
+    async fn handshake_complete_callback(
+        &self,
+        ssl: &TlsRef,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        if self.client_auth.is_off() {
+            return None;
+        }
+        let Some(cert) = ssl.peer_certificate() else {
+            return Some(Arc::new(ClientTls::NoCertificate));
+        };
+        // `SSL_VERIFY_PEER` is on the acceptor whenever `client_auth` is not `off`, so openssl has
+        // already refused a chain it did not like: arriving here with a certificate means it
+        // verified. The result is read anyway -- a mode that ever stopped aborting would otherwise
+        // start logging unverified subjects as `ok` with nothing to show for it. `X509_V_OK` is 0.
+        let verified = ssl.verify_result();
+        if verified.as_raw() != 0 {
+            log::error!(
+                "listen {}: a client certificate reached the request layer unverified ({}); it is \
+                 not reported as an identity",
+                self.listen,
+                verified.error_string()
+            );
+            return Some(Arc::new(ClientTls::NoCertificate));
+        }
+        let Some(subject) = subject_line(cert.subject_name()) else {
+            log::error!(
+                "listen {}: a client certificate's subject could not be printed as RFC 2253; the \
+                 request goes on with no identity rather than a made-up one",
+                self.listen
+            );
+            return Some(Arc::new(ClientTls::NoCertificate));
+        };
+        Some(Arc::new(ClientTls::Accepted(subject)))
+    }
+}
+
+/// The subject as one line, `CN=bot,O=lab` -- RFC 2253 order (most specific first), which is what
+/// nginx's `$ssl_client_s_dn` prints and what a backend splits on.
+///
+/// Printed by openssl itself (`X509_NAME_print_ex` with `XN_FLAG_RFC2253`, into a memory BIO) rather
+/// than assembled from the entries: the flag bundle is what decides the escaping of `,+"\<>;`, the
+/// `\XX` form for control and non-ASCII bytes, and the DER dump for an unknown OID, and a hand-rolled
+/// version of that would differ from nginx in the cases nobody thinks about. One consequence worth
+/// knowing: `ASN1_STRFLGS_ESC_MSB` is part of the bundle, so a name in a non-Latin script comes out
+/// as `\E4\B8\AD...` -- pure ASCII, and therefore always a legal header value.
+///
+/// `None` only when openssl refuses to print the name at all, which is a broken certificate rather
+/// than a broken client.
+fn subject_line(name: &openssl::x509::X509NameRef) -> Option<String> {
+    use foreign_types::ForeignTypeRef;
+    use std::ffi::{c_int, c_uint, c_ulong, c_void};
+    // `openssl-sys` binds the BIO calls and the name type but not this printer, and it carries no
+    // `XN_FLAG_*` macros either; the `openssl` wrapper keeps its BIO module private. So the two
+    // missing pieces are declared here, the same move as `SSL_set_cert_cb` in the hook-order test.
+    // The wrapper's own printing (`Display` on an owned `X509Name`) uses openssl's one-line flags,
+    // which print long field names: `commonName=bot`.
+    unsafe extern "C" {
+        fn X509_NAME_print_ex(
+            out: *mut openssl_sys::BIO,
+            nm: *const openssl_sys::X509_NAME,
+            indent: c_uint,
+            flags: c_ulong,
+        ) -> c_int;
+    }
+    // openssl's own composition, spelled out because bindgen drops the macro. The binary statically
+    // links the openssl `openssl-src` builds (4.1.0 here); the values below are from that family's
+    // headers -- `asn1.h` 413-488, `x509.h` 327-360, read off a 4.0.3 install -- and have been the
+    // layout since 1.1.0 (the pre-1.1 low-bit layout returns -1, which the unit test catches):
+    //   ASN1_STRFLGS_RFC2253 = ESC_2253 1 | ESC_CTRL 2 | ESC_MSB 4 | UTF8_CONVERT 0x10
+    //                          | DUMP_UNKNOWN 0x100 | DUMP_DER 0x200
+    //   XN_FLAG_SEP_COMMA_PLUS (1 << 16) | XN_FLAG_DN_REV (1 << 20) | XN_FLAG_FN_SN 0
+    //   XN_FLAG_DUMP_UNKNOWN_FIELDS (1 << 24)
+    // Getting this wrong is not a crash: openssl prints a different line or refuses with -1, so the
+    // unit test on this function is what checks the arithmetic.
+    const XN_FLAG_RFC2253: c_ulong =
+        (1 | 2 | 4 | 0x10 | 0x100 | 0x200) | (1 << 16) | (1 << 20) | (1 << 24);
+
+    let bio = unsafe { openssl_sys::BIO_new(openssl_sys::BIO_s_mem()) };
+    if bio.is_null() {
+        return None;
+    }
+    let written = unsafe { X509_NAME_print_ex(bio, name.as_ptr(), 0, XN_FLAG_RFC2253) };
+    let mut bytes = Vec::new();
+    if written >= 0 {
+        let mut chunk = [0u8; 256];
+        loop {
+            let read = unsafe {
+                openssl_sys::BIO_read(
+                    bio,
+                    chunk.as_mut_ptr().cast::<c_void>(),
+                    chunk.len() as c_int,
+                )
+            };
+            if read <= 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read as usize]);
+        }
+    }
+    unsafe { openssl_sys::BIO_free_all(bio) };
+    if written < 0 || (bytes.is_empty() && name.entries().next().is_some()) {
+        return None;
+    }
+    // Lossy in theory only: RFC 2253 printing is ASCII by construction, because `ESC_MSB` in the
+    // bundle turns every byte above 0x7F into `\XX`.
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Whether ALPN has already settled on something other than the TLS-ALPN-01 token. See
@@ -829,6 +1057,31 @@ mod tests {
     use super::*;
     use openssl::ssl::SslVersion;
     use std::path::PathBuf;
+
+    /// The subject string is a wire value three times over: the `X-SSL-Client-DN` header, the
+    /// `mdn=`/`client_dn` log field, and whatever a backend splits on. openssl's RFC 2253 flags are
+    /// the contract, because that bundle is what nginx's `$ssl_client_s_dn` prints -- and assembling
+    /// the line out of the entries instead of printing it gave `commonName=bot`: the same name, wrong
+    /// text, and nothing in a unit test would have noticed.
+    #[test]
+    fn a_subject_prints_the_way_nginx_prints_it() {
+        use openssl::x509::X509NameBuilder;
+        let dn = |fields: &[(&str, &str)]| {
+            let mut name = X509NameBuilder::new().expect("name");
+            for (key, value) in fields {
+                name.append_entry_by_text(key, value).expect("entry");
+            }
+            let built = name.build();
+            subject_line(&built).expect("the name prints")
+        };
+        // Most specific first with short field names, whatever order the certificate lists them in.
+        assert_eq!(dn(&[("O", "lab"), ("CN", "bot")]), "CN=bot,O=lab");
+        // A comma inside a value is escaped rather than left to break the next reader's split.
+        assert_eq!(dn(&[("CN", "a,b")]), r"CN=a\,b");
+        // And a value outside ASCII arrives as `\XX` escapes, which is why the header guard in
+        // `proxy` can insist on header bytes without ever dropping an identity.
+        assert_eq!(dn(&[("CN", "中")]), r"CN=\E4\B8\AD");
+    }
 
     /// A throwaway self-signed pair, as ACME would have filed it.
     fn pair(cn: &str, days: u32) -> CertPair {
@@ -1523,6 +1776,7 @@ mod tests {
             store,
             own,
             Arc::new(Answers::default()),
+            ClientAuth::Off,
         ));
         let acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())
             .expect("mozilla intermediate")

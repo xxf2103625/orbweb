@@ -46,6 +46,13 @@ instant-acme = { version = "0.8.6", default-features = false, features = ["hyper
 # the same crate for the CSR its `Order::finalize` would have built.
 rcgen = "0.14"
 openssl = "0.10"
+# Two places reach past the `openssl` wrapper onto a raw pointer because the wrapper has no binding
+# for them: a client certificate's subject is printed with `X509_NAME_print_ex` (`tls::subject_line`),
+# and the TLS hook-order test registers the certificate callback the way pingora does
+# (`SSL_set_cert_cb`). Both crates are already in the tree through `openssl`, so this declares them,
+# it does not add a compile unit.
+foreign-types = "0.3"
+openssl-sys = "0.9"
 mimalloc = "0.1"
 # The management page compresses its own assets: that response is axum's and never reaches
 # pingora's outbound compression path. Both crates are already in the tree through pingora, so
@@ -60,12 +67,6 @@ time = "0.3"
 # Decoders that insist a coded body is a *closed* stream, which `curl --compressed` does not: the
 # brotli check in `proxy` is worth nothing without one. Already in the tree through pingora.
 zstd = "0.14"
-# The TLS hook-order test registers the certificate callback the way pingora does -- `SSL_set_cert_cb`
-# on a raw pointer -- because the `openssl` wrapper has no safe binding for it. Both of these are
-# already in the tree through `openssl`.
-foreign-types = "0.3"
-openssl-sys = "0.9"
-
 # The downstream transport hooks are not exposed by Pingora 0.9.1. The patch also logs what nginx
 # logs at `info`: a peer that never finished the TLS handshake, or chose h2 and closed before the
 # preface, is a scanner rather than a server fault, so `services::listening` and `apps` write it at

@@ -709,6 +709,12 @@ pub struct TlsConfig {
     pub cert: PathBuf,
     pub key: PathBuf,
     pub h2: bool,
+    /// PEM bundle of the certificates that may vouch for a **client** certificate. Required when
+    /// [`ClientAuth`] is not [`ClientAuth::Off`]; it is both the trust store openssl verifies the
+    /// chain against and the list of CA names sent in the `CertificateRequest`.
+    pub client_ca: Option<PathBuf>,
+    /// Whether this endpoint asks the client for a certificate.
+    pub client_auth: ClientAuth,
 }
 
 impl Default for TlsConfig {
@@ -717,7 +723,39 @@ impl Default for TlsConfig {
             cert: PathBuf::new(),
             key: PathBuf::new(),
             h2: true,
+            client_ca: None,
+            client_auth: ClientAuth::default(),
         }
+    }
+}
+
+/// How a TLS endpoint treats client certificates -- the two nginx modes with their names, plus
+/// `off`, which is what every listener had before this key existed.
+///
+/// There is deliberately no equivalent of nginx's `optional_no_ca`. That mode exists to let a
+/// certificate through unverified so its subject can still be read, and orbweb reads the subject
+/// into `X-SSL-Client-DN` -- a header a backend reads as an identity. Forwarding a subject nobody
+/// vouched for hands the backend an identity the client chose, which is worse than not offering
+/// the header at all. An operator who really wants unverified subjects can put the peer's own
+/// certificate in `client_ca`: that is a decision written down in a file, with a name that says
+/// what it trusts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAuth {
+    /// No `CertificateRequest`; a client certificate is neither asked for nor read.
+    #[default]
+    Off,
+    /// Ask (`SSL_VERIFY_PEER`). A certificate that arrives must chain to `client_ca`; one that does
+    /// not ends the handshake. A client that sends nothing is served anyway -- nginx's `optional`.
+    Optional,
+    /// A certificate is mandatory and must chain to `client_ca`
+    /// (`SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT`) -- nginx's `on`.
+    Required,
+}
+
+impl ClientAuth {
+    pub fn is_off(self) -> bool {
+        matches!(self, ClientAuth::Off)
     }
 }
 
@@ -1679,6 +1717,9 @@ impl Config {
                     if let Some(tls) = &mut l.tls {
                         tls.cert = absolutize(&tls.cert, Some(&dir));
                         tls.key = absolutize(&tls.key, Some(&dir));
+                        if let Some(ca) = &mut tls.client_ca {
+                            *ca = absolutize(ca, Some(&dir));
+                        }
                     }
                     out.listen.push(l);
                 }
@@ -2095,6 +2136,31 @@ impl Config {
                             p.display()
                         ));
                     }
+                }
+                // Asking for a client certificate without saying who may vouch for one is not a
+                // mode anyone means: `client_auth` verifies whatever arrives, so with no trust
+                // store every certificate fails and every handshake dies -- better to name the
+                // missing file now than to look for it in a handshake log.
+                match (&tls.client_ca, tls.client_auth) {
+                    (None, auth) if !auth.is_off() => err(format!(
+                        "listen `{}`: `tls.client_auth: {}` needs `tls.client_ca` -- the bundle is \
+                         both what the chain is verified against and the CA names sent in the \
+                         CertificateRequest",
+                        or_unknown(&l.id),
+                        match auth {
+                            ClientAuth::Required => "required",
+                            _ => "optional",
+                        }
+                    )),
+                    (Some(p), _) if !p.exists() => err(format!(
+                        "listen `{}`: tls client_ca file not found: {}",
+                        or_unknown(&l.id),
+                        p.display()
+                    )),
+                    // A bundle written next to `client_auth: off` is inert, and staging the file
+                    // before turning the mode on is how an operator rolls this out -- nginx's
+                    // `ssl_client_certificate` alone is the same state. Nothing to say about it.
+                    _ => {}
                 }
             }
             for entry in &l.real_ip_from {
@@ -4359,5 +4425,125 @@ sites:
             !named("tls-h2"),
             "TLS + h2 是协商出来的,不是预置知识,不该吃这条告警: {warnings:#?}"
         );
+    }
+
+    /// `listen[].tls.client_auth` 的两条口径:要客户端证书就必须说要信谁(没有 trust store,每一个
+    /// 握手都验不过,而现场看到的是「全站握手失败」,访问行里一条都查不到);反过来写了 bundle 却把
+    /// 模式留在 `off` 是一份谁都不会想要的哑配置,值得单独点一句。
+    #[test]
+    fn 要客户端证书就得说要信谁() {
+        let dir = std::env::temp_dir().join(format!("orbweb-clientauth-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["cert.pem", "key.pem", "ca.pem"] {
+            fs::write(dir.join(name), "placeholder").unwrap();
+        }
+        let check = |tls_extra: &str| -> (Vec<String>, Vec<String>, Option<Config>) {
+            let yaml = format!(
+                r#"listen:
+  - id: web
+    addr: 127.0.0.1:8080
+    tls:
+      cert: {dir}/cert.pem
+      key: {dir}/key.pem
+{extra}
+sites:
+  - name: s
+    server_names: [s.test]
+    listen: [web]
+    locations:
+      - path: /
+        return: {{status: 200, body: ok}}
+"#,
+                dir = dir.display(),
+                extra = tls_extra
+            );
+            let entry = dir.join("orbweb.yaml");
+            fs::write(&entry, yaml).unwrap();
+            match Config::load(&entry) {
+                Ok(cfg) => {
+                    let Report { errors, warnings } = cfg.validate();
+                    (errors, warnings, Some(cfg))
+                }
+                Err(errors) => (errors, Vec::new(), None),
+            }
+        };
+
+        // 没 bundle:两种要证书的模式都必须是 error,并且点名那一把键。
+        for mode in ["optional", "required"] {
+            let (errors, _, _) = check(&format!("      client_auth: {mode}\n"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains("client_auth") && e.contains("client_ca")),
+                "`client_auth: {mode}` 少了 bundle 必须报错并点名两把键: {errors:#?}"
+            );
+        }
+
+        // 有 bundle:两档都过,而且解析成对应的那一档。
+        for (mode, want) in [
+            ("optional", ClientAuth::Optional),
+            ("required", ClientAuth::Required),
+        ] {
+            let (errors, warnings, cfg) = check(&format!(
+                "      client_auth: {mode}\n      client_ca: {}/ca.pem\n",
+                dir.display()
+            ));
+            assert!(
+                errors.is_empty(),
+                "{mode} 带 bundle 不该有 error: {errors:#?}"
+            );
+            assert!(
+                warnings.is_empty(),
+                "{mode} 带 bundle 不该有 warn: {warnings:#?}"
+            );
+            let loaded = cfg.expect("配置要能读出来");
+            let tls = loaded.listen[0].tls.as_ref().unwrap();
+            assert_eq!(tls.client_auth, want, "`client_auth: {mode}` 读错了档");
+        }
+
+        // 缺文件:点名文件,而不是等握手现场去发现。
+        let (errors, _, _) = check(&format!(
+            "      client_auth: required\n      client_ca: {}/gone.pem\n",
+            dir.display()
+        ));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("client_ca") && e.contains("gone.pem")),
+            "bundle 缺文件要点名文件: {errors:#?}"
+        );
+
+        // 写了 bundle 但模式是 off:什么都不发生,也不吭声 —— 先把文件铺好、再开模式是这条功能的
+        // 上线顺序,nginx 的 `ssl_client_certificate` 单独写也是同一个状态。
+        let (errors, warnings, cfg) =
+            check(&format!("      client_ca: {}/ca.pem\n", dir.display()));
+        assert!(errors.is_empty(), "这一格不该拦启动: {errors:#?}");
+        assert!(warnings.is_empty(), "哑配置不值得一条告警: {warnings:#?}");
+        assert_eq!(
+            cfg.expect("配置要能读出来").listen[0]
+                .tls
+                .as_ref()
+                .unwrap()
+                .client_auth,
+            ClientAuth::Off,
+            "bundle 本身不该改档"
+        );
+
+        // 不写这两格 = 与这个键存在之前一字不差。
+        let (errors, warnings, cfg) = check("");
+        assert!(
+            errors.is_empty() && warnings.is_empty(),
+            "{errors:#?} {warnings:#?}"
+        );
+        assert_eq!(
+            cfg.expect("配置要能读出来").listen[0]
+                .tls
+                .as_ref()
+                .unwrap()
+                .client_auth,
+            ClientAuth::Off,
+            "默认必须是 off"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

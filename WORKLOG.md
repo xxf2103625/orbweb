@@ -1577,3 +1577,20 @@ TODO 里那条「要先定『每连接的头内存预算』那个数」卡在没
 - **三处最容易看错的边界**(钉进文档,别再口头说错):Caddy 的「企业级限流」不在核心,模块页列在 Non-standard、实现是 `mholt/caddy-ratelimit`,核心 issue #7351 就是在求内置;nginx 的缺口一大半在 Plus,但 **sticky cookie 已随 1.29.6/7 开源**;Traefik 的 JWT/OIDC/LDAP/API key/OPA/Coraza WAF/分布式限流/HTTP 缓存在 Hub,不在开源版。
 - **影响 P3 的一条新事实**:Pingora 官方特性页只列「Http 1.x and Http 2」,HTTP/3 不是本层能补的;而 Kong 在官方安全公告里明写「不支持 HTTP/3 或 QUIC」,APISIX 的 HTTP/3 只有下行且标 experimental —— 这一格在 API 网关阵营里不孤立。
 - **本轮无代码改动**,未跑 cargo 检查(纯文档)。
+
+## 6.162 下游 mTLS 落地,顺带撞出 LibreSSL 的 32 项签名表上限
+
+TODO 里 P0 第一条。落点照原来的判断:`TlsSettings` 是 `DerefMut<SslAcceptorBuilder>`,**没动 vendor**。
+
+- **键**:`listen[].tls.client_ca`(路径,按「写它的那个文件」解析,与 `tls.cert` 同一条规则)+ `client_auth: off|optional|required`(默认 `off`)。非 `off` 而没写 `client_ca` 是 error(等于每张证书都验不过);写在 `off` 的口上是惰性的 —— 先把文件铺好、下次 reload 再开模式,不吭声。**没有** nginx 的 `optional_no_ca`,也**没有** Caddy 的 `request`/`require` 两档:同一条理由,未验链的 subject 会变成后端当作身份的 `X-SSL-Client-DN`,把客户端自己填的身份递给后端比不给更糟。
+- **身份怎么走到请求层**:`SniSelector::handshake_complete_callback` 里读 `peer_certificate()` + `verify_result()`,存进 `SslDigest::extension`(pingora 收任意 `Any`);请求层在 `proxy_upstream_request` 读出来写 `X-SSL-Client-DN` / `X-SSL-Client-Verify`,入站同名头**先删再写**,不受 `proxy_headers` 影响。访问行加 `mtls=` / `mdn=`,JSON 加 `mtls` / `client_dn`(24 → 26 键)。`mtls=` 没有 `fail` 这一格:验不过的证书由 openssl 结束握手,那一发不成为请求。
+- **subject 的写法换了一次**。第一版手拼 `entry.object().to_string()`,出来是 `commonName=bot,organizationName=lab` —— wrapper 的 `ObjectId: Display` 用长名,而文档与 nginx `$ssl_client_s_dn` 的口径是 RFC 2253。现在交给 openssl 打:`X509_NAME_print_ex` + `XN_FLAG_RFC2253`。两个坑:① `openssl` wrapper 的 `bio` 模块是私有的、`openssl-sys` 既没绑这个打印函数也没带 `XN_FLAG_*` 宏,所以函数与 flag 值都在本地声明(`foreign-types` / `openssl-sys` 因此从 dev 依赖挪到正常依赖);② 我第一版按 pre-1.1 的老位值算 flag(`SEP_COMMA_PLUS=1`、`DN_REV=8`),链进来的 openssl 4.1.0 直接返回 `-1`。新增的单元测试把三条钉住:短名 + 最具体在前、值里的逗号转义、`中` 打成 `\E4\B8\AD`(所以 DN 恒为 ASCII,`X-SSL-Client-DN` 的 header 校验只是保险,不是常路)。
+- **撞到的真 bug**:macOS 自带 `curl`(LibreSSL 3.3.6)对 `optional`/`required` 口一律 `tlsv1 alert decode error`,`off` 口一切正常,`--tls-max 1.2` 又正常。用 `openssl s_client -msg` 把两边的 CertificateRequest 逐字节对出来:
+
+  | 服务端(同一台机、同一个客户端) | CertificateRequest 里的签名算法 |
+  | --- | --- |
+  | `openssl s_server -Verify 1` | 21 项 |
+  | orbweb(用 openssl 默认表) | **33 项**,末尾 12 项是 SLH-DSA(`0x0911`–`0x091c`) |
+
+  LibreSSL 对签名算法表有 **32 项硬上限**,超了就 `decode_error`,连接死在握手里、一个字节 HTTP 都不发([libressl/portable#1446](https://github.com/libressl/portable/issues/1446);同一件事在 ClientHello 侧是 [libressl/portable#1453](https://github.com/libressl/portable/issues/1453) 与 [openssl/openssl#33967](https://github.com/openssl/openssl/issues/33967),客户端侧复现 [egao1980/http-server-protocol#91](https://github.com/egao1980/http-server-protocol/issues/91))。TLS 1.2 不带这张表,所以只有 TLS 1.3 中招。修法:`tls::set_client_sigalgs` **只在会发 CertificateRequest 的口上**声明 10 项(RSA / RSA-PSS / ECDSA × SHA-256/384/512 + ED25519),`off` 口照旧用默认表;后量子客户端证书故意不收(现在没有 CA 签这种客户端证)。
+- **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **452 passed / 0 failed**(macOS);`tmp/mtls_check.sh` **26 项断言全绿**;`tmp/m2_check.sh` **338 passed / 0 failed**(这两个头没碰坏反代与访问行)。**没跑**:Linux 容器复跑、部署机 —— LibreSSL 那条只在 macOS 上量得到。

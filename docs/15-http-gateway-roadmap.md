@@ -19,7 +19,7 @@ Nginx 开源版、NGINX Plus、OpenResty 或外部控制面也能实现许多流
 | P1 | 灰度/蓝绿发布 | 现有后端权重只能在同一 upstream 内分配;增加预配置 upstream 间的条件和比例分流、版本指标、人工回滚 | 同一可信身份稳定落版本;权重变更可审计、回滚;在途请求和长连接遵循明确规则 |
 | P1 | 上游韧性 | 在现有主动/被动健康检查、重试和 `least_conn` 上增加并发上限、重试预算、排空及可选慢启动/熔断 | 故障时重试不放大成风暴;不可重放或非幂等请求不被随意重试;默认行为兼容现有配置 |
 | P1 | OpenAI 兼容 AI API 代理 | 用简洁配置指定 Base URL 和凭据,转发普通与 SSE 流式请求;详见 [14-ai-api-proxy.md](14-ai-api-proxy.md) | 路径和错误透传、客户端鉴权、密钥隔离、流式断开及不默认重试 |
-| P1 | 下游 mTLS | 同类网关(Caddy/Traefik/nginx/Envoy/HAProxy/APISIX/KrakenD)全有,是功能矩阵里最扎眼的空格;pingora 的 `TlsSettings` 可 `DerefMut` 到 `SslAcceptorBuilder`,不用动 vendor。新增 `listen[].tls.client_ca` 与 `client_auth: request\|require\|require_and_verify` | 三档语义分开验;客户端 DN 进请求头与访问行;不配 `client_ca` 时行为与现在一字不差 |
+| 已实现 | 下游 mTLS | **已落**(2027-01-01)。`listen[].tls.client_ca` + `client_auth: off\|optional\|required`,subject 走 `handshake_complete_callback` 存进 `SslDigest::extension`,请求层写 `X-SSL-Client-DN`/`X-SSL-Client-Verify`,访问行加 `mtls=`/`mdn=`。比 Caddy 少两档(不做「要证书但不验链」)与不做 nginx 的 `optional_no_ca`,理由同一条;`tmp/mtls_check.sh` 26 项断言。语义见 [04-features.md](04-features.md)「客户端证书(mTLS)」 | 三档语义分开验;客户端 DN 进请求头与访问行;不配 `client_ca` 时行为与现在一字不差 |
 | P1 | 边缘鉴权与 CORS | 一次外部子请求(`auth_request`)换掉 OIDC/OAuth2/OPA 整个生态,与「不引 DB、不做控制面」一致;CORS 预检直接 204 不回源 | 鉴权超时与失败策略明确、凭据不外泄;2xx 放行,否则原样透传鉴权服务的响应;CORS 的 `credentials` 与通配 origin 不得同时成立 |
 | P1 | MCP 代理 | 开源侧(KrakenD CE、Tyk CE)只做到「代理 + 鉴权 + 可观测」,现有 `ai_proxy` 的骨架已经对得上 | HTTP 与 SSE 两种传输都要转;客户端 key 白名单与上游 key 隔离沿用 AI 代理那一套 |
 | P2 | 服务发现和多实例管理 | 在现有后端列表动态替换上增加可选发现和排空;多实例逐台分发配置并显示生效状态 | 明确 DNS 失效、空列表、保留旧地址时限、分批发布和回滚;不得声称跨实例原子生效 |

@@ -644,6 +644,38 @@ htpasswd 在**启动与 reload 时**读进内存,所以 `orbweb reload` 也会�
 
 401/403/429 这些「还没选 location 就拒掉」的响应**不带**该 location 的 `response_headers`。
 
+## 客户端证书(mTLS)
+
+只有 TLS 口能问客户端要证书,所以这两把键在 `listen[].tls` 上,不在站点上:一个口的握手发生在「这是哪个站点」之前。
+
+```yaml
+listen:
+  - id: internal
+    addr: "127.0.0.1:8443"
+    tls:
+      cert: certs/internal.crt
+      key: certs/internal.key
+      client_ca: certs/client-ca.pem    # 谁可以给客户端证书作保
+      client_auth: required             # off | optional | required
+```
+
+三档的差别只有 openssl 的两个位:
+
+| `client_auth` | 发 `CertificateRequest` | 客户端不给证书 | 客户端给了证书 |
+| --- | --- | --- | --- |
+| `off`(默认) | 不发 | 正常服务 | —— 不看,也不验 |
+| `optional` | 发(`SSL_VERIFY_PEER`) | 正常服务,访问行 `mtls=none` | **必须验链通过** |
+| `required` | 发(`SSL_VERIFY_PEER \| SSL_VERIFY_FAIL_IF_NO_PEER_CERT`) | 握手失败 | **必须验链通过** |
+
+- **验链失败不会变成一个请求。** openssl 在握手阶段就结束了连接,所以访问行里没有这一发,`mtls=` 也就没有 `fail` 这一格 —— 现场要看 error log(`SSL routines` 那句里带着原因),或者数 `GET /status` 的握手失败。这一条与 nginx 一致。
+- **`client_ca` 是两个东西**:验链的 trust store,以及 `CertificateRequest` 里发出去的那串 CA 名字。后者决定「我手里三张证,该出示哪张」,少了它,握着多张客户端证书的一方只能瞎猜。
+- **没有 nginx 的 `optional_no_ca`。** 那一档的用途是「放一个不验的证书过去,好读它的 subject」,而 orbweb 把 subject 转成 `X-SSL-Client-DN` 交给后端当身份 —— 把一份客户端自己填的身份递给后端,比不给这个头更糟。真要收下一张来历不明的证,把那张证自己写进 `client_ca`:那是一个写在文件里、名字说明了信谁的决定。
+- **`X-SSL-Client-DN` 与 `X-SSL-Client-Verify` 归 orbweb 所有。** 只要这个口在问客户端要证书,入站的两份同名头**先删掉**再写我们这份(所以它不受 `proxy_headers` 开关影响:开了 `client_auth` 就是要这个身份,而客户端地址是另一件事)。客户端没给证书时只发 `X-SSL-Client-Verify: NONE`,让后端能分清「没问」与「问了没给」—— 后者是 `off` 的口,两个头都不发。subject 用 openssl 的 RFC 2253 打印(和 nginx `$ssl_client_s_dn` 同一套 flag):最具体的字段在前、短字段名(`CN=bot,O=lab`),值里的 `,+"\<>;`、控制字节(包括换行)都转义,非 ASCII 字节写成 `\E4\B8\AD` 这样的 `\XX` —— 所以它一定是合法的 header 值。真遇到写不进 header 的值(不该发生)会 warn 一句,访问行里的 `mdn=` 仍然带着那个 subject。
+- **只收十种签名。** 问客户端要证书时,`CertificateRequest` 里会写「我接受哪些签名」。链进来的 openssl 4.1 默认会塞 33 项(末尾十二项是 SLH-DSA),而 **LibreSSL 对签名算法表有个 32 项的硬上限**:超了直接回 `decode_error`,连接死在握手里,一个字节 HTTP 都不会发 —— 撞上它的是 macOS 自带的 `curl`(TLS 栈是 LibreSSL,见 [libressl/portable#1446](https://github.com/libressl/portable/issues/1446)、[egao1980/http-server-protocol#91](https://github.com/egao1980/http-server-protocol/issues/91))。所以这个口自己声明一份:RSA / RSA-PSS / ECDSA × SHA-256/384/512,加 ED25519,共十项。后量子客户端证书是**故意不收**的(现在没有 CA 在签这种客户端证书;真要收,得把这份表加宽,并等客户端追上来)。`client_auth: off` 的口不发这个请求,它自己的握手照旧用 openssl 的默认表。
+- **一条连接一个身份。** 证书是连接上的东西,h2 上多路复用的每条流读到的都是同一份,所以「同一连接的不同请求换身份」这件事在这里不存在。
+- **会话复用绕不过这道门。** 复用的握手确实不再问一次,但这个口给不出可复用的会话:`server` 侧 `set_num_tickets(0)`(TLS 1.3 没有票可发),而 openssl 默认不替服务端开 session cache(没有 id 可复用)。`tmp/mtls_check.sh` 里连打两次连接验的是这一条。
+- 静态站点同样记 `mtls=` / `mdn=`(日志与握手无关),只是没有后端可转那两个头。
+
 ## WebSocket 与其它 `Upgrade` 隧道
 
 没有开关:请求带 `Connection: Upgrade` + `Upgrade: <协议>`,后端回 **101**,orbweb 之后把这条连接双向原样搬过去。
@@ -847,7 +879,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 ### text 格式
 
 ```text
-[2026-12-23 10:11:12 +0800] 203.0.113.7:52413 - alice "GET /a?b=1 HTTP/1.1" 200 1043 "https://ref/" "curl/8.9" rid=0123456789abcdef listener=web host=app.example.com hostmatch=name site=app location=/api upstream=app backend=10.0.0.11:8080 rt=0.014 ut=0.011 recv=17 attempts=1
+[2026-12-23 10:11:12 +0800] 203.0.113.7:52413 - alice "GET /a?b=1 HTTP/1.1" 200 1043 "https://ref/" "curl/8.9" rid=0123456789abcdef listener=web host=app.example.com hostmatch=name site=app location=/api upstream=app backend=10.0.0.11:8080 rt=0.014 ut=0.011 recv=17 attempts=1 mtls=-
 ```
 
 **时间在最前面,而且写成 `2026-12-23 10:11:12 +0800`**,这两处是这一行偏离 nginx `combined` 的地方:JSON 格式的第一个键也是 `time`(RFC 3339,同样是年月日在前),两种格式同一个口径;而日志文件是按时间读、`tail`、`sort` 的,时间打头之后 `cut -d' ' -f1-3` 和裸 `sort` 都不用先算字段位置,月份名也不用去查那张只有英文的表。其余前段仍是 `combined` 的形状,后段是 `key=value` 尾巴:
@@ -875,13 +907,15 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `ut=` | 所有后端尝试累计的耗时,秒(包括没产生响应头的尝试) |
 | `recv=` | 客户端发来的 body 字节数 |
 | `attempts=` | 后端选择次数(含被 `next_upstream` 丢弃的重试),没走上游是 `0` |
+| `mtls=` | 这一发的**客户端证书**结果:`-` = 这个口根本不问(`listen[].tls.client_auth: off`,绝大多数流量都是这格);`none` = 问了、客户端没给;`ok` = 给了且验链通过。**没有 `fail` 这一格**:验不过的证书由 openssl 当场结束握手,那一发根本不会成为请求,现场只在 error log。见「客户端证书(mTLS)」 |
+| `mdn="…"` | **只在 `mtls=ok` 时出现**:那张证书的 subject,RFC 2253 一行(`CN=bot,O=lab`),即转给后端的 `X-SSL-Client-DN` 那一串。DN 里天然有逗号与空格,所以整值加引号并按上面那条规则转义 |
 | `err="…"` | 仅出错时出现,错误详情。方向写在最前(`Downstream` / `Upstream` / `Internal`);**`Downstream` 的错误不带「哪个后端」那层上下文**(`backend=` 字段本来就写着它,挂着反而像后端的毛病),`Upstream` 的带 `Peer: …` |
 
 引号字段与 `err` 的转义按 nginx:`"` `\` → `\"` `\\`,`CR`/`LF`/`TAB` → `\r` `\n` `\t`,其它 ASCII 控制字节 → `\xHH`。一行永远只有一个物理行。`key=value` 尾巴里的值同样转义,分隔符保持可见。
 
 ### JSON 格式
 
-一个对象,无缩进,固定 24 个键;可选字段缺失时是 `null`(每行形状一致,便于采集端建映射)。
+一个对象,无缩进,固定 26 个键;可选字段缺失时是 `null`(每行形状一致,便于采集端建映射)。
 
 | 键 | 类型 | 含义 |
 | --- | --- | --- |
@@ -905,6 +939,8 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `recv` | number | 收到的 body 字节数 |
 | `attempts` | number | 后端尝试次数 |
 | `user` | string\|null | Basic Auth 用户名 |
+| `mtls` | string | 客户端证书结果:`-` / `none` / `ok`(同文本格式 `mtls=`,那一格为什么没有 `fail` 也同) |
+| `client_dn` | string\|null | 那张证书的 subject(RFC 2253);没问、或问了没给,都是 `null` —— 采集端 `client_dn is null` 就是「这一发没有被证书认出来」 |
 | `referer` | string\|null | 请求头原值,空串当缺失 |
 | `user_agent` | string\|null | 请求头原值,空串当缺失 |
 | `err` | string\|null | 错误详情 |

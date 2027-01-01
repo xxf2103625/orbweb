@@ -95,6 +95,11 @@ listen:
       cert: certs/example.crt           # 这个口的证书链(按所在文件解析)
       key: certs/example.key            # 私钥
       h2: true                          # 是否协商 HTTP/2
+      # 下面两格是「问客户端要证书」:client_auth 是开关,client_ca 是拿谁去验链。
+      # off = 不发 CertificateRequest(默认);optional = 问了不强求,给了就必须验得过;
+      # required = 必须给,且要验得过。验不过的证书不会变成请求,openssl 当场结束握手。
+      client_ca: certs/client-ca.pem    # 可以给客户端证书作保的 CA(bundle);非 off 时必填
+      client_auth: off                  # off | optional | required
 
 upstreams:
   full-backend:
