@@ -1650,3 +1650,15 @@ TODO 里 P0 第二条。口径照 docs/19 那一行,但落地时改了三处设�
 - **一处口径是自己撞出来的**:`headers` 空表时原本会发一行空的 `Access-Control-Allow-Headers:`;现在两边都空就不发这一格。同一条断言钉住(`a_method_wildcard_mixed_with_a_list_and_an_empty_header_list_are_caught`)。
 - **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **476 passed / 0 failed**(新增 `src/cors.rs` 7 个单测,含字段全表覆盖那条 —— 新键同时进了 docs/03 的字段表和 `conf/full-example.yaml`,否则那条覆盖测试会红)。新夹具 `tmp/cors_check.sh`(已加 `!tmp/…` 白名单)**50 passed / 0 failed**:预检的六种答法、`basic_auth` 之后预检仍 204 而 401 上仍有 `Allow-Origin`、两个源各自 MISS 而同一源第二次才 HIT(缓存键的证据)、预检也吃限速、被封地址拿不到答话、五种坏配置在 `check` 里被拒。回归面跑了三套:`tmp/auth_check.sh` **67 passed / 0 failed**(闸的拒答那条路径)、`tmp/m2_check.sh` **338 checks passed / 0 failed**(基本认证与限速的既有断言,`None` → `location` 那处改动就在它们头上)、`tmp/metrics_check.sh` **61 checks passed / 0 failed**。
 - **没做**:`expose_headers`(要暴露后端响应头直接写 `response_headers`,不为跨源开第二条平行通道)、站点级 `cors` 继承(要整站就写在 `path: /` 上,与 `auth_request` 同一条理由)、非预检的 `OPTIONS` 仍回源(那是后端自己的事)。
+
+## 6.167 每后端那一族:组的平均数回答不了「组里哪一台」
+
+docs/15 那行 P0 的后一半:`orbweb_backend_duration_seconds{upstream,backend}`、`orbweb_backend_failures_total{upstream,backend,reason}`、`orbweb_backend_connections_total{upstream,backend,reused}`。记账点全落在既有的分支上,没新增系统调用也没新增分配。
+
+- **耗时记的是「这一次尝试」,不是整条请求。** `account_upstream_time` 本来就在成功与失败的各个出口上被调(五个调用点),它手里既有 `ctx.upstream_start` 也有 `ctx.backend`,所以每后端那一格就在它里面顺手记一笔。组上那一格仍是整条请求的总账,于是对账口径是硬的:**各后端 `_count` 之和 = 组上的 `_count`**,夹具里钉了这一条。
+- **`reason` 只有 `connect` 与 `status` 两档**,因为网关决定「不要这个后端」的地方只有这两处:`fail_to_connect`(连接或写失败)与 `response_filter` 里状态码命中 `next_upstream.statuses` 那一段(答话被丢、换下一台)。后端回了个客户端看得见的 500 不记在这里 —— 那是它在答话,不是它失败;把它算进来,这一族就再也不能用来判断「该不该摘这台」。
+- **`reused` 来自 pingora 的 `connected_to_upstream` 钩子**(`pingora-proxy-0.9.1/src/proxy_trait.rs:695`,`proxy_h1.rs:216` 与 `proxy_h2.rs:383` 各调一次),orbweb 以前没实现过它。`reused="false"` 一直涨说明到后端的 keepalive 没发生:要么上游连接池开小了,要么后端在关空闲连接 —— 两种都表现为回源变慢,而在组的指标上完全看不出来。
+- **`Arc<BackendMetrics>` 在建 `UpstreamView` 时按当时的后端集合一次性做好**(`pool.rs` 里一个 `BTreeMap<String, Arc<…>>` 加一个 `backend_metrics(&Backend)` 查找),而不是每个回源请求去注册表里 `get`:这一格每个请求都要摸一次,而注册表是一把全局锁。地址不在表里(域名后端换过地址)才落到注册表兜底,那条路本来就不是热路径;注册表同时负责把不再使用的地址按 `RETIRED_RETENTION` 老化掉,所以 DNS 翻脸不会让序列无限长。标签只有配置里的组名与地址,基数由配置限定,不随流量长。
+- **单测撞出一个真错**:`connection(reused)` 里写成 `usize::from(!reused)`,把新建与复用两档记反了。夹具那条「新建 + 复用 = 尝试数」的对账断言**看不见**这个错(两档加起来不变),是 `a_backend_keeps_its_own_time_failures_and_connections` 里按档位断言具体计数的那两条把它钉住的 —— 对账类断言守得住总量,守不住标签贴错。
+- **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **477 passed / 0 failed**(新增一个每后端的单测)。`tmp/metrics_check.sh` **66 passed / 0 failed**(新增 5 条:两边对账两条、两个后端各两格连接序列、`reused="true"` 有数、杀掉两台后端后 `reason="connect"` 涨到 3);回归 `tmp/auth_check.sh` **67/0**、`tmp/cors_check.sh` **50/0**、`tmp/m2_check.sh` **338 checks/0**。**没跑**:`clientsim/harness.sh` 全量与部署机实机(这一族不改任何对外行为,只多写计数)。
+- **没做**:追踪采样与导出(docs/15 那行验收重点的第三条)—— 现在全是 Prometheus 抓取式,没有 span,一次跨过几跳的请求在指标上仍是各段独立的计数。

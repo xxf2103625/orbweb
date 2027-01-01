@@ -586,6 +586,9 @@ impl GenerationSelector {
 pub struct UpstreamView {
     pub name: String,
     pub metrics: Arc<crate::metrics::UpstreamMetrics>,
+    /// 每个后端一格指标,建视图时按当时的后端集合建好。放在这里而不是每次请求去查全局注册表:
+    /// 这一格每个回源请求都要摸一次,而注册表是一把锁。
+    backend_metrics: BTreeMap<String, Arc<crate::metrics::BackendMetrics>>,
     group: Arc<UpstreamGroup>,
     backends: Arc<BTreeSet<Backend>>,
     selector: GenerationSelector,
@@ -617,9 +620,18 @@ impl UpstreamView {
                 }
             }
         }
+        // 地址的写法与 `/status`、`orbweb_backend_healthy` 用的是同一个 `Display`,三处对得上。
+        let backend_metrics: BTreeMap<String, Arc<crate::metrics::BackendMetrics>> = backends
+            .iter()
+            .map(|backend| {
+                let addr = backend.addr.to_string();
+                (addr.clone(), crate::metrics::backend(&group.name, &addr))
+            })
+            .collect();
         let view = Arc::new(Self {
             name: group.name.clone(),
             metrics: Arc::clone(&group.metrics),
+            backend_metrics,
             group: Arc::clone(&group),
             backends: Arc::new(backends),
             selector,
@@ -643,6 +655,16 @@ impl UpstreamView {
                     && self.group.passive.available(backend, &self.opts.passive)
             },
         )
+    }
+
+    /// 这个后端的指标。地址不在表里(名字型后端集合换过地址)才走注册表兜底 —— 那条路上多一次
+    /// 加锁,但它本来就不是热路径。
+    pub fn backend_metrics(&self, backend: &Backend) -> Arc<crate::metrics::BackendMetrics> {
+        let addr = backend.addr.to_string();
+        self.backend_metrics
+            .get(&addr)
+            .map(Arc::clone)
+            .unwrap_or_else(|| crate::metrics::backend(&self.name, &addr))
     }
 
     pub fn select_any(&self, key: &[u8]) -> Option<Backend> {

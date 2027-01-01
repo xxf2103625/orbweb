@@ -1507,6 +1507,9 @@ impl ProxyHttp for Orbweb {
                     // nginx counts this against `max_fails`: a backend that keeps answering
                     // 502 belongs out of rotation, not marked healthy.
                     group.note_failure(backend);
+                    group
+                        .backend_metrics(backend)
+                        .failure(crate::metrics::BackendFailure::Status);
                 }
                 let mut e = Error::new_up(HTTPStatus(status));
                 e.set_retry(true);
@@ -1730,6 +1733,25 @@ impl ProxyHttp for Orbweb {
         ))
     }
 
+    /// 连接是新建的还是从池里拿的。这一格回答的是「到后端的 keepalive 到底有没有发生」:
+    /// `reused="false"` 一直在涨,要么池子开小了,要么后端在关空闲连接 —— 两种都表现为回源变慢,
+    /// 而在组的指标上看不出来。
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        reused: bool,
+        _peer: &HttpPeer,
+        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+        #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
+        _digest: Option<&pingora::protocols::Digest>,
+        ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        if let (Some(group), Some(backend)) = (&ctx.group, &ctx.backend) {
+            group.backend_metrics(backend).connection(reused);
+        }
+        Ok(())
+    }
+
     /// Count connect failures and cap retries at the upstream's `retries`.
     fn fail_to_connect(
         &self,
@@ -1741,6 +1763,9 @@ impl ProxyHttp for Orbweb {
         account_upstream_time(ctx);
         if let (Some(group), Some(backend)) = (&ctx.group, &ctx.backend) {
             group.note_failure(backend);
+            group
+                .backend_metrics(backend)
+                .failure(crate::metrics::BackendFailure::Connect);
         }
         let budget = ctx.group.as_ref().map(|g| g.options().retries).unwrap_or(0);
         // The fallback pick is a backend that was just rejected: retrying it repeats the same
@@ -2969,10 +2994,16 @@ fn request_target(session: &Session) -> String {
 /// while two backends timed out sends the operator to the wrong layer.
 fn account_upstream_time(ctx: &mut Ctx) {
     if let Some(start) = ctx.upstream_start.take() {
-        let elapsed = start.elapsed().as_micros();
+        let elapsed = start.elapsed();
+        let micros = elapsed.as_micros();
         match &mut ctx.upstream_us {
-            Some(total) => *total += elapsed,
-            None => ctx.upstream_us = Some(elapsed),
+            Some(total) => *total += micros,
+            None => ctx.upstream_us = Some(micros),
+        }
+        // 每后端那一格:组的平均数回答不了「组里哪一台在慢」。记的是**这一次尝试**的用时,不是
+        // 整条请求的 —— 转移过一次的请求会在两台后端上各留一笔。
+        if let (Some(group), Some(backend)) = (&ctx.group, &ctx.backend) {
+            group.backend_metrics(backend).record(elapsed.as_secs_f64());
         }
     }
 }

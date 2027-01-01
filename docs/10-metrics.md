@@ -19,6 +19,9 @@
 | `orbweb_upstream_duration_seconds` | histogram | `upstream` | `Ctx` 的上游耗时(选 peer 到读完) |
 | `orbweb_upstream_attempts_total` | counter | `upstream` | 每次回源尝试加一,大于请求数即发生过重试 |
 | `orbweb_backend_healthy` | gauge 0/1 | `upstream,backend` | 主动健康检查结论 且 未被 `passive:` 标记 |
+| `orbweb_backend_duration_seconds` | histogram | `upstream,backend` | **这一次尝试**的用时(把请求交给该后端到读到它的响应头)。转移过的请求会在两台后端上各留一笔,所以各后端计数之和 = `orbweb_upstream_duration_seconds_count` |
+| `orbweb_backend_failures_total` | counter | `upstream,backend,reason` | 网关决定不要这个后端的次数:`reason=connect`(连接或写失败,`fail_to_connect`)、`reason=status`(它的状态码命中 `next_upstream.statuses`,答话被丢掉换下一台)。后端回了个 500 而客户端看见了,**不记在这里** —— 那是它在答话,不是它失败 |
+| `orbweb_backend_connections_total` | counter | `upstream,backend,reused` | `reused="true"` 是从上游连接池拿的,`false` 是新开的。`false` 一直在涨说明到后端的 keepalive 没发生(池子开小了,或后端在关空闲连接) |
 | `orbweb_dns_backend_addresses` | gauge | `upstream` | 域名后端当前在用的地址数(一个名字解出几条 A/AAAA 就是几个后端);纯数字的池不报 |
 | `orbweb_dns_address_age_seconds` | gauge | `upstream` | 距上一次成功解析的秒数 —— 解析一直失败时 orbweb 照旧用旧地址,这一格说的是「还在用多久以前解出来的机器」 |
 | `orbweb_dns_failures_total` | counter | `upstream` | 每 60 s 一拍重新解析时失败的次数(失败就继续用上一批地址) |
@@ -43,6 +46,8 @@
 | `orbweb_log_open_files` | gauge | — | 写线程当前持有的访问日志文件数 |
 
 `unreachable` 是这一族里唯一该直接告警的一格:`deny` 涨是门在干活(有人没登录),`unreachable` 涨是鉴权服务联系不上而**每个访客都拿到 502**。`rate(orbweb_auth_request_total{verdict="unreachable"}[1m]) > 0` 就够,不必等状态码那一族把 502 混在一堆后端 5xx 里再发现。直方图是给「还没坏但在变慢」准备的:`histogram_quantile(0.99, …)` 爬到 `timeout:` 附近,`unreachable` 一定跟着起来,早一步就能换鉴权服务或放宽超时。一次都没问过鉴权服务的站点**整族不发**(与缓存那一族同一条理由:发零会被读成「有一道从不拒人的门」)。
+
+每后端那一族是给「组里哪一台」这个问题准备的:组的直方图只能说「服务在变慢」,`attempts` 之和只能说「重试过」,而半夜值班要的是名字。三格都在尝试结束时记,和组上的账一一对得上(`tmp/metrics_check.sh` 里有一条断言就是拿两边对账)。标签只有 `upstream`(配置里的组名)与 `backend`(配置里的地址,名字型后端则是解析出来的地址),基数由配置限定,不随流量长。
 
 命中率不单独设指标:Prometheus 侧用 `rate(orbweb_cache_responses_total{verdict="HIT"}[5m]) / rate(orbweb_cache_responses_total[5m])` 算,存两个 counter 就够,存「命中率」会在抓取间隔上出错。两边都加上 `{site="…"}` 就是那一个站点的命中率。一次缓存响应都没发出去的站点**根本不发这一族序列**(发了零会被读成「只会 MISS 的缓存」),所以那种站点上 `rate()` 是空,不是 0。
 
@@ -100,6 +105,7 @@
 - ✓ `limits.rate` 打满后 `orbweb_limit_rejected_total{kind="rate"}` 增加,`orbweb_rate_limit_keys` ≥ 1,`kind="concurrent"` 保持 0
 - ✓ `auth_request:` 的三种裁决各记一格、`orbweb_auth_request_duration_seconds_count` 跟着走,`tmp/auth_check.sh` 里三条断言(allow / deny / 把鉴权服务杀掉之后的 unreachable)钉住,见 [WORKLOG.md](../WORKLOG.md) 6.165
 - ✓ 两个后端 `orbweb_backend_healthy` 为 1;杀掉后端 → 指标转 0、`/readyz` 503 并点名该 upstream、`/healthz` 仍 200;恢复后回到 200
+- ✓ 每后端三族:各后端耗时计数之和等于组上的、新建 + 复用连接之和等于尝试数、两个后端各两格连接序列、`reused="true"` 有数(keepalive 真发生了)、杀掉后端后 `orbweb_backend_failures_total{reason="connect"}` 涨,见 [WORKLOG.md](../WORKLOG.md) 6.167
 - ✓ `orbweb_cert_expiry_days{domain=…}` 报出监听证书剩下的天数
 - ✓ `orbweb_config_version` 与 `/status` 一致;一次被拒的写让它不动并把 `last_apply_success` 打到 0,一次成功的写把它抬回 1 且版本 +1
 - ✓ `POST /reload` 不重置计数器;reload 新增的站点立刻有自己的序列

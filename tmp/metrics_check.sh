@@ -203,6 +203,25 @@ want "and timed once per request" \
   "$(( $(value_of 'orbweb_upstream_duration_seconds_count\{upstream="app-a"\}') - base_up_dur ))" \
   "$sent"
 
+# --- per backend --------------------------------------------------------------
+# 一次尝试只落在一个后端上,所以「各后端之和」必须等于组上的数;对不上就是有一次的尝试没记账
+# (或者记了两次)。这一族存在的理由就是回答「组里哪一台」,所以它必须能对回组的账。
+bsum() { # bsum METRIC -> 这个 upstream 各后端这一格的和
+  awk -v m="$1" 'index($0, m "{upstream=\"app-a\"") == 1 { n += $NF } END { print n + 0 }' <<< "$(scrape)"
+}
+want "每后端的耗时计数之和等于组上的" \
+  "$(bsum orbweb_backend_duration_seconds_count)" \
+  "$(value_of 'orbweb_upstream_duration_seconds_count\{upstream="app-a"\}')"
+want "新建与复用的连接之和等于尝试数" \
+  "$(bsum orbweb_backend_connections_total)" \
+  "$(value_of 'orbweb_upstream_attempts_total\{upstream="app-a"\}')"
+# 两个后端各两格(新建 / 复用),标签来自配置里的 servers,不是流量。
+want "两个后端各有一族序列" \
+  "$(scrape | grep -c '^orbweb_backend_connections_total{upstream=\"app-a\",backend=\"127.0.0.1:1912')" "4"
+reused=$(awk '/^orbweb_backend_connections_total\{upstream="app-a".*reused="true"\}/ { n += $NF } END { print n + 0 }' <<< "$(scrape)")
+[ "${reused:-0}" -ge 1 ] && ok "到后端的连接被复用了(reused=true 有 $reused 次)" \
+  || bad "到后端的连接被复用了(reused=true 有数)" "$reused"
+
 # A request that matched no site is counted too, under the name the access log gives it.
 req unknown.test / > /dev/null
 want 'a request that matched no site is counted under "-"' \
@@ -260,6 +279,10 @@ want "and stops being healthy" \
 want "/readyz goes down with the backends" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/readyz")" "503"
 has "and names the upstream that is empty" "$(curl -sS -m 5 "$ADMIN/readyz")" "app-a"
+# 「为什么转移」必须看得见:组的指标只有 attempts 之和,说不出是哪一台、为什么不要它。
+connect_fail=$(awk '/^orbweb_backend_failures_total\{upstream="app-a".*reason="connect"\}/ { n += $NF } END { print n + 0 }' <<< "$(scrape)")
+[ "${connect_fail:-0}" -ge 1 ] && ok "连不上记在 reason=connect 那一格($connect_fail)" \
+  || bad "连不上记在 reason=connect 那一格" "$connect_fail"
 want "/healthz stays up: a restart fixes nothing here" \
   "$(curl -sS -m 5 -o /dev/null -w '%{http_code}' "$ADMIN/healthz")" "200"
 

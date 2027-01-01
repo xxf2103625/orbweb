@@ -265,6 +265,69 @@ impl SiteMetrics {
     }
 }
 
+/// Why a backend was given up on for one request. Two values because those are the two places the
+/// gateway itself decides to stop trusting a backend: the connect/write failed, or its response
+/// status matched `next_upstream.statuses`. Everything else (a 500 the client was allowed to see)
+/// is the backend answering, not failing.
+#[derive(Debug, Clone, Copy)]
+pub enum BackendFailure {
+    Connect,
+    Status,
+}
+
+/// The failure reasons, fixed at compile time like every other label set here.
+pub const BACKEND_FAILURES: [&str; 2] = ["connect", "status"];
+
+/// Per-`upstreams:` entry, **per backend** series. The group-level numbers answer "is the service
+/// slow"; these answer the question an operator actually asks at 3am, which is *which* machine.
+///
+/// Labels are `upstream` (the configured group name) and `backend` (its address as configured, or
+/// as resolved for a name-based group) -- bounded by the config, never by traffic.
+#[derive(Debug, Default)]
+pub struct BackendMetrics {
+    pub upstream: String,
+    pub backend: String,
+    /// Time from handing the request over to this backend until its response header arrived.
+    duration: Histogram,
+    failures: [AtomicU64; BACKEND_FAILURES.len()],
+    /// [newly opened, taken from the pool]
+    connections: [AtomicU64; 2],
+}
+
+impl BackendMetrics {
+    /// One attempt against this backend finished (successfully or not): how long it took.
+    pub fn record(&self, seconds: f64) {
+        self.duration.observe(seconds);
+    }
+
+    pub fn failure(&self, kind: BackendFailure) {
+        let index = match kind {
+            BackendFailure::Connect => 0,
+            BackendFailure::Status => 1,
+        };
+        self.failures[index].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A connection for this request: either freshly opened or reused from the pool. The reuse
+    /// ratio is what tells an operator that keepalive to the backend is not actually happening
+    /// (a pool sized too small, or a backend that closes idle connections).
+    pub fn connection(&self, reused: bool) {
+        // 0 = 新建(`reused="false"`),1 = 复用 —— 与下面 render 里那两格的顺序一致。
+        self.connections[usize::from(reused)].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Per-backend series, keyed `upstream\u{1}backend`. Built once per backend when an upstream view
+/// is constructed (see [`crate::pool::UpstreamView::backend_metrics`]), so the request path only
+/// does a map lookup; the registry exists to age out addresses that stopped being used (a
+/// name-based backend set that lost a host keeps its counters for the retention window only).
+pub fn backend(upstream: &str, addr: &str) -> Arc<BackendMetrics> {
+    BACKENDS.get(&format!("{upstream}\u{1}{addr}"), |metrics| {
+        metrics.upstream = upstream.to_string();
+        metrics.backend = addr.to_string();
+    })
+}
+
 /// Per-`upstreams:` entry series.
 #[derive(Debug, Default)]
 pub struct UpstreamMetrics {
@@ -389,6 +452,7 @@ impl<T: Default> Registry<T> {
 static LISTENERS: Registry<ListenerMetrics> = Registry::new();
 static SITES: Registry<SiteMetrics> = Registry::new();
 static UPSTREAMS: Registry<UpstreamMetrics> = Registry::new();
+static BACKENDS: Registry<BackendMetrics> = Registry::new();
 
 /// Whether any verdict has been counted at all, which is what decides whether the
 /// `orbweb_cache_responses_total` family is published: a process with no cache configured would
@@ -711,6 +775,56 @@ pub fn render(snapshot: &Snapshot) -> String {
             );
         }
     }
+    // 每后端那一族。组的平均数回答不了「组里哪一台在慢」,而 `attempts` 之和回答不了「为什么转移」;
+    // 复用那一格回答的是「到后端的 keepalive 到底有没有发生」。
+    family(
+        &mut out,
+        "orbweb_backend_duration_seconds",
+        "histogram",
+        "Time from handing the request to a backend until its response header arrived, per attempt.",
+    );
+    family(
+        &mut out,
+        "orbweb_backend_failures_total",
+        "counter",
+        "Times a backend was given up on: `connect` (connect or write failed) or `status` (its status matched `next_upstream.statuses`).",
+    );
+    family(
+        &mut out,
+        "orbweb_backend_connections_total",
+        "counter",
+        "Connections used for this backend: `reused=\"true\"` came from the pool, `false` was newly opened.",
+    );
+    BACKENDS.visit(|metrics| {
+        let labels = format!(
+            "upstream=\"{}\",backend=\"{}\"",
+            escape(&metrics.upstream),
+            escape(&metrics.backend)
+        );
+        metrics
+            .duration
+            .write(&mut out, "orbweb_backend_duration_seconds", &labels);
+        for (index, reason) in BACKEND_FAILURES.iter().enumerate() {
+            sample(
+                &mut out,
+                "orbweb_backend_failures_total",
+                &format!("{labels},reason=\"{reason}\""),
+                metrics.failures[index].load(Ordering::Relaxed) as f64,
+            );
+        }
+        sample(
+            &mut out,
+            "orbweb_backend_connections_total",
+            &format!("{labels},reused=\"false\""),
+            metrics.connections[0].load(Ordering::Relaxed) as f64,
+        );
+        sample(
+            &mut out,
+            "orbweb_backend_connections_total",
+            &format!("{labels},reused=\"true\""),
+            metrics.connections[1].load(Ordering::Relaxed) as f64,
+        );
+    });
 
     if let Some(cache) = crate::cache::handle() {
         family(
@@ -1022,6 +1136,55 @@ mod tests {
         assert!(
             AUTH_SEEN.load(Ordering::Relaxed),
             "答过话就该把 family 打开"
+        );
+    }
+
+    #[test]
+    fn a_backend_keeps_its_own_time_failures_and_connections() {
+        let metrics = backend("acct-a", "127.0.0.1:18091");
+        metrics.record(0.02);
+        metrics.failure(BackendFailure::Connect);
+        metrics.failure(BackendFailure::Status);
+        metrics.failure(BackendFailure::Status);
+        metrics.connection(false);
+        metrics.connection(true);
+        metrics.connection(true);
+        // 视图里缓存的那一份与注册表里的是同一个对象:同一 (组, 地址) 再取一次不会另起一账。
+        assert!(Arc::ptr_eq(&metrics, &backend("acct-a", "127.0.0.1:18091")));
+        // 换一个组就是另一格,哪怕地址相同:同一台机器在两组里的账不能并到一起。
+        assert!(!Arc::ptr_eq(
+            &metrics,
+            &backend("acct-b", "127.0.0.1:18091")
+        ));
+        assert_eq!(
+            metrics.failures[0].load(Ordering::Relaxed),
+            1,
+            "connect 那一格"
+        );
+        assert_eq!(
+            metrics.failures[1].load(Ordering::Relaxed),
+            2,
+            "status 那一格"
+        );
+        assert_eq!(
+            metrics.connections[0].load(Ordering::Relaxed),
+            1,
+            "新建的连接"
+        );
+        assert_eq!(
+            metrics.connections[1].load(Ordering::Relaxed),
+            2,
+            "复用的连接"
+        );
+        let mut out = String::new();
+        metrics.duration.write(
+            &mut out,
+            "orbweb_backend_duration_seconds",
+            "upstream=\"acct-a\",backend=\"127.0.0.1:18091\"",
+        );
+        assert!(
+            out.contains("orbweb_backend_duration_seconds_count{upstream=\"acct-a\",backend=\"127.0.0.1:18091\"} 1"),
+            "{out}"
         );
     }
 
