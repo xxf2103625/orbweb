@@ -1,6 +1,6 @@
 # HTTP 网关后续方向(规划)
 
-本文记录产品方向和建议顺序,**不是已实现功能或交付承诺**。已实现功能及确切语义分别以 [01-overview.md](01-overview.md) 和 [04-features.md](04-features.md) 为准。
+本文记录产品方向和建议顺序,**不是已实现功能或交付承诺**。已实现功能及确切语义分别以 [01-overview.md](01-overview.md) 和 [04-features.md](04-features.md) 为准。横向的功能对照(别人有什么、哪一格是开源哪一格是付费、缺口的落点与成本)在 [19-gateway-feature-map.md](19-gateway-feature-map.md),这一页只留顺序与验收重点;那张表改了口径,这里跟着改。
 
 ## 定位与边界
 
@@ -19,9 +19,12 @@ Nginx 开源版、NGINX Plus、OpenResty 或外部控制面也能实现许多流
 | P1 | 灰度/蓝绿发布 | 现有后端权重只能在同一 upstream 内分配;增加预配置 upstream 间的条件和比例分流、版本指标、人工回滚 | 同一可信身份稳定落版本;权重变更可审计、回滚;在途请求和长连接遵循明确规则 |
 | P1 | 上游韧性 | 在现有主动/被动健康检查、重试和 `least_conn` 上增加并发上限、重试预算、排空及可选慢启动/熔断 | 故障时重试不放大成风暴;不可重放或非幂等请求不被随意重试;默认行为兼容现有配置 |
 | P1 | OpenAI 兼容 AI API 代理 | 用简洁配置指定 Base URL 和凭据,转发普通与 SSE 流式请求;详见 [14-ai-api-proxy.md](14-ai-api-proxy.md) | 路径和错误透传、客户端鉴权、密钥隔离、流式断开及不默认重试 |
+| P1 | 下游 mTLS | 同类网关(Caddy/Traefik/nginx/Envoy/HAProxy/APISIX/KrakenD)全有,是功能矩阵里最扎眼的空格;pingora 的 `TlsSettings` 可 `DerefMut` 到 `SslAcceptorBuilder`,不用动 vendor。新增 `listen[].tls.client_ca` 与 `client_auth: request\|require\|require_and_verify` | 三档语义分开验;客户端 DN 进请求头与访问行;不配 `client_ca` 时行为与现在一字不差 |
+| P1 | 边缘鉴权与 CORS | 一次外部子请求(`auth_request`)换掉 OIDC/OAuth2/OPA 整个生态,与「不引 DB、不做控制面」一致;CORS 预检直接 204 不回源 | 鉴权超时与失败策略明确、凭据不外泄;2xx 放行,否则原样透传鉴权服务的响应;CORS 的 `credentials` 与通配 origin 不得同时成立 |
+| P1 | MCP 代理 | 开源侧(KrakenD CE、Tyk CE)只做到「代理 + 鉴权 + 可观测」,现有 `ai_proxy` 的骨架已经对得上 | HTTP 与 SSE 两种传输都要转;客户端 key 白名单与上游 key 隔离沿用 AI 代理那一套 |
 | P2 | 服务发现和多实例管理 | 在现有后端列表动态替换上增加可选发现和排空;多实例逐台分发配置并显示生效状态 | 明确 DNS 失效、空列表、保留旧地址时限、分批发布和回滚;不得声称跨实例原子生效 |
 | P2 | gRPC 兼容性验收 | 上游 HTTP/2 已验证,真实 gRPC 仍需端到端验收 | 覆盖 unary、双向流、取消、deadline、trailers 与 `grpc-status`;以实际结果界定兼容范围 |
-| P2 | API 鉴权与缓存运维 | 可考虑外部鉴权/JWT、缓存未命中诊断和标签式清理 | 凭据轮换、鉴权超时和失败策略明确;缓存隔离及多实例清理不丢失安全边界 |
+| P2 | 缓存运维 | 缓存未命中诊断和标签式清理(外部鉴权已提到上面的 P1) | 缓存隔离及多实例清理不丢失安全边界 |
 
 P0/P1/P2 表示建议先后,不代表时间承诺。若目标业务依赖 gRPC,其验收应提前;AI 代理所需的域名解析与客户端鉴权是该功能的前置,不应等到通用服务发现或完整集群控制面建成。
 

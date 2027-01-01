@@ -1566,3 +1566,14 @@ TODO 里那条「要先定『每连接的头内存预算』那个数」卡在没
 - **单测**:`the_h2_stream_cap_defaults_to_what_the_wire_already_advertises`(写 32 读 32;不写必须正好是 `DEFAULT_H2_MAX_CONCURRENT_STREAMS`;`0` 与 5000 各报点名的一行)。
 - **文档**:docs/03 加一行(含 3.4 倍那个算法与实测数字),docs/04 限额表那一格从「可配:否」翻成「是」,docs/11 两行同步(并发流那一半从「别人的常量」改成「有键但默认不动」)。
 - **跑过**:`cargo fmt --check` 干净;clippy `--all-targets --all-features -- -D warnings` 0 warning;`cargo test --offline --locked --bin orbweb -- config::` 23 passed / 0 failed;容器 release 构建 + 上面两臂的 SETTINGS 实测。
+
+## 6.161 横向功能对照落成 docs/19:别人的空格、开源/付费边界,以及两处自我更正
+
+问题是「查询网络,分析其它网关还有哪些功能」。**orbweb 一侧的每条「✗」都是 grep 出来的**,不是印象:`Cargo.lock` 里 `quinn`/`h3`/`quiche` 计数 0(所以没有 HTTP/3)、`verify_client` 一类符号全仓没有(所以下行 mTLS 没有)、`error_page` 机制不存在(`src/config.rs` 顶部注释明写)、CORS 只出现在 `web/vite.config.ts` 的开发代理里、OpenTelemetry 无依赖。
+
+- **三路 scout 并行的代价**:第一路(Caddy/Traefik/nginx/Envoy/HAProxy)在**生成答案那一刻**被本地模型拒了 —— 202 819 token 需要约 8244 MB,可用 7792 MB,19 分钟白跑,那一行我自己分批查回来;第三路 47m54s 出 629 行(在 Tyk §4.4 截断,TLS/AI 两节和 Portkey/Helicone 没有);第二路 51m19s 出 464 行。**教训:让 scout 做「N 家网关 × 11 功能域」的 web 调研会把本地模型的上下文撑爆,下次要么窄化到单网关,要么自己分批查。**
+- **落成**:[docs/19-gateway-feature-map.md](docs/19-gateway-feature-map.md)(138 行、48 条一手 URL、八节:口径 / 功能矩阵 / 阵营边界 / AI 层 / 缺口落点与成本 / 明确不跟 / 撤回与更正 / 未核实清单)。docs/15 加三行 P1(下游 mTLS、边缘鉴权与 CORS、MCP 代理),原 P2「API 鉴权与缓存运维」瘦成只剩缓存运维;TODO 加「功能候选」七条 + 一条待决策(AI 预算的存储);docs/README 索引加一行。
+- **两处自我更正**:①**h2 上的 WebSocket 不算缺口** —— Envoy 要走 Extended CONNECT 且 `allow_extended_connect` 仍是 alpha,Pingora 的 `PeerOptions…h1_upgrade = Preserve` 官方自己标「RFC 不合规,风险自负」,orbweb 现在(h2 里不许出现 `Upgrade`,浏览器退回 h1 建隧道)在合规那一侧;②**SSE 不比 HAProxy 3.5 的「自动降缓冲」差** —— `src/proxy.rs` 把 `text/event-stream` 当戴着 200 的无限响应(不计入停机在途、不进慢请求再打一份),`src/config.rs` 还会为「给它开压缩」直接报错。
+- **三处最容易看错的边界**(钉进文档,别再口头说错):Caddy 的「企业级限流」不在核心,模块页列在 Non-standard、实现是 `mholt/caddy-ratelimit`,核心 issue #7351 就是在求内置;nginx 的缺口一大半在 Plus,但 **sticky cookie 已随 1.29.6/7 开源**;Traefik 的 JWT/OIDC/LDAP/API key/OPA/Coraza WAF/分布式限流/HTTP 缓存在 Hub,不在开源版。
+- **影响 P3 的一条新事实**:Pingora 官方特性页只列「Http 1.x and Http 2」,HTTP/3 不是本层能补的;而 Kong 在官方安全公告里明写「不支持 HTTP/3 或 QUIC」,APISIX 的 HTTP/3 只有下行且标 experimental —— 这一格在 API 网关阵营里不孤立。
+- **本轮无代码改动**,未跑 cargo 检查(纯文档)。

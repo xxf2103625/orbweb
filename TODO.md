@@ -44,6 +44,16 @@
 - [x] **未收口第 6 条「仍未补」那条已补(2027-01-01,WORKLOG 6.157)**:新增 `the_second_request_on_a_connection_is_not_a_first_request` —— 真实 duplex 流上答完一发,照复用循环把 `HttpPersistentSettings` 应用到下一条会话,广播停机后再走一遍真的 `process_new_http`;带标记 < 50 ms 就丢,`take_user_context()` 取走标记就撑满沉降窗口。判定从此是被测出来的,不是手传的 bool。顺带记下 vendor 测试的跑法(6.125 只记了「跑不了」)。
 - [ ] **h2 会话仍拿不到 `first_request` 判据**(h2 不调 `persist_connection_context` 那个钩子,流不是连接 —— pingora 的限制):**已定不动 vendor**(2027-01-01),收益只是停机时少 hold 250 ms,记为已知边界。第 7 条(下行 h2c)**已定不开**,前置的第一条已做掉(6.156),剩下的写在那一行;第 9 条(上行 h2c)**已做**(2027-01-01,6.155)。
 
+### 功能候选(2027-01-01 横向对比后新增,证据与成本见 [docs/19-gateway-feature-map.md](docs/19-gateway-feature-map.md))
+
+- [ ] **P0 下游 mTLS**:`listen[].tls.client_ca` + `client_auth: request|require|require_and_verify`(照 Caddy 四档),客户端 DN 进请求头与访问行。落点在 `src/tls.rs` 的 acceptor 构造处 —— `TlsSettings` 实现 `DerefMut<SslAcceptorBuilder>`(`vendor/pingora-core/src/listeners/tls/boringssl_openssl/mod.rs`),**不用动 vendor**。六家同类网关全有,是矩阵里最扎眼的空格
+- [ ] **P0 forward-auth**:location 级 `auth_request: {url, headers?, body?}`,口径照 Traefik —— 2xx 放行,否则原样透传鉴权服务的响应;超时借现有 `read_timeout`。一次外部子请求换掉 OIDC/OAuth2/OPA 全家桶,与「不引 DB、不做控制面」一致(Kong 把同一件事做成付费插件 `request-callout`)
+- [ ] **P1 CORS**:`location.cors`(origins/methods/headers/credentials/max_age),`OPTIONS` 直接 204 不回源;`credentials: true` 与通配 origin 不得同时成立
+- [ ] **P1 熔断(错误率开闸 + 半开)**:复用 `src/limits.rs` 的分片计数,现在只有「按次失败冷却」(`fail_timeout`/`fall`/`rise`)。半开探测、低样本误触发、响应已发送、不可重放请求四条边界先定(15 的「故障处理」已列)。开源阵营 Traefik/APISIX/KrakenD CE/Envoy 都给了,只有 Kong 收费
+- [ ] **P1 对外流量切分**:预配置 upstream 之间按权重 + 按 `match` 命中钉桶;`weight` 现在只在同一 upstream 内分配后端
+- [ ] **P1 MCP 代理**:`ai_proxy.endpoint` 加一种 `mcp`(HTTP 与 SSE 两种传输),复用现有 key 托管与客户端 key 白名单
+- [ ] **P2 自定义错误响应**:`error_page` 机制不存在(`src/config.rs` 顶部注释明写),403/429/404/502 的文案不可控;要同时覆盖静态与代理两条错误出口
+
 ### 验证欠账(跑过就划掉,数字进 WORKLOG)
 
 - [x] **vendor 层的测试跑通了(2027-01-01,WORKLOG 6.157)**:`pingora-core` 的 `apps::` 一组 **7 passed / 0 failed**、`pingora-proxy` **60 passed / 0 failed**(macOS)。以前只记过「在工作区里跑不了」:进到 vendor 包里跑、给一份 `CARGO_TARGET_DIR`,proxy 那一格再带 `--config 'patch.crates-io.pingora-core.path="…"'`,否则它编译的是 crates.io 那份没有本地补丁的 core。
@@ -67,6 +77,7 @@
 
 | 项 | 选项 | 建议 |
 | --- | --- | --- |
+| AI 代理要不要做预算与 token 计量 | 不做(现状)/ 进程内计数 + 落盘 / 引外部存储 | **待定,做之前必须先拍板存储**。同类里 LiteLLM 的花费核算要 DB、KrakenD 的预算控制是 EE、Kong 的 `metering-and-billing` 是付费插件 —— 没有一家靠进程内存做配额,因为重启就清零。orbweb 的构造是「配置即全部状态」,连 `--upgrade` 的零空窗重启都传 fd 不传计数,所以内存计数只能当观测、不能当配额;要做就得先回答「预算状态活不活得过重启」。见 [docs/19](docs/19-gateway-feature-map.md) §三 |
 | TLS 握手与回源握手能不能摘出 worker 线程 | 不摘(现状)/ 开 pingora 的 offload 线程池 | **已定:开成配置项,默认不开**(2026-12-28)。`server.upstream_connect_offload` 与 `server.downstream_tls_offload` 各是 `{pools, threads}`,两半都要 >= 1 才启用;下行侧要逐个 TLS 监听口调 `set_offload_threadpool_from_server_conf`,少一步就是配了不生效且不报错,所以这个键的说明里写明了这点。没量过收益,默认关着等测量,见 [WORKLOG.md](WORKLOG.md) 6.52 |
 | TLS 后端 | openssl / boringssl / s2n / rustls | `openssl`(生态最稳;rustls 仍标注 highly experimental) |
 | HTTP/3 (QUIC) | 首版做 / 预留 | **已定:预留**,首版只做 HTTP/1.1 + HTTP/2 + WebSocket |
