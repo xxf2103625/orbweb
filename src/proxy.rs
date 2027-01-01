@@ -1121,13 +1121,21 @@ impl ProxyHttp for Orbweb {
             return Ok(true);
         }
 
-        let Some(name) = &location.upstream else {
+        let Some(base) = &location.upstream else {
             // Validation promises one action per location, so this is a `rewrite`-only
             // location whose chain came back to where it started: nothing was ever going to
             // answer it. nginx answers 404 for a location without a content handler.
             ctx.status = 404;
             respond_error(session, 404, ctx.rid).await?;
             return Ok(true);
+        };
+        // 灰度 / 蓝绿:这一发该去哪个组。切不出来(没配权重、身份缺失)就用 location 自己的
+        // `upstream` —— 把无身份的请求哈希成一个空串灌进第一桶,是最容易在上线当天才发现的错。
+        let name: &str = match location.split.as_deref() {
+            Some(spl) => spl
+                .target(&session.req_header().headers, ctx.client_ip)
+                .unwrap_or(base.as_ref()),
+            None => base.as_ref(),
         };
         match ctx
             .runtime
@@ -1678,6 +1686,16 @@ impl ProxyHttp for Orbweb {
             tag.push_str("accept-encoding=");
             tag.push_str(&class);
             tag.push('\u{1}');
+        }
+        // 灰度桶必须分键:canary 的答话若被存成这个 URL 的唯一一份,稳定版的访客就会拿到它 ——
+        // 与下面 CORS 那一格同一条理由,而这里连浏览器都不会替你报错:两个版本长得越像越难查。
+        // `ctx.group` 是这一发真正被分到的那个组(在选 location 的同一趟里定下的)。
+        if self.location(ctx).is_some_and(|l| l.split.is_some()) {
+            if let Some(group) = &ctx.group {
+                tag.push_str("bucket=");
+                tag.push_str(&group.name);
+                tag.push('\u{1}');
+            }
         }
         // 回具体 Origin 的答话不能跨源复用:缓存键里本来没有 Origin,存下 A 源的那份就会发给 B 源,
         // 而浏览器只会把 B 拒掉 —— 日志里却一切正常。配 `*` 的 location 所有源同一份答话,不用带。

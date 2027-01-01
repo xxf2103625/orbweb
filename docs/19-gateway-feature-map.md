@@ -39,7 +39,7 @@
 | 主动健康检查 | ✓ | ✓ | ✓ | 💰 `health_check` 是 Plus | ✓ | ✓ |
 | 慢启动 | ✓ `slow` | 未核实 | 未核实 | 💰 `slow_start` | ✓ `slow_start` | 未核实 |
 | 会话粘滞 | **✗** | ✓ lb 亲和 | 未核实 | ✓ 1.29.6 起开源 | ✓ `stateful_session` | ✓ stick-table |
-| 对外流量切分 | **✗**(权重只在后端) | ✓ 加权 RR | ✓ canary | ✓ `split_clients` | ✓ 加权 + shadow | ✓ |
+| 对外流量切分 | ✓ `locations[].split` | ✓ 加权 RR | ✓ canary | ✓ `split_clients` | ✓ 加权 + shadow | ✓ |
 | 请求镜像 | **✗** | 未核实 | ✓ | ✓ `mirror` | ✓ | ✓ |
 | 响应缓存 | ✓ 内存 + 磁盘 + stale 策略 | ⚙ 插件 | 💰 Hub | ✓(清除是 Plus) | 未核实 | ✓ |
 | 压缩 | ✓ gzip/brotli/zstd | ✓ 三种 | ✓ gzip | ✓ gzip(brotli 第三方) | ✓ compressor | ✓ |
@@ -100,7 +100,7 @@ orbweb 的 `ai_proxy` 现在是:单个 `base_url` + 上游 key 从环境变量�
 | ~~P0~~ **已做** | **forward-auth** | **已落**(2027-01-01)。六家全有;Kong 反而把它做成付费(`request-callout`)。一次外部子请求换掉整个认证生态(OIDC/OAuth2/OPA 都交给专门服务),与「不引 DB、不做控制面」一致 | 落地的是 location 级 `auth_request: URL \| {url, timeout, pass_headers, ca_file}`:2xx 放行、非 2xx 原样透传、连不上必拒。原计划里的 `headers?`/`body?` 都没做 —— 转发请求头是默认行为(只减逐跳那十格),转发请求体与流式回源、`max_body_size` 冲突;超时用自己的 `timeout`(默认 1s),不借 `read_timeout`。`tmp/auth_check.sh` 62 项断言 | —— |
 | ~~P1~~ **已做** | **CORS** | Kong/APISIX/KrakenD/Envoy 都当基本盘,只有 nginx 要手拼 | **已落**(2027-01-02):`location.cors: {origins, methods, headers, credentials, max_age}`,预检 204 不回源、排在凭据类闸之前,回具体源时缓存键自动带 `Origin`。见 [04-features.md](04-features.md) 的 CORS 一节与 [WORKLOG.md](../WORKLOG.md) 6.166 | 小 |
 | ~~P1~~ **已做** | **熔断(错误率开闸 + 半开)** | **已落**(2027-01-02)。Traefik/APISIX/KrakenD CE/Envoy 开源都给了,只有 Kong 收费;orbweb 以前只有「按次失败冷却」(`fail_timeout`/`fall`/`rise`),那是「一台后端」的粒度,全组都坏时每条请求仍要把整组试一遍才回 502 | **已落**:`upstreams.*.circuit: {enabled, error_rate, minimum_requests, window, open_for, probes}`,默认关。没复用 `src/limits.rs`(那张表是惰性令牌桶,按 key 记账,与「一个上游一组滚动窗口 + 开闸清零」不是一回事);半开只放 `probes` 条、低样本靠 `minimum_requests` 拦、下游方向的失败不算后端失败、不可重放请求的重试策略未动。见 [04-features.md](04-features.md) 的「熔断」与 [WORKLOG.md](../WORKLOG.md) 6.169 | 中 |
-| **P1** | **对外流量切分(灰度)** | 15 已列为 P1;`weight` 只在同一 upstream 内分配 | 预配置 upstream 之间按权重 + 按 `match` 命中钉桶;`split_clients` / Traefik canary 是同一形状 | 中 |
+| ~~P1~~ **已做** | **对外流量切分(灰度)** | **已落**(2027-01-02)。15 已列为 P1;以前 `weight` 只在同一 upstream 内分配后端,新版本只能靠「再建一个 upstream 但没人引用它」 | **已落**:`locations[].split: {key, salt, rules, weights}` —— 组与组之间按固定点空间(`hash(salt+身份) % 10000`)摊请求,改权重只动边界、换盐才重洗;`rules` 按精确的头/cookie 值钉桶;切不出来(身份缺失)走 location 自己的 `upstream`;缓存按桶分键。见 [04-features.md](04-features.md) 的「对外流量切分」与 [WORKLOG.md](../WORKLOG.md) 6.170 | 中 |
 | **P1** | **MCP 代理** | 别人刚起步,且开源侧只做「代理 + 鉴权 + 可观测」;orbweb 的 `ai_proxy` 骨架已经对得上 | `ai_proxy.endpoint` 加一种 `mcp`(HTTP + SSE 两种传输的转发),复用现有 key 托管与客户端 key 白名单 | 小-中 |
 | **P2** | **自定义错误响应** | `error_page` 机制不存在,403/429/404/502 的文案不可控 | 要同时覆盖静态与代理两条错误出口 | 中 |
 | **P2** | **OpenTelemetry 追踪** | 除 nginx(Plus 模块)外都有 | 要引 otel 依赖并定采样口径;导出失败不得阻塞请求(15 的验收重点) | 中大 |

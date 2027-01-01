@@ -188,6 +188,17 @@ sites:
       - match: prefix_stop              # 命中就定下来,不再试更短的
         path: /api
         upstream: full-backend
+        split:                          # 灰度 / 蓝绿:这一条的请求分到几个已配置的组
+          key: ip                       # ip | none | header:<名> | cookie:<名>
+          salt: "2027-01"               # 换盐 = 所有人重洗一遍
+          rules:                        # 钉桶:条件全中即命中,按顺序第一个赢
+            - when:
+                header: {X-Beta: "1"}
+                cookie: {team: core}
+              upstream: full-legacy
+          weights:                      # 抽签:相对份数,不必凑成 100
+            - {upstream: full-backend, weight: 9}
+            - {upstream: full-legacy, weight: 1}
         proxy_headers: true             # 转发 X-Forwarded-* 与 Via
         host_rewrite: app.internal      # 改写发给后端的 Host
         request_headers:                # 覆盖同名请求头

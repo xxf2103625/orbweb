@@ -167,6 +167,34 @@ Host 取值顺序:`Host` 请求头 → 请求 URI 的 authority(H2 的 `:authori
 
 `ai_proxy` 合成的上游**不默认开熔断**(见 [04-features.md](04-features.md) 的 AI 一节):供应商回的 429 是它自己在限流而不是它病了,拿它当开闸依据会把一次配额抖动变成整段拒答。
 
+## 对外流量切分(`split`)
+
+`upstreams.*.servers` 的 `weight` 在**一个组内**摊后端;`locations[].split` 在**组与组之间**摊请求。新旧两个版本该是两个 upstream:各有各的健康检查、超时、熔断与指标,回滚就是改一份数字再 reload。
+
+| 想要的效果 | 怎么做 |
+| --- | --- |
+| 10% 流量给新版本 | `weights: [{upstream: stable, weight: 9}, {upstream: canary, weight: 1}]` |
+| 只让 beta 用户进新版本 | `rules: [{when: {cookie: {beta: "on"}}, upstream: canary}]` |
+| 按登录用户分,不按 IP | `key: header:X-User-Id`(该头必须由可信来源提供,见下) |
+| 全量切到新版本 | 把 `upstream` 改成新版本 —— `split` 整块删掉即可 |
+| 让所有人重洗一次桶 | 改 `salt` |
+
+**同一个身份必须一直落在同一个桶**。判据是 `hash(salt + 身份) % 10000`,不是随机数;`key` 决定「身份」是什么(`ip` 是默认,已经过 `real_ip_from` 那道处理)。
+
+**改权重只动边界**。一万个点摊成一条线段,桶按文件里写的顺序首尾相接;把灰度从 10% 加到 20% 只是把边界往左挪,已经在灰度段里的人一个都不动(这一点决定了实现:哈希取模的空间必须**固定**,如果按权重合计取模,加权重会把每个人的点重新映射,实测会赶走 8% 的老灰度用户)。要重洗就换 `salt`。顺序也是口径:调换两桶的先后等于换人。
+
+**切出来才算,切不出来就不切**。`key` 指向的头或 cookie 不在请求上时,这一发走 location 自己的 `upstream`。把无身份的请求哈希成一个空串,会把它们整片灌进同一个桶 —— 上线当天才会看见。
+
+**钉桶的条件只认精确值**,`header` 与 `cookie` 是「与」;同名多头按不命中处理(带两个 `X-Beta` 的请求多半被谁加过料)。而 `key: header:<名>` 用的是客户端自己能写的头时 `check` 会 warn:任何人都能发一个 `X-Beta: 1` 把自己钉进灰度桶,那叫自助上灰度,不叫分流。算数的来源是 mTLS 的 `X-SSL-Client-DN`、`auth_request` 的 `pass_headers` 转来的头、`X-Forwarded-For`,或者干脆 `key: ip`。
+
+**三条容易漏的口径**:
+
+- **缓存按桶分键**。配了 `split` 的 location,缓存键自动带上分到的组名(`bucket=`),否则 canary 的答话会被存成这个 URL 的唯一一份,稳定版的访客拿到它 —— 而且两个版本长得越像越难查,浏览器不会替你报错。
+- **在途请求与长连接不动**。桶是在选 location 的那一趟里定的,连接建立之后不再改判;一条 WebSocket 会一直挂在它开头被分到的那个组上,权重改动只影响新连接。
+- **谁被分到哪儿看得见**:访问行的 `upstream=` 就是这一发实际去的组,指标里 `upstream` 标签同一件事(`orbweb_requests_total{site=…}` 配 `orbweb_upstream_duration_seconds{upstream=…}`)。没有新的「版本」标签 —— 组名本身就是版本。
+
+`split` 整块在 location 里,所以是**热加载**:调权重、加规则、换盐都不重启。引用的组名必须已经存在(它们是结构性对象,新建组要正常重启)。
+
 ## rewrite 与内部重匹配
 
 ```yaml

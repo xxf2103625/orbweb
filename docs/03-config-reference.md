@@ -381,6 +381,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `limits` | 映射 | 未配 = 用站点那份 | 校验同站点级;自己的 `limits` 用自己的桶(桶名 = `站点名 路径`),不花站点那份预算 | 热加载 |
 | `auth_request` | 字符串 或 映射 | 未配 = 不问任何人 | 外部鉴权:每个请求先问这个 URL,2xx 才放行。字符串就是那个 URL;映射见下。它是一道闸不是一个动作(光有它的 location 仍要写 `upstream`/`return`/`root` 之一),没有站点级写法 | 热加载 |
 | `cors` | 映射 | 未配 = 不管跨源 | 跨源响应头,以及预检(OPTIONS)由谁答。见下。整块缺省时一个 CORS 头都不盖,预检照旧回源 | 热加载 |
+| `split` | 映射 | 未配 = 不切 | 灰度 / 蓝绿:这一条 location 的请求分到几个已配置的 upstream。见下 | 热加载 |
 | `ai_proxy` | 映射 | 未配 | OpenAI 兼容转发:回源主机只来自 `base_url`,两个密钥只从进程环境读。它自己就是这一 location 的动作,与 `upstream`/`return`/`root`/`alias`/`rewrite`/`cache`/`gzip`/`brotli`/`zstd` 互斥。见下 | **正常重启**(它要的上游组由 `base_url` 编译,`Pools::prepare` 不接受新上游名) |
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
 | `gzip` | `true`/`false` 或映射 | 未配 = 不压缩 | 见下 | 热加载 |
@@ -413,6 +414,20 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `max_age` | 时长 | `600s` | `humantime_serde`(`30s`、`10m`);写 `500ms` 取 0 秒,等于「别缓存预检结果」,不假装它是半秒 | 热加载 |
 
 映射形态之外的键名一律拒(`deny_unknown_fields`)。没有 `expose_headers`:要暴露后端自己的响应头,直接写 `response_headers`。
+
+### `locations[].split`
+
+把落进这条 location 的请求分到**几个已配置的 upstream** 上(灰度 / 蓝绿)。与 `upstreams.*.servers` 的 `weight` 是两件事:那一格在一个组内摊后端,这一格在组与组之间摊请求。语义见 [04-features.md](04-features.md) 的「对外流量切分」。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `key` | 字符串 | `ip` | `ip`(`ctx.client_ip`,已过 `real_ip_from`)/ `none`(不抽签,只走 `rules`)/ `header:<名>` / `cookie:<名>`;头名须合法、cookie 名不得含 `=` `;` 或引号。用客户端自己能写的头当身份 → warn | 热加载 |
+| `salt` | 字符串 | 空 | 哈希的盐;**改它 = 把所有人重洗一遍** | 热加载 |
+| `rules` | 列表 | `[]` | 每项 `when` + `upstream`;按顺序问,第一个命中的定下去。空条件 → error(那该写 `upstream`) | 热加载 |
+| `rules[].when` | 映射 | `{}` | `header`(头名→精确值)与 `cookie`(名→精确值),两者是「与」;同名多头视为不命中 | 热加载 |
+| `weights` | 列表 | `[]` | 每项 `upstream` + `weight`;`weight >= 1`(0 → error),同一组写两行 → error;相对份数,不必凑成 100 | 热加载 |
+
+`split` 与 `return` / `root`/`alias` / `ai_proxy` 互斥(切完无处可去),且必须有 `upstream` —— 它是「切不出来」时的答案:身份缺失(`key` 指向的头/cookie 不在请求上)的请求走它,而不是被哈希成一个空串灌进第一桶。`rules` 与 `weights` 都为空 → warn(一个请求都不会改道)。
 
 ### `locations[].ai_proxy`
 

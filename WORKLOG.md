@@ -1690,3 +1690,18 @@ TODO 里那条 P1(开源阵营 Traefik/APISIX/KrakenD CE/Envoy 都给了,只有 
 - **观测**:三族 `orbweb_upstream_breaker_open` / `orbweb_upstream_breaker_transitions_total{to}` / `orbweb_upstream_breaker_shed_total`,**只有开过闸的上游发样本**(与缓存、auth 两族同一条理由:发零会被读成「有一道从不跳闸的闸」);`/status` 的 upstream 条目加 `circuit_open`(「后端健康但闸开着」是两种都要看的状态,而指标要等抓取)。
 - **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **479 passed / 0 failed**(新增 `a_breaker_opens_only_on_enough_evidence_and_closes_on_a_probe`)。新夹具 `tmp/circuit_check.sh` **27 checks / 0 failed**(开闸 → 503 带 `Retry-After` → 被拒的请求一发都没到后端 → `/status` 报 `circuit_open` → 半开探测合闸 → 二次开闸 → 探测失败再开)。回归:`tmp/metrics_check.sh` **66 / 0**、`tmp/auth_check.sh` **67 / 0**、`tmp/cors_check.sh` **50 / 0**、`tmp/m2_check.sh` **338 / 0**。**没跑**:部署机(这一版还没上线,`xg` 上的构建树仍停在 `a6ee411`)。
 - **文档**:docs/03 加 `circuit` 行与 `### circuit` 小节(字段覆盖测试要求 `conf/full-example.yaml` 同时有这七个键)、四条 `check` 错误进错误表、时长字段清单加 `circuit.window`/`open_for`;docs/04 新增「熔断(`circuit`)」一节(三层分工表、什么算一次失败、半开、拒答三条口径);docs/10 三行 + 发样口径 + 告警口径 + 验收步骤;docs/15 那行 P1 标部分已落、故障处理那条写清四条边界怎么定的;docs/19 矩阵与缺口表;TODO 打勾。
+
+## 6.170 对外流量切分:桶要点在固定的空间上,不然加权重会把老用户挤出去
+
+TODO 里那条 P1(docs/15 的灰度 / 蓝绿那一行)。以前 `weight` 只在**一个 upstream 内**摊后端,新版本只能「再建一个 upstream 但没人引用它」。
+
+- **落点**:`locations[].split: {key, salt, rules, weights}`,新模块 `src/split.rs` 编译成「钉桶规则 + 累计点线段」,`src/proxy.rs` 在选定 location 的那一趟里问它一次(`src/proxy.rs:1132`),拿到的组名直接喂给 `pools.get` —— 于是访问行的 `upstream=`、指标的 `upstream` 标签、熔断、`least_conn`、健康检查全都自动跟着走,不需要「版本」这个新概念。整块在 location 里,所以是热加载。
+- **第一版是错的,而且错得看不出来**:桶按 `(累计权重, 组名)` 排,身份点取 `hash % 权重合计`。单元测试(十万个身份、两次切同一份配置)照样全绿,因为**同一份配置**下它确实稳定。真机夹具把灰度从 10% 加到 50%,60 个身份里有 5 个从 canary 掉回 stable:分母变了,每个人的点都被重新映射,老灰度用户被整片挤出去。改成**固定的 10000 个点**(`const POINTS`),权重先按最大余数法摊到这些点上,线段永远铺满同样的 10000;加权重只是把边界往左挪,已在中段的人不动。单元测试补了「加权重后 `moved_out == 0`」与「换盐才重洗」两条,夹具补了真 reload 的同一批身份对账。
+- **排查过程值得记**:夹具报「5 个被挤出去」时我先怀疑的是 reload 期间新旧两代并存。把两次探测拆成**两个独立进程**跑,结果逐字节复现同样的错,于是排除了热加载;再直接对同一个身份连打十次,同一代内完全确定 —— 最后才发现是夹具跑的是**改代码之前构建的 `target/debug/orbweb`**:`cargo test` 只重建测试用的 bin,不带 `--test` 的那个二进制没重编。所以这一条既是设计教训也是操作教训:改完 `src/` 要用夹具验之前,先 `cargo build`。
+- **其余四条口径**:
+  - **切不出来就不切**。`key` 指向的头/cookie 不在请求上时返回 `None`,这一发走 location 自己的 `upstream`。把无身份的请求哈希成一个空串,会把它们整片灌进同一个桶,而这是上线当天才会看见的那种错。夹具里「十条无身份请求全在 stable」钉住它。
+  - **点空间也定死跨进程**。`std` 的 `DefaultHasher::new()` 是定种的(两个独立进程实测逐人一致),所以多台机器配同一份 `salt` 与同一份权重顺序就是同一份桶,不需要共享状态。
+  - **钉桶条件只认精确值**,`header` 与 `cookie` 是「与」,同名多头按不命中处理;而 `key: header:<客户端自己能写的头>` 在 `check` 里 warn —— 任何人都能发一个 `X-Beta: 1` 把自己钉进灰度桶,那叫自助上灰度。算数的来源是 mTLS 的 `X-SSL-Client-DN`、`auth_request` 的 `pass_headers`、`X-Forwarded-For`、或 `key: ip`(docs/15 的「只信任经过认证的身份或可信前置提供的头」)。
+  - **缓存按桶分键**。配了 `split` 的 location,缓存键自动带 `bucket=<组>`(与 6.166 的 `origin=` 同一处、同一条理由)。夹具让 canary 桶先填 `/cached/`,再由 stable 桶来读,拿别人的存体就是分键没做。
+- **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **482 passed / 0 failed**(新增 `src/split.rs` 三条:稳定性 + 只动边界 + 换盐重洗、无身份不切、规则先于抽签)。新夹具 `tmp/split_check.sh` **15 checks / 0 failed**(两台后端各自报名字,分桶看得见;9:1 的份额、同身份十次同桶、钉桶、无身份回退、缓存分桶、reload 加权重后「一个都没被挤出去」、四条 `check` 断言)。回归 `tmp/metrics_check.sh` **66 / 0**、`tmp/m2_check.sh` **338 / 0**、`tmp/cors_check.sh` **50 / 0**、`tmp/auth_check.sh` **67 / 0**。**没跑**:部署机(未上线)。
+- **文档**:docs/03 加 `split` 行与 `### locations[].split` 小节(七个键同时进 `conf/full-example.yaml`,否则字段覆盖测试会红);docs/04 新增「对外流量切分(`split`)」一节(想做什么 → 怎么配的对照表、四条口径);docs/15 那行 P1 标已落、关键语义的「分流」四条逐条回答;docs/19 矩阵与缺口表;TODO 打勾。

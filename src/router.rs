@@ -90,6 +90,8 @@ pub struct Location {
     pub auth: Option<Arc<crate::auth::Gate>>,
     /// 编译后的 `cors` 规则。`None` 是这个 location 不管跨源:不盖任何 CORS 头,预检也不在这里答。
     pub cors: Option<Arc<crate::cors::Cors>>,
+    /// 灰度 / 蓝绿的切分:编译好的钉桶规则与累计权重线段。`None` = 这一条 location 不切。
+    pub split: Option<Arc<crate::split::Split>>,
 }
 
 /// One configured header override.
@@ -677,6 +679,14 @@ fn build_location(
             .as_ref()
             .map(|rules| {
                 crate::cors::Cors::compile(&format!("location `{}` `cors`", lc.path), rules)
+                    .map(Arc::new)
+            })
+            .transpose()?,
+        split: lc
+            .split
+            .as_ref()
+            .map(|rules| {
+                crate::split::Split::compile(&format!("location `{}` `split`", lc.path), rules)
                     .map(Arc::new)
             })
             .transpose()?,

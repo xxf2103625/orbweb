@@ -29,6 +29,7 @@ mod reload;
 mod router;
 mod session;
 mod socket_activation;
+mod split;
 mod staticfile;
 mod tls;
 mod tlsalpn;

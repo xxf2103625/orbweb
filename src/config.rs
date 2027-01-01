@@ -1025,6 +1025,51 @@ impl ReturnRule {
     }
 }
 
+/// `locations[].split`:把落进这条 location 的请求分到**几个预配置的 upstream** 上(灰度 / 蓝绿)。
+///
+/// 与 `upstreams.*.servers` 的 `weight` 是两件事:那一格在**一个组内**摊后端,这一格在**组与组之间**
+/// 摊请求 —— 新旧两个版本是两个 upstream,各有各的健康检查、超时与指标。口径见
+/// [04-features.md](../docs/04-features.md) 的「对外流量切分」一节。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct SplitConfig {
+    /// 按什么分:`ip`(默认 —— 取 `ctx.client_ip`,已经过 `real_ip_from` 那道处理)、`header:<名>`、
+    /// `cookie:<名>`,或 `none`(不抽签,只走 `rules`)。
+    pub key: String,
+    /// 哈希的盐。换盐 = 重洗:同一批身份会换桶,所以「让所有人重新分一次」就是改这一格。
+    pub salt: String,
+    /// 钉桶:按顺序问,第一个命中的规则定下去,这一发不再参与抽签。
+    pub rules: Vec<SplitRule>,
+    /// 抽签桶:累计权重 + 稳定哈希。空 = 不抽签,请求落到 `locations[].upstream` 那一格。
+    pub weights: Vec<SplitWeight>,
+}
+
+/// 一条钉桶规则:条件全中才算命中(`header` 与 `cookie` 是「与」)。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct SplitRule {
+    pub when: SplitWhen,
+    pub upstream: String,
+}
+
+/// 钉桶的条件。值按**精确**匹配:灰度要的是「这个人固定在这一桶」,前缀与正则留给配置的人自己判。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct SplitWhen {
+    /// 头名 → 值。头名大小写不敏感,值精确。同名多头视为不命中(那种请求本来就不该被钉)。
+    pub header: BTreeMap<String, String>,
+    /// cookie 名 → 值;只看这个 cookie,不解析整串。
+    pub cookie: BTreeMap<String, String>,
+}
+
+/// 一个抽签桶:`weight` 是相对份数,不必凑成 100。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitWeight {
+    pub upstream: String,
+    pub weight: u64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LocationConfig {
@@ -1138,6 +1183,8 @@ pub struct LocationConfig {
     /// 跨源响应头,以及预检(OPTIONS)由谁答。整块缺省就是这个 location 不管跨源:一个 CORS
     /// 头都不盖,预检照旧回源。口径见 [04-features.md](../docs/04-features.md) 的 CORS 一节。
     pub cors: Option<crate::cors::CorsConfig>,
+    /// 灰度 / 蓝绿:这条 location 的请求分到哪几个 upstream。缺省 = 不切,全部走 `upstream`。
+    pub split: Option<SplitConfig>,
 }
 
 impl Default for LocationConfig {
@@ -1177,6 +1224,7 @@ impl Default for LocationConfig {
             limits: None,
             auth_request: None,
             cors: None,
+            split: None,
         }
     }
 }
@@ -2792,6 +2840,128 @@ impl Config {
                         }
                     }
                 }
+                if let Some(split) = &loc.split {
+                    // `split` 改的只有「回源去哪个组」,所以没有回源可去的那些写法与它互斥:
+                    // 切完发现无处可去,比配错一个名字更难查。
+                    if loc.r#return.is_some()
+                        || loc.root.is_some()
+                        || loc.alias.is_some()
+                        || loc.ai_proxy.is_some()
+                    {
+                        err(format!(
+                            "{where_id}: `split` needs an `upstream` to answer with; `return`, `root`/`alias` and `ai_proxy` leave nothing to split"
+                        ));
+                    }
+                    if loc.upstream.is_none() {
+                        err(format!(
+                            "{where_id}: `split` needs `upstream` as the answer for the requests it does not place"
+                        ));
+                    }
+                    match split.key.as_str() {
+                        "" | "ip" | "none" => {}
+                        other => {
+                            let (kind, name) = other.split_once(':').unwrap_or((other, ""));
+                            match kind {
+                                "header" => {
+                                    if !valid_header_name(name) {
+                                        err(format!(
+                                            "{where_id}: `split.key` header `{name}` is not a valid header name"
+                                        ));
+                                    }
+                                }
+                                "cookie" => {
+                                    if name.is_empty()
+                                        || name.contains(['=', ';', ' ', '"'])
+                                        || name.starts_with('$')
+                                    {
+                                        err(format!(
+                                            "{where_id}: `split.key` cookie `{name}` is not a usable cookie name"
+                                        ));
+                                    }
+                                }
+                                _ => err(format!(
+                                    "{where_id}: `split.key` must be `ip`, `none`, `header:<名>` or `cookie:<名>`, got `{other}`"
+                                )),
+                            }
+                        }
+                    }
+                    if split.rules.is_empty() && split.weights.is_empty() {
+                        warnings.push(format!(
+                            "{where_id}: `split` 既没有 `rules` 也没有 `weights` —— 这一格一个请求都不会改道"
+                        ));
+                    }
+                    for (i, rule) in split.rules.iter().enumerate() {
+                        if rule.when.header.is_empty() && rule.when.cookie.is_empty() {
+                            err(format!(
+                                "{where_id}: `split.rules[{i}]` 没有任何条件 —— 要让所有请求都去那个组,把 `upstream` 改成它就行"
+                            ));
+                        }
+                        for h in rule.when.header.keys() {
+                            if !valid_header_name(h) {
+                                err(format!(
+                                    "{where_id}: `split.rules[{i}]` header `{h}` is not a valid header name"
+                                ));
+                            }
+                        }
+                        for c in rule.when.cookie.keys() {
+                            if c.is_empty() || c.contains(['=', ';']) {
+                                err(format!(
+                                    "{where_id}: `split.rules[{i}]` cookie `{c}` is not a usable cookie name"
+                                ));
+                            }
+                        }
+                        if !self.upstreams.contains_key(rule.upstream.as_str()) {
+                            err(format!(
+                                "{where_id}: `split.rules[{i}]` names unknown upstream `{}`",
+                                rule.upstream
+                            ));
+                        }
+                    }
+                    let mut named: HashSet<&str> = HashSet::new();
+                    let mut total: u64 = 0;
+                    for (i, w) in split.weights.iter().enumerate() {
+                        if w.weight == 0 {
+                            err(format!(
+                                "{where_id}: `split.weights[{i}].weight` must be >= 1 (0 的桶永远轮不到,写它只会让边界难读)"
+                            ));
+                        }
+                        if !self.upstreams.contains_key(w.upstream.as_str()) {
+                            err(format!(
+                                "{where_id}: `split.weights[{i}]` names unknown upstream `{}`",
+                                w.upstream
+                            ));
+                        }
+                        if !named.insert(w.upstream.as_str()) {
+                            err(format!(
+                                "{where_id}: `split.weights` names `{}` twice —— 同一个组写两行,边界就成了两处算",
+                                w.upstream
+                            ));
+                        }
+                        total = total.saturating_add(w.weight);
+                    }
+                    if !split.weights.is_empty() && total == u64::MAX {
+                        err(format!(
+                            "{where_id}: `split.weights` 的权重合计溢出(u64)—— 用相对份数,不必凑成很大的数"
+                        ));
+                    }
+                    // 客户端自己能写的那个头不能当身份:谁都能发一个 `X-Beta: 1` 把自己钉进灰度桶,
+                    // 那就不叫分流而叫「自助上灰度」。orbweb 自己写的头与 `pass_headers` 转来的那些
+                    // 是鉴权服务/握手给的结论,才算数(15 的「只信任经过认证的身份或可信前置提供的头」)。
+                    if let Some(("header", name)) = split.key.split_once(':') {
+                        let ours = name.eq_ignore_ascii_case("x-ssl-client-dn")
+                            || name.eq_ignore_ascii_case("x-forwarded-for")
+                            || loc
+                                .auth_request
+                                .as_ref()
+                                .is_some_and(|a| a.pass_headers().iter().any(|p| p == name));
+                        if !ours {
+                            warnings.push(format!(
+                                "{where_id}: `split.key: header:{name}` 用的是客户端自己能写的头 —— 任何人都能把自己钉进某一桶。要按身份分,用 mTLS 的 `X-SSL-Client-DN`、`auth_request` 的 `pass_headers`,或 `key: ip`"
+                            ));
+                        }
+                    }
+                }
+
                 for h in loc
                     .request_headers
                     .keys()
