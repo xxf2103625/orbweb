@@ -47,6 +47,7 @@ M3 是 M4/M5 的前置:M4 的 `/certs`、M5 的整个页面都挂在 Admin API �
 
 ### 可观测性与运维的几处口径
 
+- `auth_request:` 的三种裁决分开数:`allow` / `deny` / `unreachable`。**只有 `unreachable` 该直接告警** —— `deny` 涨是门在干活,`unreachable` 涨是鉴权服务联系不上而每个访客都拿到 502;耗时直方图是给「还没坏但在变慢」准备的,见 [10-metrics.md](10-metrics.md) 与 [WORKLOG.md](../WORKLOG.md) 6.165。
 - 客户端断流那一类 `Fail to proxy (client side)` 降成 `debug`(默认级别下一行都不留),依据是上线实数:每一条都对着**成功的**访问行 —— WORKLOG 6.82、6.84。
 - 握手失败日志分成 `before`/`after` the certificate callback,再补 SNI(2026-12-31,WORKLOG 6.138)——「对端在哪个阶段放弃」「它要的是哪个名字」读得出来了。
 - 监听口不发 TLS 1.3 会话票:票密钥不跨进程,而这个 openssl 解不开老票时直接判 PSK 扩展非法掐断连接,于是每次换进程访客头一两次重连必失败 —— WORKLOG 6.85、6.86。

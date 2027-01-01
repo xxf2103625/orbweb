@@ -28,6 +28,8 @@
 | `orbweb_cache_fill_rejected_total` / `orbweb_cache_fill_discarded_total` | counter | — | 槽位或字节预算申请失败次数;已取槽后因对象上限、预算、分配失败或 purge 屏障而丢弃的填充次数 |
 | `orbweb_cache_responses_total` | counter | `listener`、`site`、`verdict` | `cache::verdict()` 的返回值(`HIT`/`MISS`/`STALE`/`REVALIDATED`/`BYPASS`),与 `X-Cache` 头同一个函数;记在**服务出这份响应的那个站点**上 |
 | `orbweb_limit_rejected_total` | counter | `listener,site,kind` | 选限速状态码处,`kind=rate\|concurrent` |
+| `orbweb_auth_request_total` | counter | `listener,site,verdict` | `auth_request:` 那道闸的裁决:`allow`(它回了 2xx)/ `deny`(它回了非 2xx,客户端读到的是那个码)/ `unreachable`(连不上、超时、读到一半断了,客户端读到 502)。记在请求落上的那个站点 |
+| `orbweb_auth_request_duration_seconds` | histogram | `listener,site` | 问一次鉴权服务花了多久(连接 + 写请求 + 读响应)。桶沿用请求耗时那一套边界,`timeout:` 默认 1s 正好落在可见的区间里 |
 | `orbweb_rate_limit_keys` | gauge | — | `RateTable::len()` |
 | `orbweb_static_io_rejected_total` | counter | — | 静态文件阻塞任务槽已满而被拒绝的次数(答复 503;这是「过载」) |
 | `orbweb_static_io_cancelled_total` | counter | — | 进程已在退出、阻塞任务被丢弃的次数(答复同样是 503;这是「正在停机」。两条分开数才能把过载与停机区分开,见 [16-restart-semantics.md](16-restart-semantics.md) §9) |
@@ -39,6 +41,8 @@
 | `orbweb_log_dropped_total` | counter | `reason` | 写线程受理后又丢掉的日志行:`queue_full`(盘跟不上流量)、`disk`(路径冷却)、`stderr`(错误日志缓冲溢出)。日志盘满时这是仅剩的信号之一,见 [12-async-log-writer.md](12-async-log-writer.md) |
 | `orbweb_log_queue_depth` | gauge | — | 正在写线程队列里排队的日志行数 |
 | `orbweb_log_open_files` | gauge | — | 写线程当前持有的访问日志文件数 |
+
+`unreachable` 是这一族里唯一该直接告警的一格:`deny` 涨是门在干活(有人没登录),`unreachable` 涨是鉴权服务联系不上而**每个访客都拿到 502**。`rate(orbweb_auth_request_total{verdict="unreachable"}[1m]) > 0` 就够,不必等状态码那一族把 502 混在一堆后端 5xx 里再发现。直方图是给「还没坏但在变慢」准备的:`histogram_quantile(0.99, …)` 爬到 `timeout:` 附近,`unreachable` 一定跟着起来,早一步就能换鉴权服务或放宽超时。一次都没问过鉴权服务的站点**整族不发**(与缓存那一族同一条理由:发零会被读成「有一道从不拒人的门」)。
 
 命中率不单独设指标:Prometheus 侧用 `rate(orbweb_cache_responses_total{verdict="HIT"}[5m]) / rate(orbweb_cache_responses_total[5m])` 算,存两个 counter 就够,存「命中率」会在抓取间隔上出错。两边都加上 `{site="…"}` 就是那一个站点的命中率。一次缓存响应都没发出去的站点**根本不发这一族序列**(发了零会被读成「只会 MISS 的缓存」),所以那种站点上 `rate()` 是空,不是 0。
 
@@ -94,6 +98,7 @@
 - ✓ 空闲时 `orbweb_requests_active` 回到 0
 - ✓ 缓存站点第二次请求后 `verdict="HIT"` 与 `verdict="MISS"` 各 1,`orbweb_cache_bytes_held` 与 `/status` 报的数一致
 - ✓ `limits.rate` 打满后 `orbweb_limit_rejected_total{kind="rate"}` 增加,`orbweb_rate_limit_keys` ≥ 1,`kind="concurrent"` 保持 0
+- ✓ `auth_request:` 的三种裁决各记一格、`orbweb_auth_request_duration_seconds_count` 跟着走,`tmp/auth_check.sh` 里三条断言(allow / deny / 把鉴权服务杀掉之后的 unreachable)钉住,见 [WORKLOG.md](../WORKLOG.md) 6.165
 - ✓ 两个后端 `orbweb_backend_healthy` 为 1;杀掉后端 → 指标转 0、`/readyz` 503 并点名该 upstream、`/healthz` 仍 200;恢复后回到 200
 - ✓ `orbweb_cert_expiry_days{domain=…}` 报出监听证书剩下的天数
 - ✓ `orbweb_config_version` 与 `/status` 一致;一次被拒的写让它不动并把 `last_apply_success` 打到 0,一次成功的写把它抬回 1 且版本 +1

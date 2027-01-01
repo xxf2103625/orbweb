@@ -116,6 +116,30 @@ pub enum RejectKind {
 /// The `X-Cache` verdicts, fixed at compile time so the label set cannot grow at runtime.
 pub const CACHE_VERDICTS: [&str; 5] = ["HIT", "MISS", "STALE", "REVALIDATED", "BYPASS"];
 
+/// What an `auth_request:` gate came back with. Three values because the operator's question is
+/// exactly three questions: did it pass, did it refuse, and did we fail to ask it at all. The third
+/// is the one worth an alert — a refused request is the gate working, an unasked one is an outage
+/// that answers 502 for every visitor.
+#[derive(Debug, Clone, Copy)]
+pub enum AuthVerdict {
+    Allow,
+    Deny,
+    Unreachable,
+}
+
+impl AuthVerdict {
+    fn index(self) -> usize {
+        match self {
+            AuthVerdict::Allow => 0,
+            AuthVerdict::Deny => 1,
+            AuthVerdict::Unreachable => 2,
+        }
+    }
+}
+
+/// The `auth_request:` verdicts, same compile-time-fixed label set as the cache verdicts.
+pub const AUTH_VERDICTS: [&str; 3] = ["allow", "deny", "unreachable"];
+
 /// A cumulative histogram: every bucket counts the observations at or below its edge, so a bucket
 /// is written as it stands and `+Inf` is always the total.
 #[derive(Debug, Default)]
@@ -200,6 +224,11 @@ pub struct SiteMetrics {
     rejected: [AtomicU64; 2],
     // One counter per `X-Cache` verdict, indexed by `CACHE_VERDICTS`.
     cache_verdicts: [AtomicU64; CACHE_VERDICTS.len()],
+    // One counter per `auth_request:` verdict, indexed by `AUTH_VERDICTS`, plus how long asking
+    // took: a gate that answers in 900 ms is a site about to be slow, and a gate at its `timeout`
+    // is a site about to be a wall of 502s.
+    auth_verdicts: [AtomicU64; AUTH_VERDICTS.len()],
+    auth_duration: Histogram,
 }
 
 impl SiteMetrics {
@@ -226,6 +255,13 @@ impl SiteMetrics {
             RejectKind::Concurrent => 1,
         };
         self.rejected[index].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One `auth_request:` decision, and the time asking cost.
+    pub fn auth(&self, verdict: AuthVerdict, seconds: f64) {
+        self.auth_verdicts[verdict.index()].fetch_add(1, Ordering::Relaxed);
+        self.auth_duration.observe(seconds);
+        AUTH_SEEN.store(true, Ordering::Relaxed);
     }
 }
 
@@ -360,6 +396,9 @@ static UPSTREAMS: Registry<UpstreamMetrics> = Registry::new();
 /// ([`SiteMetrics::cache_verdict`]) because the verdict belongs to the site that served it, and a
 /// graph filtered to one site has to be able to find it.
 static CACHE_VERDICT_SEEN: AtomicBool = AtomicBool::new(false);
+/// Whether any site has an `auth_request:` gate that has answered at least once; see
+/// `CACHE_VERDICT_SEEN` for why the families are gated rather than published as zeros.
+static AUTH_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// Counters for one listener's in-flight requests.
 pub fn listener(id: &str) -> Arc<ListenerMetrics> {
@@ -508,6 +547,20 @@ pub fn render(snapshot: &Snapshot) -> String {
             "Responses by what the cache did for them, the same verdict as the `X-Cache` header.",
         );
     }
+    if AUTH_SEEN.load(Ordering::Relaxed) {
+        family(
+            &mut out,
+            "orbweb_auth_request_total",
+            "counter",
+            "Requests put to an `auth_request:` service, by listener, site and verdict. `unreachable` is the one to alert on: the gate answered 502 because it could not ask.",
+        );
+        family(
+            &mut out,
+            "orbweb_auth_request_duration_seconds",
+            "histogram",
+            "Time spent asking the `auth_request:` service, per request that asked.",
+        );
+    }
     // The `-` series belongs to the listener rather than to a site. Recently removed sites keep
     // their counters during the bounded retention period, while active tables keep theirs alive.
     SITES.visit(|metrics| {
@@ -552,6 +605,25 @@ pub fn render(snapshot: &Snapshot) -> String {
             &format!("{labels},kind=\"concurrent\""),
             metrics.rejected[1].load(Ordering::Relaxed) as f64,
         );
+        // Same rule as the cache verdicts above: a site with no gate publishes nothing here, so a
+        // zero can never be read as "the gate is there and never refused".
+        if metrics
+            .auth_verdicts
+            .iter()
+            .any(|count| count.load(Ordering::Relaxed) != 0)
+        {
+            for (index, verdict) in AUTH_VERDICTS.iter().enumerate() {
+                sample(
+                    &mut out,
+                    "orbweb_auth_request_total",
+                    &format!("{labels},verdict=\"{verdict}\""),
+                    metrics.auth_verdicts[index].load(Ordering::Relaxed) as f64,
+                );
+            }
+            metrics
+                .auth_duration
+                .write(&mut out, "orbweb_auth_request_duration_seconds", &labels);
+        }
         metrics
             .duration
             .write(&mut out, "orbweb_request_duration_seconds", &labels);
@@ -904,6 +976,53 @@ mod tests {
             "sum of the observations: {sum}"
         );
         assert!(out.contains("h_count 5"), "{out}");
+    }
+
+    #[test]
+    fn an_auth_gate_counts_its_three_verdicts_apart() {
+        let metrics = site("auth-web", "gated");
+        metrics.auth(AuthVerdict::Allow, 0.004);
+        metrics.auth(AuthVerdict::Allow, 0.4);
+        metrics.auth(AuthVerdict::Deny, 0.02);
+        metrics.auth(AuthVerdict::Unreachable, 1.0);
+        // 三种裁决各占一格。「没问到」与「它拒了」绝不能记在同一格:前者要告警,后者是门在干活。
+        let want = [2u64, 1, 1];
+        for index in 0..AUTH_VERDICTS.len() {
+            assert_eq!(
+                metrics.auth_verdicts[index].load(Ordering::Relaxed),
+                want[index],
+                "{} 那一格",
+                AUTH_VERDICTS[index]
+            );
+        }
+        // 时间进 histogram 而不是计数器:一个慢到 `timeout` 边缘的鉴权服务,要在它变成一整片 502
+        // 之前看得见。
+        let mut out = String::new();
+        metrics.auth_duration.write(
+            &mut out,
+            "orbweb_auth_request_duration_seconds",
+            "listener=\"auth-web\",site=\"gated\"",
+        );
+        assert!(
+            out.contains(
+                "orbweb_auth_request_duration_seconds_count{listener=\"auth-web\",site=\"gated\"} 4"
+            ),
+            "{out}"
+        );
+        // 桶是累计的:0.005 这一格只有那条 4ms 的,到 0.5 这一格把 20ms 与 400ms 那两条也算进来。
+        assert!(
+            out.contains("orbweb_auth_request_duration_seconds_bucket{listener=\"auth-web\",site=\"gated\",le=\"0.005\"} 1"),
+            "那条 4ms 的该落在 0.005 这一格: {out}"
+        );
+        assert!(
+            out.contains("orbweb_auth_request_duration_seconds_bucket{listener=\"auth-web\",site=\"gated\",le=\"0.5\"} 3"),
+            "0.5 这一格把 20ms 与 400ms 那两条也算进来: {out}"
+        );
+        // 有闸答过话,那两个 family 才会出现在这份输出里(没配闸门的进程不该看到一串 0)。
+        assert!(
+            AUTH_SEEN.load(Ordering::Relaxed),
+            "答过话就该把 family 打开"
+        );
     }
 
     #[test]

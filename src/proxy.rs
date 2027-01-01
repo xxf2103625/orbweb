@@ -612,15 +612,28 @@ impl Orbweb {
         // 它同样排在响应缓存之前:缓存的读取在 pingora 的回源路径里(`request_filter` 之后),
         // 所以存着的答话绕不过这道门 —— `tmp/auth_check.sh` 里有一条断言钉这件事。
         if let Some(gate) = location.and_then(|l| l.auth.as_deref()) {
-            match crate::auth::authorize(
+            // 计时与计数都在这里,不在 `authorize()` 里:那层不知道这是哪个站点,而「鉴权服务
+            // 变慢」必须在它变成一整片 502 之前看得见。
+            let asked = std::time::Instant::now();
+            let verdict = crate::auth::authorize(
                 gate,
                 &self.auth_client,
                 session.req_header(),
                 ctx.client_ip,
                 is_tls(session),
             )
-            .await
-            {
+            .await;
+            site.metrics.auth(
+                match &verdict {
+                    crate::auth::Verdict::Allow { .. } => crate::metrics::AuthVerdict::Allow,
+                    crate::auth::Verdict::Deny { .. } => crate::metrics::AuthVerdict::Deny,
+                    crate::auth::Verdict::Unreachable(_) => {
+                        crate::metrics::AuthVerdict::Unreachable
+                    }
+                },
+                asked.elapsed().as_secs_f64(),
+            );
+            match verdict {
                 crate::auth::Verdict::Allow { pass } => {
                     ctx.auth = Some("ok".into());
                     ctx.auth_pass = pass;

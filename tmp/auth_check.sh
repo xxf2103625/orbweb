@@ -31,6 +31,7 @@ GATE_PORT=18901
 ORIGIN_PORT=18902
 WEB_PORT=18450
 TLS_PORT=18451
+ADMIN_PORT=18458
 BODY=/tmp/orb_auth_body
 HDRS=/tmp/orb_auth_hdrs
 BASE="http://127.0.0.1:$WEB_PORT"
@@ -58,6 +59,16 @@ req() { # req PATH [CURL-ARG...] -> status; body in $BODY, response headers in $
 }
 
 hdr() { tr -d '\r' < "$HDRS" | grep -i "^$1:" | tail -1 | sed 's/^[^:]*: *//'; }
+
+metrics() { curl -sS -m 5 -H 'Authorization: Bearer auth-check-metrics-pass' \
+              "http://127.0.0.1:$ADMIN_PORT/metrics" 2>/dev/null; }
+mcount() { # mcount VERDICT -> orbweb_auth_request_total 里那一格的计数,取不到算 0
+  metrics | awk -v v="$1" \
+    'index($0, "orbweb_auth_request_total{") && index($0, "verdict=\"" v "\"}") { n = $NF } END { print n + 0 }'
+}
+mhas() { # mhas SUBSTR -> 这一串在输出里出现几次
+  metrics | grep -c "$1"
+}
 
 # The last access line for one path, and the field every check below is really about.
 lastline() { grep -F "\"path\":\"$1\"" "$LOG" | tail -1; }
@@ -142,6 +153,10 @@ badcheck "check 拒了明文 URL 上的 ca_file" \
 cat > "$CFG" <<YAML
 server:
   cache: {max_bytes: 8m}
+  # 抓 /metrics 用这一格(见下面「指标」那一段);口令只在这个夹具里。
+  admin:
+    listen: "127.0.0.1:$ADMIN_PORT"
+    password: auth-check-metrics-pass
 listen:
   - id: web
     addr: "127.0.0.1:$WEB_PORT"
@@ -215,6 +230,13 @@ esac
 want "访问行 auth=ok" "$(auth_of '/allow/x?y=1')" "ok"
 want "访问行 status=200" "$(status_of '/allow/x?y=1')" "200"
 
+# 指标:这道闸出网,所以它的裁决与耗时必须能告警(见 docs/10-metrics.md)。
+[ "$(mcount allow)" -ge 1 ] && ok "指标里 verdict=allow 有数" || bad "指标里 verdict=allow 有数" "是 $(mcount allow)"
+[ "$(mhas 'orbweb_auth_request_duration_seconds_count')" -ge 1 ] && ok "问鉴权服务的花了多少时间也进了直方图" \
+  || bad "问鉴权服务的花了多少时间也进了直方图" "$(metrics | grep -c auth_request)"
+[ "$(mhas 'verdict="unreachable"')" -ge 1 ] && ok "没问到的那一格也铺开了(值是 0,不是缺格)" \
+  || bad "没问到的那一格也铺开了(值是 0,不是缺格)" "输出里没有 unreachable"
+
 # 鉴权服务自己被问了什么 —— 它看到的东西只有它自己的日志能证明。
 g=$(gate_last /allow)
 want "子请求是 GET" "$(jget "$g" method)" "GET"
@@ -240,6 +262,7 @@ want "Server 是 orbweb 而不是鉴权服务的" "$(hdr server)" "orbweb"
 [ -n "$(hdr x-orbweb-request-id)" ] && ok "拒绝的答案也带请求 id" || bad "拒绝的答案也带请求 id" "没有 X-Orbweb-Request-Id"
 want "被拒的请求没到后端" "$(jget "$(cat "$BODY")" backend)" "null"
 want "访问行 auth=401" "$(auth_of '/deny/x')" "401"
+[ "$(mcount deny)" -ge 1 ] && ok "指标里 verdict=deny 有数(门在干活,不是故障)" || bad "指标里 verdict=deny 有数" "是 $(mcount deny)"
 
 st=$(req '/redirect/x')
 want "302 也照透传办" "$st" "302"
@@ -311,6 +334,9 @@ want "鉴权服务连不上是 502" "$st" "502"
 want "访问行 auth=502" "$(auth_of '/allow/down')" "502"
 want "挂了的鉴权服务没让后端接到请求" "$(jget "$(cat "$BODY")" backend)" "null"
 has "错误日志写了连不上" "$(cat "$ERRLOG")" "connect to 127.0.0.1:$GATE_PORT failed"
+# 这一格是要告警的那一格:它涨说明鉴权服务联系不上,而每个访客都拿到了 502。
+[ "$(mcount unreachable)" -ge 1 ] && ok "指标里 verdict=unreachable 有数(这才是要告警的那一格)" \
+  || bad "指标里 verdict=unreachable 有数" "是 $(mcount unreachable)"
 
 # ---------------------------------------------------------------- summary
 printf '\n%d passed, %d failed\n' "$pass" "${#fails[@]}"

@@ -1625,3 +1625,15 @@ TODO 里 P0 第二条。口径照 docs/19 那一行,但落地时改了三处设�
 - **量出来的窗口**(见 [docs/05](docs/05-operations.md) 那张表后面的更正):四路无间隔探针,**0 次 `ConnectionRefused`、0 次被硬切**,但 `Stopping → Stopped` 是 **2.07 s**(旧进程退场),`Started` 之后新进程 10.53 认领 fd、10.92 起服务 —— **约 2.6 s 没人 accept**,连接全排在 accept 队列。探针那 4 发 `000` 是量法自己的 `-m 2` 卡在窗口里,不是服务端错。
 - **两条待办**:① **`stop` 那 2.07 s 恰好等于 `shutdown_drain: 2s` 的预算**,像是把预算当固定睡眠用了 —— 要查「排空早就完成,为什么还等满预算」;② 这 2.07 s 是旧进程花的,与这一版无关。
 - **备份按 docs 的口径收成两个**(按内容去重后留最近两个不同版本):删掉 8 个 ≈ 225 MB。**新键一个都没启用**:现网没有 `auth_request`/`client_ca`,这次只是把能力装上去,要用得先定鉴权服务与客户端 CA。
+
+## 6.165 给 `auth_request:` 装上可观测性:三种裁决分开数,只有 `unreachable` 该告警
+
+6.163 装了一道 fail closed 的闸,却没给它任何指标:鉴权服务挂掉在 `/metrics` 上和「后端 502 变多」长得一模一样,只能靠人翻错误日志。这一节补的就是这一格,顺带把 docs/15 那行 P0 里能独立落的部分先落掉。
+
+- **两个族**:`orbweb_auth_request_total{listener,site,verdict}`(`allow` / `deny` / `unreachable`)与 `orbweb_auth_request_duration_seconds{listener,site}`。裁决直接来自 `src/auth.rs` 的 `Verdict`,一一对应,没有第四种状态。
+- **记在 `run_gates` 里,不记在 `authorize()` 里**:后者不知道这是哪个站点,而标签 `site` 是这一族有用的全部理由(一台鉴权服务服务三个站,只有它能回答「是哪个站被挡住了」)。计时把「连 + 写 + 读」整段算进去,与 `timeout:` 的口径一致 —— 那个超时本来就是逐段的,指标要能对着它告警。
+- **两条口径直接抄缓存那一族**:① 标签集合编译期定死(`AUTH_VERDICTS` 是常量数组),拒绝原因、鉴权服务地址、后端回的状态码**都不进标签** —— 基数由配置里的 location 数天然限定,不会随流量长;② 一次都没问过鉴权服务的站点**整族不发**,发了零会被读成「这里有一道从不拒人的门」。
+- **直方图沿用请求耗时那套桶**(0.002 … +Inf,13 格),没另开一套:`timeout:` 默认 1s,正好落在 0.5 与 2.5 之间可见的区间里。
+- **告警口径写进 docs/10**:`rate(orbweb_auth_request_total{verdict="unreachable"}[1m]) > 0` 是要告的那一格;p99 爬到 `timeout:` 附近是早期信号,比 502 先到。
+- **验证**:单测 `an_auth_gate_counts_its_three_verdicts_apart`(三种裁决各一格、累计桶、family 开关);`tmp/auth_check.sh` 加了 5 条断言,它现在自己起一格管理口抓 `/metrics`,**67 项全绿**;`cargo fmt --check` 干净、`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净、`cargo test --offline --locked --all-features` **469 passed / 0 failed**。
+- **没做**(docs/15 那行 P0 剩下的):每后端耗时/错误、故障转移原因、连接新建与复用。现在只有 `orbweb_upstream_duration_seconds`(按上游组)、`attempts` 之和与 `orbweb_backend_healthy` —— 「组里哪一台在慢、为什么转移到它、连接是新建还是复用」还是看不见。
