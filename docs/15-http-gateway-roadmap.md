@@ -20,7 +20,8 @@ Nginx 开源版、NGINX Plus、OpenResty 或外部控制面也能实现许多流
 | P1 | 上游韧性 | 在现有主动/被动健康检查、重试和 `least_conn` 上增加并发上限、重试预算、排空及可选慢启动/熔断 | 故障时重试不放大成风暴;不可重放或非幂等请求不被随意重试;默认行为兼容现有配置 |
 | P1 | OpenAI 兼容 AI API 代理 | 用简洁配置指定 Base URL 和凭据,转发普通与 SSE 流式请求;详见 [14-ai-api-proxy.md](14-ai-api-proxy.md) | 路径和错误透传、客户端鉴权、密钥隔离、流式断开及不默认重试 |
 | 已实现 | 下游 mTLS | **已落**(2027-01-01)。`listen[].tls.client_ca` + `client_auth: off\|optional\|required`,subject 走 `handshake_complete_callback` 存进 `SslDigest::extension`,请求层写 `X-SSL-Client-DN`/`X-SSL-Client-Verify`,访问行加 `mtls=`/`mdn=`。比 Caddy 少两档(不做「要证书但不验链」)与不做 nginx 的 `optional_no_ca`,理由同一条;`tmp/mtls_check.sh` 26 项断言。语义见 [04-features.md](04-features.md)「客户端证书(mTLS)」 | 三档语义分开验;客户端 DN 进请求头与访问行;不配 `client_ca` 时行为与现在一字不差 |
-| P1 | 边缘鉴权与 CORS | 一次外部子请求(`auth_request`)换掉 OIDC/OAuth2/OPA 整个生态,与「不引 DB、不做控制面」一致;CORS 预检直接 204 不回源 | 鉴权超时与失败策略明确、凭据不外泄;2xx 放行,否则原样透传鉴权服务的响应;CORS 的 `credentials` 与通配 origin 不得同时成立 |
+| 已实现 | 边缘鉴权(forward-auth) | **已落**(2027-01-01)。location 级 `auth_request`:每个请求先发一次外部 `GET`,2xx 放行,非 2xx 把鉴权服务的状态/头/体原样透传,连不上与超时一律 502;`pass_headers` 把鉴权服务的答话变成后端请求头。比原计划少两样:**不转发请求体**(子请求永远是 GET,转体会撞上流式回源与 `max_body_size`)、**没有 `headers` 白名单**(默认转发客户端全部请求头,只减逐跳那十格);超时是 `auth_request.timeout`(默认 1s),**不借** location 的 `read_timeout` —— 一个数只管一件事 | 失败一律拒(fail closed);`X-Forwarded-Method/Uri/Proto/Host` 由网关无条件改写,客户端那份先丢;`pass_headers` 名单里的名字无条件先删,鉴权服务没回也删 |
+| P1 | CORS 预检 | 预检直接 204 不回源 | CORS 的 `credentials` 与通配 origin 不得同时成立 |
 | P1 | MCP 代理 | 开源侧(KrakenD CE、Tyk CE)只做到「代理 + 鉴权 + 可观测」,现有 `ai_proxy` 的骨架已经对得上 | HTTP 与 SSE 两种传输都要转;客户端 key 白名单与上游 key 隔离沿用 AI 代理那一套 |
 | P2 | 服务发现和多实例管理 | 在现有后端列表动态替换上增加可选发现和排空;多实例逐台分发配置并显示生效状态 | 明确 DNS 失效、空列表、保留旧地址时限、分批发布和回滚;不得声称跨实例原子生效 |
 | P2 | gRPC 兼容性验收 | 上游 HTTP/2 已验证,真实 gRPC 仍需端到端验收 | 覆盖 unary、双向流、取消、deadline、trailers 与 `grpc-status`;以实际结果界定兼容范围 |

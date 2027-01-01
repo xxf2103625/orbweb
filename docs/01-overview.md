@@ -19,6 +19,7 @@
 | `return` / `rewrite` / 静态文件 | 已实现 | 条件请求(含 `If-Match`/`If-Unmodified-Since` 的 412)、Range(含多区间 `multipart/byteranges`)、`If-Range`、autoindex、目录补斜杠 |
 | 限速与并发上限 | 已实现 | 令牌桶 `rate`+`burst`、并发槽位,`Retry-After` 可配 |
 | `allow`/`deny`、Basic Auth | 已实现 | htpasswd 明文 + bcrypt |
+| 外部鉴权(forward-auth) | 已实现 | location 级 `auth_request`:一次外部 `GET` 子请求,2xx 放行、非 2xx 原样透传、连不上必拒;`pass_headers` 把鉴权服务的答话转给后端,见 [04-features.md](04-features.md)「外部鉴权」 |
 | 访问日志 | 已实现 | text / JSON、按站点分文件、慢请求阈值、1s flush |
 | 请求体上限 | 已实现 | `max_body_size`,站点级 + location 级,`0` 解除 |
 | 响应缓存 | 已实现 | location 级 `cache`,`pingora-cache` + 自带内存存储(字节预算 + LRU);遵循上游 `Cache-Control`/`Expires` 与请求侧 `no-cache`,支持 `stale-while-revalidate`,`X-Cache` 头;`POST /cache/purge` 按 URL、前缀、站点或整个缓存清理 |

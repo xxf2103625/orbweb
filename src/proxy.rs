@@ -17,6 +17,7 @@ use http::{HeaderValue, Method, StatusCode, header};
 use pingora::cache::cache_control::CacheControl;
 use pingora::cache::key::CacheKey;
 use pingora::cache::{CacheOptionOverrides, NoCacheReason, RespCacheable, filters};
+use pingora::connectors::http::Connector;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::lb::Backend;
 use pingora::prelude::{Error, ErrorSource, HTTPStatus, HttpPeer, Result};
@@ -245,6 +246,12 @@ pub struct Orbweb {
     /// is answered `431` here, for the same reason the byte cap is: the client reads the status, and
     /// the access log gets a line.
     max_request_headers: usize,
+    /// The client for `auth_request` subrequests: one keepalive pool, held here rather than reached
+    /// through a global for the same reason the log handles are. It is built here and not passed in
+    /// because there is nothing in the configuration to key it on -- the pool is this listener's
+    /// connections to whoever the auth service turns out to be, and a pool per entrance is what a
+    /// worker's upstream pool already is.
+    auth_client: Connector,
 }
 
 impl Orbweb {
@@ -276,6 +283,7 @@ impl Orbweb {
             unmatched,
             logs,
             keepalive_time,
+            auth_client: Connector::new(None),
         }
     }
 
@@ -307,6 +315,12 @@ pub struct Ctx {
     status: u16,
     /// Authenticated user, for the access log.
     user: Option<String>,
+    /// What `auth_request` did with this request: `ok`, the status the auth service answered with,
+    /// or `502` when it could not be reached at all. `None` means this location asks nobody.
+    auth: Option<Box<str>>,
+    /// The headers the auth service sent that `pass_headers` picked out, waiting to go onto the
+    /// request to the backend.
+    auth_pass: Vec<(header::HeaderName, HeaderValue)>,
     /// The address this request is judged by: the socket peer, or the one a proxy listed in
     /// `listen.real_ip_from` forwarded. Resolved once per request, because the ACL, the
     /// rate-limit bucket, the `ip_hash` key, the address appended to `X-Forwarded-For` and the
@@ -369,6 +383,8 @@ impl Default for Ctx {
             upstream_us: None,
             status: 0,
             user: None,
+            auth: None,
+            auth_pass: Vec::new(),
             client_ip: None,
             permit: None,
             inflight: None,
@@ -588,6 +604,48 @@ impl Orbweb {
             ctx.status = 403;
             respond_error(session, 403, ctx.rid).await?;
             return Ok(GateOutcome::Answered);
+        }
+        // 第五道,也是唯一会出网的一道,所以排在四道本地闸之后:限速查的是表,bcrypt 是本地算,
+        // ACL 走前缀树,`ai_proxy` 比的是内存里的密钥 —— 本地能答的请求不该为它花一次网络往返,
+        // 而被 ACL 挡掉的地址更不该替它去敲鉴权服务的门。
+        //
+        // 它同样排在响应缓存之前:缓存的读取在 pingora 的回源路径里(`request_filter` 之后),
+        // 所以存着的答话绕不过这道门 —— `tmp/auth_check.sh` 里有一条断言钉这件事。
+        if let Some(gate) = location.and_then(|l| l.auth.as_deref()) {
+            match crate::auth::authorize(
+                gate,
+                &self.auth_client,
+                session.req_header(),
+                ctx.client_ip,
+                is_tls(session),
+            )
+            .await
+            {
+                crate::auth::Verdict::Allow { pass } => {
+                    ctx.auth = Some("ok".into());
+                    ctx.auth_pass = pass;
+                }
+                crate::auth::Verdict::Deny {
+                    status,
+                    headers,
+                    body,
+                } => {
+                    ctx.status = status;
+                    ctx.auth = Some(status.to_string().into());
+                    respond_passthrough(session, status, &headers, &body, location, ctx.rid)
+                        .await?;
+                    return Ok(GateOutcome::Answered);
+                }
+                // 连不上、超时、读到一半断了:一律拒。这道门的全部作用是让「没过鉴权」成为拿不到
+                // 后端答案的唯一原因,这里放行等于把鉴权服务挂掉变成一次全站开放。
+                crate::auth::Verdict::Unreachable(reason) => {
+                    ctx.status = 502;
+                    ctx.auth = Some("502".into());
+                    log::error!("auth_request: {reason}");
+                    respond_error(session, 502, ctx.rid).await?;
+                    return Ok(GateOutcome::Answered);
+                }
+            }
         }
         Ok(GateOutcome::Passed)
     }
@@ -1248,6 +1306,21 @@ impl ProxyHttp for Orbweb {
                 }
             }
         }
+        // `pass_headers`:鉴权服务说这个请求是谁,后端就该听见这句话。客户端自己送的同名头先删掉,
+        // 不然伪造一个 `X-Auth-User` 就是自报身份;删是无条件的 —— 鉴权服务没回这个头的时候,留着
+        // 客户端那份比一个都没有更糟。
+        //
+        // 每一轮回源都重做一遍(先删后加),所以重试不会因为第一轮加过而把同一个头叠成两份。
+        if let Some(gate) = location.auth.as_deref() {
+            for name in gate.pass_names() {
+                upstream_request.remove_header(name);
+            }
+            for (name, value) in ctx.auth_pass.iter() {
+                upstream_request
+                    .append_header(name.clone(), value.clone())
+                    .ok();
+            }
+        }
         Ok(())
     }
 
@@ -1844,6 +1917,7 @@ impl ProxyHttp for Orbweb {
             recv: session.as_downstream().body_bytes_read() as u64,
             attempts: ctx.attempts,
             user: ctx.user.as_deref(),
+            auth: ctx.auth.as_deref(),
             mtls: cert.map(ClientTls::state).unwrap_or("-"),
             client_dn: cert.and_then(ClientTls::subject),
             referer: opt_str(header(http::header::REFERER)),
@@ -2150,7 +2224,7 @@ fn host_header(session: &Session) -> Option<String> {
 /// The branches follow the traffic, not the spec: a request almost always has no `X-Forwarded-For`
 /// or exactly one, and the general case — several lines, which `insert_header` would silently
 /// collapse to the first — is the rare one that justifies collecting and joining.
-fn append_xff(request: &mut RequestHeader, ip: IpAddr) {
+pub(crate) fn append_xff(request: &mut RequestHeader, ip: IpAddr) {
     // Reading goes through the parsed name; writing goes through the text spelling, because the
     // case-preserving map only keeps the titled form for names pingora itself knows, and
     // `X-Forwarded-For` is not one of them -- see the note in `forward_request`.
@@ -2324,6 +2398,44 @@ async fn respond_local(
     // connection stayed open. The lever for ending one is `session.set_keepalive(None)`, and a
     // `return` rule does not ask for that.
     apply_location_headers(&mut header, location);
+    let end = body.is_empty();
+    session.write_response_header(Box::new(header), end).await?;
+    if !end {
+        session
+            .write_response_body(Some(Bytes::copy_from_slice(body)), true)
+            .await?;
+    }
+    Ok(())
+}
+
+/// The auth service said "not this one": its answer becomes the site's answer.
+///
+/// Status, headers and body all come from it, because a `401` with a `WWW-Authenticate`, or a `302`
+/// to a login page, or a body that explains the refusal is the whole point of asking an external
+/// service in the first place. What stays ours: the framing (`Content-Length` describes the bytes
+/// actually written, not the ones the auth service counted), the request id, the `Server` stamp, and
+/// the location's own `response_headers` — the names it will not forward are listed in
+/// [`crate::auth`].
+async fn respond_passthrough(
+    session: &mut Session,
+    status: u16,
+    headers: &[(header::HeaderName, HeaderValue)],
+    body: &[u8],
+    location: Option<&Location>,
+    rid: u64,
+) -> Result<()> {
+    let mut header = ResponseHeader::build(status, Some(headers.len() + 3))?;
+    for (name, value) in headers {
+        header.append_header(name.clone(), value.clone()).ok();
+    }
+    header
+        .append_header(header::CONTENT_LENGTH, body.len().to_string())
+        .ok();
+    stamp_rid(&mut header, rid);
+    stamp_server_header(&mut header);
+    if let Some(location) = location {
+        apply_location_headers(&mut header, location);
+    }
     let end = body.is_empty();
     session.write_response_header(Box::new(header), end).await?;
     if !end {

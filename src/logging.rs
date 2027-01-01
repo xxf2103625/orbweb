@@ -123,6 +123,15 @@ pub struct AccessFields<'a> {
     pub attempts: usize,
     /// Basic auth user, when the request was authenticated.
     pub user: Option<&'a str>,
+    /// What `auth_request` made of this request: `ok` when the auth service said yes, the status it
+    /// answered with when it said no, `502` when it could not be reached at all. `None` when this
+    /// location asks nobody, which is most locations -- so the text line leaves the field off rather
+    /// than writing a `-` on every request that never heard of an auth service.
+    ///
+    /// `status` already carries the number on a refusal; this says which gate produced it. `auth=ok`
+    /// next to a 200 is the one that cannot be read off anything else: it means an external service
+    /// vouched for this request.
+    pub auth: Option<&'a str>,
     /// What the handshake did with a client certificate: `-` when this endpoint never asks, `none`
     /// when it asked and nothing arrived, `ok` when a certificate that chains to the listener's
     /// `client_ca` was accepted. A certificate that does not chain never becomes a request at all --
@@ -259,6 +268,12 @@ fn text_line(f: &AccessFields<'_>, clock: bool) -> String {
     // Who the client certificate said this was, next to the anomaly it may explain, and only the
     // subject when there is one: `mtls=ok` without a `mdn=` would be a contradiction, and `mtls=-`
     // on the plain listeners would be 100 % of the traffic.
+    // Next to the client certificate: both answer "who said this request may pass", one from the
+    // handshake and one from a service that saw the request itself.
+    if let Some(auth) = f.auth {
+        line.push_str(" auth=");
+        line.push_str(auth);
+    }
     push_kv(&mut line, "mtls", f.mtls);
     if let Some(dn) = f.client_dn {
         line.push_str(" mdn=");
@@ -313,7 +328,7 @@ pub fn format_json(f: &AccessFields<'_>) -> String {
     }
 }
 
-/// [`AccessFields`] as the twenty-six-key object, written as it is walked.
+/// [`AccessFields`] as the twenty-seven-key object, written as it is walked.
 struct Line<'a>(&'a AccessFields<'a>);
 
 impl serde::Serialize for Line<'_> {
@@ -321,7 +336,7 @@ impl serde::Serialize for Line<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
         let f = self.0;
-        let mut map = serializer.serialize_map(Some(26))?;
+        let mut map = serializer.serialize_map(Some(27))?;
         map.serialize_entry("time", &Local::now().to_rfc3339())?;
         // The id is a number here too, but a shipper maps it as text: 16 hex digits never overflow
         // and never lose leading zeroes.
@@ -345,6 +360,7 @@ impl serde::Serialize for Line<'_> {
         map.serialize_entry("recv", &f.recv)?;
         map.serialize_entry("attempts", &f.attempts)?;
         map.serialize_entry("user", &f.user)?;
+        map.serialize_entry("auth", &f.auth)?;
         map.serialize_entry("mtls", f.mtls)?;
         map.serialize_entry("client_dn", &f.client_dn)?;
         map.serialize_entry("referer", &f.referer)?;
@@ -1048,6 +1064,7 @@ mod tests {
     /// A fixed request: every formatting test asserts on this exact data.
     fn fields() -> AccessFields<'static> {
         AccessFields {
+            auth: None,
             rid: 0x0123_4567_89ab_cdef,
             listener: "http",
             client: "203.0.113.7:52134",
@@ -1295,9 +1312,12 @@ mod tests {
         assert_eq!(want_str("referer"), "https://example.com/");
         assert_eq!(want_str("user_agent"), "curl/8.0");
         assert_eq!(entry["err"], Value::Null);
+        // 这个夹具没有 `auth_request`,所以这一格是 `null` 而不是被省掉:每一行的形状对得上,
+        // 收日志的那边才敢按固定映射走。
+        assert_eq!(entry["auth"], Value::Null);
         let time = want_str("time");
         chrono::DateTime::parse_from_rfc3339(time).expect("time is RFC 3339 with an offset");
-        assert_eq!(entry.len(), 26);
+        assert_eq!(entry.len(), 27);
 
         // The keys come out in the order the field table in `docs/04-features.md` lists them, not
         // in the order a `Map` sorts them into, so the line read left to right matches the table an
@@ -1324,6 +1344,7 @@ mod tests {
             "recv",
             "attempts",
             "user",
+            "auth",
             "referer",
             "user_agent",
             "err",

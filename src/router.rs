@@ -85,6 +85,9 @@ pub struct Location {
     /// 编译后的 `ai_proxy`:回源前缀与两把密钥的值。`None` 是普通 location。
     /// 值只在这里,`Config` 里只有环境变量名。
     pub ai: Option<std::sync::Arc<crate::aiproxy::AiLocation>>,
+    /// 编译后的 `auth_request` 闸门。`None` 是这个 location 不问外部服务 —— 它是四道本地闸之后的
+    /// 第五道,只有它会为一次请求出网。
+    pub auth: Option<Arc<crate::auth::Gate>>,
 }
 
 /// One configured header override.
@@ -659,6 +662,14 @@ fn build_location(
         write_timeout: lc.write_timeout,
         cache,
         codings,
+        auth: lc
+            .auth_request
+            .as_ref()
+            .map(|gate| {
+                crate::auth::compile(&format!("location `{}` `auth_request`", lc.path), gate)
+                    .map(Arc::new)
+            })
+            .transpose()?,
     };
     Ok((location, regex))
 }

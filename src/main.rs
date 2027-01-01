@@ -7,6 +7,7 @@ mod account;
 mod acme;
 mod admin;
 mod aiproxy;
+mod auth;
 mod cache;
 mod config;
 mod configdocs;

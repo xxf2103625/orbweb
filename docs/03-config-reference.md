@@ -365,11 +365,25 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `access` | 规则列表 | 未配 = 用站点名单 | 校验与站点级同一条(错误信息里带 `location #N`);写了就是**整份替换**站点那份名单,不与它合并 | 热加载 |
 | `basic_auth` | 映射 | 未配 = 用站点那份 | 校验同站点级;`file` 相对配置文件定位 | 热加载 |
 | `limits` | 映射 | 未配 = 用站点那份 | 校验同站点级;自己的 `limits` 用自己的桶(桶名 = `站点名 路径`),不花站点那份预算 | 热加载 |
+| `auth_request` | 字符串 或 映射 | 未配 = 不问任何人 | 外部鉴权:每个请求先问这个 URL,2xx 才放行。字符串就是那个 URL;映射见下。它是一道闸不是一个动作(光有它的 location 仍要写 `upstream`/`return`/`root` 之一),没有站点级写法 | 热加载 |
 | `ai_proxy` | 映射 | 未配 | OpenAI 兼容转发:回源主机只来自 `base_url`,两个密钥只从进程环境读。它自己就是这一 location 的动作,与 `upstream`/`return`/`root`/`alias`/`rewrite`/`cache`/`gzip`/`brotli`/`zstd` 互斥。见下 | **正常重启**(它要的上游组由 `base_url` 编译,`Pools::prepare` 不接受新上游名) |
 | `cache` | `true`/`false` 或映射 | 未配 = 不缓存 | 见下 | 热加载 |
 | `gzip` | `true`/`false` 或映射 | 未配 = 不压缩 | 见下 | 热加载 |
 
 头名的合法定义(`valid_header_name`):`http::HeaderName::from_bytes` 装得下的都算 —— RFC 7230 的 token 字符(字母数字与 `!` `#` `$` `%` `&` `'` `*` `+` `-` `.` `^` `_` `` ` `` `|` `~`,不含空格),长度上限就是类型自己的 65535。`:` 开头被拒不是额外规则:`HeaderName` 把 `:method` 这类伪头放在另一张表里,本来就不当普通字段名收。头值在**建表时**解析成 `HeaderValue`,非法值是 `check`/启动错误而不是运行期丢头。
+
+### `locations[].auth_request`
+
+一道闸:每个请求先向一个外部服务发一次 `GET`,它回 2xx 才放行。功能口径(为什么连不上必拒、为什么不转发请求体、`X-Forwarded-*` 为什么要改写)见 [04-features.md](04-features.md) 的「外部鉴权」。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `url` | 字符串 | 必填 | 绝对 `http(s)://host[:port]/path[?query]`;不得带 userinfo、fragment;路径必须以 `/` 开头(只写 authority 是 error),不得含空格或控制字符;端口非 0,省略取 80/443。`https` 上主机必须是域名(IP 字面量没有可校验的证书名字 → error);`http` 上 `127.0.0.1`、`[::1]:9000` 都可以。这里的 query 只算这一格自己的:客户端的 query 走 `X-Forwarded-Uri`,不会被拼到这里 | 热加载 |
+| `timeout` | 时长 | `1s` | `humantime_serde`(`500ms`、`2s`);`0s` → error。**每一段**(连接、写请求、读响应)各自的上限,不是整次往返的上限 | 热加载 |
+| `pass_headers` | 头名列表 | 空 | 每个名字必须是合法头名(否则 error);这些名字**无条件先删**入站同名头,再写鉴权服务给的值。只有回源的 location 上有意义,静态与 `return` 上没有后端可转 | 热加载 |
+| `ca_file` | 路径 | 未配 = 用系统信任库 | 仅 `https`:相对**所在文件**解析,必须读得到,内容必须是至少含一张证的 PEM(加载时建一次 store,好让重复项之类的错误出现在 `check` 而不是第一个请求);写在 `http` 的 `url` 上 → error(没有证书可验)。**没有**「不校验证书」的开关:自签的根直接写进这里 | 热加载 |
+
+映射形态之外的键名一律拒(`deny_unknown_fields`)。鉴权服务的地址在**每次新建连接**时解析,`orbweb check` 不查 DNS。
 
 ### `locations[].ai_proxy`
 

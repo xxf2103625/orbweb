@@ -5,7 +5,7 @@
 # 这份是参考件,不是可跑实例:后端地址用的是文档段地址,日志与缓存目录要自己换成能写的路径。
 #
 # 路径有两种基准:`include`、`root`/`alias`/`index`/`fallback`、`basic_auth.file`、
-# `upstreams.*.ca_file`、`server.mime_types`、`listen[].tls.*`、`sites[].tls.*` 按**所在文件**的目录
+# `upstreams.*.ca_file`、`auth_request.ca_file`、`server.mime_types`、`listen[].tls.*`、`sites[].tls.*` 按**所在文件**的目录
 # 解析;日志与缓存目录、`pid_file`、`upgrade_sock` 按**进程的当前目录**解析(本文件里这些都写绝对路径,
 # 所以从哪个目录跑 check 都一样)。
 
@@ -203,6 +203,11 @@ sites:
           rate: 200
           burst: 400
           key: server_name
+        auth_request:                   # 每个请求先问一次外部鉴权,它回 2xx 才放行
+          url: https://auth.example.com/verify    # 绝对 URL;简写就是 auth_request: <那个 URL>
+          timeout: 1s                   # 连接、写、读各一段的上限;连不上与超时都是 502(fail closed)
+          pass_headers: [X-Auth-User, X-Auth-Roles]  # 鉴权服务的答话转成后端请求头,客户端那份先删
+          ca_file: certs/example.crt    # 只信这份根;只有 https 的 url 能写,http 上写它是错误
         cache:                          # 缓存这个 location 的响应
           default_ttl: 10m              # 源站没说新鲜度时存多久
           max_ttl: 1h                   # 存多久就必须回源

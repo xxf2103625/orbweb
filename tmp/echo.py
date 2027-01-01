@@ -138,6 +138,11 @@ class Handler(BaseHTTPRequestHandler):
                 # proxy's value, not the one the client typed.
                 "ssl_dn": self.headers.get("X-SSL-Client-DN"),
                 "ssl_vfy": self.headers.get("X-SSL-Client-Verify"),
+                # What the front said about the auth service (`tmp/auth_check.sh`): the values are
+                # the point, because a `pass_headers` entry that arrives with the client's own copy
+                # still in front of it is a forged identity, not a forwarded one.
+                "auth_user": self.headers.get("X-Auth-User"),
+                "auth_roles": self.headers.get("X-Auth-Roles"),
                 "upgrade": self.headers.get("Upgrade"),
             }
             if args.get("echo_body"):

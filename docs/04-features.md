@@ -676,6 +676,38 @@ listen:
 - **会话复用绕不过这道门。** 复用的握手确实不再问一次,但这个口给不出可复用的会话:`server` 侧 `set_num_tickets(0)`(TLS 1.3 没有票可发),而 openssl 默认不替服务端开 session cache(没有 id 可复用)。`tmp/mtls_check.sh` 里连打两次连接验的是这一条。
 - 静态站点同样记 `mtls=` / `mdn=`(日志与握手无关),只是没有后端可转那两个头。
 
+## 外部鉴权(`auth_request`)
+
+一道闸:每个请求先问一个外部服务,它回 2xx 才放行。键写在 location 上,值是一个绝对 URL,或者带 `url:` 的一小段。
+
+```yaml
+locations:
+  - path: /app/
+    upstream: app
+    auth_request: http://127.0.0.1:9000/verify        # 简写
+  - path: /admin/
+    upstream: admin
+    auth_request:
+      url: https://auth.internal/verify
+      timeout: 2s                                     # 默认 1s
+      pass_headers: [X-Auth-User, X-Auth-Roles]       # 鉴权服务说的「这是谁」,转给后端
+      ca_file: pki/auth-ca.pem                        # 仅 https:只信这份根
+```
+
+- **它排在四道本地闸之后,是第五道。** 顺序是 `limits.rate`/`limits.concurrent` → `ai_proxy` 的客户端密钥 → `basic_auth` → `access:`,最后才是 `auth_request`。理由很直白:前四道全在本地(查表、bcrypt、前缀树、内存里比密钥),本地能答的请求不该为它花一次网络往返;而被 `access:` 挡掉的地址,更不该替它去敲鉴权服务的门。
+- **缓存绕不过它。** 这道闸跑在 `request_filter` 里,而响应缓存的读取在 pingora 的回源路径上(在此之后),所以存着的答话不能替这道闸背书:`tmp/auth_check.sh` 里先把一发 200 存成 `HIT`,再撤掉 `X-Api-Key` 让鉴权服务改口,客户端读到的是那个 403,不是存着的 200。
+- **连不上必拒。** 连接失败、超时、读到一半断了 → 客户端看到 **502**,原因写 error log,访问行 `auth=502`。这道闸的全部作用是让「没过鉴权」成为拿不到后端答案的唯一原因;超时放行等于把鉴权服务挂掉变成一次全站开放。`timeout:` 是**每一段**(连接、写请求、读响应)的上限,默认 1 秒 —— 它站在所有后端前面,它慢整站就跟着慢。
+- **非 2xx 是鉴权服务在说话,所以原样透传**:它的状态码、它的头、它的体一起出去(`WWW-Authenticate`、`Location`、`Set-Cookie`、解释拒绝原因的那个 body 都是要客户端看得见的)。只有逐跳头与 framing 归 orbweb:`Connection`/`Keep-Alive`/`Transfer-Encoding`/`Upgrade`/`Content-Length` 按实际转出的字节重写,`Server` 与 `Date` 由 orbweb 盖自己的。体最多转 **64 KiB**,超出的部分不读也不转(否则一个跑飞的鉴权服务能让每个请求替它缓冲一整条流),并 warn 一句。
+- **问它的是 `GET`,不带请求体。** 客户端的体一个字节都不转:转发体要先把整个体收下来(或者把流拆开喂两处),而这个闸前面就是流式回源与 `max_body_size`。方法、路径、头够它判断「这条请求能不能进」了。
+- **它看见的是原请求的头,除了逐跳那几格**(`Connection`、`Keep-Alive`、`Proxy-Connection`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`、`Expect`、`Content-Length`、`Host`)。`Content-Length` 与 `Expect` 不是洁癖:带着一个「说有一个体而这里没有」的头过去,鉴权服务会等一批永远不来的字节。`Host` 换成鉴权服务自己的 authority。要收窄就在鉴权服务自己那边收,配置里不给白名单 —— 鉴权服务读什么头不是这里能穷举的,白名单会让一半真实部署配不起来。
+- **`X-Forwarded-Method` / `-Uri` / `-Proto` / `-Host` 一律改写**,客户端送来的同名头先丢掉。子请求问的是 `/verify`,所以鉴权服务只能靠这四格知道真实的方法、路径、是不是 TLS、客户端要的是哪个名字;让客户端自己声明这些,这道闸就白装了。判定地址(经 `real_ip_from` 之后)照 `proxy_headers` 的规矩追加进 `X-Forwarded-For`。这四格与 `proxy_headers` 开关无关。
+- **`pass_headers` 是鉴权服务 → 后端的请求头**(相当于 nginx 的 `auth_request_set` + `proxy_set_header`,不需要写变量)。列在里面的名字**无条件先删**入站的同名头,再写鉴权服务给的值 —— 它没回这个头的时候,留着客户端那份比一个都没有更糟:那等于允许客户端自报身份。没有后端的 location(静态、`return`)上没有东西可转,这一格在那里只是惰性。
+- **地址在每次新建连接时解析**(`X-Forwarded-*` 之外唯一可能出网的一步),不做缓存:池里命中时根本走不到这一步,而缓存 DNS 就得自己决定 TTL —— 鉴权服务换地址时宁可慢这一跳。`orbweb check` 不查 DNS(预检不能依赖外网)。
+- **`https` 上必须写域名**,证书按名字校验,IP 字面量没有可校验的名字;`http` 上写 `127.0.0.1`、`[::1]` 是正经写法(sidecar 就长这样)。默认用系统信任库;私有 CA 上的鉴权服务写 `ca_file`,它同时是校验用的根列表(和 `upstreams.*.ca_file` 一样在加载时读进内存,所以 reload 会读到换掉的根)。**没有** `verify_cert: false` 这种开关:自签的根直接写进 `ca_file` 就够了。
+- 只有 location 级,没有站点级:要整站就写在 `path: /` 那一条 location 上(location 是按前缀匹配的,那一条就是全站)。它是一道闸,不是一个动作 —— 光有它的 location 仍然要写 `upstream`/`return`/`root` 之一。
+
+和两个比较对象的差别值得写清:nginx 的 `auth_request` 打的是**站内**的一条 location(`auth_request /_auth`),要问外部服务得再写一条 location 指过去;orbweb 直接写绝对 URL,不做站内 subrequest,也就没有「鉴权 location 自己也配了 `auth_request`」这种递归。Traefik 的 `forwardAuth.authResponseHeaders` 把鉴权响应头转给**客户端**,这里的 `pass_headers` 转给**后端**。
+
 ## WebSocket 与其它 `Upgrade` 隧道
 
 没有开关:请求带 `Connection: Upgrade` + `Upgrade: <协议>`,后端回 **101**,orbweb 之后把这条连接双向原样搬过去。
@@ -907,6 +939,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `ut=` | 所有后端尝试累计的耗时,秒(包括没产生响应头的尝试) |
 | `recv=` | 客户端发来的 body 字节数 |
 | `attempts=` | 后端选择次数(含被 `next_upstream` 丢弃的重试),没走上游是 `0` |
+| `auth=` | **只在配了 `auth_request` 的 location 上出现**:`ok` = 鉴权服务回了 2xx;数字 = 它回的那个非 2xx(也就是客户端读到的那个状态码);`502` = 没问到(连不上、超时、读到一半断了)。`status` 已经带着那个数字,这一格说的是**哪一道闸**给的:`auth=ok` 配一个 200 是别处读不出来的信息 —— 有一方看过这条请求并为它作保 |
 | `mtls=` | 这一发的**客户端证书**结果:`-` = 这个口根本不问(`listen[].tls.client_auth: off`,绝大多数流量都是这格);`none` = 问了、客户端没给;`ok` = 给了且验链通过。**没有 `fail` 这一格**:验不过的证书由 openssl 当场结束握手,那一发根本不会成为请求,现场只在 error log。见「客户端证书(mTLS)」 |
 | `mdn="…"` | **只在 `mtls=ok` 时出现**:那张证书的 subject,RFC 2253 一行(`CN=bot,O=lab`),即转给后端的 `X-SSL-Client-DN` 那一串。DN 里天然有逗号与空格,所以整值加引号并按上面那条规则转义 |
 | `err="…"` | 仅出错时出现,错误详情。方向写在最前(`Downstream` / `Upstream` / `Internal`);**`Downstream` 的错误不带「哪个后端」那层上下文**(`backend=` 字段本来就写着它,挂着反而像后端的毛病),`Upstream` 的带 `Peer: …` |
@@ -939,6 +972,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 | `recv` | number | 收到的 body 字节数 |
 | `attempts` | number | 后端尝试次数 |
 | `user` | string\|null | Basic Auth 用户名 |
+| `auth` | string\|null | `auth_request` 的结果:`ok` / 那个非 2xx 状态码 / `502`;这条 location 没问任何人时是 `null`(同文本格式 `auth=`,那一格为什么省略而不是写 `-` 也同) |
 | `mtls` | string | 客户端证书结果:`-` / `none` / `ok`(同文本格式 `mtls=`,那一格为什么没有 `fail` 也同) |
 | `client_dn` | string\|null | 那张证书的 subject(RFC 2253);没问、或问了没给,都是 `null` —— 采集端 `client_dn is null` 就是「这一发没有被证书认出来」 |
 | `referer` | string\|null | 请求头原值,空串当缺失 |
@@ -967,6 +1001,7 @@ orbweb 自己生成的响应(`return`、静态文件、autoindex、目录补斜�
 
 | 项 | 状态 | 说明 |
 | --- | --- | --- |
+| 外部鉴权(forward-auth) | 已实现 | location 级 `auth_request`:2xx 放行、非 2xx 把鉴权服务的状态/头/体原样透传、连不上必拒(502)。见「外部鉴权」一节 |
 | location 级 `limits` / `basic_auth` / `access` | 已实现 | 写了就是替换站点的那一份(`access:` 是整份名单替换),没写就用站点的;自己的 `limits` 用自己的桶。见「限速与并发」 |
 | 静态替身的 `.br` / `.zstd` 形态 | 已实现 | 替身名跟着编码走:`.gz` / `.br` / `.zst`,找哪一种由这个客户端会拿到的编码定,见「响应压缩」 |
 | 多区间 `Range` | 已实现 | `206` + `multipart/byteranges`,见「静态文件」 |

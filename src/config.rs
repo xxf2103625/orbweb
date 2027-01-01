@@ -1088,6 +1088,10 @@ pub struct LocationConfig {
     /// its own `limits` gets its own buckets: it does not spend the site's budget, and the site's
     /// does not spend its own.
     pub limits: Option<LimitsConfig>,
+    /// 每个请求先问一次外部服务,它回 2xx 才放行。值是一个绝对 URL,或者带 `url:` 的一小段。
+    /// 非 2xx 时鉴权服务的状态、头、体原样回到客户端;连不上或超时是 502 —— 不放行。
+    /// 口径与它排在哪儿见 [04-features.md](../docs/04-features.md) 的外部鉴权一节。
+    pub auth_request: Option<crate::auth::AuthRequestConfig>,
 }
 
 impl Default for LocationConfig {
@@ -1125,6 +1129,7 @@ impl Default for LocationConfig {
             access: Vec::new(),
             basic_auth: None,
             limits: None,
+            auth_request: None,
         }
     }
 }
@@ -1754,6 +1759,11 @@ impl Config {
                     if let Some(auth) = &mut loc.basic_auth {
                         auth.file = absolutize(&auth.file, Some(&dir));
                     }
+                    if let Some(gate) = &mut loc.auth_request
+                        && let Some(ca) = gate.ca_file_mut()
+                    {
+                        *ca = absolutize(ca, Some(&dir));
+                    }
                 }
                 if out.sites.iter().any(|e| e.name == s.name) {
                     errors.push(format!("{}: duplicate site `{}`", file.display(), s.name));
@@ -1847,6 +1857,31 @@ impl Config {
                     }
                 };
                 upstream.ca_pem = Some(pem);
+            }
+        }
+        // `auth_request.ca_file` 走同一份缓存:同一个根被十个 location 引用时也只读一次,而且读到的
+        // 是这一代配置的快照,不是 reload 之后那个文件的内容。
+        for site in &mut out.sites {
+            for (index, loc) in site.locations.iter_mut().enumerate() {
+                let Some(gate) = &mut loc.auth_request else {
+                    continue;
+                };
+                let Some(path) = gate.ca_file().cloned() else {
+                    continue;
+                };
+                let at = format!("site `{}` location #{index}", site.name);
+                let pem = match ca_pems.get(&path) {
+                    Some(pem) => Arc::clone(pem),
+                    None => {
+                        let text = read(&path).map_err(|e| {
+                            vec![format!("{at}: cannot read CA file {}: {e}", path.display())]
+                        })?;
+                        let pem: Arc<str> = Arc::from(text);
+                        ca_pems.insert(path.clone(), Arc::clone(&pem));
+                        pem
+                    }
+                };
+                gate.set_ca_pem(pem);
             }
         }
 
@@ -2895,6 +2930,12 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
                 &loc.limits,
                 errors,
             );
+            // 校验和运行期编译走同一个函数:URL 的严格程度、头名、CA 内容,两处的规则不可能是两套。
+            if let Some(gate) = &loc.auth_request
+                && let Err(e) = crate::auth::compile(&format!("{at} `auth_request`"), gate)
+            {
+                errors.push(e);
+            }
             if let Some(size) = &loc.max_body_size
                 && let Err(e) = byte_size(&at, "max_body_size", size)
             {
@@ -4545,5 +4586,85 @@ sites:
             "默认必须是 off"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 一份只含一个 location 的配置,`extra` 是那个 location 上多出来的几行(缩进 8 格,和
+    /// `- path:` 同级)。
+    fn gated_cfg(extra: &str) -> Result<Config, Vec<String>> {
+        let yaml = format!(
+            "listen:\n  - id: web\n    addr: 127.0.0.1:18082\nupstreams:\n  app:\n    \
+             servers: [127.0.0.1:19001]\nsites:\n  - name: gated\n    \
+             server_names: [gated.test]\n    listen: [web]\n    locations:\n      - path: /\n{extra}"
+        );
+        let entry = PathBuf::from("/tmp/orbweb-auth-test.yaml");
+        Config::load_with(&entry, &|path: &Path| {
+            if path == entry.as_path() {
+                Ok(yaml.clone())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "nothing else is included",
+                ))
+            }
+        })
+    }
+
+    /// 两种写法都要能用:一个 URL 的简写,和带 `url:` 的展开。
+    #[test]
+    fn auth_request_takes_a_bare_url_or_a_small_block() {
+        let cfg = gated_cfg(
+            "        upstream: app\n        auth_request: http://127.0.0.1:9000/verify\n",
+        )
+        .expect("the short form loads");
+        let loc = &cfg.sites[0].locations[0];
+        assert_eq!(
+            loc.auth_request.as_ref().unwrap().url(),
+            "http://127.0.0.1:9000/verify"
+        );
+        assert!(loc.auth_request.as_ref().unwrap().pass_headers().is_empty());
+
+        let cfg = gated_cfg(
+            "        upstream: app\n        auth_request:\n          \
+             url: https://auth.test/verify\n          timeout: 3s\n          \
+             pass_headers: [X-Auth-User]\n",
+        )
+        .expect("the long form loads");
+        let gate = cfg.sites[0].locations[0].auth_request.as_ref().unwrap();
+        assert_eq!(gate.url(), "https://auth.test/verify");
+        assert_eq!(gate.timeout(), Some(std::time::Duration::from_secs(3)));
+        assert_eq!(gate.pass_headers(), ["X-Auth-User".to_string()]);
+    }
+
+    /// 没写这个键的 location 一个都不该受影响 —— 它是新闸门,默认必须是不存在,而不是「有一个但
+    /// 什么都不做」。
+    #[test]
+    fn a_location_without_auth_request_asks_nobody() {
+        let cfg = gated_cfg("        upstream: app\n").expect("the configuration loads");
+        assert!(cfg.sites[0].locations[0].auth_request.is_none());
+    }
+
+    /// 写坏的 URL 要由配置阶段报出来,并且说清是哪一个 location 的哪一个键。
+    #[test]
+    fn a_bad_auth_url_is_reported_with_its_place() {
+        let errors =
+            gated_cfg("        upstream: app\n        auth_request: auth.test:9000/verify\n")
+                .expect_err("not an absolute URL");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("auth_request") && e.contains("not an absolute URL")),
+            "{errors:#?}"
+        );
+    }
+
+    /// `auth_request` 是一道闸,不是一个动作:光有它,这个 location 仍然不知道该干什么。
+    #[test]
+    fn a_gate_is_not_an_action() {
+        let errors = gated_cfg("        auth_request: http://127.0.0.1:9000/verify\n")
+            .expect_err("nothing to serve");
+        assert!(
+            errors.iter().any(|e| e.contains("needs one of `upstream`")),
+            "{errors:#?}"
+        );
     }
 }

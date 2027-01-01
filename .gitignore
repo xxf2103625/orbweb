@@ -13,6 +13,7 @@
 !/tmp/*_check.sh
 !/tmp/*_check.py
 !/tmp/echo.py
+!/tmp/auth-gate.py
 !/tmp/ws_client.py
 !/tmp/ws_echo.py
 !/tmp/logs_slow.py
