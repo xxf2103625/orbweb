@@ -32,6 +32,8 @@
 !/tmp/handover8.sh
 !/tmp/aie2e.sh
 !/tmp/deploy_probe.sh
+!/tmp/static_slow_ab.sh
+!/tmp/io_delay_shim.c
 
 # The client simulator ships too -- harness, raw protocol clients, cases, conf, docs. Only the run
 # state stays local: the CA and leaf certificates it mints, the access and process logs, the run

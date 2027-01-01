@@ -114,6 +114,21 @@ const STATIC_IO_POOL_ABOVE_US: u64 = 250;
 /// | --- | --- | --- |
 /// | container layer (one open+close ~1.6 us) | 33 615 RPS, ~108 threads | **108 973 RPS**, 15 threads |
 /// | host bind mount (one open+close ~112 us) | **11 306 RPS**, ~104 threads | 7 743 RPS, 15 threads |
+/// | ~900 us per read (injected, `tmp/static_slow_ab.sh`) | **22 603 RPS**, ~97 threads | 7 085 RPS, 16 threads |
+/// | ~6.4 ms per read (same fixture, 2 ms per syscall) | **7 171 RPS**, ~100 threads | 1 012 RPS, 16 threads, p99 91 ms |
+///
+/// The last two rows are the answer to "what does inline cost on a slow mount" -- and they rule out
+/// the alternative of keeping small files inline unconditionally: at 2 ms a read it is not "a worker
+/// gets parked", it is a seventh of the throughput (1 012 against 7 171) with every worker asleep in
+/// `read` and the thread count pinned at 16. They also say the band is placed right: at both
+/// injected latencies the adaptive route *chose* the pool and matched it within 1% (22 603 against
+/// 22 825, 7 171 against 7 190), so 25 us and 250 us already straddle the crossover -- 12 us per
+/// read goes inline, 900 us goes to the pool.
+///
+/// (The two injected rows were measured with `tmp/io_delay_shim.c`, an `LD_PRELOAD` shim that sleeps
+/// on every `openat`/`fstat`/`read` under the static root -- an NFS costs one round trip per
+/// operation, which is the shape being imitated. It is injected latency, not a real mount: read the
+/// rows as a function of per-operation latency, not as a number for one particular disk.)
 ///
 /// On a warm local filesystem the pool hop costs a task handoff per request and grows the pool to
 /// ~100 threads; on a slow mount the pool is what overlaps slow opens, and running inline parks a

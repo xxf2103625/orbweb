@@ -33,6 +33,43 @@ use crate::protocols::ALPN;
 // https://datatracker.ietf.org/doc/html/rfc9113#section-3.4
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+/// Read the h2 connection preface off a cleartext stream without waiting forever for it.
+///
+/// [`Peek::try_peek`] is a `read_exact` plus a rewind, so a client that connects and says nothing
+/// keeps this call parked indefinitely: `downstream_header_timeout` is installed on the *session*,
+/// and at this point in [`ServerApp::process_new`] there is no session yet -- only a socket. The
+/// deadline therefore has to be applied here, or the one knob that bounds request-header reads
+/// silently does not cover the hop in front of it. A `None` budget keeps the unbounded behavior.
+///
+/// `None` return means this connection is over: the peer hung up, or the preface did not arrive
+/// inside `budget`. Handing a timed-out connection to the HTTP/1.1 session instead would only
+/// double the wait -- measured on this box, that path ends 10.0 s after the client connected
+/// (5 s of peek + 5 s of header read) with nothing written, exactly like the 5.01 s the same
+/// silent client gets with h2c off, because a header read that times out with no request behind it
+/// closes without answering. Ending it here is the same client-visible outcome in half the time,
+/// with one fewer task held open.
+async fn h2_preface_arrived(stream: &mut Stream, budget: Option<Duration>) -> Option<bool> {
+    let mut buf = [0u8; H2_PREFACE.len()];
+    let peeked = match budget {
+        Some(budget) => match tokio::time::timeout(budget, stream.try_peek(&mut buf)).await {
+            Ok(result) => result,
+            Err(_) => {
+                debug!("No h2c preface within {budget:?}, closing the connection");
+                return None;
+            }
+        },
+        None => stream.try_peek(&mut buf).await,
+    }
+    .map_err(|e| {
+        // this error is normal when h1 reuse and close the connection
+        debug!("Read error while peeking h2c preface {e}");
+        e
+    })
+    .ok()?;
+    // not all streams support peeking
+    Some(!peeked || buf == H2_PREFACE)
+}
+
 #[async_trait]
 /// This trait defines the interface of a transport layer (TCP or TLS) application.
 pub trait ServerApp {
@@ -310,20 +347,15 @@ where
         }
         // try to read h2 preface
         else if h2c && !custom {
-            let mut buf = [0u8; H2_PREFACE.len()];
-            let peeked = stream
-                .try_peek(&mut buf)
-                .await
-                .map_err(|e| {
-                    // this error is normal when h1 reuse and close the connection
-                    debug!("Read error while peeking h2c preface {e}");
-                    e
-                })
-                .ok()?;
-            // not all streams support peeking
-            if peeked {
+            // orbweb: the peek in front of the session gets the request-header deadline, because
+            // the session's own deadline cannot reach back to this hop.
+            let budget = self
+                .server_options()
+                .and_then(|o| o.downstream_header_timeout);
+            match h2_preface_arrived(&mut stream, budget).await {
                 // turn off h2c (use h1) if h2 preface doesn't exist
-                h2c = buf == H2_PREFACE;
+                Some(preface) => h2c = preface,
+                None => return None,
             }
         }
         if h2c || matches!(stream.selected_alpn_proto(), Some(ALPN::H2)) {
@@ -491,6 +523,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocols::l4::stream::Stream as L4Stream;
+    use std::time::Instant;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio_test::io::Builder;
 
     #[test]
@@ -538,5 +574,105 @@ mod tests {
         assert!(session2.take_connection_user_context().is_none());
         // Keepalive should still work
         assert_eq!(session2.get_keepalive(), Some(30));
+    }
+
+    /// Hand [`h2_preface_arrived`] a real loopback socket, which is the only way to exercise the
+    /// peek: [`Peek::try_peek`] answers `false` for streams that do not support it, and that answer
+    /// means "keep h2c" -- a mock would test the wrong branch.
+    ///
+    /// `hold` keeps the client's end open, which is the shape that used to hang: a peer that is
+    /// connected and silent.
+    async fn probe_preface(
+        send: Option<&'static [u8]>,
+        budget: Option<Duration>,
+        hold: bool,
+    ) -> (Option<bool>, Duration) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            if let Some(bytes) = send {
+                stream.write_all(bytes).await.unwrap();
+            }
+            if hold {
+                std::future::pending::<()>().await;
+            }
+            drop(stream);
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream: Stream = Box::new(L4Stream::from(socket));
+        let started = Instant::now();
+        let answer = h2_preface_arrived(&mut stream, budget).await;
+        client.abort();
+        (answer, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn the_h2c_preface_is_read_off_the_wire() {
+        let (answer, took) = probe_preface(Some(H2_PREFACE), Some(Duration::from_secs(5)), true).await;
+        assert_eq!(answer, Some(true));
+        assert!(took < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_cleartext_stream_without_a_preface_is_served_as_http1() {
+        let (answer, _) = probe_preface(
+            Some(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+            Some(Duration::from_secs(5)),
+            true,
+        )
+        .await;
+        assert_eq!(answer, Some(false));
+    }
+
+    /// The bound this patch exists for: a client that connects and never sends anything used to
+    /// park this task for the life of the process, because the request-header deadline lives on the
+    /// session and there is no session yet.
+    #[tokio::test]
+    async fn a_silent_client_is_given_up_on_inside_the_budget() {
+        let budget = Duration::from_millis(100);
+        let (answer, took) = probe_preface(None, Some(budget), true).await;
+        assert_eq!(answer, None);
+        assert!(
+            took >= budget,
+            "the peek gave up before its budget: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(5),
+            "the silent client outran the budget: {took:?}"
+        );
+    }
+
+    /// Without a budget the hop behaves exactly as upstream wrote it: it waits for the peer, and a
+    /// peer that hangs up ends the connection rather than deciding anything about h2c.
+    #[tokio::test]
+    async fn a_peer_that_hangs_up_ends_the_connection() {
+        let (answer, _) = probe_preface(None, None, false).await;
+        assert_eq!(answer, None);
+    }
+
+    /// What the budget is buying: unbudgeted, a connected-and-silent peer holds this hop open with
+    /// no deadline at all -- `try_peek` is `read_exact`, and the request-header timeout that would
+    /// otherwise end the wait is installed on a session that does not exist yet.
+    #[tokio::test]
+    async fn an_unbudgeted_peek_waits_on_a_silent_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let _stream = TcpStream::connect(addr).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream: Stream = Box::new(L4Stream::from(socket));
+        let waited = tokio::time::timeout(
+            Duration::from_millis(300),
+            h2_preface_arrived(&mut stream, None),
+        )
+        .await;
+        client.abort();
+        assert!(
+            waited.is_err(),
+            "the peek answered without a budget: {waited:?}"
+        );
     }
 }

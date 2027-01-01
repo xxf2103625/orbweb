@@ -392,15 +392,21 @@ locations:
 
 **下行 h2c 为什么不开(2026-12-31 定)。** pingora 的 h2c 只有 **prior knowledge** 一条路:没有 `Upgrade: h2c`
 与 `HTTP2-Settings`,客户端第一字节起就得是完整的 24 字节预置。判定发生在
-`vendor/pingora-core/src/apps/mod.rs:295-330`:TLS 上强制关掉(不然 h2c 恒为真,把 h1 客户端硬按进 h2),
-明文口用 `try_peek(24)` 与预置逐字节比,不等就退回 h1。三笔账因此而来:
+`vendor/pingora-core/src/apps/mod.rs:348-360`(判定)与 `apps/mod.rs:51-71`(peek 本体):TLS 上强制关掉
+(不然 h2c 恒为真,把 h1 客户端硬按进 h2),明文口用 `try_peek(24)` 与预置逐字节比,不等就退回 h1。
+三笔账因此而来:
 
-1. **慢客户端的占用没有上界。** `try_peek` 的真身在 `vendor/pingora-core/src/protocols/l4/stream.rs:746-752`,
-   是 `read_exact(buf).await` + `rewind`:**等满 24 字节才返回,这一层没有超时**。而 `server.downstream_header_timeout`
-   是装在**会话**上的(h1 走 `set_request_header_timeouts`,h2 走 `H2DeadlineStream`),都在这个 peek 之后。
-   今天现网实测三种慢节奏都在 30.0 s 整被切(见 [05-operations.md](05-operations.md) 的开窗一节);开了 h2c,
-   连上只挤不到 24 字节的客户端就不归这条管了 —— 任务挂在 peek 上,连接还没进任何会话,访问行与 `/logs` 里都没有它。
-   (这一条是从代码读出来的,**没实测**:真要考虑重开,第一步就是临时打开 `options.h2c` 拿夹具量一发到底挂多久。)
+1. **慢客户端的占用没有上界 —— 这一条已经在 2027-01-01 补掉(见 WORKLOG 6.156)。** `try_peek` 的真身在
+   `vendor/pingora-core/src/protocols/l4/stream.rs:746-752`,是 `read_exact(buf).await` + `rewind`:
+   **等满 24 字节才返回,这一层本来没有超时**,而 `server.downstream_header_timeout` 装在**会话**上
+   (h1 走 `set_request_header_timeouts`,h2 走 `H2DeadlineStream`),都在这个 peek 之后。
+   实测(本机,夹具把 `downstream_header_timeout` 设成 5 s,明文口连上不作声):
+   **h2c 关着(现网口径)5.01 s 被切;peek 没有期限时不返回**(`apps/mod.rs` 的单测
+   `an_unbudgeted_peek_waits_on_a_silent_peer` 钉住 300 ms 内不返回);**peek 现在吃同一个期限,开了 h2c
+   也是 5.00 s 被切**,同一发上 h1 请求照旧 200、h2c 预置照旧 `200 http/2`。
+   期限到点直接结束连接,不退回 h1:退回那一版实测 **10.02 s**(peek 5 s + 会话的头读 5 s)且客户端
+   **一个字节都没收到** —— 头读超时且背后没有请求时 pingora 不回 408,只关连接,所以退回 h1 只多等一倍。
+   注意这一格今天仍然只在 443 之外的明文口成立:现网没开 h2c,`options.h2c` 没有配置键。
 2. **半截连接失败得更静。** `read_exact` 对「发 16 字节就 FIN」返回 `UnexpectedEof`,调用点是
    `.map_err(debug).ok()?` → 直接 `return None`:没有 400、没有访问行,连今天那条 `header-read:ConnectionClosed`
    的 warn 都没有(那条要 h1 会话存在才写得出来)。今天 `curl --http2-prior-knowledge` 打明文口至少拿得到一个 400。
@@ -409,8 +415,9 @@ locations:
    上界是字节闸 × `max_concurrent_streams`(100)—— 算账见 `src/main.rs:815-826` 的注释。今天这些只在 443 的
    ALPN h2 上存在,开 h2c 就是原样搬到明文口。
 
-**要重开下行 h2c 的前置条件**:先给 peek 那一跳套上 `downstream_header_timeout`(要动 vendor,并让夹具钉住
-「连上不作声的明文连接在 N 秒被切」),否则上面第 1 条就是把 header 闸绕过去。另外要一起改的还有:访问行 `proto`、
+**要重开下行 h2c 的前置条件**:第一条**已完成**(2027-01-01)—— peek 那一跳吃 `downstream_header_timeout`,
+钉住它的是 `apps/mod.rs` 里那 5 条单测(预置命中 / 非预置退回 h1 / 静默客户端在期限内结束 / 没有期限时照旧等 /
+对端挂断结束连接)。这一跳没有配置键,所以端到端夹具拿不到它,键要等「开不开」一起定。另外要一起改的还有:访问行 `proto`、
 `clientsim` 第 17 条与 `tmp/grpc_check.sh` 钉的那条 400 断言、`web/src/listeners.ts` 的 `protocolOf`(它现在
 按事实显示 `h1`)、以及本页上面的协商表。浏览器这一头用不上它(h2c 在浏览器实现里基本不存在,RFC 9113 也只把
 h2c 列为可选并劝不要在公网用),它只服务机器客户端。

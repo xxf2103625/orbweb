@@ -1998,7 +1998,7 @@ mod tests {
     use std::sync::Mutex;
     use std::task::{Context, Poll};
     use std::time::Instant;
-    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
     #[derive(Debug)]
     struct StaticVirtualSocket {
@@ -2764,6 +2764,116 @@ mod tests {
         assert!(
             started.elapsed() >= FIRST_REQUEST_SETTLE,
             "还没发请求的连接要撑过沉降窗口"
+        );
+    }
+
+    /// A handler that answers the request itself and opts into the connection-context marker -- the
+    /// shape of the downstream project's `persist_connection_context`, without an upstream.
+    struct AnswersItself;
+
+    #[async_trait]
+    impl ProxyHttp for AnswersItself {
+        type CTX = ();
+        fn new_ctx(&self) -> Self::CTX {}
+        async fn upstream_peer(
+            &self,
+            _session: &mut Session,
+            _ctx: &mut Self::CTX,
+        ) -> Result<Box<HttpPeer>> {
+            unreachable!("this handler never touches an upstream")
+        }
+        async fn proxy_upstream_filter(
+            &self,
+            _session: &mut Session,
+            _ctx: &mut Self::CTX,
+        ) -> Result<bool> {
+            Ok(false) // the generic 502 is the answer
+        }
+        fn persist_connection_context(
+            &self,
+            _session: &Session,
+            _ctx: &Self::CTX,
+        ) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+            Some(Box::new(()))
+        }
+    }
+
+    fn no_shutdown() -> ShutdownWatch {
+        tokio::sync::watch::channel(false).1
+    }
+
+    /// Answer one request on a real duplex stream and hand back what the accept loop carries to the
+    /// next request on the same connection: the stream and its persistent settings. The client half
+    /// comes back too -- dropping it would turn the next request's parked read into an EOF, which is
+    /// the opposite of an idle keepalive.
+    async fn serve_one_request(
+        proxy: &Arc<HttpProxy<AnswersItself>>,
+    ) -> (tokio::io::DuplexStream, Stream, HttpPersistentSettings) {
+        let (mut client, server) = tokio::io::duplex(1024);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .expect("the test request should be written");
+        let stream: Stream = Box::new(server);
+        let mut session = HttpSession::new_http1(stream);
+        session.set_keepalive(Some(60));
+        let shutdown = no_shutdown();
+        let reused = proxy.process_new_http(session, &shutdown).await.expect(
+            "a keepalive request that was answered must come back for another round of reuse",
+        );
+        let (stream, settings) = reused.consume();
+        (
+            client,
+            stream,
+            settings.expect("the reuse loop must carry persistent settings"),
+        )
+    }
+
+    /// The second request on that connection, with the client connected and silent and the shutdown
+    /// broadcast already out: how long the connection is held before it is dropped.
+    async fn hold_time_after_broadcast(
+        proxy: &Arc<HttpProxy<AnswersItself>>,
+        stream: Stream,
+        settings: HttpPersistentSettings,
+    ) -> Duration {
+        let mut session = HttpSession::new_http1(stream);
+        settings.apply_to_session(&mut session);
+        let shutdown = no_shutdown();
+        proxy.http_cleanup().await; // the broadcast has happened
+        let started = Instant::now();
+        let reused = proxy.process_new_http(session, &shutdown).await;
+        assert!(
+            reused.is_none(),
+            "退役的连接不该再交回复用池"
+        );
+        started.elapsed()
+    }
+
+    /// [`HttpProxy::await_drop`] on its own takes the bool by hand; this is the judgment
+    /// `process_new_http` actually makes, taken from a connection that has been served. The marker
+    /// `persist_connection_context` leaves is what carries it, so taking that marker away -- what a
+    /// handler that never implemented the hook produces -- has to put the connection back in the
+    /// settle window, or the judgment is not being derived from anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_second_request_on_a_connection_is_not_a_first_request() {
+        let proxy = Arc::new(HttpProxy::new(AnswersItself, Arc::new(ServerConf::default())));
+        let (_client, stream, settings) = serve_one_request(&proxy).await;
+        let took = hold_time_after_broadcast(&proxy, stream, settings).await;
+        assert!(
+            took < Duration::from_millis(50),
+            "服务过请求的连接被沉降窗口占住了:{took:?}"
+        );
+
+        let proxy = Arc::new(HttpProxy::new(AnswersItself, Arc::new(ServerConf::default())));
+        let (_client, stream, mut settings) = serve_one_request(&proxy).await;
+        assert!(
+            settings.take_user_context().is_some(),
+            "答完的那一发要把连接上下带进下一个请求"
+        );
+        let took = hold_time_after_broadcast(&proxy, stream, settings).await;
+        assert!(
+            took >= FIRST_REQUEST_SETTLE,
+            "没有上下文标记的连接本该拿沉降窗口,却立刻被丢了:{took:?}"
         );
     }
 }

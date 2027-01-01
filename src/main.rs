@@ -821,6 +821,14 @@ fn build_listeners(
         // map exists, so a peer can make us build a long list before we refuse it; the bound on that
         // is this ceiling times `max_concurrent_streams` (100). Raising the byte policy raises both,
         // which is why `server.max_request_header_size` is the number to think about, not the count.
+        //
+        // The RSS behind that bound sits above the bytes on the wire. Measured (Linux container,
+        // release build, one TLS connection holding 100 streams open against a slow origin, RSS peak
+        // minus baseline): 100 x 8 KiB header blocks +4 160 KiB, the same 100 streams with a tiny
+        // header +1 464 KiB -- so ~2 700 KiB is attributable to 800 KiB of header bytes, about 3.4x.
+        // At the default ceiling that is a few hundred MiB of RSS on one connection before the 431
+        // goes out (linear extrapolation from that one point, not a measurement at the ceiling).
+        // nginx's h2 defaults are 32 KiB per request list x 128 streams = 4 MiB on the wire.
         let mut h2 = default_h2_options();
         h2.max_header_list_size(parse_cap as u32);
         app.h2_options = Some(h2);

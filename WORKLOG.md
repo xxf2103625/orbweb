@@ -1474,3 +1474,79 @@ TODO 里挂了很久的「335 passed / 1 failed,每次都红在这一发」立�
 - **文档**:`docs/01` gRPC 行(两条回源路都过)、`docs/03` 的 `upstreams.*.h2` 一格(重写,含信任代价)、`docs/04` 两节(删掉「这是真实缺口」那段,新增「已做」+ 口径理由 + 并发流数沿用 `max_h2_streams` 默认 1)、`docs/06` 两行夹具说明、`docs/11` 收口、`docs/13` 追加 dated 更正(不改写当年的结论)、TODO 第 9 条与待办行。
 - **跑过**:`cargo fmt --check` 干净;`cargo clippy --all-targets --all-features -- -D warnings` 0 warning;`cargo test --locked --all-features` **445 passed / 0 failed**(新增两条:`src/pool.rs` 断三个版本号、`src/config.rs` 断告警只落在 `tls: false` + `h2: true` 那一格);`./tmp/h2_check.sh` **29 passed / 0 failed**;`./tmp/grpc_check.sh` **10 passed / 0 failed**(含 `every gRPC case passes through a cleartext h2c backend`);`cd web && pnpm test` **255 passed / 19 files**、`pnpm lint` 无输出、`pnpm build` 成功。
 - **没动**:并发流数沿用 pingora 的 `max_h2_streams` 默认 **1**(`vendor/pingora-core/src/upstreams/peer.rs:599`,TLS h2 回源一直是这个口径,要改是另一件事);没部署现网 —— 现网没有明文 h2 后端,这次部署是行为中性的,按「需要时再上」处理。
+
+## 6.156 下行 h2c 的前置做掉了:peek 那一跳吃 `downstream_header_timeout`,「连上不作声挂多久」量出来了
+
+未收口第 7 条把这一跳定为重开下行 h2c 的前置条件,并且自己写着「未实测」。这轮把它做掉并量了。
+
+- **改在 `vendor/pingora-core/src/apps/mod.rs`**:裸的 `stream.try_peek(&mut buf)` 换成 `h2_preface_arrived(&mut stream, budget)`,`budget` 取 `server_options().downstream_header_timeout`(`src/main.rs:786` 一直把配置里的这个数喂给它)。`budget` 为 `None` 时保持上游原样(无限等),这样没有会话期限的调用点行为不变。
+- **期限到点是结束连接,不是退回 h1。** 中途那一版退回 h1,实测 **10.02 s** 才断(peek 5 s + 会话自己的头读 5 s),而且客户端**一个字节都没收到**:头读超时且背后没有请求时 pingora 不回 408,只关连接(日志里是 `Fail to proxy: Downstream ReadTimedout ... reading request header timed out`)。客户端可见结果与 5.00 s 那一版一样,等待却翻倍 —— 所以退回 h1 那一支删掉,注释里写明为什么。
+- **实测**(本机 macOS 开发机,夹具把 `downstream_header_timeout` 设成 `5s`,明文口连上不作声,读端量到连接结束为止):
+
+  | 情形 | 连接结束 |
+  | --- | --- |
+  | h2c 关着(现网口径) | **5.01 s** |
+  | h2c 开着、peek 没有期限 | 不等(单测钉住 300 ms 内不返回) |
+  | h2c 开着、peek 吃期限(本轮) | **5.00 s** |
+
+  同一发上 h1 请求 `200 http/1.1`、`curl --http2-prior-knowledge` `200 http/2` —— 这一跳真的被走到,而且没有把 h1 客户端挡在外面。
+- **纠正一条口径**:TODO 与 docs/04 里那句「连上不作声会一直挂着」只在 **h2c 开着**的时候成立。现网 h2c 是关的,peek 根本不被调用,明文口的静默连接本来就归 `downstream_header_timeout` 管(默认 30 s)。那句是从代码读出来的推断,现在有了数。
+- **5 条单测**(`apps::tests`):预置命中 → `Some(true)`;非预置 → `Some(false)`;静默 + 有预算 → 预算内 `None`;静默 + 无预算 → 300 ms 内不返回;对端挂断 → `None`。必须用真回环 socket:`Peek::try_peek` 对不支持 peek 的流返回 `false`,而 `false` 的语义是「保持 h2c」,拿 mock 会测到反的那一支。
+- **没有加配置键**:下行 h2c 已定不开,键要等「开不开」一起定。没有键就没有端到端夹具,这一跳的钉子只能落在 vendor 单测里 —— 这一点在 docs/04 的前置一段里写明了。
+- **跑过**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 0 warning;`cargo test --offline --locked` **445 passed / 0 failed**;`pingora-core` 的 `apps::` 一组 **7 passed / 0 failed**;`pingora-proxy` **60 passed / 0 failed**。
+- **没部署现网**:这一改对现网是空操作(h2c 没开,peek 不被调用),不需要为它升一次二进制。
+
+## 6.157 `first_request` 的判定终于走真实 duplex 流(附:vendor 的测试到底怎么跑)
+
+未收口第 6 条留的那句「`only_a_first_request_outlives_the_shutdown_broadcast` 还是直接调 `await_drop(false)`,绕开判定本身」—— 补上了。
+
+- 旧那条测试把 bool 手传给 `await_drop`,证的只是 `await_drop` 自己两个分支的时长,判定(`first_request = prev_user_ctx.is_none()`)没被碰过。
+- 新增 `the_second_request_on_a_connection_is_not_a_first_request`(`vendor/pingora-proxy/src/lib.rs` 的 tests):`tokio::io::duplex` 上发一条真请求 → `AnswersItself` 答完(`proxy_upstream_filter` 回 `false`,pingora 的通用 502 就是答复,全程不碰上游)→ `ReusedHttpStream::consume()` 拿回 stream 与 `HttpPersistentSettings` → 照 `apps/mod.rs` 复用循环那样 `apply_to_session` → 广播停机 → 再走一遍真的 `process_new_http`,量这条连接被 hold 多久。两臂:
+  - 带着 `persist_connection_context` 留下的标记 → **< 50 ms 就丢**;
+  - `settings.take_user_context()` 把标记取走(等价于一个没实现那个钩子的 handler)→ **撑满 `FIRST_REQUEST_SETTLE`**。
+  第二臂才是这条测试的意义:判定不是从手传的 bool 抄来的,它真的来自上一个请求留在这条连接上的上下文;把上下文拿走,结论就翻。
+- **vendor 测试的跑法**(6.125 只记了「跑不了」,这轮找到办法):`cargo test -p pingora-core` 报 `package pingora-core cannot be tested because it requires dev-dependencies and is not a member of the workspace` —— `[patch.crates-io]` 的 path 包不是工作区成员。要跑就进到那个包里跑,并给它一份 `CARGO_TARGET_DIR`,否则会在 `vendor/*/target` 里长出第二份完整构建:
+
+  ```sh
+  cd vendor/pingora-core && CARGO_TARGET_DIR=$PWD/../../target/vendor cargo test --offline --lib apps::
+  cd vendor/pingora-proxy && CARGO_TARGET_DIR=$PWD/../../target/vendor cargo test --offline --lib \
+    --config 'patch.crates-io.pingora-core.path="/绝对路径/vendor/pingora-core"'
+  ```
+
+  proxy 那一格**必须**带 `--config`:不带时它按 `Cargo.toml` 去 crates.io 取 `pingora-core`,那份没有本地补丁(`utils::log_window` 等),编译直接 29 个错。`--config` 的 `[patch]` 写法覆盖掉 crates.io 那一份,才测的是仓库里这份。
+
+## 6.158 静态选路的慢盘 A/B:就地做在 2 ms/op 上只剩 1/7,阈值不用动
+
+未收口第 5 条留的账:「先补一个 A/B:同一份夹具在**慢盘**上跑一遍,否则『① 会不会在 NFS 上把 worker 全占住』只是推测」。跑完了,推测成立但比原话重得多。
+
+- **慢盘是注入出来的**:`tmp/io_delay_shim.c`,一个 `LD_PRELOAD` 垫片,给静态根下的 `openat`/`fstat`/`read` 每个 op 睡 `ORBWEB_IO_DELAY_US` 微秒(命中规则:路径含标记词,或从一个已判慢的目录 fd 往下打开 —— orbweb 的安全打开是绝对路径开根目录再逐分量相对打开,只认前者会全部漏掉)。NFS 的代价就是每个 op 一个往返,页缓存命中时也只剩这几个 op,所以形状对得上;**但这是注入延迟,不是真挂载**,数字要按「每 op 延迟的函数」读,不要当成某块盘的读数。踩过的坑:`open(path, flags, mode)` 与 `openat(dirfd, path, flags, mode)` 不能共用一个函数指针,参数整体错一格,`cat` 立刻 `EFAULT`(aarch64 实测)。
+- **夹具** `tmp/static_slow_ab.sh`(与垫片一起进了 `.gitignore` 白名单):单监听口、`server.threads: 8`(AGENTS 第 6 条:按口对齐,单口夹具就写 8)、4 KiB 热文件、`ab -n 20000 -c 50 -k`、Linux 容器 10 核、release 二进制。三臂 = 自适应 / 一律进池 / 一律就地做;后两臂靠一个**临时**加的 `ORBWEB_STATIC_IO_MODE` 开关,量完已退(仓库里的二进制没有它),所以脚本自己先照一次:快盘上强制走池,线程数应当长到上百,不涨就说明这个二进制不认开关、三臂会全跑成 auto,于是明说出来而不是给一组假数字。
+- **数字**(每格 RPS,失败请求全 0;「每发读耗时」是 `orbweb_static_io_read_microseconds`,orbweb 自己量的):
+
+  | 注入/op | 每发读耗时 | 自适应 | 一律进池 | 一律就地做 |
+  | --- | --- | --- | --- | --- |
+  | 0(容器层) | 12 µs | **119 412**(25 线程) | 25 819(96 线程) | **119 168**(16 线程) |
+  | 200 µs | ~900 µs | 22 603(97) | 22 825(112) | 7 085(16),p99 13 ms |
+  | 2 000 µs | ~6.4 ms | 7 171(100) | 7 190(109) | **1 012**(16),p99 91 ms |
+
+- **三条结论**:
+  1. **自适应在两档慢速上都落在池那一臂**,而且与池齐平(22 603 对 22 825、7 171 对 7 190,差 <1%)—— 慢盘上它等价于「一律进池」,这一档不用改。
+  2. **出路①(小文件一律就地做)被这一格否掉**:2 ms/op 时不是「占住 worker」这么轻,是只剩池的 **1/7.1**(1 012 对 7 190),p99 从 8 ms 涨到 91 ms,线程数钉在 16(worker 全在 `read` 里睡,阻塞池一条都没长);200 µs/op 那一档也已经只剩 1/3.2。
+  3. **带的位置不用动**:实测每发 12 µs 走就地做、900 µs 走门禁,而 900 µs 那一格就地做已经输 3.2 倍 —— 25 µs 与 250 µs 这两条边正好卡在交叉点两侧。
+- 顺带一条:`orbweb_static_io_rejected_total` 全程 0(50 并发下 64 槽一次没挡),所以出路②里「让『排队中』可见」那一半还是没有东西可看 —— 要它有意义得先有把槽打满的负载形状。
+- 表与结论已进 `src/proxy.rs::route_static_io` 的注释,docs/11 的验证方案加了一行。
+- **没跑**:真 NFS / 真网络盘。垫片只有固定延迟,没有真盘的抖动、属性缓存与元数据往返的差别;要一条真挂载的读数,得在一台挂了网络盘的机器上跑同一份夹具。
+
+## 6.159 h2 一条连接的头内存量出来了:头字节到 RSS 约 3.4 倍
+
+TODO 里那条「要先定『每连接的头内存预算』那个数」卡在没数:注释只写了「这一格的上限 = 字节闸 × 并发流(100)」,那是**线上字节**的口径,不是进程真实付的钱。量了一下。
+
+- **夹具**(一次性,没入库):Linux 容器 `owlinux`、release 二进制、单 TLS 监听口(自签证书)、后端是一个「读到请求头就睡 25 秒」的 python 桩件 —— 目的是让 100 条流同时**停在途**,头 map 一直活着。压测器 `h2load -c 1 -n 100 -m 100 -t 1`(一条连接、100 条流),打之前确认 `Application protocol: h2`。读数取 `/proc/<pid>/status` 的 `VmRSS` 峰值减基线。
+- **两臂**:
+  | 每发的头 | RSS 增量 |
+  | --- | --- |
+  | 100 条流 × 8 KiB 一个字段 | **+4 160 KiB** |
+  | 100 条流 × 一个小字段(对照) | **+1 464 KiB** |
+  对照臂量的是「一条流本身要多少钱」(h2 流状态 + 回源连接 + 会话),差值 **≈2 700 KiB 对应 800 KiB 头字节 ≈ 3.4 倍**。
+- **为什么不是打满闸的实测**:Linux 单个 argv 上限 128 KiB,`h2load` 只有 `-H`(没有头文件选项),送不进 1 MiB 的头;8 KiB 是这一条路上能稳定送进去的尺寸。**从 8 KiB 到默认闸(1 MiB/流)是线性外推** —— 这句写在 `src/main.rs` 的注释里,不当成实测。按外推,默认策略下一条连接在 431 发出去之前最坏是**几百 MiB RSS** 级;nginx 的 h2 默认口径(32 KiB × 128 流)是 4 MiB 线上字节。
+- **没改行为**:两根杠杆(`max_header_list_size` 单独压低 / `h2_options.max_concurrent_streams(N)`)各有代价(前者让合法大头的 h2 客户端在协议层被 RST,拿不到 431 也没有访问行;后者动的是所有 h2 客户端的并发度),等拍板。数已写进 `src/main.rs:825-831` 的注释与 TODO 那条。
