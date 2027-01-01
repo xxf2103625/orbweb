@@ -243,6 +243,20 @@ export default function Upstreams() {
                   ),
                 },
                 {
+                  // 闸开着的时候旁边那格「N/N 可用」还是绿的:后端确实健康,是网关主动不联系它。
+                  // 这一格就是为了把这两种状态在页面上分开 —— 指标要等下一次抓取才说话。
+                  title: "熔断",
+                  width: 110,
+                  render: (_, row) =>
+                    row.circuit_open ? (
+                      <Hint title="熔断开着:这一组正在被 503 拒答,一发都没联系后端(`upstreams.*.circuit`)。到期放探测过去,探测成功就合闸">
+                        <Tag color="warning">拒答中</Tag>
+                      </Hint>
+                    ) : (
+                      "—"
+                    ),
+                },
+                {
                   title: "后端",
                   dataIndex: "backends",
                   render: (_, row) => {

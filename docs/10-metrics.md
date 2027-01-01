@@ -33,6 +33,9 @@
 | `orbweb_limit_rejected_total` | counter | `listener,site,kind` | 选限速状态码处,`kind=rate\|concurrent` |
 | `orbweb_auth_request_total` | counter | `listener,site,verdict` | `auth_request:` 那道闸的裁决:`allow`(它回了 2xx)/ `deny`(它回了非 2xx,客户端读到的是那个码)/ `unreachable`(连不上、超时、读到一半断了,客户端读到 502)。记在请求落上的那个站点 |
 | `orbweb_auth_request_duration_seconds` | histogram | `listener,site` | 问一次鉴权服务花了多久(连接 + 写请求 + 读响应)。桶沿用请求耗时那一套边界,`timeout:` 默认 1s 正好落在可见的区间里 |
+| `orbweb_upstream_breaker_open` | gauge 0/1 | `upstream` | 熔断现在开着吗。`1` = 这一组正在把请求 503 掉,一发都没联系后端。**只有开过闸的上游发这一行**(见下面的口径) |
+| `orbweb_upstream_breaker_transitions_total` | counter | `upstream,to` | 开闸与合闸各一次:`to="open"`、`to="close"`。反复开合是后端在抖,不是配置太松 |
+| `orbweb_upstream_breaker_shed_total` | counter | `upstream` | 因为闸开着被拒的请求数:这些一发都没到后端,所以后端自己的计数里看不到它们 |
 | `orbweb_rate_limit_keys` | gauge | — | `RateTable::len()` |
 | `orbweb_static_io_rejected_total` | counter | — | 静态文件阻塞任务槽已满而被拒绝的次数(答复 503;这是「过载」) |
 | `orbweb_static_io_cancelled_total` | counter | — | 进程已在退出、阻塞任务被丢弃的次数(答复同样是 503;这是「正在停机」。两条分开数才能把过载与停机区分开,见 [16-restart-semantics.md](16-restart-semantics.md) §9) |
@@ -58,6 +61,10 @@
 :::
 
 `ai_proxy` 由 `base_url` 编译出的回源池在指标里就是一个普通上游,`upstream` 标签是 `ai#<站点>#<下标>`;它不带主动健康检查,所以 `orbweb_backend_healthy` 只反映被动标记的结果。
+
+熔断那一族**只有开过闸的上游才发样本**。没配 `circuit:` 的上游、以及配了但从没到线的上游,整族不发 —— 发零会被读成「有一道从不跳闸的闸」,而真实情况是「这里根本没有闸」(`0` 与「没有这格」在 `avg_over_time` 里是两件事)。第一次开闸之后这一族就一直在,合闸后 `orbweb_upstream_breaker_open` 回到 `0`,那才是它真正该为 0 的时刻。
+
+告警按这一条来:`orbweb_upstream_breaker_open == 1` 就是要人看 —— 那一刻这一组的访客全在拿 503,不必再去状态码那一族里把 503 捞出来。`rate(orbweb_upstream_breaker_shed_total[1m])` 说的是拒答的量,而 `increase(orbweb_upstream_breaker_transitions_total{to="open"}[5m]) > 2` 说的是后端在抖:闸开了又合、合了又开,通常是 `error_rate` 或 `open_for` 没对上真实故障的形状。
 
 ## 格式与基数约定
 
@@ -106,6 +113,7 @@
 - ✓ `auth_request:` 的三种裁决各记一格、`orbweb_auth_request_duration_seconds_count` 跟着走,`tmp/auth_check.sh` 里三条断言(allow / deny / 把鉴权服务杀掉之后的 unreachable)钉住,见 [WORKLOG.md](../WORKLOG.md) 6.165
 - ✓ 两个后端 `orbweb_backend_healthy` 为 1;杀掉后端 → 指标转 0、`/readyz` 503 并点名该 upstream、`/healthz` 仍 200;恢复后回到 200
 - ✓ 每后端三族:各后端耗时计数之和等于组上的、新建 + 复用连接之和等于尝试数、两个后端各两格连接序列、`reused="true"` 有数(keepalive 真发生了)、杀掉后端后 `orbweb_backend_failures_total{reason="connect"}` 涨,见 [WORKLOG.md](../WORKLOG.md) 6.167
+- ✓ 熔断那一族只在开过闸的上游上出现,`open` 随开闸抬到 1、随探测成功回到 0,`shed` 只数被拒的那几发 —— 由 `tmp/circuit_check.sh` 钉住(27 项,含「被拒的请求一发都没到后端」与「访问行里 `attempts=0`」),见 [WORKLOG.md](../WORKLOG.md) 6.169
 - ✓ `orbweb_cert_expiry_days{domain=…}` 报出监听证书剩下的天数
 - ✓ `orbweb_config_version` 与 `/status` 一致;一次被拒的写让它不动并把 `last_apply_success` 打到 0,一次成功的写把它抬回 1 且版本 +1
 - ✓ `POST /reload` 不重置计数器;reload 新增的站点立刻有自己的序列

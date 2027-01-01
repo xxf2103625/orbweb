@@ -17,7 +17,7 @@ Nginx 开源版、NGINX Plus、OpenResty 或外部控制面也能实现许多流
 | P0 | Nginx 迁移检查 | 提供常见站点、location、反代与 TLS 配置的离线检查和配置草稿 | 未支持指令、变量或语义差异必须点名,不能悄悄忽略;行为对照不默认重放可能有副作用的请求 |
 | P0 | 后端与连接可观测性 | 现有站点请求、上游耗时和尝试数、后端健康指标上,增加每后端耗时/错误、故障转移原因、连接新建与复用观测 | 指标标签由配置限定基数;敏感信息脱敏;追踪采样及导出失败不阻塞请求。**已落(2027-01-02)**:`auth_request:` 那道闸的裁决与耗时(`orbweb_auth_request_total` / `orbweb_auth_request_duration_seconds`,6.165),每后端耗时 `orbweb_backend_duration_seconds`、故障转移原因 `orbweb_backend_failures_total{reason=connect|status}`、连接新建与复用 `orbweb_backend_connections_total{reused}`(6.167),口径都在 [10-metrics.md](10-metrics.md)。**只剩追踪采样与导出那一条验收项没做**(现在全部是 Prometheus 抓取式,没有 span) |
 | P1 | 灰度/蓝绿发布 | 现有后端权重只能在同一 upstream 内分配;增加预配置 upstream 间的条件和比例分流、版本指标、人工回滚 | 同一可信身份稳定落版本;权重变更可审计、回滚;在途请求和长连接遵循明确规则 |
-| P1 | 上游韧性 | 在现有主动/被动健康检查、重试和 `least_conn` 上增加并发上限、重试预算、排空及可选慢启动/熔断 | 故障时重试不放大成风暴;不可重放或非幂等请求不被随意重试;默认行为兼容现有配置 |
+| P1 | 上游韧性 | 在现有主动/被动健康检查、重试和 `least_conn` 上增加并发上限、重试预算、排空及可选慢启动/熔断 | 故障时重试不放大成风暴;不可重放或非幂等请求不被随意重试;默认行为兼容现有配置。**部分已落(2027-01-02)**:熔断 `upstreams.*.circuit`(错误率开闸 + 半开探测,默认关,6.169),「重试不放大成风暴」这一条从此有了闸;并发上限、重试预算、排空与慢启动的其余部分另计 |
 | P1 | OpenAI 兼容 AI API 代理 | 用简洁配置指定 Base URL 和凭据,转发普通与 SSE 流式请求;详见 [14-ai-api-proxy.md](14-ai-api-proxy.md) | 路径和错误透传、客户端鉴权、密钥隔离、流式断开及不默认重试 |
 | 已实现 | 下游 mTLS | **已落**(2027-01-01)。`listen[].tls.client_ca` + `client_auth: off\|optional\|required`,subject 走 `handshake_complete_callback` 存进 `SslDigest::extension`,请求层写 `X-SSL-Client-DN`/`X-SSL-Client-Verify`,访问行加 `mtls=`/`mdn=`。比 Caddy 少两档(不做「要证书但不验链」)与不做 nginx 的 `optional_no_ca`,理由同一条;`tmp/mtls_check.sh` 26 项断言。语义见 [04-features.md](04-features.md)「客户端证书(mTLS)」 | 三档语义分开验;客户端 DN 进请求头与访问行;不配 `client_ca` 时行为与现在一字不差 |
 | 已实现 | 边缘鉴权(forward-auth) | **已落**(2027-01-01)。location 级 `auth_request`:每个请求先发一次外部 `GET`,2xx 放行,非 2xx 把鉴权服务的状态/头/体原样透传,连不上与超时一律 502;`pass_headers` 把鉴权服务的答话变成后端请求头。比原计划少两样:**不转发请求体**(子请求永远是 GET,转体会撞上流式回源与 `max_body_size`)、**没有 `headers` 白名单**(默认转发客户端全部请求头,只减逐跳那十格);超时是 `auth_request.timeout`(默认 1s),**不借** location 的 `read_timeout` —— 一个数只管一件事 | 失败一律拒(fail closed);`X-Forwarded-Method/Uri/Proto/Host` 由网关无条件改写,客户端那份先丢;`pass_headers` 名单里的名字无条件先删,鉴权服务没回也删 |
@@ -32,7 +32,7 @@ P0/P1/P2 表示建议先后,不代表时间承诺。若目标业务依赖 gRPC,�
 ## 关键语义
 
 - **分流:**新旧 upstream 先预配置;按稳定身份分流时只信任经过认证的身份或可信前置提供的头。需规定无身份时的回退、权重合计、跨实例哈希一致性,以及权重调整对已有请求和长连接的影响。自动回滚应晚于版本级指标,并设置观察窗口和最小样本数。
-- **故障处理:**现有全后端被排除时会选一个真实尝试,该请求不再重试。新增熔断或全不可用策略不能悄悄改变现有默认值;半开探测、低样本误触发、响应已发送及请求体不可重放都须定义。
+- **故障处理:**现有全后端被排除时会选一个真实尝试,该请求不再重试。新增熔断或全不可用策略不能悄悄改变现有默认值;半开探测、低样本误触发、响应已发送及请求体不可重放都须定义。**熔断已落**(2027-01-02,`upstreams.*.circuit`,默认关 → 现有配置一字不改):四条边界分别是「半开只放 `probes` 条、位子由请求结束归还」「`minimum_requests >= 2` 才允许开闸」「响应已发出的回源失败照算失败、下游方向不算」「不可重放请求的重试策略未动 —— 闸不重试任何请求,它只决定要不要联系后端」,口径见 [04-features.md](04-features.md) 的「熔断」一节。
 - **多实例:**Admin API、配置版本、限流器和内存缓存目前属于单进程。多实例配置分发、状态确认和 purge 协调需要额外机制;节点离线或部分应用时须可见,不能把单实例成功当作集群成功。
 - **缓存:**现有能力包括内存/磁盘缓存、受限并发填充、`stale-while-revalidate`、`stale-if-error` 和按 URL/前缀/站点清理。新方案必须保持授权请求、`Cache-Control`、`Vary` 与站点命名空间的隔离。
 

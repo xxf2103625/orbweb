@@ -334,6 +334,13 @@ pub struct UpstreamMetrics {
     pub name: String,
     duration: Histogram,
     attempts: AtomicU64,
+    /// 熔断的三格。只有**开过闸**的上游才发样本(见 `breaker_seen`):没配 `circuit:` 的上游发一串
+    /// 零,读起来像「配了但一直健康」,而那是两件事。
+    breaker_open: AtomicU64,
+    /// [开闸, 合闸]
+    breaker_transitions: [AtomicU64; 2],
+    breaker_shed: AtomicU64,
+    breaker_seen: std::sync::atomic::AtomicBool,
 }
 
 impl UpstreamMetrics {
@@ -341,6 +348,27 @@ impl UpstreamMetrics {
     pub fn record(&self, seconds: f64, attempts: u64) {
         self.duration.observe(seconds);
         self.attempts.fetch_add(attempts, Ordering::Relaxed);
+    }
+
+    /// 闸开了(gauge 抬到 1)。告警要的是这一格:`orbweb_upstream_breaker_open == 1` 就是说
+    /// 「现在正有请求被 503 掉」,而 `transitions` 说的是这一小时抖了几次。
+    pub fn breaker_open(&self) {
+        self.breaker_seen.store(true, Ordering::Relaxed);
+        self.breaker_open.store(1, Ordering::Relaxed);
+        self.breaker_transitions[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn breaker_closed(&self) {
+        self.breaker_seen.store(true, Ordering::Relaxed);
+        self.breaker_open.store(0, Ordering::Relaxed);
+        self.breaker_transitions[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 因为闸开着而被拒的一发。它与 `orbweb_responses_total{status_class="5xx"}` 的差是:这一格只数
+    /// 「我们根本没去联系后端」的那些。
+    pub fn breaker_shed(&self) {
+        self.breaker_seen.store(true, Ordering::Relaxed);
+        self.breaker_shed.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -711,6 +739,25 @@ pub fn render(snapshot: &Snapshot) -> String {
         "gauge",
         "1 when the backend passes the active check and is not marked down by `passive:`.",
     );
+    // 熔断那三族只声明,样本只发给开过闸的上游(理由见 `UpstreamMetrics::breaker_seen`)。
+    family(
+        &mut out,
+        "orbweb_upstream_breaker_open",
+        "gauge",
+        "1 while the circuit breaker is open for this upstream: requests are refused with 503 without contacting any backend.",
+    );
+    family(
+        &mut out,
+        "orbweb_upstream_breaker_transitions_total",
+        "counter",
+        "Circuit breaker transitions: `to=\"open\"` counts trips, `to=\"close\"` counts the probe that got through.",
+    );
+    family(
+        &mut out,
+        "orbweb_upstream_breaker_shed_total",
+        "counter",
+        "Requests refused because the breaker was open -- these never reached a backend.",
+    );
     // 域名后端专属的三条:纯数字的池一条都不报(没有可解析的东西,报 0 只是给告警添噪)。
     // 地址年龄是真正要看的那一格 —— 解析一直失败时 orbweb 照旧用旧地址,曲线不吭声就等于
     // 没人知道还在用多久以前解出来的机器。
@@ -765,6 +812,28 @@ pub fn render(snapshot: &Snapshot) -> String {
         metrics
             .duration
             .write(&mut out, "orbweb_upstream_duration_seconds", &labels);
+        if metrics.breaker_seen.load(Ordering::Relaxed) {
+            sample(
+                &mut out,
+                "orbweb_upstream_breaker_open",
+                &labels,
+                metrics.breaker_open.load(Ordering::Relaxed) as f64,
+            );
+            for (index, to) in ["open", "close"].iter().enumerate() {
+                sample(
+                    &mut out,
+                    "orbweb_upstream_breaker_transitions_total",
+                    &format!("{labels},to=\"{to}\""),
+                    metrics.breaker_transitions[index].load(Ordering::Relaxed) as f64,
+                );
+            }
+            sample(
+                &mut out,
+                "orbweb_upstream_breaker_shed_total",
+                &labels,
+                metrics.breaker_shed.load(Ordering::Relaxed) as f64,
+            );
+        }
         for backend in &upstream.backends {
             let healthy = backend.healthy && !backend.marked_down;
             sample(

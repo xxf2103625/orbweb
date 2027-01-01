@@ -309,6 +309,10 @@ pub struct Ctx {
     attempts: usize,
     /// The selected backend was only handed over because everything was excluded.
     fallback: bool,
+    /// 这一发占着一个半开探测位。守卫在请求结束时把位子还回去 —— 客户端掐断、超时、panic 都算结束。
+    probe: Option<crate::pool::ProbeGuard>,
+    /// 闸开着把这一发拒了(一个后端都没联系)。`Some` 里是还要开多久,要写进 `Retry-After`。
+    breaker_shed: Option<Duration>,
     start: Instant,
     upstream_start: Option<Instant>,
     upstream_us: Option<u128>,
@@ -378,6 +382,8 @@ impl Default for Ctx {
             backend: None,
             attempts: 0,
             fallback: false,
+            probe: None,
+            breaker_shed: None,
             start: Instant::now(),
             upstream_start: None,
             upstream_us: None,
@@ -1206,6 +1212,20 @@ impl ProxyHttp for Orbweb {
             .clone()
             .ok_or_else(|| Error::new_str("no upstream selected"))?;
 
+        // 熔断开着就不再联系任何后端:这一发直接 503,一次都不试;半开时只有抢到探测位的那几条过去。
+        // 排在选后端**之前**:被拒的请求不该占 `least_conn` 的在途计数,也不该在 `attempts` 里留痕,
+        // 否则「闸拒了多少」和「后端被试了多少次」就分不开了。
+        match group.breaker().shed(&group.options().circuit) {
+            crate::pool::Shed::No => {}
+            crate::pool::Shed::Probe(guard) => ctx.probe = Some(guard),
+            crate::pool::Shed::Open { retry_after } => {
+                group.metrics.breaker_shed();
+                ctx.breaker_shed = Some(retry_after);
+                ctx.status = 503;
+                return Err(Error::new_str("circuit breaker open"));
+            }
+        }
+
         // The attempt counter perturbs the key: `Consistent::iter` restarts at `hash(key)`,
         // so an unchanged key would hand the retry the backend that just failed.
         let key = group.select_key(ctx.client_ip, ctx.attempts);
@@ -1519,6 +1539,10 @@ impl ProxyHttp for Orbweb {
                 // A response arrived: the backend is alive regardless of earlier connect failures.
                 group.note_success(backend);
             }
+            // 熔断只看「这一发后端答话了没有」,与 `passive:` 同一口径。
+            group
+                .breaker()
+                .record(true, ctx.probe.is_some(), &group.options().circuit);
         }
         account_upstream_time(ctx);
         // Before the location's edits, so they can still drop or replace it.
@@ -1761,6 +1785,12 @@ impl ProxyHttp for Orbweb {
         mut e: Box<Error>,
     ) -> Box<Error> {
         account_upstream_time(ctx);
+        if let Some(group) = ctx.group.as_ref() {
+            let probe = ctx.probe.is_some();
+            group
+                .breaker()
+                .record(false, probe, &group.options().circuit);
+        }
         if let (Some(group), Some(backend)) = (&ctx.group, &ctx.backend) {
             group.note_failure(backend);
             group
@@ -1780,6 +1810,20 @@ impl ProxyHttp for Orbweb {
         e: &Error,
         ctx: &mut Self::CTX,
     ) -> FailToProxy {
+        // 熔断拒答:一个后端都没联系,所以这不是「回源失败」而是「我们知道后端在失败,先不回源」。
+        // 状态码要分清:502 是「我没打通」,503 是「暂时别再来」,而后者只有配上 `Retry-After` 才
+        // 真的是「别再来」,否则客户端的下一发就顶在闸上。
+        if let Some(after) = ctx.breaker_shed {
+            ctx.status = 503;
+            respond_error_retry_after(session, 503, ctx.rid, after)
+                .await
+                .unwrap_or_else(|e| log::debug!("downstream gone before the 503: {e}"));
+            // 没碰过后端,下游连接干净得很,可以接着用(其余分支的 `false` 是因为请求可能只发了一半)。
+            return FailToProxy {
+                error_code: 503,
+                can_reuse_downstream: true,
+            };
+        }
         // 客户端在收的方向上没了:我们已经决定要回的那个状态优先 —— 静态文件未命中的 404 就存在
         // `ctx.status` 里,别让它被记成 500。也不再回第二条错误响应:对着一条已经断掉的流再写一份
         // 响应,只会再失败一次。方向不用猜:出站方向在 `vendor/pingora-core` 里造错误的时候就贴了
@@ -1871,7 +1915,12 @@ impl ProxyHttp for Orbweb {
     /// RST_STREAM(CANCEL) read back off `read_body_or_idle`: the request was over, the peer let go.
     /// `RUST_LOG='info,orbweb::proxy=debug'` or `PUT /log/level` brings the line back when a client
     /// behaviour does need looking at.
-    fn suppress_error_log(&self, session: &Session, _ctx: &Self::CTX, e: &Error) -> bool {
+    fn suppress_error_log(&self, session: &Session, ctx: &Self::CTX, e: &Error) -> bool {
+        // 熔断拒答是我们主动拒的,不是「代理失败」:访问行里 503 与 `err=` 都在,再补一条 ERROR 就
+        // 等于让开闸期间的每一发都往日志里写一行 —— 后端正需要喘口气的时候不该被日志再压一遍。
+        if ctx.breaker_shed.is_some() {
+            return true;
+        }
         if matches!(e.etype(), HTTPStatus(code) if (400..500).contains(code))
             && *e.esource() != ErrorSource::Upstream
         {
@@ -1921,6 +1970,17 @@ impl ProxyHttp for Orbweb {
         } else {
             e.more_context(format!("Peer: {}", peer))
         };
+        // 熔断记账只数回源方向的失败。下游方向(客户端撤走、我们写不出去)也走这个钩子,把它记进去
+        // 就等于让「客户端刷新页面」给后端记过。响应头已经发出去的那一条照记:后端把连接掐了就是
+        // 它的失败,只是这一发不能再重试了(重试与否由下面那段定,与这里无关)。
+        if *e.esource() == ErrorSource::Upstream {
+            if let Some(group) = ctx.group.as_ref() {
+                let probe = ctx.probe.is_some();
+                group
+                    .breaker()
+                    .record(false, probe, &group.options().circuit);
+            }
+        }
         let idempotent = session.req_header().method.is_idempotent();
         let allowed = ctx
             .group
@@ -1956,13 +2016,17 @@ impl ProxyHttp for Orbweb {
             Some(site) => site.metrics.record(class, seconds),
             None => self.unmatched.record(class, seconds),
         }
+        // Tries, not retries: `attempts / requests` is the retry rate. `attempts == 0` means this
+        // request never got a backend handed to it -- the breaker refused it, or the pool was empty
+        // -- so neither the attempt count nor the duration histogram gets a sample: writing one
+        // would put a 0-second "upstream call" on the graph for a request that never left the box.
         if let Some(group) = &ctx.group {
-            group.metrics.record(
-                ctx.upstream_us.unwrap_or(0) as f64 / 1_000_000.0,
-                // Tries, not retries: `attempts / requests` is the retry rate, and a request that
-                // never reached an upstream is not counted here at all.
-                ctx.attempts.max(1) as u64,
-            );
+            if ctx.attempts > 0 {
+                group.metrics.record(
+                    ctx.upstream_us.unwrap_or(0) as f64 / 1_000_000.0,
+                    ctx.attempts as u64,
+                );
+            }
         }
         // Requests rejected before a site matched still get logged, with the server default.
         let settings = ctx
@@ -2001,7 +2065,10 @@ impl ProxyHttp for Orbweb {
             .as_ref()
             .map(|b| b.addr.to_string())
             .unwrap_or_else(|| "-".into());
-        let err = error.map(|e| e.to_string());
+        // `ErrorType::Custom` 那一类错误(`Error::new_str` 造出来的)渲染出来前面带一个空格:
+        // `chain_display` 先写方向(`Unset` 是空串)再写 `" " + 类型名`,于是访问行成了
+        // `err=" circuit breaker open"` —— 读的人要先猜那不是笔误。行里别的字段都没有这种空白。
+        let err = error.map(|e| e.to_string().trim().to_owned());
         let cert = client_tls(session);
         let fields = AccessFields {
             rid: ctx.rid,
@@ -2725,6 +2792,29 @@ fn printable_host(host: &str) -> String {
 /// [`Session::respond_error`] writes `gen_error_response` verbatim, and that header is built with
 /// pingora's name in it. Everything else about it is kept, including the connection close that
 /// `write_error_response` asks for and the skip when a response already went out.
+/// 熔断拒答的那一份:同一份错误答话,外加 `Retry-After`。
+///
+/// 503 不带 `Retry-After` 等于叫客户端立刻再来一遍,而开闸要挡的正是这个。秒数向上取整且至少 1:
+/// 写 `Retry-After: 0` 与不写没有区别,而那一发多半就是抢不到探测位的。
+async fn respond_error_retry_after(
+    session: &mut Session,
+    status: u16,
+    rid: u64,
+    after: Duration,
+) -> Result<()> {
+    let mut header = gen_error_response(status);
+    stamp_rid(&mut header, rid);
+    stamp_server_header(&mut header);
+    let secs = after.as_secs().max(1).to_string();
+    if let Ok(value) = HeaderValue::from_str(&secs) {
+        header.insert_header(header::RETRY_AFTER, value).ok();
+    }
+    session
+        .as_downstream_mut()
+        .write_error_response(header, Bytes::new())
+        .await
+}
+
 async fn respond_error(session: &mut Session, status: u16, rid: u64) -> Result<()> {
     let mut header = gen_error_response(status);
     stamp_rid(&mut header, rid);

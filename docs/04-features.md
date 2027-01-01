@@ -143,6 +143,30 @@ Host 取值顺序:`Host` 请求头 → 请求 URI 的 authority(H2 的 `:authori
 
 非幂等方法(`POST`/`PATCH`)默认不重试;`next_upstream.non_idempotent: true` 才重试。唯一例外:**请求体缓冲已被截断**时永不重试,否则第二个后端会收到残缺的 body。请求已经发出后才失败(`error_while_proxy`)时,是否复用下游连接由 `client_reused` 决定;`fail_to_proxy` 之后一律不复用下游连接。
 
+## 熔断(`circuit`)
+
+`passive:` 管的是**一台后端**;`circuit:` 管的是**一整组**。后端全 down 的时候,被动那一层会让每条请求都把整组试一遍才回 502 —— 客户端等满超时,后端还在挨打。熔断的用处是「已经知道这一组在失败,就别再联系它」:直接 `503` + `Retry-After`,一次都不试。
+
+| 层 | 判据 | 动作 |
+| --- | --- | --- |
+| `next_upstream.statuses` | 这一发的状态码 | 丢掉答话换下一台 |
+| `passive:` | 单台后端的连错次数 | 冷却 `fail_timeout`,不再选它 |
+| `circuit:` | 整组在窗口内的失败占比 | 整组拒答 `503`,到期放探测 |
+
+**什么算一次失败**(按尝试数,一条请求转移过就是两发):连接或写失败(`fail_to_connect`)、请求已发出而回源方向失败(`error_while_proxy` 里 `ErrorSource::Upstream` 那批,含状态码命中 `next_upstream.statuses` 被丢弃的那发)、探测本身失败。**下游方向不算** —— 客户端撤走、我们写不出去,也走 `error_while_proxy`,把它记进去等于让访客刷新页面在给后端记过。后端回了 500 而客户端看见了也不算:那是它在答话(`passive:` 与 `next_upstream` 同理)。
+
+**半开**:`open_for` 到点后放 `probes` 条请求过去,其余照旧拒(不是「全放进来试」)。探测成功 → 合闸、清窗口;探测失败 → 再开 `open_for`。位子由请求结束时归还,客户端掐断、超时、panic 都算结束 —— 所以闸不会因为一条探测被掐断就把探测位永久占着。开闸与合闸都**不重置探测位计数**:那位可能正被一条还活着的请求占着,清零会让它的归还减成回绕的巨数,探测位从此永远占满、闸再也出不来。
+
+拒答的三条口径:
+
+- 状态码是 **503 不是 502** —— 502 是「我没打通」,503 是「暂时别再来」,后者配 `Retry-After` 才有意义。头里写剩余秒数(向上取整到秒,不足 1 秒写 `1`)。
+- 访问行里 `err="circuit breaker open"`,但**不写 ERROR 日志**:闸开着的每一发都是我们主动拒的,再写一行就等于让开闸期间每个访客往日志里落一笔 —— 那正是这一刻最不该发生的事。
+- 拒答排在选后端**之前**:被拒的请求不占 `least_conn` 的在途计数,也不在 `attempts` 里留痕,否则「闸拒了多少」和「后端被试了多少次」就分不开了。
+
+观测:`orbweb_upstream_breaker_open`(gauge,开过闸才发样本)、`orbweb_upstream_breaker_transitions_total{to}`、`orbweb_upstream_breaker_shed_total`,见 [10-metrics.md](10-metrics.md);`/status` 的 upstream 条目里有 `circuit_open` 这一格。告警口径写在 docs/10:`orbweb_upstream_breaker_open == 1` 就是要人看,`shed` 涨说明客户端正在被整片拒。
+
+`ai_proxy` 合成的上游**不默认开熔断**(见 [04-features.md](04-features.md) 的 AI 一节):供应商回的 429 是它自己在限流而不是它病了,拿它当开闸依据会把一次配额抖动变成整段拒答。
+
 ## rewrite 与内部重匹配
 
 ```yaml

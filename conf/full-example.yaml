@@ -135,6 +135,13 @@ upstreams:
     next_upstream:                      # 什么情况下换下一个后端
       statuses: [500, 502, 503, 504]
       non_idempotent: false             # true = POST/PATCH 也重试
+    circuit:                            # 熔断:整组在失败时先不回源,直接 503
+      enabled: true
+      error_rate: 0.5                   # 窗口里失败占比到多少就开闸
+      minimum_requests: 20              # 至少这么多尝试才允许开闸
+      window: 10s                       # 统计窗口
+      open_for: 10s                     # 开闸多久之后放探测
+      probes: 2                         # 半开时同时在途的探测数
 
   full-legacy:
     servers: ["192.0.2.21:8080", "192.0.2.22:8080"]

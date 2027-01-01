@@ -37,6 +37,8 @@ export interface UpstreamRow {
   tls: boolean;
   /** 允许对后端讲 HTTP/2(`upstreams.<name>.h2`,ALPN `h2,h1`);`tls:false` 时它不改行为 */
   h2: boolean;
+  /** 熔断此刻开着吗(`upstreams.*.circuit`)。开着 = 这一组正在被 503 拒答,一发都没联系后端 */
+  circuit_open: boolean;
   backends: BackendRow[];
 }
 

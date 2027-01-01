@@ -1675,3 +1675,18 @@ docs/15 那行 P0 的后一半:`orbweb_backend_duration_seconds{upstream,backend
   - 顺手删掉 `onexit::busy()`:门改读 `gate_reason` 之后它只剩测试在用。
 - **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **478 passed / 0 failed**(新增 `the_gate_names_who_it_is_waiting_for`)。`tmp/shutdown_check.sh` **18 passed / 0 failed**(13 → 18:空闲那次要求「连理由都不必有」并有带时长的 grace 行、有界在途那次要求门点名「1 个请求在途」且报出等待时长、`grace_period: 2s` 配 6 s 传输那次要求出现 budget warn)。**没跑**:实机再重启一次看新日志(等下一次上线窗口)。
 - **口径落进文档**:docs/05 新增「停机为什么等了这么久:三行日志自证」,并把 6.164 那条错误推断就地标注作废;TODO 那条划掉。
+
+## 6.169 熔断:整组在失败时先不回源,以及一个自己把闸焊死的清零
+
+TODO 里那条 P1(开源阵营 Traefik/APISIX/KrakenD CE/Envoy 都给了,只有 Kong 收费)。orbweb 原来只有 `passive:` 的「按次失败冷却」——那是**一台后端**的粒度:后端全坏时每条请求仍要把整组试一遍才回 502,客户端等满超时,后端还在挨打。
+
+- **落点**:`upstreams.*.circuit: {enabled, error_rate, minimum_requests, window, open_for, probes}`,默认 `enabled: false`(现有配置一字不改;`ai_proxy` 合成的上游也留 `circuit: None` —— 供应商回的 429 是它自己在限流而不是它病了)。实现是 `src/pool.rs` 末尾的 `Breaker`(`Mutex<BreakerState>` + 一个 `AtomicBool` 快路 + `AtomicUsize` 探测位),挂在 `UpstreamView` 上,所以一个上游组一个闸。
+- **原计划「复用 `src/limits.rs` 的分片计数」被否掉了**:那张表是惰性令牌桶,按 key 记账、老化靠「静默且补满」,而这里要的是「一个上游一组滚动窗口 + 开闸时整组清零」——键空间本来就只有一个,分片与老化全是多余的复杂度。
+- **记账点三处**:连接或写失败(`fail_to_connect`)、请求已发出而回源方向失败(`error_while_proxy` 里 `esource == Upstream` 那批,含状态码命中 `next_upstream.statuses` 被丢弃的那发 —— 它从 `response_filter` 返回后正是走这个钩子,`vendor/pingora-proxy/src/lib.rs:559`)、探测本身。**下游方向不算**:客户端撤走与我们写不出去也走 `error_while_proxy`,记进去等于让访客刷新页面在给后端记过。成功记在 `response_filter` 里 `note_success` 旁边。
+- **拒答的形状**:`upstream_peer` 在选后端**之前**问闸(`src/proxy.rs:1218`),`Shed::Open` 就 `Err("circuit breaker open")`,`fail_to_proxy` 认出 `ctx.breaker_shed` 后回 **503 + `Retry-After`**(剩余秒数,至少 1)。为什么不是 502:502 是「我没打通」,503 是「暂时别再来」,后者配 `Retry-After` 才有意义。`suppress_error_log` 对这一类直接压掉 —— 开闸期间每个访客都落一条 ERROR 正是这一刻最不该发生的事。顺带两个真 bug:
+  - `logging` 里 `group.metrics.record(..., ctx.attempts.max(1))` 会把一发都没试的请求记成「一次 0 秒的上游调用」,注释写的「never reached an upstream is not counted here at all」以前并不成立;改成 `attempts > 0` 才记。
+  - `err=` 前面带一个空格(`pingora-error` 的 `chain_display` 先写方向再写 `" " + 类型名`,`ErrorType::Custom` 的方向是空串),于是访问行是 `err=" circuit breaker open"`;在写字段的地方 `trim()` 掉,行里别的字段都没有这种空白。
+- **自己踩到的那个**:开闸与合闸里各有一句 `self.probes.store(0, …)`。看着像「重置状态」,实际是把**还活着的探测守卫**的位子抹掉了 —— 那条请求结束时 `Drop` 把计数减成 `usize::MAX`,探测位从此永远占满、闸再也出不来。单元测试第一版没抓到它(断言排在守卫 `drop` 之前)。改法是**任何地方都不重置探测位计数**,位子只由 `ProbeGuard::drop` 归还;测试改成「探测失败 → 守卫还回去 → 下一期照样放得进探测」才真能钉住这条。
+- **观测**:三族 `orbweb_upstream_breaker_open` / `orbweb_upstream_breaker_transitions_total{to}` / `orbweb_upstream_breaker_shed_total`,**只有开过闸的上游发样本**(与缓存、auth 两族同一条理由:发零会被读成「有一道从不跳闸的闸」);`/status` 的 upstream 条目加 `circuit_open`(「后端健康但闸开着」是两种都要看的状态,而指标要等抓取)。
+- **验证**:`cargo fmt --check` 干净;`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 干净;`cargo test --offline --locked --all-features` **479 passed / 0 failed**(新增 `a_breaker_opens_only_on_enough_evidence_and_closes_on_a_probe`)。新夹具 `tmp/circuit_check.sh` **27 checks / 0 failed**(开闸 → 503 带 `Retry-After` → 被拒的请求一发都没到后端 → `/status` 报 `circuit_open` → 半开探测合闸 → 二次开闸 → 探测失败再开)。回归:`tmp/metrics_check.sh` **66 / 0**、`tmp/auth_check.sh` **67 / 0**、`tmp/cors_check.sh` **50 / 0**、`tmp/m2_check.sh` **338 / 0**。**没跑**:部署机(这一版还没上线,`xg` 上的构建树仍停在 `a6ee411`)。
+- **文档**:docs/03 加 `circuit` 行与 `### circuit` 小节(字段覆盖测试要求 `conf/full-example.yaml` 同时有这七个键)、四条 `check` 错误进错误表、时长字段清单加 `circuit.window`/`open_for`;docs/04 新增「熔断(`circuit`)」一节(三层分工表、什么算一次失败、半开、拒答三条口径);docs/10 三行 + 发样口径 + 告警口径 + 验收步骤;docs/15 那行 P1 标部分已落、故障处理那条写清四条边界怎么定的;docs/19 矩阵与缺口表;TODO 打勾。

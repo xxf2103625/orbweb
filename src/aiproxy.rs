@@ -194,6 +194,9 @@ pub(crate) fn synthesize_upstream(endpoint: &AiEndpoint) -> UpstreamConfig {
             "{}:{}",
             endpoint.host, endpoint.port
         ))],
+        // 熔断留给调用方自己开(默认关)。不默认开的理由与「没有主动健康检查」同一条:供应商回的
+        // 429 是它自己在限流而不是它病了,拿它当开闸依据会把一次配额抖动变成整段拒答。
+        circuit: None,
         algorithm: LbAlgorithm::default(),
         tls: endpoint.tls,
         sni: Some(endpoint.host.clone()),

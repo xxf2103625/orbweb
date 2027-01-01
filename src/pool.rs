@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,8 @@ use pingora::services::background::BackgroundService;
 use pingora::upstreams::peer::HttpPeer;
 
 use crate::config::{
-    Config, HealthCheckKind, LbAlgorithm, NextUpstreamConfig, PassiveConfig, UpstreamConfig,
+    CircuitConfig, Config, HealthCheckKind, LbAlgorithm, NextUpstreamConfig, PassiveConfig,
+    UpstreamConfig,
 };
 use pingora::http::RequestHeader;
 
@@ -240,6 +241,9 @@ pub struct UpstreamOptions {
     /// Which upstream responses make a request go to another backend.
     pub next_upstream: NextUpstreamConfig,
     pub passive: PassiveConfig,
+    /// 熔断的阈值。状态在 [`UpstreamGroup::breaker`] 上,这里只有配置 —— 与 `passive` 同一分工,
+    /// 所以改这几个数不需要重建池。
+    pub circuit: CircuitConfig,
 }
 
 impl UpstreamOptions {
@@ -294,6 +298,7 @@ impl UpstreamOptions {
             retries: u.retries,
             next_upstream: u.next_upstream.clone().unwrap_or_default(),
             passive: u.passive.clone().unwrap_or_default(),
+            circuit: u.circuit.clone().unwrap_or_default(),
         })
     }
 }
@@ -316,6 +321,9 @@ pub struct UpstreamGroup {
     registry: Arc<HealthRegistry>,
     views: Mutex<Vec<Weak<UpstreamView>>>,
     passive: Passive,
+    /// 整组的熔断状态。与 `passive` 一样只是状态,阈值每次从当前的 options 快照里读,所以
+    /// `circuit:` 改完 reload 就生效,而开着的闸不会因为一次 reload 就合上。
+    breaker: Breaker,
     opts: ArcSwap<UpstreamOptions>,
     /// Requests in flight per backend: what `least_conn` ranks on, and what `GET /status`
     /// reports for every pool whether or not that algorithm is configured.
@@ -684,6 +692,10 @@ impl UpstreamView {
     pub fn note_success(&self, backend: &Backend) {
         self.group.note_success(backend);
     }
+    /// 整组的熔断状态(不是后端的)。
+    pub fn breaker(&self) -> &Breaker {
+        &self.group.breaker
+    }
     pub fn options(&self) -> &UpstreamOptions {
         &self.opts
     }
@@ -730,6 +742,7 @@ impl PoolGeneration {
             .values()
             .map(|view| UpstreamStatus {
                 name: view.name.clone(),
+                circuit_open: view.group.breaker.is_open(),
                 algorithm: algorithm_name(view.opts.algorithm),
                 tls: view.opts.tls,
                 h2: view.opts.h2,
@@ -801,6 +814,9 @@ pub struct UpstreamStatus {
     /// ALPN `h2,h1` and the backend may decline into h1; on a plaintext backend it is h2c with
     /// prior knowledge, which the backend cannot decline -- see [`upstream_alpn`].
     pub h2: bool,
+    /// 熔断现在开着吗。开着就意味着 `/status` 被读到的这一刻,这一组正在把请求 503 掉 —— 这一格要
+    /// 在管理页上看得见,因为「后端是健康的但闸开着」是两种都要看的状态,而指标要等到抓取。
+    pub circuit_open: bool,
     pub backends: Vec<BackendStatus>,
 }
 
@@ -1035,6 +1051,7 @@ impl Pools {
             .values()
             .map(|group| UpstreamStatus {
                 name: group.name.clone(),
+                circuit_open: group.breaker.is_open(),
                 algorithm: match group.options().algorithm {
                     // `weighted` is not a separate algorithm: weights are honoured by the
                     // round-robin and random balancers, so this names the balancer.
@@ -1375,6 +1392,7 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
             // Counters only: the thresholds are read from the options snapshot on every call, so
             // `passive:` can be changed by a reload too.
             passive: Passive::default(),
+            breaker: Breaker::new(name.clone(), crate::metrics::upstream(name)),
             opts: ArcSwap::from_pointee(opts),
         });
         log::info!(
@@ -1691,6 +1709,264 @@ impl Passive {
             self.marked.store(false, Ordering::Relaxed);
         }
     }
+}
+
+/// 熔断:整组一个状态机。
+///
+/// 与 [`Passive`] 是两层,故意不合并:那一层挪开**一台**后端,这一层在**整组**都在失败时不再联系
+/// 任何后端 —— 后端因此有口气,客户端也早点拿到 503 而不是每条都等一次连接超时。
+///
+/// 状态只有「开着」与「开到什么时候」两格,半开不是第三个状态:它就是「开闸到期了,而探测位还没占满」。
+/// 阈值不存进来,每次调用从当前的 options 快照读 —— 与 `Passive` 同一分工,于是 reload 改得动阈值,
+/// 而开着的闸不会因为一次 reload 就合上。
+#[derive(Debug)]
+pub struct Breaker {
+    /// 选路每个请求都要问一次门,所以「没开闸」必须能无锁答出来(与 `Passive::marked` 同一手法)。
+    open: std::sync::atomic::AtomicBool,
+    state: Mutex<BreakerState>,
+    /// 半开时占着的探测位。放在原子量里而不是锁里:拿到位子的人要把守卫带回请求上下文,而那条请求
+    /// 可能被客户端掐断、被超时切掉、被 panic 掀掉 —— 还位子这件事只有 `Drop` 靠得住。
+    probes: Arc<AtomicUsize>,
+    name: String,
+    metrics: Arc<crate::metrics::UpstreamMetrics>,
+}
+
+/// 没有 `Default`:`Instant` 没有默认值,而窗口起点必须在建池那一刻就定下来(否则第一窗从
+/// 「进程还没开始数」的时刻起算,`minimum_requests` 会被一整个静默期喂满)。
+#[derive(Debug)]
+struct BreakerState {
+    /// 开闸到什么时候;`None` 是关着。
+    until: Option<std::time::Instant>,
+    /// 这一窗的起点与两本账。
+    window: std::time::Instant,
+    requests: u64,
+    failures: u64,
+}
+
+/// 这一发要不要放过去,见 [`Breaker::shed`]。
+pub enum Shed {
+    /// 闸是关的,或者这一发就是探测。
+    No,
+    /// 这一发是探测。守卫要挂在请求上下文上,请求结束才还位子。
+    Probe(ProbeGuard),
+    /// 开闸期间,直接拒。`retry_after` 是还要开多久,写进答话的 `Retry-After`。
+    Open { retry_after: Duration },
+}
+
+// 手写而不是 derive:守卫那一格真正要说的是「占着一个探测位」,而不是把一个 Arc 打进日志。
+impl std::fmt::Debug for Shed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Shed::No => f.write_str("No"),
+            Shed::Probe(_) => f.write_str("Probe(占着一个探测位)"),
+            Shed::Open { retry_after } => f
+                .debug_struct("Open")
+                .field("retry_after", retry_after)
+                .finish(),
+        }
+    }
+}
+
+/// 占着一个半开探测位。
+pub struct ProbeGuard {
+    probes: Arc<AtomicUsize>,
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        self.probes.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Breaker {
+    pub(crate) fn new(name: String, metrics: Arc<crate::metrics::UpstreamMetrics>) -> Breaker {
+        Breaker {
+            open: std::sync::atomic::AtomicBool::new(false),
+            state: Mutex::new(BreakerState {
+                until: None,
+                window: std::time::Instant::now(),
+                requests: 0,
+                failures: 0,
+            }),
+            probes: Arc::new(AtomicUsize::new(0)),
+            name,
+            metrics,
+        }
+    }
+
+    /// 闸现在开着吗(供 `/status` 与指标看,不代表这一发会不会被拒)。
+    pub fn is_open(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    /// 这一发要不要放过去。
+    pub fn shed(&self, cfg: &CircuitConfig) -> Shed {
+        if !cfg.enabled || !self.open.load(Ordering::Relaxed) {
+            return Shed::No;
+        }
+        let Ok(state) = self.state.lock() else {
+            return Shed::No; // 锁被掀了:宁可放行也不要卡死在闸门上
+        };
+        let Some(until) = state.until else {
+            return Shed::No; // 有人刚合闸
+        };
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if !left.is_zero() {
+            return Shed::Open { retry_after: left };
+        }
+        // 到期:抢一个探测位。抢不到照旧拒 —— 半开不是「全放」,一起冲进去正是开闸要挡的事。
+        // `fetch_add` 之后退回,比 CAS 循环好读:多算一次加法换来的是不会写错的重试环。
+        let taken = self.probes.fetch_add(1, Ordering::Relaxed);
+        if taken >= cfg.probes.max(1) {
+            self.probes.fetch_sub(1, Ordering::Relaxed);
+            // 位子被别的探测占了。给一个短的 `Retry-After`:探测多半马上就回来,而这一发的客户端
+            // 不该按整个 `open_for` 去等。
+            return Shed::Open {
+                retry_after: Duration::from_millis(50),
+            };
+        }
+        Shed::Probe(ProbeGuard {
+            probes: Arc::clone(&self.probes),
+        })
+    }
+
+    /// 一次尝试的结果。`probe` 说「这一发是探测」。
+    ///
+    /// **开闸期间只有探测的结果算数**:开闸之前就已经发出去的那几条(慢后端、重试到一半)会陆续回来,
+    /// 让它们记账的话,一条迟到的成功就能把刚要合的闸拉开,而它证明的是过去而不是现在。
+    pub fn record(&self, ok: bool, probe: bool, cfg: &CircuitConfig) {
+        if !cfg.enabled {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let open = state.until.is_some();
+        if open && !probe {
+            return;
+        }
+        if state.window.elapsed() >= cfg.window {
+            state.window = std::time::Instant::now();
+            state.requests = 0;
+            state.failures = 0;
+        }
+        state.requests += 1;
+        if !ok {
+            state.failures += 1;
+        }
+        if open {
+            // 半开的结论:一条成功就合闸,一条失败就再开 `open_for`。
+            if ok {
+                self.close(&mut state, "探测成功");
+            } else {
+                self.trip(&mut state, cfg, "探测仍然失败");
+            }
+            return;
+        }
+        if state.requests < cfg.minimum_requests {
+            return;
+        }
+        // 浮点只用来算阈值,比较留给整数:0.3 这种写不出来的二进制小数不该决定开不开闸。
+        let threshold = cfg.error_rate * state.requests as f64;
+        if state.failures as f64 + 1e-9 >= threshold {
+            let why = format!(
+                "{} 发里失败 {} 发,到线 {:.0}%",
+                state.requests,
+                state.failures,
+                cfg.error_rate * 100.0
+            );
+            self.trip(&mut state, cfg, &why);
+        }
+    }
+
+    /// 开闸与合闸都**不重置探测位计数**:那位可能正被一条还活着的请求占着,清零之后它的 `Drop`
+    /// 会把计数减成回绕的巨数,于是探测位永远占满、闸再也出不来。位子只由 `ProbeGuard::drop` 还。
+    fn trip(&self, state: &mut BreakerState, cfg: &CircuitConfig, why: &str) {
+        state.until = Some(std::time::Instant::now() + cfg.open_for);
+        state.window = std::time::Instant::now();
+        state.requests = 0;
+        state.failures = 0;
+        let was_open = self.open.swap(true, Ordering::Relaxed);
+        self.metrics.breaker_open();
+        if !was_open {
+            log::warn!(
+                "upstream `{}`: circuit OPEN for {:?} —— {why}",
+                self.name,
+                cfg.open_for
+            );
+        } else {
+            log::debug!(
+                "upstream `{}`: circuit re-opened for {:?} —— {why}",
+                self.name,
+                cfg.open_for
+            );
+        }
+    }
+
+    fn close(&self, state: &mut BreakerState, why: &str) {
+        state.until = None;
+        state.window = std::time::Instant::now();
+        state.requests = 0;
+        state.failures = 0;
+        let was_open = self.open.swap(false, Ordering::Relaxed);
+        self.metrics.breaker_closed();
+        if was_open {
+            log::info!("upstream `{}`: circuit CLOSED —— {why}", self.name);
+        }
+    }
+}
+
+#[test]
+fn a_breaker_opens_only_on_enough_evidence_and_closes_on_a_probe() {
+    let cfg = CircuitConfig {
+        enabled: true,
+        error_rate: 0.5,
+        minimum_requests: 4,
+        window: Duration::from_secs(60),
+        open_for: Duration::from_millis(60),
+        probes: 1,
+    };
+    let breaker = Breaker::new("t".into(), crate::metrics::upstream("breaker-unit-test"));
+    // 低样本不开闸:三发全失败也不动(默认 minimum_requests 挡的就是这种抖动)。
+    for _ in 0..3 {
+        breaker.record(false, false, &cfg);
+    }
+    assert!(!breaker.is_open(), "样本不够就不该开闸");
+    breaker.record(false, false, &cfg);
+    assert!(breaker.is_open(), "4 发全失败、阈值 50%,该开闸");
+    // 开闸期间不探测、也不放人过去。
+    match breaker.shed(&cfg) {
+        Shed::Open { .. } => {}
+        other => panic!("开闸期间不该放行: {other:?}"),
+    }
+    // 开闸期间的旧结果不算数:一条迟到的成功不能把闸拉开。
+    breaker.record(true, false, &cfg);
+    assert!(breaker.is_open(), "迟到的一般成功不算探测");
+    // 到期以后放探测;探测位只有一个,第二条要被拒。
+    std::thread::sleep(Duration::from_millis(80));
+    let probe = match breaker.shed(&cfg) {
+        Shed::Probe(guard) => guard,
+        other => panic!("到期就该放探测: {other:?}"),
+    };
+    match breaker.shed(&cfg) {
+        Shed::Open { retry_after } => assert!(retry_after < Duration::from_secs(1)),
+        other => panic!("探测位占满了就该拒: {other:?}"),
+    }
+    // 探测失败 → 再开。注意此时第一条探测的守卫**还活着**:开闸不能把探测位清零,否则那条请求
+    // 结束时的 `Drop` 会把计数减成回绕的巨数,探测位从此永远占满、闸再也出不来。
+    breaker.record(false, true, &cfg);
+    assert!(breaker.is_open(), "探测失败就该再开一阵");
+    drop(probe);
+    // 位子还回去了,所以下一期照样放得进探测。
+    std::thread::sleep(Duration::from_millis(80));
+    let second = match breaker.shed(&cfg) {
+        Shed::Probe(guard) => guard,
+        other => panic!("守卫还回去以后就该再放探测: {other:?}"),
+    };
+    breaker.record(true, true, &cfg);
+    assert!(!breaker.is_open(), "探测成功就该合闸");
+    assert!(matches!(breaker.shed(&cfg), Shed::No), "合闸以后照常放行");
+    drop(second);
 }
 
 #[cfg(test)]
@@ -2109,6 +2385,7 @@ mod tests {
                     registry,
                     views: Mutex::new(Vec::new()),
                     passive: Passive::default(),
+                    breaker: Breaker::new(name.clone(), crate::metrics::upstream(name)),
                     opts: ArcSwap::from_pointee(UpstreamOptions::new(u).expect("valid options")),
                     inflight: Arc::new(InflightTable::default()),
                     metrics: crate::metrics::upstream(name),

@@ -199,6 +199,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `health_check` | 映射 | 未配 = **没有主动检查**(warn) | 见下 | 正常重启 |
 | `passive` | 映射 | 未配 = `{enabled: true, fall: 3, fail_timeout: 10s}` | 见下 | 热加载 |
 | `next_upstream` | 映射 | 未配 = 不因状态换后端 | 见下 | 热加载 |
+| `circuit` | 映射 | 未配 = **不熔断**(`enabled: false`) | 见下 | 热加载 |
 
 upstream 名本身的增删是结构性变更,池是启动时创建的服务对象;reload 会拒绝并点名,需正常重启。
 
@@ -279,6 +280,19 @@ servers:
 | --- | --- | --- | --- | --- |
 | `statuses` | 状态码列表 | `[]` | 每项 `400..=599`;空 = 不因状态换后端 | 热加载 |
 | `non_idempotent` | bool | `false` | 开了才重试 `POST`/`PATCH` | 热加载 |
+
+### `circuit`
+
+按**尝试**数的错误率闸:窗口里攒够样本且失败占比到线,这一组就不再联系任何后端,直接回 `503` + `Retry-After`;到期放几条过去探路。语义与 `passive` 的分工见 [04-features.md](04-features.md) 的「熔断」。
+
+| 字段 | 类型 | 默认 | 校验与取值范围 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | 关掉时其余字段不再被校验 | 热加载 |
+| `error_rate` | 浮点 | `0.5` | `(0, 1]`,超出 error;`1.0` = 全失败才开闸 | 热加载 |
+| `minimum_requests` | 整数 | `20` | `>= 2`,低于 error:一发样本时「错误率 100%」没有内容 | 热加载 |
+| `window` | 时长 | `10s` | `> 0`;窗口滚掉就重新数,开闸时旧账一起清 | 热加载 |
+| `open_for` | 时长 | `10s` | `> 0`;也是 `Retry-After` 的上界,剩余不足 1 秒时写 `1` | 热加载 |
+| `probes` | 整数 | `2` | `>= 1`,为 0 error(0 条探测 = 开闸后永远出不来);半开时同时在途的探测数,其余请求照旧拒 | 热加载 |
 
 ## `sites:`
 
@@ -534,7 +548,7 @@ YAML 里 IPv6 记得加引号:裸 `::1/128` 会被解析成隐式键(`mapping va
 orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expected a duration at line 2 column 17
 ```
 
-带时长字段(全部):`server.grace_period`、`server.shutdown_drain`、`server.keepalive_time`、`server.watch_config`、`server.log_flush`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`/`stale_if_error`。
+带时长字段(全部):`server.grace_period`、`server.shutdown_drain`、`server.keepalive_time`、`server.watch_config`、`server.log_flush`、`access_log.slow`(全局与站点覆盖两处)、`limits.retry_after`、`upstreams.*.connect_timeout`/`read_timeout`/`write_timeout`、`upstreams.*.health_check.interval`、`upstreams.*.passive.fail_timeout`、`upstreams.*.circuit.window`/`open_for`、`locations[].cache.default_ttl`/`max_ttl`/`stale_while_revalidate`/`stale_if_error`。
 
 ### 字节大小
 
@@ -634,6 +648,10 @@ orbweb: conf/orbweb.yaml: server.grace_period: invalid value: string "90", expec
 | HTTP 探针 `path` 不能作请求目标 | ``upstream `app`: health check `path` `/a b` is not a usable request target`` |
 | 探针端口为 0 | ``upstream `app`: health check `port` must be 1..=65535`` |
 | 被动 `fall` 为 0 | ``upstream `app`: passive `fall` must be >= 1`` |
+| 熔断错误率越界 | ``upstream `app`: `circuit.error_rate` 要在 (0, 1] 之间,实得 1.5`` |
+| 熔断样本下限太小 | ``upstream `app`: `circuit.minimum_requests` 至少是 2 —— 只有一发样本时「错误率 100%」这句话没有内容`` |
+| 熔断探测数为 0 | ``upstream `app`: `circuit.probes` 至少是 1 —— 0 条探测等于开闸以后再也出不来`` |
+| 熔断窗口或开闸时长为 0 | ``upstream `app`: `circuit.window` 与 `circuit.open_for` 都不能是 0(0 秒的窗口每发都是新的,0 秒的开闸等于没熔断)`` |
 | 站点没有 `name` | ``a `sites` entry needs a `name` `` |
 | 站点名重复 | ``duplicate site `app` `` |
 | `challenge: alpn01` 的站点没有 TLS listener | ``site `app`: `challenge: alpn01` needs one TLS listener for the CA to dial on port 443, and every listener it names speaks plaintext`` |

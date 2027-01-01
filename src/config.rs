@@ -873,6 +873,46 @@ impl Default for PassiveConfig {
     }
 }
 
+/// 熔断(circuit breaker):整组上游按**窗口内的失败占比**开闸,开闸期间不再联系后端、直接回 503,
+/// 到期后放几条请求过去当探测。
+///
+/// 它和 `passive:` 是两层,故意不合并:`passive:` 说的是「这台后端连不上,先歇 `fail_timeout`」,
+/// 熔断说的是「整组都在失败,别再往上打」—— 前者挪开一台,后者保护的是这一组后端与调用方。
+///
+/// **默认关**。开了以后行为会跳变(同样的后端故障,平时是 502,开闸后是 503),而 503 对客户端是
+/// 「过一会儿再来」,502 是「网关没能把请求送出去」:让没配这一块的站点突然换状态码,比多打几次后端
+/// 更难查。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CircuitConfig {
+    pub enabled: bool,
+    /// 窗口内失败占比到多少就开闸(`0 < x <= 1`)。
+    pub error_rate: f64,
+    /// 窗口里至少要有这么多个**尝试**才允许开闸。低样本时一次超时就开闸,那是把抖动当故障。
+    pub minimum_requests: u64,
+    /// 统计窗口。窗口滚掉就重新数,所以开闸以后窗口里的旧账也一起清了。
+    #[serde(with = "humantime_serde")]
+    pub window: Duration,
+    /// 开闸之后多久放探测。
+    #[serde(with = "humantime_serde")]
+    pub open_for: Duration,
+    /// 到期后同时放几条请求过去当探测,其余照旧拒。0 会把闸永久焊死(探测永远进不来)。
+    pub probes: usize,
+}
+
+impl Default for CircuitConfig {
+    fn default() -> Self {
+        CircuitConfig {
+            enabled: false,
+            error_rate: 0.5,
+            minimum_requests: 20,
+            window: Duration::from_secs(10),
+            open_for: Duration::from_secs(10),
+            probes: 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct UpstreamConfig {
@@ -903,6 +943,8 @@ pub struct UpstreamConfig {
     pub retries: usize,
     pub health_check: Option<HealthCheckConfig>,
     pub passive: Option<PassiveConfig>,
+    /// 熔断。缺省等于关掉这一层(`passive:` 那一层照旧)。
+    pub circuit: Option<CircuitConfig>,
     pub next_upstream: Option<NextUpstreamConfig>,
 }
 
@@ -923,6 +965,7 @@ impl Default for UpstreamConfig {
             retries: 2,
             health_check: None,
             passive: Some(PassiveConfig::default()),
+            circuit: None,
             next_upstream: None,
         }
     }
@@ -2388,6 +2431,30 @@ impl Config {
                     "upstream `{name}`: no active health check, only passive connect-failure marking"
                 ));
             }
+            if let Some(c) = &u.circuit {
+                if !(c.error_rate.is_finite() && c.error_rate > 0.0 && c.error_rate <= 1.0) {
+                    err(format!(
+                        "upstream `{name}`: `circuit.error_rate` 要在 (0, 1] 之间,实得 {}",
+                        c.error_rate
+                    ));
+                }
+                if c.minimum_requests < 2 {
+                    err(format!(
+                        "upstream `{name}`: `circuit.minimum_requests` 至少是 2 —— 只有一发样本时「错误率 100%」这句话没有内容"
+                    ));
+                }
+                if c.probes < 1 {
+                    err(format!(
+                        "upstream `{name}`: `circuit.probes` 至少是 1 —— 0 条探测等于开闸以后再也出不来"
+                    ));
+                }
+                if c.window.is_zero() || c.open_for.is_zero() {
+                    err(format!(
+                        "upstream `{name}`: `circuit.window` 与 `circuit.open_for` 都不能是 0(0 秒的窗口每发都是新的,0 秒的开闸等于没熔断)"
+                    ));
+                }
+            }
+
             if let Some(p) = &u.passive {
                 if p.enabled && p.fall == 0 {
                     err(format!("upstream `{name}`: passive `fall` must be >= 1"));
