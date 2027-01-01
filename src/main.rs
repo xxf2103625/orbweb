@@ -819,8 +819,10 @@ fn build_listeners(
         // default 1 MiB policy about 34 000 fields, against h1's 320 parser slots. `request_filter`
         // still answers `431` at the configured count on both protocols, but on h2 it runs after the
         // map exists, so a peer can make us build a long list before we refuse it; the bound on that
-        // is this ceiling times `max_concurrent_streams` (100). Raising the byte policy raises both,
-        // which is why `server.max_request_header_size` is the number to think about, not the count.
+        // is this ceiling times the concurrent-stream cap, and both halves have a key now --
+        // `server.max_request_header_size` for the ceiling, `server.h2_max_concurrent_streams` for
+        // the cap. Raising the byte policy raises the bound too, which is why the byte number is the
+        // one to think about, not the field count.
         //
         // The RSS behind that bound sits above the bytes on the wire. Measured (Linux container,
         // release build, one TLS connection holding 100 streams open against a slow origin, RSS peak
@@ -831,6 +833,9 @@ fn build_listeners(
         // nginx's h2 defaults are 32 KiB per request list x 128 streams = 4 MiB on the wire.
         let mut h2 = default_h2_options();
         h2.max_header_list_size(parse_cap as u32);
+        // `SETTINGS_MAX_CONCURRENT_STREAMS` for every h2 connection on this listener. Passing the
+        // default back is a no-op on the wire: `default_h2_options` already advertises 100.
+        h2.max_concurrent_streams(cfg.h2_max_concurrent_streams());
         app.h2_options = Some(h2);
         // `ListenerConfig` rather than `add_tcp`/`add_tls_with_settings` because it is the only way
         // in to the per-connection L4 buffer: pingora sizes it when the connection is initialised

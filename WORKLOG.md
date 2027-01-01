@@ -1550,3 +1550,19 @@ TODO 里那条「要先定『每连接的头内存预算』那个数」卡在没
   对照臂量的是「一条流本身要多少钱」(h2 流状态 + 回源连接 + 会话),差值 **≈2 700 KiB 对应 800 KiB 头字节 ≈ 3.4 倍**。
 - **为什么不是打满闸的实测**:Linux 单个 argv 上限 128 KiB,`h2load` 只有 `-H`(没有头文件选项),送不进 1 MiB 的头;8 KiB 是这一条路上能稳定送进去的尺寸。**从 8 KiB 到默认闸(1 MiB/流)是线性外推** —— 这句写在 `src/main.rs` 的注释里,不当成实测。按外推,默认策略下一条连接在 431 发出去之前最坏是**几百 MiB RSS** 级;nginx 的 h2 默认口径(32 KiB × 128 流)是 4 MiB 线上字节。
 - **没改行为**:两根杠杆(`max_header_list_size` 单独压低 / `h2_options.max_concurrent_streams(N)`)各有代价(前者让合法大头的 h2 客户端在协议层被 RST,拿不到 431 也没有访问行;后者动的是所有 h2 客户端的并发度),等拍板。数已写进 `src/main.rs:825-831` 的注释与 TODO 那条。
+
+## 6.160 拍板落地:`server.h2_max_concurrent_streams`,默认 100 所以线上 SETTINGS 一字不改
+
+6.159 那个数摆出来后拍板:**加键、默认仍 100**(选项里还给了「写死 32」「压低 `max_header_list_size`」「不动」,选这条的理由与 per-IP 防御那条同口径 —— 默认值会误伤合法重客户端,所以默认不动,把旋钮和口径一起交出去)。另外两件一并定了:h2 会话的 `first_request` **不动 vendor**(收益只是停机时少 hold 250 ms),慢盘**不补真挂载读数**(注入延迟已足够说明阈值不用动)。
+
+- **键**:`server.h2_max_concurrent_streams`(`src/config.rs`),`1..=4096`,`0` 直接 error —— 那不是「不限」而是告诉 h2 客户端「一条流也别开」,整条连接的 h2 请求会全废,写成 `0` 的人想表达的几乎一定不是这个。上限 4096 的理由写在常量注释里:这一格 × `max_request_header_size` 是一条连接的头内存预算,而 nginx 的 `http2_max_concurrent_streams` 默认才 128。
+- **接线**:`src/main.rs` 里 orbweb 本来就在建 `default_h2_options()`,加一行 `h2.max_concurrent_streams(cfg.h2_max_concurrent_streams())`。**没动 vendor**。
+- **验到的是广播出去的帧,不是配置回读**(Linux 容器、release、`nghttp --no-verify-peer -v` 读 `recv SETTINGS`):
+  | 配置 | 服务器广播 |
+  | --- | --- |
+  | `h2_max_concurrent_streams: 2` | `SETTINGS_MAX_CONCURRENT_STREAMS(0x03):2` |
+  | 不写这一格 | `SETTINGS_MAX_CONCURRENT_STREAMS(0x03):100` |
+  同一帧里还能看到 `SETTINGS_MAX_HEADER_LIST_SIZE(0x06):1114112` = 1 MiB + 64 KiB,与 docs/04 限额表里那条实测口径对上。
+- **单测**:`the_h2_stream_cap_defaults_to_what_the_wire_already_advertises`(写 32 读 32;不写必须正好是 `DEFAULT_H2_MAX_CONCURRENT_STREAMS`;`0` 与 5000 各报点名的一行)。
+- **文档**:docs/03 加一行(含 3.4 倍那个算法与实测数字),docs/04 限额表那一格从「可配:否」翻成「是」,docs/11 两行同步(并发流那一半从「别人的常量」改成「有键但默认不动」)。
+- **跑过**:`cargo fmt --check` 干净;clippy `--all-targets --all-features -- -D warnings` 0 warning;`cargo test --offline --locked --bin orbweb -- config::` 23 passed / 0 failed;容器 release 构建 + 上面两臂的 SETTINGS 实测。

@@ -560,7 +560,7 @@ WARN h2::proto::streams::recv] recv_reset; remotely-reset pending-accept streams
 | 请求头上限 | `server.max_request_header_size` = `1m`;超了边缘回 **`431`** 并留访问行,**不转发** | **是** | `large_client_header_buffers 4 8k`(nginx 那是缓冲上限,这一条是策略上限) |
 | h1 解析器护栏 | 限额 + 64 KiB(`HEADER_PARSE_HEADROOM`);再超 → `400` 且没有访问行 | 跟着上一条走(vendor 的 `HttpServerOptions.max_header_size`) | — |
 | h2 解析器护栏 | 公告 `SETTINGS_MAX_HEADER_LIST_SIZE` = 限额 + 64 KiB(实测:限额 `16k` 时公告 81920,默认时公告 1114112) | 跟着上一条走(`h2_options`) | 同量级 |
-| h2 并发流 | 100 | 否 | `http2_max_concurrent_streams 128` |
+| h2 并发流 | `server.h2_max_concurrent_streams` = `100`(公告的 `SETTINGS_MAX_CONCURRENT_STREAMS`;2027-01-01 起有键,默认就是 pingora 广播的那个数,不写不改线上) | **是** | `http2_max_concurrent_streams 128` |
 | h2 待接流被 RST 上限 | 20 条,超出断连 | 否 | 1.25.3 的每迭代新流上限 + 拒绝计数 |
 | h2 畸形流预算 | 32 条/连接,有效流不重置计数 | 否 | 1.15.6 的控制帧上限 |
 | `keepalive_requests` | 1000 | 是 | 同名同义 |

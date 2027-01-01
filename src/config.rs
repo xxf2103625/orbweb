@@ -133,6 +133,19 @@ pub struct ServerConfig {
     /// [`DEFAULT_MAX_REQUEST_HEADERS`] -- which is the boundary the vendored parser already enforces,
     /// so writing nothing changes nothing.
     pub max_request_headers: Option<usize>,
+    /// How many HTTP/2 streams one downstream connection may keep open at a time -- the
+    /// `SETTINGS_MAX_CONCURRENT_STREAMS` the h2 layer advertises. Absent means
+    /// [`DEFAULT_H2_MAX_CONCURRENT_STREAMS`], which is what is advertised today, so writing nothing
+    /// changes nothing on the wire.
+    ///
+    /// This is the h2 half of the *header memory* budget, not a throughput knob: h2 bounds the
+    /// decoded header list per stream, so what one connection may hold is
+    /// `max_request_header_size` (plus its parse headroom) times this number, and the decoded maps
+    /// cost roughly 3.4x the bytes on the wire -- measured, see the note where `src/main.rs` builds
+    /// the h2 options. Lowering it lowers that ceiling in proportion and costs every h2 client
+    /// concurrency; raising it is a memory statement. h1 needs no such key, one connection reads one
+    /// header block at a time.
+    pub h2_max_concurrent_streams: Option<u32>,
     /// What answers a request whose `Host` no site on that listener claims. Absent means
     /// [`UnknownHostAction::DefaultSite`]. Takes effect on reload: the routing tables carry it, not
     /// the listener.
@@ -187,6 +200,7 @@ impl Default for ServerConfig {
             file_cache: None,
             max_request_header_size: None,
             max_request_headers: None,
+            h2_max_concurrent_streams: None,
             unknown_host_action: UnknownHostAction::DefaultSite,
             daemon: false,
             pid_file: None,
@@ -647,6 +661,17 @@ pub const HEADER_COUNT_HEADROOM: usize = 64;
 /// slots become a heap vector allocated per parse attempt, ~40 bytes a field, so this is a memory
 /// budget per connection that is mid-header, not a formality.
 pub const MAX_REQUEST_HEADERS: usize = 4096;
+
+/// What `server.h2_max_concurrent_streams` is when it is not written: 100, the cap pingora's
+/// `default_h2_options` advertises (`vendor/pingora-core/src/protocols/http/v2/server.rs:58`), so
+/// writing nothing keeps the SETTINGS frame byte for byte.
+pub const DEFAULT_H2_MAX_CONCURRENT_STREAMS: u32 = 100;
+
+/// Largest value `server.h2_max_concurrent_streams` accepts. The cap times
+/// `server.max_request_header_size` is the header memory a single connection may hold, so this is a
+/// memory bound rather than a formality; nginx's `http2_max_concurrent_streams` default is 128, so
+/// 4096 is already far past what a real server offers one client.
+pub const MAX_H2_MAX_CONCURRENT_STREAMS: u32 = 4096;
 
 /// A listening endpoint; sites attach to it by `id`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1499,6 +1524,16 @@ impl Config {
         match self.server.max_request_headers {
             Some(n) if (1..=MAX_REQUEST_HEADERS).contains(&n) => n,
             _ => DEFAULT_MAX_REQUEST_HEADERS,
+        }
+    }
+
+    /// The concurrent-stream cap the h2 layer advertises, or
+    /// [`DEFAULT_H2_MAX_CONCURRENT_STREAMS`] when the key is not written. [`check`] has already
+    /// refused the values outside `1..=MAX_H2_MAX_CONCURRENT_STREAMS`.
+    pub fn h2_max_concurrent_streams(&self) -> u32 {
+        match self.server.h2_max_concurrent_streams {
+            Some(n) if (1..=MAX_H2_MAX_CONCURRENT_STREAMS).contains(&n) => n,
+            _ => DEFAULT_H2_MAX_CONCURRENT_STREAMS,
         }
     }
 
@@ -3119,6 +3154,21 @@ fn validate_features(cfg: &Config, errors: &mut Vec<String>, warnings: &mut Vec<
             ));
         }
     }
+    if let Some(n) = cfg.server.h2_max_concurrent_streams {
+        if n == 0 {
+            errors.push(
+                "server: `h2_max_concurrent_streams` must be at least 1; `0` tells an HTTP/2 client \
+                 to open no stream at all, so every h2 request on that connection would fail"
+                    .to_string(),
+            );
+        } else if n > MAX_H2_MAX_CONCURRENT_STREAMS {
+            errors.push(format!(
+                "server: `h2_max_concurrent_streams` {n} is above {MAX_H2_MAX_CONCURRENT_STREAMS}; \
+                 this cap times `max_request_header_size` is the header memory one connection may \
+                 hold, so a large number here is a memory decision, not a throughput one"
+            ));
+        }
+    }
     if let Err(e) = byte_size("server.cache", "max_bytes", &cfg.server.cache.max_bytes) {
         errors.push(e);
     }
@@ -3678,6 +3728,65 @@ sites:
         let errors = Config::load(&entry).expect_err("5000 is past the slot budget");
         assert!(
             errors.iter().any(|e| e.contains("field count")),
+            "{errors:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `server.h2_max_concurrent_streams`:不写必须正好是今天广播出去的那个数(不写 = SETTINGS 一字
+    /// 不改),`0` 要报错(那是告诉 h2 客户端「一条流也别开」,整条连接的 h2 请求全废),超过预算要
+    /// 报错 —— 这个数 × `max_request_header_size` 就是一条连接能占住的头内存,不是走个形式。
+    #[test]
+    fn the_h2_stream_cap_defaults_to_what_the_wire_already_advertises() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("orbweb-h2streams-{nonce}"));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let entry = dir.join("orbweb.yaml");
+        let head = "\
+listen:
+  - id: web
+    addr: 127.0.0.1:18081
+sites:
+  - name: t
+    listen: [web]
+    server_names: [t.test]
+    locations:
+      - path: /
+        return:
+          status: 200
+";
+        let write = |extra: &str| {
+            fs::write(&entry, format!("{head}{extra}")).expect("write entry file");
+        };
+
+        write("server:\n  h2_max_concurrent_streams: 32\n");
+        let cfg = Config::load(&entry).expect("32 streams is a legal cap");
+        assert_eq!(cfg.h2_max_concurrent_streams(), 32);
+
+        write("");
+        let cfg = Config::load(&entry).expect("an unwritten cap loads");
+        assert_eq!(
+            cfg.h2_max_concurrent_streams(),
+            DEFAULT_H2_MAX_CONCURRENT_STREAMS,
+            "不写必须正好是 pingora 现在广播的那个数"
+        );
+
+        write("server:\n  h2_max_concurrent_streams: 0\n");
+        let errors = Config::load(&entry).expect_err("`0` would let no stream open at all");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("h2_max_concurrent_streams") && e.contains("at least 1")),
+            "{errors:?}"
+        );
+
+        write("server:\n  h2_max_concurrent_streams: 5000\n");
+        let errors = Config::load(&entry).expect_err("5000 streams is past the memory budget");
+        assert!(
+            errors.iter().any(|e| e.contains("header memory")),
             "{errors:?}"
         );
         let _ = fs::remove_dir_all(&dir);
