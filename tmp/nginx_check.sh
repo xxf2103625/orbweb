@@ -174,5 +174,24 @@ has "include 读不到会报出来" "$out" "gone-one.conf"
 hasnt "通配没匹配上不算问题" "$out" "gone-*"
 has "另一半照样出草稿" "$(cat "$RUN/missing.yaml")" "ok.example.com"
 
+# include 成环:必须停手点名,不能把栈吃光(段错误的退出码是 139,栈溢出 abort 是 134)。
+cat > "$RUN/loop.conf" <<NGINX
+http {
+    include $RUN/loop.conf;
+    server { listen 80; server_name looped-example; location / { return 200; } }
+}
+NGINX
+out=$($BIN from-nginx "$RUN/loop.conf" -o "$RUN/loop.yaml" 2>&1 >/dev/null); rc=$?
+want "include 成环不是崩溃(退出码是个数,不是信号)" "$rc" "0"
+has "成环要点名" "$out" "include 环"
+has "停手之后草稿照出" "$(cat "$RUN/loop.yaml")" "looped-example"
+
+# 括号不配对到几千层:要报错,不能 abort。
+python3 -c 'open("'"$RUN"'/deep.conf","w").write("server { "*4000 + " }"*4000)'
+out=$($BIN from-nginx "$RUN/deep.conf" -o "$RUN/deep.yaml" 2>&1 >/dev/null); rc=$?
+sig=$([ "$rc" -gt 0 ] && [ "$rc" -lt 128 ] && echo 1 || echo 0)
+want "深到几千层是报错不是 abort(rc=$rc)" "$sig" "1"
+has "报错说清为什么停" "$out" "嵌套超过"
+
 printf '\n%d checks, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

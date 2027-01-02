@@ -158,7 +158,15 @@ fn tokenize(text: &str) -> Result<Vec<(Tok, usize)>, String> {
     Ok(out)
 }
 
-fn build(toks: &[(Tok, usize)], file: &str, top: bool) -> Result<Vec<Node>, String> {
+/// `nest` 是块的层数,只用来兜住递归深度。别把它和下面那个数括号的 `depth` 混成一个名字 ——
+/// 那个每层都从 1 起,写错一次递归就永远是同一层,栈照旧吃光。
+fn build(toks: &[(Tok, usize)], file: &str, top: bool, nest: usize) -> Result<Vec<Node>, String> {
+    if nest > MAX_NEST {
+        let line = toks.first().map(|t| t.1).unwrap_or(0);
+        return Err(format!(
+            "{file}:{line}: 嵌套超过 {MAX_NEST} 层,停在这里(真实配置不会这么深,多半是 `{{` 与 `}}` 不配对)"
+        ));
+    }
     let mut out: Vec<Node> = Vec::new();
     let mut i = 0usize;
     let mut name: Option<(String, usize)> = None;
@@ -210,7 +218,7 @@ fn build(toks: &[(Tok, usize)], file: &str, top: bool) -> Result<Vec<Node>, Stri
                 }
                 // `i` is on this block's own `}`; hand it to the recursion as the terminator, so
                 // the callee returns where a `}` is what ends a sequence.
-                let kids = build(&toks[start..=i], file, false)?;
+                let kids = build(&toks[start..=i], file, false, nest + 1)?;
                 i += 1;
                 out.push(Node::Blk(Blk {
                     name: n,
@@ -242,8 +250,18 @@ fn build(toks: &[(Tok, usize)], file: &str, top: bool) -> Result<Vec<Node>, Stri
 /// Parse one file's text; `file` only appears in parse errors.
 pub fn parse(text: &str, file: &str) -> Result<Vec<Node>, String> {
     let toks = tokenize(text).map_err(|e| format!("{file}: {e}"))?;
-    build(&toks, file, true)
+    build(&toks, file, true, 0)
 }
+
+/// 块嵌套的上限。`build` 是按层递归的,而真实配置不会超过十来层(`http > server > location >
+/// if` 也就四层);更深只可能是括号不配对或者有人拿一份机器生成的东西来喂这个命令行。没有上限的
+/// 话递归会把栈吃光 —— 一个「读别人的配置出报告」的工具该给出一条报告,不该段错误。
+const MAX_NEST: usize = 64;
+
+/// include 展开的层数上限,同一个理由:nginx 自己不设这个上限,自引用的 `include` 会把它的解析器
+/// 递归到崩;而环在这里更容易撞见 —— `include conf.d/*.conf;` 里有个文件又写 `include ../conf.d/*.conf;`
+/// 就够了一圈。到线就停手并点名,报告里看得见是哪一处。
+const MAX_INCLUDE_DEPTH: usize = 24;
 
 /// Splice `include` in place. `load` reads a path we resolved to; `None` (or a parse error) is
 /// reported through `problems` and that include is skipped — a config that reads half its vhosts
@@ -255,6 +273,23 @@ pub fn expand_includes(
     file: &str,
     problems: &mut Vec<String>,
 ) -> Vec<Node> {
+    // 链上先放正在读的这份文件:自引用的那一句(`include nginx.conf;` 写在 nginx.conf 里)是最
+    // 容易打出来的一种环,它必须一眼就被认出来。
+    let mut chain = vec![PathBuf::from(file)];
+    expand_chain(nodes, dir, load, file, problems, &mut chain, 0)
+}
+
+/// `chain` 是当前正在展开的文件链(用来认环),`depth` 是 include 的层数(兜底:通配展开出来的
+/// 路径写法可能不同,认不出是同一个文件时靠层数停手)。
+fn expand_chain(
+    nodes: Vec<Node>,
+    dir: &Path,
+    load: &dyn Fn(&Path) -> Option<String>,
+    file: &str,
+    problems: &mut Vec<String>,
+    chain: &mut Vec<PathBuf>,
+    depth: usize,
+) -> Vec<Node> {
     let mut out: Vec<Node> = Vec::new();
     for n in nodes {
         match n {
@@ -263,11 +298,26 @@ pub fn expand_includes(
                 name: b.name,
                 args: b.args,
                 line: b.line,
-                kids: expand_includes(b.kids, dir, load, file, problems),
+                kids: expand_chain(b.kids, dir, load, file, problems, chain, depth),
             })),
             Node::Dir(d) if d.name == "include" && d.args.len() == 1 => {
                 let pat = &d.args[0];
+                if depth + 1 > MAX_INCLUDE_DEPTH {
+                    problems.push(format!(
+                        "{file}:{}: include `{pat}` 已到 {MAX_INCLUDE_DEPTH} 层,停止展开(多半是 include 自引用或环)",
+                        d.line
+                    ));
+                    continue;
+                }
                 for path in resolve_include(pat, dir) {
+                    if chain.iter().any(|c| same_path(c, &path)) {
+                        problems.push(format!(
+                            "{file}:{}: include `{pat}` 指向正在展开的 `{}`,这一处跳过(include 环)",
+                            d.line,
+                            path.display()
+                        ));
+                        continue;
+                    }
                     let Some(text) = load(&path) else {
                         problems.push(format!(
                             "{file}:{}: include `{pat}` 读不到 `{}`",
@@ -280,7 +330,17 @@ pub fn expand_includes(
                     match parse(&text, &label) {
                         Ok(kids) => {
                             let base = path.parent().unwrap_or(dir).to_path_buf();
-                            out.extend(expand_includes(kids, &base, load, &label, problems));
+                            chain.push(path.clone());
+                            out.extend(expand_chain(
+                                kids,
+                                &base,
+                                load,
+                                &label,
+                                problems,
+                                chain,
+                                depth + 1,
+                            ));
+                            chain.pop();
                         }
                         Err(e) => {
                             problems.push(format!("{file}:{}: include `{pat}` → {e}", d.line))
@@ -292,6 +352,16 @@ pub fn expand_includes(
         }
     }
     out
+}
+
+/// 认环比的是路径,而同一份文件可以有两种写法(`nginx.conf` 与 `./nginx.conf`)。能 canonicalize
+/// 就用它比;不能(合成的路径、或者那份文件根本读不到)就退回原样比 —— 那时自引用会在第二层被
+/// 认出,层数上限再兜一道,两种情况都不会递归下去。
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
 }
 
 /// A plain path, or `dir/*.conf` matched against the directory listing (sorted, so the draft is
@@ -2483,6 +2553,40 @@ mod tests {
             &mut problems,
         );
         assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    /// 自引用的 `include` 是最容易打出来的一种环(`include conf.d/*.conf;` 里有个文件又写回
+    /// `../conf.d/*.conf;` 也算)。nginx 自己不设上限,这种配置会把它的解析器递归到崩;这里的
+    /// 口径是**停手 + 点名**,报告里要看得见是哪一处。
+    #[test]
+    fn an_include_cycle_stops_instead_of_recursing() {
+        let nodes = parse(
+            "http { include nginx.conf; server { listen 80; server_name a.example; } }",
+            "nginx.conf",
+        )
+        .expect("parses");
+        let mut problems = Vec::new();
+        let out = expand_includes(
+            nodes,
+            Path::new("."),
+            &|_| Some("http { include nginx.conf; }".to_string()),
+            "nginx.conf",
+            &mut problems,
+        );
+        let loops = problems.iter().filter(|p| p.contains("include 环")).count();
+        assert_eq!(loops, 1, "环要停手并且只点一次名: {problems:?}");
+        // 停手之后草稿照出:那一句 include 被跳过,同层的 server 还在。
+        let d = translate(&out, "nginx.conf");
+        assert!(d.yaml.contains("a.example"), "{}", d.yaml);
+    }
+
+    /// 括号不配对(或者有人拿机器生成的深东西来喂)不能变成段错误。
+    #[test]
+    fn absurd_nesting_is_an_error_not_a_crash() {
+        // 要写成 `server {` 一层层套:光是一串 `{` 会先撞上「`{` 前面没有块名」那条,量不到深度。
+        let deep = "server { ".repeat(4000) + &" }".repeat(4000);
+        let e = parse(&deep, "deep.conf").expect_err("要报错,不能把栈吃光");
+        assert!(e.contains("嵌套超过"), "{e}");
     }
 
     #[test]

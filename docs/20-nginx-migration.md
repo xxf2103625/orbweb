@@ -58,7 +58,7 @@ orbweb from-nginx /etc/nginx/nginx.conf -o orbweb.yaml --strict   # 有未支持
 | `error_page 404 /404.html` | `error_page: [{statuses, file}]` | 只换网关自己落笔的答话;`=200` 那种改码不做 |
 | `ssl_certificate` / `ssl_certificate_key` | `listen[].tls` | 写在 http 级的证书翻不动,会点名 |
 | `access_log off` | `sites[].access_log: false` | 文件与格式在 `server.access_log` 统一配 |
-| `include`(纯路径或 `*.conf` 通配) | 跟进并就地拼接 | 写死的文件名读不到 → 报;通配没匹配上 → 不报(nginx 也当正常) |
+| `include`(纯路径或 `*.conf` 通配) | 跟进并就地拼接 | 写死的文件名读不到 → 报;通配没匹配上 → 不报(nginx 也当正常);**成环或超过 24 层 → 停手并点名**(nginx 自己不设这个上限,自引用的 `include` 会把它的解析器递归到崩;一个出报告的工具不该有那种死法) |
 
 ## 永远翻不动的东西
 

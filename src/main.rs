@@ -216,7 +216,10 @@ fn cmd_from_nginx(file: &Path, out: Option<&Path>, strict: bool) -> ExitCode {
         if problems.is_empty() {
             String::new()
         } else {
-            format!(",include 读不到 {} 处", problems.len())
+            format!(
+                ",include 侧另有 {} 条(读不到、成环或层数到线)",
+                problems.len()
+            )
         }
     );
     if strict && (uns + dif + problems.len() > 0) {
