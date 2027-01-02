@@ -66,6 +66,13 @@
 
 告警按这一条来:`orbweb_upstream_breaker_open == 1` 就是要人看 —— 那一刻这一组的访客全在拿 503,不必再去状态码那一族里把 503 捞出来。`rate(orbweb_upstream_breaker_shed_total[1m])` 说的是拒答的量,而 `increase(orbweb_upstream_breaker_transitions_total{to="open"}[5m]) > 2` 说的是后端在抖:闸开了又合、合了又开,通常是 `error_rate` 或 `open_for` 没对上真实故障的形状。
 
+**追踪那一族(`orbweb_trace_*`)只有开了 `server.trace` 才发样本**,和熔断那一族同一口径:没起导出线程的
+进程整族不发。六个名字:`spans_total`(交进来的,含被丢的)、`exported_total`(collector 收下的)、
+`dropped_total`(队列满了,请求侧交不进去)、`lost_total` + `export_failures_total`(collector 连不上
+或答非 2xx)、`queue_depth`。`dropped` 在涨说明导出跟不上流量(调 `batch_size`/`flush_interval` 或提高
+collector 的容量),`lost` 在涨说明 collector 坏了 —— **两者都不影响请求**,请求路径上是 `try_send`,
+满了就丢。语义与采样口径见 [21-tracing.md](21-tracing.md)。
+
 ## 格式与基数约定
 
 - 文本格式 v0.0.4:每个指标一组 `# HELP` + `# TYPE`,随后是样本;`# EOF` 不写。直方图的样本落在 `<name>_bucket{le="…"}` / `_sum` / `_count` 上,`# TYPE` 只打在 `<name>` 上 —— 解析器按 `_bucket` 后缀找桶,少了这个后缀样本会被当成一个带陌生标签的普通指标。

@@ -17,6 +17,7 @@
 !/tmp/ws_client.py
 !/tmp/ws_echo.py
 !/tmp/logs_slow.py
+!/tmp/collector.py
 !/tmp/proxy_profile.sh
 !/tmp/x_alloc.sh
 !/tmp/x_cost.sh

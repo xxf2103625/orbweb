@@ -226,6 +226,9 @@ fn structural_parts(cfg: &Config) -> Vec<(String, String)> {
     // token and the audit path once when the service is built, so rotating the admin token over
     // the API has to be refused rather than answered with a `200` that changes nothing.
     parts.push(("server.admin".to_string(), format!("{:?}", s.admin)));
+    // 同一个理由:导出线程与它的队列、endpoint、采样比例都是起线程时读一次的。
+    // 悄悄收下改动的结果是「reload 成功而采样比例还是旧的那个」—— 追东西的人最不想听到这句。
+    parts.push(("server.trace".to_string(), format!("{:?}", s.trace)));
     for l in &cfg.listen {
         parts.push((
             format!("listen `{}`", l.id),

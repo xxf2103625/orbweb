@@ -597,6 +597,64 @@ pub fn render(snapshot: &Snapshot) -> String {
             logs.open_files as f64,
         );
     }
+    // 追踪导出线程的计数,和日志写线程同一形状:旁路坏了的时候,指标是唯一还活着的那只眼。
+    // `dropped` 与 `lost` 分开是因为它们是两种事故 —— 前者是队列满了(请求侧交不进去),
+    // 后者是 collector 连不上或答非 2xx(导出侧交出去了也没了)。
+    if let Some(t) = crate::trace::stats() {
+        family(
+            &mut out,
+            "orbweb_trace_spans_total",
+            "counter",
+            "Spans the request path handed to the exporter, dropped ones included.",
+        );
+        sample(&mut out, "orbweb_trace_spans_total", "", t.queued as f64);
+        family(
+            &mut out,
+            "orbweb_trace_exported_total",
+            "counter",
+            "Spans a collector accepted.",
+        );
+        sample(
+            &mut out,
+            "orbweb_trace_exported_total",
+            "",
+            t.exported as f64,
+        );
+        family(
+            &mut out,
+            "orbweb_trace_dropped_total",
+            "counter",
+            "Spans dropped because the export queue was full: the request never waits for tracing, \
+             it loses spans instead.",
+        );
+        sample(&mut out, "orbweb_trace_dropped_total", "", t.dropped as f64);
+        family(
+            &mut out,
+            "orbweb_trace_lost_total",
+            "counter",
+            "Spans lost to a failed export (collector unreachable or answered non-2xx).",
+        );
+        sample(&mut out, "orbweb_trace_lost_total", "", t.lost as f64);
+        family(
+            &mut out,
+            "orbweb_trace_export_failures_total",
+            "counter",
+            "Export attempts that failed; one per batch, not per span.",
+        );
+        sample(
+            &mut out,
+            "orbweb_trace_export_failures_total",
+            "",
+            t.failures as f64,
+        );
+        family(
+            &mut out,
+            "orbweb_trace_queue_depth",
+            "gauge",
+            "Spans queued for the exporter right now.",
+        );
+        sample(&mut out, "orbweb_trace_queue_depth", "", t.depth as f64);
+    }
 
     family(
         &mut out,

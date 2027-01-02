@@ -48,7 +48,7 @@
 | WAF | **✗** | ⚙ Coraza | 💰 Hub 内置 Coraza | ⚙ ModSecurity/Coraza | ⚙ | 💰 |
 | GeoIP | **✗** | ✓ matcher | ⚙ | ⚙ geoip2 | ✓ `geoip` filter | ✓ |
 | Prometheus | ✓ | ✓ | ✓ | ⚙ exporter | ✓ | ✓ |
-| OpenTelemetry 追踪 | **✗** | ✓ | ✓ | 💰 Plus 模块 | ✓ | 未核实 |
+| OpenTelemetry 追踪 | ✓ OTLP/HTTP 导出(自写,无 SDK) | ✓ | ✓ | 💰 Plus 模块 | ✓ | 未核实 |
 | 动态配置 API | ✓ Admin API + 热加载 + fd 交接 | ✓ 2019 端口 | ✓ REST | 💰 Plus API | ✓ xDS | ✓ runtime socket |
 | 服务发现 | **✗**(静态 `servers`) | ✓ SRV | ✓ docker/k8s 标签 | ⚙ `resolver` | ✓ `dynamic_forward_proxy` | ✓ resolver |
 | 插件体系 | **✗**(编译进二进制) | ✓ 编译期模块 | ✓ Yaegi Go + WASM | ⚙ 模块 / njs | ✓ Lua + WASM + `ext_proc` | ⚙ |
@@ -103,7 +103,7 @@ orbweb 的 `ai_proxy` 现在是:单个 `base_url` + 上游 key 从环境变量�
 | ~~P1~~ **已做** | **对外流量切分(灰度)** | **已落**(2027-01-02)。15 已列为 P1;以前 `weight` 只在同一 upstream 内分配后端,新版本只能靠「再建一个 upstream 但没人引用它」 | **已落**:`locations[].split: {key, salt, rules, weights}` —— 组与组之间按固定点空间(`hash(salt+身份) % 10000`)摊请求,改权重只动边界、换盐才重洗;`rules` 按精确的头/cookie 值钉桶;切不出来(身份缺失)走 location 自己的 `upstream`;缓存按桶分键。见 [04-features.md](04-features.md) 的「对外流量切分」与 [WORKLOG.md](../WORKLOG.md) 6.170 | 中 |
 | ~~P1~~ **已做** | **MCP 代理** | **已落**(2027-01-02)。别人刚起步,且开源侧只做「代理 + 鉴权 + 可观测」;orbweb 的 `ai_proxy` 骨架已经对得上 | **已落**:`ai_proxy.transport: mcp`。回源那一侧一个字没改(单上游、`retries: 0`、证书按名校验、长读超时、SSE 不缓冲、两把密钥的隔离与白名单);改的只有两处 —— 网关自己落笔的错误正文换成 JSON-RPC 2.0(`id` 置 null,码 `-32001`/`-32002`/`-32600`),进门多查 HTTP 方法(只收 GET/POST/DELETE)与 `Accept`(POST 要同时能吃 JSON 与流)。见 [14-ai-api-proxy.md](14-ai-api-proxy.md) 的 MCP 一节与 [WORKLOG.md](../WORKLOG.md) 6.172。**没做**:按 JSON-RPC 方法做准入(要读正文)、多地址下的会话粘性 | 小-中 |
 | ~~P2~~ **已做** | **自定义错误响应** | **已落**(2027-01-02)。`error_page` 机制以前不存在,403/429/404/502 的文案不可控 | **已落**:`error_page: [{statuses, file, body, content_type}]`,站点级一份、location 级整块替换。覆盖网关自己落笔的两条出口(静态那条与回源失败那条),`Retry-After` / `WWW-Authenticate` / 请求号 / CORS 这些协议要求的头换不掉;两条划线写进文档:后端自己回的码不动(nginx 默认 `proxy_intercept_errors off` 同侧)、状态码不改写(改了访问行会与客户端拿到的码分叉)。见 [04-features.md](04-features.md) 的「自定义错误响应」与 [WORKLOG.md](../WORKLOG.md) 6.171 | 中 |
-| **P2** | **OpenTelemetry 追踪** | 除 nginx(Plus 模块)外都有 | 要引 otel 依赖并定采样口径;导出失败不得阻塞请求(15 的验收重点) | 中大 |
+| ~~P2~~ **已做** | **OpenTelemetry 追踪** | 除 nginx(Plus 模块)外都有 | **已落**(2027-01-02,**一个依赖都没引** —— 离线缓存里没有 otel 栈,于是自写 OTLP/HTTP 的 JSON 编码 + 手写一次 POST):**没走 otel SDK 反而把口径逼清楚了** —— 采样在上游带来的 `traceparent` 与 trace id 本身之间定(每一跳答案一致),5xx 一律导出;请求路径上只有 `try_send` 进**有界**队列,满了丢并计数,导出在自己的线程上带超时,collector 拒收 20 发全过、导出线程被按住两秒 300 发全过(`tmp/trace_check.sh` 45 项断言)。脱敏的界线:属性里没有 query,也没有 `Authorization`/`Cookie` 的值。见 [21-tracing.md](21-tracing.md) 与 [WORKLOG.md](../WORKLOG.md) 6.174 | 中 |
 | **P2** | **AI:token 计量与预算 / 响应缓存 / 多模型路由** | 开源先例只有 APISIX 的 token 限流;预算与计量在别处都是付费 → 轻量版就是差异化 | 预算要落盘,**与「不引 DB」冲突,要先拍板存储**;响应缓存要先解决 SSE 边界 | 中-大 |
 | **P3** | **HTTP/3** | Pingora 官方特性页只列「Http 1.x and Http 2」,依赖树里没有 QUIC 栈 —— 不是本层能补的;Kong 也没有 h3 | 等 pingora 上游;真要上,`quic_retry` 那类地址验证必须默认开(nginx 默认 `off`) | 不在本层 |
 | **P3** | **PROXY protocol v2** | 现在 `real_ip_from` 解 XFF 已覆盖常见拓扑 | 只有被放在四层 LB 后面才需要 | 小,但没需求 |

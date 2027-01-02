@@ -24,6 +24,7 @@
 | [18-spa-fallback-boundary.md](18-spa-fallback-boundary.md) | SPA 缺文件的边界(`fallback_scope`)怎么划,以及 catchall 的介入入口为什么只有一个、怎么把它钉成不变量(访问行 `hostmatch=`) |
 | [19-gateway-feature-map.md](19-gateway-feature-map.md) | 横向功能对照(2027-01-01):Caddy/Traefik/nginx/Envoy/HAProxy/YARP/Kong/APISIX/KrakenD/Tyk 与 AI 网关各有什么、谁开源谁付费、orbweb 缺哪几格与落点成本;优先级本身在 15 |
 | [20-nginx-migration.md](20-nginx-migration.md) | `orbweb from-nginx`:读 nginx 配置出 orbweb 草稿,以及为什么重点在「翻不动的东西逐条点名」而不是在草稿本身 |
+| [21-tracing.md](21-tracing.md) | 分布式追踪(`server.trace`):OTLP/HTTP 导出、采样口径、脱敏的界线,以及「导出坏了不能影响请求」是怎么落地的 |
 
 进度与待决策在仓库根的 [TODO.md](../TODO.md),逐轮验证记录在 [WORKLOG.md](../WORKLOG.md);这里是「怎么用与为什么这样设计」,那两个文件是「做到哪一步、验过什么」与「当时是怎么验的」。
 

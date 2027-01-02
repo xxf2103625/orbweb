@@ -56,6 +56,18 @@ server:
 
   file_cache: 64m                       # 静态文件字节缓存的预算;不写或 0 = 每次都读盘
 
+  trace:                                # 分布式追踪(OTLP/HTTP);整段不写 = 完全不追
+    enabled: false                      # 关掉时下面全部不校验,也不给后端写 traceparent
+    endpoint: http://127.0.0.1:4318/v1/traces   # 只收 http://:要 TLS 由本地 collector 终结
+    sample_ratio: 0.1                   # 头采样;上游带来的采样决定优先,本机比例只裁没 parent 的
+    sample_errors: true                 # 回 5xx 一律导出(图上只有出错那一跳,不是半条追踪)
+    service_name: orbweb                # 进 OTLP resource 的 service.name
+    queue_size: 8192                    # 有界队列:满了就丢并计数,永不阻塞请求
+    batch_size: 128                     # 一次 POST 的 span 条数上限
+    flush_interval: 1s                  # 攒不满也在这个点发一次
+    timeout: 2s                         # 一次导出的连接 + 读写超时;超时就丢这批,不重试
+    # headers:                          # collector 要 token 时用(值原样发出去,别写进版本库)
+    #   Authorization: "Bearer …"
   admin:                                # 管理口:页面与 Admin API
     listen: 127.0.0.1:18080             # IP:port,或 unix:/path;不写就没有管理口
     account: orbweb                     # 账号名,只影响显示与审计

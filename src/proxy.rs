@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -40,6 +40,7 @@ use crate::reload::{ReloadableTable, RuntimeGeneration};
 use crate::router::{Location, NameMatch, Site, normalize_host};
 use crate::staticfile::{self, Decision, FileMeta, Range, RangeOutcome, RequestInfo, StaticSite};
 use crate::tls::ClientTls;
+use crate::trace;
 
 /// The token in `/.well-known/acme-challenge/<token>`, if this is that path.
 ///
@@ -368,6 +369,9 @@ pub struct Ctx {
     body_cap: u64,
     /// Request body bytes this request has streamed so far, counted against `body_cap`.
     body_seen: u64,
+    /// 这一发的追踪身份。`None` = 追踪没开,或者开了但这一发没采中(采中与否在门口就定了,
+    /// 只有「回 5xx 一律导出」要等答话写完)。
+    trace: Option<trace::Ids>,
 }
 
 impl Default for Ctx {
@@ -401,6 +405,7 @@ impl Default for Ctx {
             drain: None,
             compress: None,
             body_cap: 0,
+            trace: None,
             body_seen: 0,
         }
     }
@@ -834,6 +839,15 @@ impl ProxyHttp for Orbweb {
     /// files and `return` rules.
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         ctx.start = Instant::now();
+        // 追踪身份在门口定,连「头太大回 431」那一发也算:那一发恰恰是最想看的。
+        // 追踪没开时 `begin_request` 直接返回 None,一个头都不读。
+        ctx.trace = trace::begin_request(
+            session
+                .req_header()
+                .headers
+                .get(trace::TRACEPARENT)
+                .and_then(|v| v.to_str().ok()),
+        );
 
         // A header block over the configured cap ends the request here, ahead of the ACME challenge,
         // the site lookup and every gate. Two reasons it is ours to answer and not the upstream's:
@@ -1348,6 +1362,20 @@ impl ProxyHttp for Orbweb {
         let Some(location) = self.location(ctx) else {
             return Ok(());
         };
+
+        // 追踪:把这一段的 id 交给后端,它才能把自己挂到同一条追踪上。开了追踪就**覆盖**客户端带来的
+        // 那一条 —— 带来的那条已经解析过,parent 是它的 span,原样转发会让后端变成网关这一段的兄弟。
+        // `clear_request_headers` 里点名要清它的,清完这里不再补:那是配置明说的「这个头不要出去」。
+        if let Some(ids) = ctx.trace
+            && !location
+                .clear_request_headers
+                .iter()
+                .any(|n| n.as_str() == trace::TRACEPARENT)
+        {
+            upstream_request
+                .insert_header(trace::TRACEPARENT, ids.traceparent().as_str())
+                .ok();
+        }
 
         // HTTP/2 can carry the authority without a separate Host field. Preserve it when the
         // upstream request is translated to HTTP/1, before configured header edits are applied.
@@ -2106,6 +2134,13 @@ impl ProxyHttp for Orbweb {
                     ctx.upstream_us.unwrap_or(0) as f64 / 1_000_000.0,
                     ctx.attempts as u64,
                 );
+            }
+        }
+        // 追踪的 span 在访问日志开关**之前**交出去:不想写访问行的站点照样要能看图,和上面
+        // 那批指标同一个理由。
+        if let Some(ids) = ctx.trace {
+            if trace::wanted(&ids, status) {
+                emit_spans(session, ctx, &self.listen_id, ids, status, error);
             }
         }
         // Requests rejected before a site matched still get logged, with the server default.
@@ -3204,6 +3239,148 @@ fn request_target(session: &Session) -> String {
         Some(query) => format!("{}?{}", uri.path(), query),
         None => uri.path().to_string(),
     }
+}
+
+/// 一条请求 → 一到两条 span:网关这一段(`SERVER`)+ 真的回了源的那一段(`CLIENT`)。
+///
+/// 属性里没有 query,也没有任何 `Authorization`/`Cookie` 的值:`url.path` 是**剥掉 query** 的那半。
+/// 这是 docs/15 那句「敏感信息脱敏」在这一层的落点 —— 凭据最常待的地方就是 query 和这两个头,
+/// 而追踪的去处(collector)通常比访问日志的去处好客得多。
+///
+/// span 名用命中的 location,不用 URL:否则 `/u/1`…`/u/99999` 各占一个名字,collector 的服务地图
+/// 会被客户端写满。没命中 location 的统一叫 `-`。
+fn emit_spans(
+    session: &Session,
+    ctx: &Ctx,
+    listen_id: &str,
+    ids: trace::Ids,
+    status: u16,
+    error: Option<&Error>,
+) {
+    let req = session.req_header();
+    let method = req.method.as_str();
+    let route = ctx
+        .location
+        .and_then(|i| ctx.site.as_ref().map(|s| s.locations[i].path.as_str()));
+    let now = SystemTime::now();
+    let start = trace::wallclock(now, ctx.start.elapsed());
+    // 与访问行同一口径:报客户端问的那半,不报 rewrite 之后的内部目标。
+    let asked = match &ctx.orig_target {
+        Some(original) => original.clone(),
+        None => request_target(session).into_boxed_str(),
+    };
+    let path = asked.split_once('?').map(|(p, _)| p).unwrap_or(&asked);
+    let failed = status >= 500 || error.is_some();
+    let ua = req
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-");
+    let mut attrs = vec![
+        trace::Attr::s("http.request.method", method),
+        trace::Attr::s("url.path", path),
+        trace::Attr::s("http.protocol.version", version_of(req.version)),
+        trace::Attr::s("url.scheme", if is_tls(session) { "https" } else { "http" }),
+        trace::Attr::i("http.response.status_code", status as u64),
+        trace::Attr::s("client.address", client_addr(session, ctx.client_ip)),
+        trace::Attr::s("user_agent.original", ua),
+        // 这一格是把 span 与访问行对上的钥匙:`rid=` 是同一串十六进制。
+        trace::Attr::s("orbweb.request.id", format!("{:016x}", ctx.rid)),
+        trace::Attr::s("orbweb.listener", listen_id),
+        trace::Attr::i(
+            "orbweb.bytes_sent",
+            session.as_downstream().body_bytes_sent() as u64,
+        ),
+        trace::Attr::i(
+            "orbweb.bytes_received",
+            session.as_downstream().body_bytes_read() as u64,
+        ),
+    ];
+    if let Some(r) = route {
+        attrs.push(trace::Attr::s("http.route", r));
+    }
+    if let Some(site) = ctx.site.as_ref() {
+        attrs.push(trace::Attr::s("orbweb.site", site.name.as_ref()));
+    }
+    if let Some(m) = ctx.name_match {
+        attrs.push(trace::Attr::s(
+            "orbweb.hostmatch",
+            match m {
+                NameMatch::Named => "name",
+                NameMatch::Default => "catchall",
+            },
+        ));
+    }
+    // 用户名进属性:它本来就在访问行里,而「谁把这发打成 500 的」正是看图的人会问的。
+    if let Some(user) = &ctx.user {
+        attrs.push(trace::Attr::s("orbweb.user", user.as_str()));
+    }
+    if let Some(auth) = &ctx.auth {
+        attrs.push(trace::Attr::s("orbweb.auth", auth.as_ref()));
+    }
+    if let Some(e) = error {
+        // 与访问行同一处理:`ErrorType::Custom` 渲染出来前面带一个空格。
+        attrs.push(trace::Attr::s("orbweb.error", e.to_string().trim()));
+    }
+    let mut spans = vec![trace::Span {
+        trace: ids.trace,
+        span: ids.span,
+        parent: ids.parent,
+        name: format!("{method} {}", route.unwrap_or("-")),
+        kind: 2,
+        start,
+        end: now,
+        attrs,
+        error: failed,
+    }];
+    // 回源那一段单独一条:瀑布图上「网关自己花了多久」和「后端花了多久」分得开,
+    // 才谈得上「这发慢在后端」。`attempts == 0` 是没联系过后端(闸拒了、池空了),
+    // 那时写一段假的回源 span 比不写更糟。
+    if ctx.attempts > 0
+        && let Some(group) = ctx.group.as_ref()
+    {
+        let ust = ctx
+            .upstream_start
+            .map(|at| trace::wallclock(now, at.elapsed()))
+            .unwrap_or(start);
+        let uend = ctx
+            .upstream_us
+            .and_then(|us| ust.checked_add(Duration::from_micros(us as u64)))
+            .unwrap_or(now);
+        let backend = ctx
+            .backend
+            .as_ref()
+            .map(|b| b.addr.to_string())
+            .unwrap_or_else(|| "-".into());
+        let mut ua = vec![
+            trace::Attr::s("orbweb.upstream", group.name.as_str()),
+            trace::Attr::s("orbweb.backend", backend),
+            trace::Attr::i("orbweb.attempts", ctx.attempts as u64),
+        ];
+        if ctx.fallback {
+            ua.push(trace::Attr::b("orbweb.backend_fallback", true));
+        }
+        if let Some(shed) = ctx.breaker_shed {
+            ua.push(trace::Attr::i(
+                "orbweb.breaker_retry_after_ms",
+                shed.as_millis() as u64,
+            ));
+        }
+        spans.push(trace::Span {
+            trace: ids.trace,
+            // 子 span 的 id 由父 id 派生就够了:它只在这条追踪内部出现,不需要全局唯一,
+            // 也就不值得为它摇一次随机数。
+            span: trace::child_id(ids.span),
+            parent: Some(ids.span),
+            name: format!("upstream {}", group.name.as_str()),
+            kind: 3,
+            start: ust,
+            end: uend,
+            attrs: ua,
+            error: failed,
+        });
+    }
+    trace::emit(spans);
 }
 
 /// Add the time the attempt that just ended spent with the backend. Every attempt counts,

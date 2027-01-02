@@ -53,7 +53,7 @@
 
 ```text
 orbweb: conf/orbweb.yaml: unknown field `servr`, expected one of `server`, `include`, `listen`, `upstreams`, `sites`
-orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `mime_types`, `error_log`, `user`, `group`, `grace_period`, `shutdown_drain`, `max_retries`, `upstream_keepalive_pool_size`, `upstream_connect_offload`, `downstream_tls_offload`, `downstream_header_timeout`, `downstream_body_timeout`, `downstream_write_timeout`, `downstream_idle_timeout`, `keepalive_requests`, `keepalive_time`, `watch_config`, `log_flush`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls` at line 2 column 3
+orbweb: conf/orbweb.yaml: server: unknown field `threds`, expected one of `threads`, `daemon`, `pid_file`, `upgrade_sock`, `mime_types`, `error_log`, `user`, `group`, `grace_period`, `shutdown_drain`, `max_retries`, `upstream_keepalive_pool_size`, `upstream_connect_offload`, `downstream_tls_offload`, `downstream_header_timeout`, `downstream_body_timeout`, `downstream_write_timeout`, `downstream_idle_timeout`, `keepalive_requests`, `keepalive_time`, `watch_config`, `log_flush`, `access_log`, `cache`, `file_cache`, `admin`, `auto_tls`, `trace` at line 2 column 3
 orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of `rate`, `burst`, `key`, `concurrent`, `status`, `retry_after` at line 4 column 7
 ```
 
@@ -101,6 +101,30 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `file_cache` | 字节数 | 未写 = 关 | 写法同 `parse_byte_size`(`8m`、`64k`);`0` 与不写一样。写了它,静态路径多一张表:一次就读得完的小文件,整份字节连 metadata 一起记住 1 秒,窗口之内那个请求**一个文件系统调用都不做**。代价是被就地改写的文件最多旧 1 秒,`ETag`/`Last-Modified` 与字节一起旧(不会一半新一半旧);装不进预算先扔过期的,还是装不下就整表重开。nginx 的同类 `open_file_cache` 存描述符与 stat、默认 60s,同样不写指令就没有。它随服务一次性分配,所以 reload 日志里也打一条 `file cache: N of M bytes held`。静态那一格每请求 CPU 从这里少 3.5–5.5 µs(见 [WORKLOG.md](../WORKLOG.md) 的 6.18) | 正常重启 |
 | `admin` | 映射 | 未配 = 完全不开 | 见 `server.admin` | 正常重启 |
 | `auto_tls` | 映射 | 未配 = 不自动签发 | 见 `server.auto_tls` | 正常重启 |
+| `trace` | 映射 | 未配 = 完全不追 | 见 `server.trace`;开了就起一条导出线程 | 正常重启 |
+
+### `server.trace`
+
+分布式追踪(OTLP/HTTP)。整段不写就是**完全不追**:连 trace id 都不生成,客户端带来的 `traceparent`
+原样转给后端。采样口径、脱敏的界线、为什么只支持 `http://` 都在 [21-tracing.md](21-tracing.md)。
+
+| 键 | 类型 | 默认 | 取值与校验 | 生效方式 |
+| --- | --- | --- | --- | --- |
+| `enabled` | bool | `false` | 关掉时下面全部不校验(空 endpoint 配 `enabled: false` 是正常状态) | 正常重启 |
+| `endpoint` | 字符串 | 空 | `enabled: true` 时必须是 `http://host[:port][/path]`;**`https://` 直接 error**(导出线程不养第二套证书与信任链,要 TLS 由本地 collector 终结);缺主机名、端口不是数、IPv6 少 `]` 都 error;不写路径按 `/v1/traces` | 正常重启 |
+| `sample_ratio` | 数 | `0.1` | 0..=1,超出 error。判据是 trace id 本身,所以同一条追踪每一跳答案一致;**上游带来的采样决定优先**,本机比例只裁那些没 parent 的 | 正常重启 |
+| `sample_errors` | bool | `true` | 回 5xx 一律导出,哪怕没采中。代价:图上只有出错那一跳,不是半条追踪 | 正常重启 |
+| `service_name` | 字符串 | `orbweb` | 进 OTLP `resource` 的 `service.name`;空白 error(所有 span 会共用一个空白服务名) | 正常重启 |
+| `queue_size` | 数 | `8192` | 请求路径与导出线程之间的**有界**队列(条数);`< 16` error。满了就丢并计数 `orbweb_trace_dropped_total`,永不阻塞请求 | 正常重启 |
+| `batch_size` | 数 | `128` | 一次 POST 的 span 条数上限;`0` 或 `> 4096` error | 正常重启 |
+| `flush_interval` | 时长 | `1s` | 攒不满也在这个点发一次;`0` error(导出线程空转) | 正常重启 |
+| `timeout` | 时长 | `2s` | 一次导出的连接 + 读写超时;`0` error(一条也发不出去)。超时就丢这一批并计数,不重试 | 正常重启 |
+| `headers` | 映射 | 空 | 额外请求头(collector 要 token 时用)。头名不合法 error;值为空或含 CR/LF error —— 一个换行就是往 collector 的请求里塞一行 | 正常重启 |
+
+:::note 开了追踪,改了 `server.trace` 里的任何一项都要正常重启
+它 owning 一条导出线程,与 `server.auto_tls`、`server.admin` 同侧:`src/reload.rs` 的
+`structural_parts` 里点名拒绝 reload。改采样比例也是重启,不是热加载。
+:::
 
 ### 扩展名 → `Content-Type`
 

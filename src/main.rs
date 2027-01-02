@@ -34,6 +34,7 @@ mod split;
 mod staticfile;
 mod tls;
 mod tlsalpn;
+mod trace;
 mod ui;
 
 /// A proxy allocates per request, and how much that costs decides the throughput it can offer:
@@ -447,6 +448,11 @@ fn cmd_run(path: &Path, daemon: bool, upgrade: bool, test: bool) -> ExitCode {
     // handover reach the files instead of dying in a queue `process::exit` never drains.
     logger::attach(Arc::clone(&shared.logs));
     onexit::register(Arc::new(logging::LogDrain::new(Arc::clone(&shared.logs))));
+    // 追踪的导出线程同一条路子:停机时先把队列里剩下的交出去再收线程,交不出去就丢 ——
+    // 追的东西不值一次卡住的退出。没开追踪时这一条什么都不做。
+    if cfg.server.trace.as_ref().is_some_and(|t| t.enabled) {
+        onexit::register(Arc::new(trace::TraceDrain));
+    }
     let reloadable = match build_listeners(&mut server, &cfg, &shared) {
         Ok(reloadable) => reloadable,
         Err(errors) => return fail(errors),
@@ -714,6 +720,17 @@ impl Shared {
         // not survive -- and `server.log_flush` sets how long a buffered line may wait for a
         // disk that busy traffic keeps the queue from ever draining.
         let logs = logging::spawn(cfg.server.log_flush);
+        // 追踪:`server.trace.enabled` 才起线程。起了之后 `trace::handle()` 就不再是 None,
+        // 请求路径上多出来的只有一次 `Option::is_some` 与一次原子读 —— 不开追踪的进程,
+        // 一个字节都不多写,也不给后端的请求加一个头。
+        if let Some(t) = cfg.server.trace.as_ref().filter(|t| t.enabled) {
+            trace::spawn(t);
+            log::info!(
+                "追踪已开:采样 {}%,导出到 {}",
+                (t.sample_ratio * 100.0).round(),
+                t.endpoint
+            );
+        }
         // One store for the whole process, sized by `server.cache`, on the medium that key names:
         // memory, or the files under `server.cache.dir`. Like the other `server:` settings it is read
         // once: `structural_parts` refuses a reload that changes either.

@@ -191,6 +191,110 @@ pub struct ServerConfig {
     /// Automatic certificates. Absent (the default) means no ACME traffic at all, whatever the
     /// sites ask for; a site opts in with `auto_tls: true`.
     pub auto_tls: Option<AutoTlsConfig>,
+    /// 分布式追踪(OTLP/HTTP)。缺省不开 —— 导出那条路坏了不能影响请求,所以默认一个字节都不发,
+    /// 要看图的人自己把它打开。见 `src/trace.rs` 与 [docs/10](../docs/10-metrics.md)。
+    pub trace: Option<TraceConfig>,
+}
+
+/// 追踪的采样与导出。启动期读一次(它 owning 一条线程),`reload` 不改 —— 与 `auto_tls`、
+/// `upstream_connect_offload` 同侧。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TraceConfig {
+    /// 关掉时连 trace id 都不生成,客户端带来的 `traceparent` 原样转给后端(网关不在中间插一段)。
+    pub enabled: bool,
+    /// collector 的 OTLP HTTP 口,例如 `http://127.0.0.1:4318/v1/traces`。**只收 `http://`**:
+    /// 每台机器一个本地 collector 是 OTLP 的标准部署形状,要 TLS 就该由那个 collector 去终结。
+    pub endpoint: String,
+    /// 头采样的比例,0..=1。判据是 trace id 本身,所以同一条追踪的每一跳答案一致。
+    /// 上游带来了采样决定就听它的(`traceparent` 的 flags),不重掷。
+    pub sample_ratio: f64,
+    /// 回 5xx 的请求一律导出,哪怕没采中。代价:图上只有出错那一跳,不是半条追踪。
+    pub sample_errors: bool,
+    /// 写进 OTLP `resource` 的 `service.name`。
+    pub service_name: String,
+    /// 请求路径与导出线程之间的有界队列(条数)。满了就丢并计数,永不阻塞请求。
+    pub queue_size: usize,
+    /// 攒够这么多条就 POST 一次(与 `flush_interval` 谁先到算谁)。
+    pub batch_size: usize,
+    #[serde(with = "humantime_serde")]
+    pub flush_interval: Duration,
+    /// 一次导出的连接 + 读写超时。超时就丢这一批并计数 —— 不重试:重试要有队列,
+    /// 而这里的队列是给请求用的。
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
+    /// 额外请求头(collector 要 token 时用)。值原样发出去,别把它写进会进版本库的档里。
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for TraceConfig {
+    fn default() -> Self {
+        TraceConfig {
+            enabled: false,
+            endpoint: String::new(),
+            sample_ratio: 0.1,
+            sample_errors: true,
+            service_name: "orbweb".to_string(),
+            queue_size: 8192,
+            batch_size: 128,
+            flush_interval: Duration::from_secs(1),
+            timeout: Duration::from_secs(2),
+            headers: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl TraceConfig {
+    /// `check` 的口径:开了追踪就得真的能导出去。「开了但 collector 一个字节都没收到」这件事
+    /// 只从指标里看出来太晚了 —— 那时人已经在找「追踪怎么是空的」。
+    /// 没开时一条都不挑:`enabled: false` 配上空 endpoint 是正常状态。
+    pub fn problems(&self) -> Vec<String> {
+        let mut p = Vec::new();
+        if !self.enabled {
+            return p;
+        }
+        if let Err(e) = crate::trace::endpoint_target(&self.endpoint) {
+            p.push(format!("endpoint `{}`:{e}", self.endpoint));
+        }
+        if !self.sample_ratio.is_finite() || !(0.0..=1.0).contains(&self.sample_ratio) {
+            p.push(format!(
+                "`sample_ratio` 是 0..=1 的比例,写的是 {}",
+                self.sample_ratio
+            ));
+        }
+        if self.service_name.trim().is_empty() {
+            p.push("`service_name` 不能是空串:图上所有 span 会共用一个空白服务名".to_string());
+        }
+        if self.queue_size < 16 {
+            p.push(format!(
+                "`queue_size` 至少 16(写的是 {}):队列比一批还小,导出线程还没来得及接就被丢",
+                self.queue_size
+            ));
+        }
+        if self.batch_size == 0 || self.batch_size > 4096 {
+            p.push(format!(
+                "`batch_size` 要在 1..=4096(写的是 {}):一次 POST 的 span 条数上限",
+                self.batch_size
+            ));
+        }
+        if self.timeout.is_zero() {
+            p.push("`timeout` 不能是 0:连接会立刻超时,一条也发不出去".to_string());
+        }
+        if self.flush_interval.is_zero() {
+            p.push("`flush_interval` 不能是 0:导出线程会空转".to_string());
+        }
+        for (k, v) in &self.headers {
+            if http::HeaderName::from_bytes(k.as_bytes()).is_err() {
+                p.push(format!("`headers` 的头名不合法:`{k}`"));
+            }
+            // 手写的那次 POST 不校验值:一个 CR/LF 就是往 collector 的请求里塞一行,
+            // 而这是配置里能写的东西。
+            if v.is_empty() || v.contains(['\r', '\n']) {
+                p.push(format!("`headers` 里 `{k}` 的值不能是空串或带换行"));
+            }
+        }
+        p
+    }
 }
 
 impl Default for ServerConfig {
@@ -227,6 +331,7 @@ impl Default for ServerConfig {
             cache: CacheConfig::default(),
             admin: None,
             auto_tls: None,
+            trace: None,
         }
     }
 }
@@ -2290,6 +2395,11 @@ impl Config {
             // `0s` would leave the watcher with nothing to wait on: a worker spinning on `stat`
             // calls for files that change a few times a day.
             err("server.watch_config must be >= 250ms".into());
+        }
+        if let Some(trace) = &self.server.trace {
+            for m in trace.problems() {
+                err(format!("server.trace: {m}"));
+            }
         }
         for (field, offload) in [
             (

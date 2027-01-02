@@ -144,6 +144,9 @@ class Handler(BaseHTTPRequestHandler):
                 "auth_user": self.headers.get("X-Auth-User"),
                 "auth_roles": self.headers.get("X-Auth-Roles"),
                 "upgrade": self.headers.get("Upgrade"),
+                # What the front decided about distributed tracing (`tmp/trace_check.sh`): the
+                # point is the id, which has to be the gateway's own span, not the client's.
+                "traceparent": self.headers.get("Traceparent"),
             }
             if args.get("echo_body"):
                 # What a proxy hop did to the request body, which is the only way to see a tail
