@@ -217,6 +217,10 @@ pub struct TraceConfig {
     pub queue_size: usize,
     /// 攒够这么多条就 POST 一次(与 `flush_interval` 谁先到算谁)。
     pub batch_size: usize,
+    /// 一次 POST 的**字节**上限:攒够条数但编码后超过这个数就拆成几段发。
+    /// 接收端几乎都有请求体上限(nginx 反代 OTLP 时 `client_max_body_size` 默认 1 MiB),
+    /// 而实测一批 4096 条 span 的 JSON 是 4,168,176 字节 —— 只按条数封顶会让每一批都吃 413。
+    pub batch_max_bytes: usize,
     #[serde(with = "humantime_serde")]
     pub flush_interval: Duration,
     /// 一次导出的连接 + 读写超时。超时就丢这一批并计数 —— 不重试:重试要有队列,
@@ -237,6 +241,8 @@ impl Default for TraceConfig {
             service_name: "orbweb".to_string(),
             queue_size: 8192,
             batch_size: 128,
+            // 实测一条 span 的 JSON ≈ 1 KB,768 KiB 留得下约 700 条,也稳在 nginx 那 1 MiB 之下。
+            batch_max_bytes: 786_432,
             flush_interval: Duration::from_secs(1),
             timeout: Duration::from_secs(2),
             headers: std::collections::BTreeMap::new(),
@@ -275,6 +281,12 @@ impl TraceConfig {
             p.push(format!(
                 "`batch_size` 要在 1..=4096(写的是 {}):一次 POST 的 span 条数上限",
                 self.batch_size
+            ));
+        }
+        if self.batch_max_bytes < 4096 {
+            p.push(format!(
+                "`batch_max_bytes` 至少 4096(写的是 {}):比一条 span 加信封还小的话,拆到单条也发不出去",
+                self.batch_max_bytes
             ));
         }
         if self.timeout.is_zero() {

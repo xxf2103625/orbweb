@@ -269,9 +269,13 @@ struct Exporter {
     service: String,
     headers: Vec<(String, String)>,
     timeout: Duration,
+    /// 一次 POST 的字节上限;超了就把这批拆成几段(见 [`Exporter::split_by_size`])。
+    max_bytes: usize,
     buf: Vec<Span>,
     /// 上一次失败的时间与原因:collector 挂了的时候不能每一批都刷一行 warn。
     last_fail: Option<(Instant, String)>,
+    /// 「拆了几段」说一句就够,别每批都刷。
+    split_logged: bool,
 }
 
 impl Exporter {
@@ -306,6 +310,38 @@ impl Exporter {
             return;
         }
         let spans = std::mem::take(&mut self.buf);
+        let chunks = self.split_by_size(spans);
+        if chunks.len() > 1 && !self.split_logged {
+            self.split_logged = true;
+            log::info!(
+                "一批 span 超过 batch_max_bytes({} 字节),拆成 {} 段发出",
+                self.max_bytes,
+                chunks.len()
+            );
+        }
+        for chunk in chunks {
+            self.post_chunk(chunk);
+        }
+    }
+
+    /// 按**编码后的字节数**把一批切开。只按 `batch_size` 封顶是不够的:接收端几乎都有请求体上限
+    /// (nginx 反代 OTLP 时 `client_max_body_size` 默认就是 1 MiB),而实测一批 4096 条 span 的 JSON
+    /// 是 4,168,176 字节 —— 超了是 413,而每一批都超,于是 `exported` 永远是 0、只有 `lost` 在涨,
+    /// 且不会自愈。对半切到不超为止:代价是导出线程多编几遍(不在请求路径上),
+    /// 深度是对数级。**单条 span 自己就超上限也照样发** —— 再切就没有东西可发了,
+    /// 那种 span 是别处的 bug,不该由这里静默丢掉。
+    fn split_by_size(&self, mut spans: Vec<Span>) -> Vec<Vec<Span>> {
+        if spans.len() <= 1 || export_request(&self.service, &spans).len() <= self.max_bytes {
+            return vec![spans];
+        }
+        let mid = spans.len() / 2;
+        let right = spans.split_off(mid);
+        let mut out = self.split_by_size(spans);
+        out.extend(self.split_by_size(right));
+        out
+    }
+
+    fn post_chunk(&mut self, spans: Vec<Span>) {
         let n = spans.len() as u64;
         let body = export_request(&self.service, &spans);
         match post_json(&self.endpoint, &self.headers, &body, self.timeout) {
@@ -546,8 +582,10 @@ fn new(conf: &TraceConfig) -> Arc<Tracer> {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         timeout: conf.timeout,
+        max_bytes: conf.batch_max_bytes,
         buf: Vec::with_capacity(conf.batch_size.min(capacity)),
         last_fail: None,
+        split_logged: false,
     };
     // 线程要的两个数先取成局部量:`conf` 是借来的,闭包抓不住它。
     let (flush_every, batch) = (conf.flush_interval, conf.batch_size);
@@ -667,6 +705,44 @@ mod tests {
             ],
             error,
         }
+    }
+
+    /// 一批太大要拆开:超上限的整批会被接收端 413,而每一批都超就等于整条导出死了(实测过)。
+    /// 这里验拆分的两条性质:每段都不超上限(单条那段除外),而且一条都不丢。
+    #[test]
+    fn an_oversized_batch_is_split_without_losing_spans() {
+        let exporter = Exporter {
+            endpoint: "http://127.0.0.1:4318/v1/traces".to_string(),
+            service: "orbweb-test".to_string(),
+            headers: Vec::new(),
+            timeout: Duration::from_secs(2),
+            max_bytes: 4096,
+            buf: Vec::new(),
+            last_fail: None,
+            split_logged: false,
+        };
+        let spans: Vec<Span> = (0..60)
+            .map(|i| span(&format!("GET /api/{i}"), false))
+            .collect();
+        let whole = export_request("orbweb-test", &spans).len();
+        assert!(whole > 4096, "夹具要真的超上限:整批 {whole} 字节");
+        let chunks = exporter.split_by_size(spans);
+        assert!(
+            chunks.len() > 1,
+            "{whole} 字节要拆,实得 {} 段",
+            chunks.len()
+        );
+        let mut total = 0usize;
+        for c in &chunks {
+            total += c.len();
+            let size = export_request("orbweb-test", c).len();
+            assert!(
+                size <= 4096 || c.len() == 1,
+                "一段 {} 条 / {size} 字节还是超",
+                c.len()
+            );
+        }
+        assert_eq!(total, 60, "拆分不能丢 span");
     }
 
     /// 上游已经在一条追踪里了,就接着它走:trace id 与 parent 都从它来,采样决定也不重掷。

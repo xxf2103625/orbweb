@@ -117,6 +117,7 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `service_name` | 字符串 | `orbweb` | 进 OTLP `resource` 的 `service.name`;空白 error(所有 span 会共用一个空白服务名) | 正常重启 |
 | `queue_size` | 数 | `8192` | 请求路径与导出线程之间的**有界**队列(条数);`< 16` error。满了就丢并计数 `orbweb_trace_dropped_total`,永不阻塞请求 | 正常重启 |
 | `batch_size` | 数 | `128` | 一次 POST 的 span 条数上限;`0` 或 `> 4096` error | 正常重启 |
+| `batch_max_bytes` | 字节数 | `768k`(`786432`) | 一次 POST 的**字节**上限,`< 4096` error。攒够条数但编码后超过它就拆成几段发 —— 接收端几乎都有请求体上限(nginx 反代 OTLP 时 `client_max_body_size` 默认 1 MiB),只按条数封顶会让每一批都吃 413 | 正常重启 |
 | `flush_interval` | 时长 | `1s` | 攒不满也在这个点发一次;`0` error(导出线程空转) | 正常重启 |
 | `timeout` | 时长 | `2s` | 一次导出的连接 + 读写超时;`0` error(一条也发不出去)。超时就丢这一批并计数,不重试 | 正常重启 |
 | `headers` | 映射 | 空 | 额外请求头(collector 要 token 时用)。头名不合法 error;值为空或含 CR/LF error —— 一个换行就是往 collector 的请求里塞一行 | 正常重启 |

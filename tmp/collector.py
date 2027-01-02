@@ -6,9 +6,12 @@
 `POST /v1/traces` 的正文一条条追加进 OUTFILE(serde_json 写出来是一行,所以一行就是一次导出)。
 MODEFILE 里写一个词决定这一发怎么答,压测途中改它就行:
 
-  200   默认,收下
-  500   拒收(导出一侧要计数)
-  slow  睡两秒再收下(把导出线程按住,让请求侧的队列堆起来)
+  200        默认,收下
+  500        拒收(导出一侧要计数)
+  slow       睡两秒再收下(把导出线程按住,让请求侧的队列堆起来)
+  limit:N    正文超过 N 字节就 413(接收端的请求体上限:nginx 反代 OTLP 时
+             `client_max_body_size` 默认就是 1 MiB);被拒的那一次**不写进 OUTFILE**,
+             因为它根本没被收下 —— 这正是「整批都超」时导出侧看到的全部世界
 """
 
 import sys
@@ -40,6 +43,19 @@ class Handler(BaseHTTPRequestHandler):
         mode = self.mode()
         if mode == "slow":
             time.sleep(2)
+        if mode.startswith("limit:"):
+            try:
+                limit = int(mode.split(":", 1)[1])
+            except ValueError:
+                limit = -1
+            if 0 <= limit < len(body):
+                self.send_response(413)
+                payload = b'{"error":"too large"}\n'
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
         with open(outfile, "a") as fh:
             fh.write(body.decode("utf-8", "replace") + "\n")
         if mode == "500":

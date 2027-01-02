@@ -19,6 +19,7 @@ AUTH='Authorization: Bearer trace-check-pass'
 BKPORT=19145
 COLPORT=19146
 COL0PORT=19149
+COLLPORT=19148
 DEADPORT=19147
 SPANS=$DIR/spans.jsonl
 SPANS0=$DIR/spans0.jsonl
@@ -35,7 +36,7 @@ hasnt(){ case "$2" in *"$3"*) bad "$1" "'$3' 不该在里面";; *) ok "$1";; esa
 lines() { wc -l < "$1" | tr -d ' '; }
 
 cleanup() {
-  for pid in "${ORB:-}" "${ORB0:-}" "${BK:-}" "${COL:-}" "${COL0:-}"; do
+  for pid in "${ORB:-}" "${ORB0:-}" "${ORBB:-}" "${BK:-}" "${COL:-}" "${COL0:-}" "${COLL:-}"; do
     [ -n "$pid" ] && kill "$pid" 2>/dev/null
   done
   wait 2>/dev/null
@@ -300,6 +301,41 @@ want "客户端带来的 traceparent 原样转给后端" \
 sleep 1
 want "也没往 collector 导任何东西" "$(lines "$SPANS0")" "$before"
 hasnt "那个实例也没有 panic" "$(cat "$DIR/runoff.log")" "panicked"
+# --- 批次按字节封顶 ------------------------------------------------------------------
+# 实测过的坑:`batch_size` 调到 4096 时单批 JSON 是 4,168,176 字节,而 nginx 反代 OTLP 的
+# `client_max_body_size` 默认 1 MiB —— 每一批都吃 413,`exported` 永远是 0、只有 `lost` 在涨,
+# 而且不会自愈。所以条数之外还要按字节封顶,超了拆段发。
+LIMSPANS=$DIR/limit-spans.jsonl
+: > "$LIMSPANS"; echo 'limit:8000' > "$DIR/limit.mode"
+python3 tmp/collector.py "$COLLPORT" "$LIMSPANS" "$DIR/limit.mode" >/dev/null 2>&1 & COLL=$!
+CFG_BIG=$DIR/big.yaml
+sed -e 's/18105/18112/g' -e 's/18108/18113/g' -e "s#127.0.0.1:$COLPORT#127.0.0.1:$COLLPORT#" \
+    -e 's#    batch_size: 8#    batch_size: 4096\n    batch_max_bytes: 4096#' "$CFG" > "$CFG_BIG"
+$BIN check -c "$CFG_BIG" >/dev/null 2>&1; want "大批次配置过 check" "$?" "0"
+$BIN run -c "$CFG_BIG" > "$DIR/runbig.log" 2>&1 & ORBB=$!
+code=000
+for _ in $(seq 80); do
+  code=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -H "Host: tr.test" http://127.0.0.1:18112/ 2>/dev/null)
+  [ "$code" = "200" ] && break
+  sleep 0.25
+done
+want "大批次实例起来了" "$code" "200"
+for _ in $(seq 40); do curl -sS -m 5 -o /dev/null -H "Host: tr.test" http://127.0.0.1:18112/ 2>/dev/null; done
+sleep 1.2
+metb() { curl -sS -m 5 -H "$AUTH" http://127.0.0.1:18113/metrics 2>/dev/null \
+  | awk -v k="$1" '$1==k{print $2}' | head -1; }
+tot=$(metb orbweb_trace_spans_total); exp=$(metb orbweb_trace_exported_total)
+lost=$(metb orbweb_trace_lost_total); fail=$(metb orbweb_trace_export_failures_total)
+want "一条也没丢" "${lost:-缺}" "0"
+want "一次导出也没失败" "${fail:-缺}" "0"
+[ -n "$tot" ] && [ "$tot" = "$exp" ] && ok "交进来的全部导出($tot 条)" \
+  || bad "交进来的全部导出" "spans_total=${tot:-缺} exported=${exp:-缺}"
+posts=$(lines "$LIMSPANS")
+[ "$posts" -gt 1 ] && ok "接收端收到的是多段而不是一整批($posts 次 POST)" \
+  || bad "接收端收到的是多段而不是一整批" "只有 $posts 次 POST"
+has "日志里说了一句拆成几段" "$(cat "$DIR/runbig.log")" "拆成"
+hasnt "大批次实例没有 panic" "$(cat "$DIR/runbig.log")" "panicked"
+kill "$ORBB" 2>/dev/null; kill "$COLL" 2>/dev/null; ORBB=; COLL=
 
 printf '%s checks, %s failed\n' "$pass" "${#fails[@]}"
 for f in "${fails[@]}"; do printf '  - %s\n' "$f"; done

@@ -1805,3 +1805,14 @@ docs/15 那条 P0 剩下的最后一格(「追踪采样及导出失败不阻塞�
 - **六项功能都没开**:`circuit:` / `error_page:` / `split:` / `transport:` / `trace:` 在 `/etc/orbweb/orbweb.yaml` 与 `conf.d/*.yaml` 里 grep 全空(排除 `pre-*`/`prev*` 备份),`/metrics` 里 `orbweb_trace_*` **0 条** —— 这次换件对现网是行为不变的。重启后日志只有那条已知 fail-open 警告与我自己的那次 401,无 ERROR 无 panic。
 - **ACME 欠账结掉**:`go build` 出 `/tmp/pb/pebble` 与 `/tmp/pb/pebble-challtestsrv`(leaves `~/work/pebble-src` 提供签 pebble 自己 API 用的 `test/certs/pebble.minica.pem`),`PEBBLE_SRC=… PEBBLE_BIN=/tmp/pb` 跑:**`tmp/acme_check.sh` 66 passed / 0 failed**、**`tmp/dns01_check.sh` 32 checks / 0 failed**(macOS,二进制是 `target/debug/orbweb`)。至此宿主端到端只剩 `deploy/container_check.py` 没跑(它要在能调 docker 的地方验镜像构建)。
 - **大批次撞接收端上限,实测坐实(6.176 review 里那条 [INFERENCE])**:容器里写一个「超过上限就 413」的 OTLP 接收端(1 MiB,正是 nginx `client_max_body_size` 的默认),`batch_size: 4096`、`sample_ratio: 1.0`、6000 发静态请求 —— **请求侧 6000 发全过、Failed 0**,而 `exported_total 0`、`lost_total 6000`、`export_failures_total 2`、`dropped 0`:每一批都被 413 拒,一批也没导出去,而且不会自愈。单批 JSON 实测 **4,168,176 字节**(这批约 1 KB/span,比 6.174 里估的 500 B/span 大一倍)。把接收端上限抬到 64 MiB 后**同一个进程**立刻 `exported_total 3000`,证明这不是粘住的坏状态,纯粹是体积。默认 `batch_size: 128` ≈ 130 KB,离 1 MiB 远,所以这是「把批次调大的人才会踩」的坑 —— 修法见 6.179。
+
+## 6.179 一次 POST 按字节封顶:`batch_max_bytes`,拆段发,不再整批吃 413
+
+6.176 review 里那条 [INFERENCE] 在 6.178 被实测坐实,这轮把它修掉。
+
+- **落点**:`src/config.rs` 加 `server.trace.batch_max_bytes`(默认 `786432` = 768 KiB,`< 4096` error);`src/trace.rs::Exporter::split_by_size` 按**编码后的字节数**对半切到每段都不超,`flush` 变成「拆段 → 逐段 POST」,每段自己计数,第一段拆分时说一句 info(`split_logged` 闩住,不每批刷)。拆分只在导出线程做,请求路径一个字节都不多走。
+- **为什么不选另外两条路**:①「把 `batch_size` 上限从 4096 收到 1024」只是把坑往后挪 —— 一条 span 实测约 1 KB,1024 条就是 1 MB 上下,正好压在 nginx 默认上限上,而且 span 大小随属性长;②「失败后减半重试」要引入重试语义,与这一整个模块「不重试」的口径冲突(6.174 写过:重试要有队列,而这里的队列是给请求用的)。按字节封顶是**一个键说一件事**:发出去的每一发都不超过自己声明的上限,接收端上限更低就把这个键调小,可预测、没有隐藏行为。
+- **单条 span 自己就超上限也照样发**:再切就没有东西可发了。那种 span 是别处的 bug,不该由这里静默丢掉 —— 静默丢比发出去被拒更难查。
+- **夹具**:`tmp/collector.py` 的 MODEFILE 多一种 `limit:N`(正文超 N 字节就 413,而且**不写进 OUTFILE**,因为它没被收下);`tmp/trace_check.sh` 加一段:实例三 `batch_size: 4096` + `batch_max_bytes: 4096`、接收端上限 8000 字节、40 发请求 → **`lost 0`、`export_failures 0`、交进来的 82 条全部导出、接收端收到 25 次 POST 而不是一整批、日志里有「拆成」那句**。整套 **55 checks / 0 failed**(原来 47)。
+- **单测**:`an_oversized_batch_is_split_without_losing_spans` 验拆分的两条性质 —— 每段都不超上限(单条那段除外)、一条都不丢。
+- **验证**:`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features -- -D warnings` 干净、`cargo test --offline --locked --all-features` **518 passed / 0 failed**、`tmp/trace_check.sh` **55/0**、`tmp/metrics_check.sh` **66/0**。现网不受影响:`xg` 那份配置没写 `trace:`,这个键在不在都一样跑。
