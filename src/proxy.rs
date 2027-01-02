@@ -314,6 +314,9 @@ pub struct Ctx {
     probe: Option<crate::pool::ProbeGuard>,
     /// 闸开着把这一发拒了(一个后端都没联系)。`Some` 里是还要开多久,要写进 `Retry-After`。
     breaker_shed: Option<Duration>,
+    /// 在途数撞上 `max_conns` 把这一发拒了。与熔断那格分开数:「后端在坏」和「后端可能好好的,
+    /// 只是不让压这么多」是两件事,告警要能分辨。
+    conn_shed: bool,
     start: Instant,
     upstream_start: Option<Instant>,
     upstream_us: Option<u128>,
@@ -388,6 +391,7 @@ impl Default for Ctx {
             fallback: false,
             probe: None,
             breaker_shed: None,
+            conn_shed: false,
             start: Instant::now(),
             upstream_start: None,
             upstream_us: None,
@@ -1310,6 +1314,10 @@ impl ProxyHttp for Orbweb {
             }
         }
 
+        // 重试预算的账记在这里:「这一发是不是重试」只有选路这一步答得出来,而重试的决定散在三个
+        // 钩子里(`next_upstream.statuses`、`fail_to_connect`、`error_while_proxy`)。
+        group.note_attempt(ctx.attempts > 0);
+
         // The attempt counter perturbs the key: `Consistent::iter` restarts at `hash(key)`,
         // so an unchanged key would hand the retry the backend that just failed.
         let key = group.select_key(ctx.client_ip, ctx.attempts);
@@ -1331,7 +1339,18 @@ impl ProxyHttp for Orbweb {
         // Counted before the connection is even attempted: a backend that takes 500ms to answer
         // is exactly the one `least_conn` is meant to steer around, and counting only after the
         // response would never see it busy.
-        ctx.inflight = Some(group.track(&backend));
+        match group.track_capped(&backend) {
+            Some(guard) => ctx.inflight = Some(guard),
+            // 撞上限的是这一发。选路已经把满了的后端绕开过,走到这里要么是全组都满,要么是竞态。
+            // 直接 503,不排队:orbweb 这一层没有「把请求排在后端门口」这件事,排队的代价最后由客户端
+            // 的超时付,而那条慢连接正是把整组拖垮的那一条。
+            None => {
+                group.metrics.conn_rejected();
+                ctx.conn_shed = true;
+                ctx.status = 503;
+                return Err(Error::new_str("upstream connection limit reached"));
+            }
+        }
         ctx.upstream_start = Some(Instant::now());
         ctx.backend = Some(backend.clone());
         let mut peer = group.peer(&backend);
@@ -1616,11 +1635,15 @@ impl ProxyHttp for Orbweb {
             // flushed — so only the last attempt is ever visible.
             let opts = group.options();
             let status = upstream_response.status.as_u16();
-            if !ctx.fallback
+            let switch_backend = !ctx.fallback
                 && ctx.attempts <= opts.retries
                 && group.backend_count() > 1
-                && opts.next_upstream.statuses.contains(&status)
-            {
+                && opts.next_upstream.statuses.contains(&status);
+            if switch_backend && !group.budget_allows_retry() {
+                // 本来要换一条后端,预算不答应:这一发的答复原样交给客户端 —— 一个后端答 502 时,
+                // 「把 502 还给客户端」比「再花一条后端去够它」诚实,而预算就是用来决定什么时候认输的。
+                group.metrics.retry_refused();
+            } else if switch_backend {
                 if let Some(backend) = &ctx.backend {
                     // nginx counts this against `max_fails`: a backend that keeps answering
                     // 502 belongs out of rotation, not marked healthy.
@@ -1908,7 +1931,16 @@ impl ProxyHttp for Orbweb {
         let budget = ctx.group.as_ref().map(|g| g.options().retries).unwrap_or(0);
         // The fallback pick is a backend that was just rejected: retrying it repeats the same
         // connect timeout instead of answering the client, so only the first attempt runs.
-        e.set_retry(ctx.attempts <= budget && !ctx.fallback);
+        let wants_retry = ctx.attempts <= budget && !ctx.fallback;
+        // 预算:一条后端连着拒了几发之后,后面的请求不再挨个去试第二条 —— 一台机器坏了最坏的
+        // 样子不是它慢,是每个请求都替它多付一次连接超时。
+        let out_of_budget = ctx.group.as_ref().is_some_and(|g| !g.budget_allows_retry());
+        if wants_retry && out_of_budget {
+            if let Some(group) = ctx.group.as_ref() {
+                group.metrics.retry_refused();
+            }
+        }
+        e.set_retry(wants_retry && !out_of_budget);
         e
     }
 
@@ -1921,6 +1953,18 @@ impl ProxyHttp for Orbweb {
         // 熔断拒答:一个后端都没联系,所以这不是「回源失败」而是「我们知道后端在失败,先不回源」。
         // 状态码要分清:502 是「我没打通」,503 是「暂时别再来」,而后者只有配上 `Retry-After` 才
         // 真的是「别再来」,否则客户端的下一发就顶在闸上。
+        // 后端满了的 503:与熔断同一份答复形状(带 `Retry-After`,给一秒就够 —— 满不长),但原因是
+        // 「在途数到顶了」,所以计数与日志各记各的。一个字节都没往后端发,下游连接照旧干净。
+        if ctx.conn_shed {
+            ctx.status = 503;
+            respond_error_retry_after(session, 503, ctx, Duration::from_secs(1))
+                .await
+                .unwrap_or_else(|e| log::debug!("downstream gone before the 503: {e}"));
+            return FailToProxy {
+                error_code: 503,
+                can_reuse_downstream: true,
+            };
+        }
         if let Some(after) = ctx.breaker_shed {
             ctx.status = 503;
             respond_error_retry_after(session, 503, ctx, after)
@@ -2094,7 +2138,17 @@ impl ProxyHttp for Orbweb {
             .group
             .as_ref()
             .is_some_and(|g| g.options().next_upstream.non_idempotent);
+        // 预算也管这一条路:回源方向的错误本来会换一条后端再来一次,下游方向的错误本来就不重试。
+        let out_of_budget = ctx
+            .group
+            .as_ref()
+            .is_some_and(|g| *e.esource() == ErrorSource::Upstream && !g.budget_allows_retry());
         if session.retry_buffer_truncated() || (!idempotent && !allowed) {
+            e.set_retry(false);
+        } else if out_of_budget {
+            if let Some(group) = ctx.group.as_ref() {
+                group.metrics.retry_refused();
+            }
             e.set_retry(false);
         } else {
             e.retry.decide_reuse(client_reused);

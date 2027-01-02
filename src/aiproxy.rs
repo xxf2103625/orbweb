@@ -228,6 +228,11 @@ pub(crate) fn synthesize_upstream(endpoint: &AiEndpoint) -> UpstreamConfig {
         read_timeout: Some(AI_READ_TIMEOUT),
         write_timeout: Some(Duration::from_secs(30)),
         retries: 0,
+        // 计费的请求绝不自动重放,`retries: 0` 已经把重试关死了,所以这两格都只是「不设限」:
+        // `retry_budget` 管的是「要不要换一条后端再试一次」,而这条路一次都不试;并发上限要拦的是
+        // 慢后端把请求堆起来,拿它去拦一个按 token 计费的供应商,拦掉的每一条都是客户付过钱的请求。
+        max_conns: 0,
+        retry_budget: 0,
         health_check: None,
         passive: Some(PassiveConfig::default()),
         next_upstream: None,

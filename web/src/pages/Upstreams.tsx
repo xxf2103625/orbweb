@@ -505,7 +505,13 @@ function Backends({ row }: { row: UpstreamRow }) {
           title: "在途",
           dataIndex: "inflight",
           width: 72,
-          render: (inflight: number) => (inflight > 0 ? inflight : "—"),
+          // 配了上限就写成 2/2:光看「在途 2」说不出是闲还是满,而满了是要开始拒客的。
+          render: (inflight: number) =>
+            row.max_conns > 0
+              ? `${inflight}/${row.max_conns}`
+              : inflight > 0
+                ? inflight
+                : "—",
         },
         {
           title: "状态",

@@ -341,6 +341,10 @@ pub struct UpstreamMetrics {
     breaker_transitions: [AtomicU64; 2],
     breaker_shed: AtomicU64,
     breaker_seen: std::sync::atomic::AtomicBool,
+    /// 另外两格韧性计数:在途撞上 `max_conns` 被拒的、被重试预算按住的。它们与 `breaker_seen` 不同,
+    /// **总是**发样本 —— 键没配的时候它们是 0,而 0 就是「没被拒过」,没有第二种读法。
+    conn_rejected: AtomicU64,
+    retry_refused: AtomicU64,
 }
 
 impl UpstreamMetrics {
@@ -369,6 +373,17 @@ impl UpstreamMetrics {
     pub fn breaker_shed(&self) {
         self.breaker_seen.store(true, Ordering::Relaxed);
         self.breaker_shed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 在途数撞上 `max_conns` 而直接被拒的一发(一个字节都没往后端发)。
+    pub fn conn_rejected(&self) {
+        self.conn_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 本来要换一条后端、被 `retry_budget` 按住的一发。这一格涨而 5xx 不涨,说的是「预算在省钱」;
+    /// 它和 `attempts` 一起看才知道省掉了多少条注定失败的重试。
+    pub fn retry_refused(&self) {
+        self.retry_refused.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -816,6 +831,18 @@ pub fn render(snapshot: &Snapshot) -> String {
         "counter",
         "Requests refused because the breaker was open -- these never reached a backend.",
     );
+    family(
+        &mut out,
+        "orbweb_upstream_conn_rejected_total",
+        "counter",
+        "Requests refused because every backend of the upstream was already at `max_conns`; these never reached a backend either.",
+    );
+    family(
+        &mut out,
+        "orbweb_upstream_retry_refusals_total",
+        "counter",
+        "Retries that `retry_budget` refused: the request got the answer its first backend gave instead of trying another one.",
+    );
     // 域名后端专属的三条:纯数字的池一条都不报(没有可解析的东西,报 0 只是给告警添噪)。
     // 地址年龄是真正要看的那一格 —— 解析一直失败时 orbweb 照旧用旧地址,曲线不吭声就等于
     // 没人知道还在用多久以前解出来的机器。
@@ -892,6 +919,18 @@ pub fn render(snapshot: &Snapshot) -> String {
                 metrics.breaker_shed.load(Ordering::Relaxed) as f64,
             );
         }
+        sample(
+            &mut out,
+            "orbweb_upstream_conn_rejected_total",
+            &labels,
+            metrics.conn_rejected.load(Ordering::Relaxed) as f64,
+        );
+        sample(
+            &mut out,
+            "orbweb_upstream_retry_refusals_total",
+            &labels,
+            metrics.retry_refused.load(Ordering::Relaxed) as f64,
+        );
         for backend in &upstream.backends {
             let healthy = backend.healthy && !backend.marked_down;
             sample(

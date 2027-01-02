@@ -1109,6 +1109,10 @@ fn translate_upstream(ctx: &mut Ctx, b: &Blk) {
     let id = slug(name);
     let mut servers = String::new();
     let mut algorithm: Option<&str> = None;
+    // nginx 的 `max_conns` 写在每台 server 上,orbweb 的键是整组一个数(每台都是这个数)。
+    // 遇到不一致就取最小的那个:宁可少给,也不要让最弱的那台拿到比 nginx 允许的还多。
+    let mut max_conns: Option<usize> = None;
+    let mut mixed_cap = false;
     let mut passive: Option<(u64, String)> = None;
     for k in &b.kids {
         let dir = match k {
@@ -1144,6 +1148,16 @@ fn translate_upstream(ctx: &mut Ctx, b: &Blk) {
                             Some((fall, passive.map(|p| p.1).unwrap_or_else(|| "10s".into())));
                     } else if let Some(t) = a.strip_prefix("fail_timeout=") {
                         passive = Some((passive.map(|p| p.0).unwrap_or(3), t.to_string()));
+                    } else if let Some(c) = a.strip_prefix("max_conns=") {
+                        let want = c.parse::<usize>().unwrap_or(0);
+                        match max_conns {
+                            Some(cur) if cur != want => {
+                                mixed_cap = true;
+                                max_conns = Some(cur.min(want));
+                            }
+                            Some(cur) => max_conns = Some(cur),
+                            None => max_conns = Some(want),
+                        }
                     } else if a.contains('=') {
                         ctx.uns(
                             "upstream server 的参数",
@@ -1187,13 +1201,8 @@ fn translate_upstream(ctx: &mut Ctx, b: &Blk) {
                 }
             }
             "least_conn" => {
-                algorithm = Some("random");
+                algorithm = Some("least_conn");
                 ctx.mapped += 1;
-                ctx.dif(
-                    "least_conn",
-                    dir.line,
-                    "orbweb 的算法是 round_robin | random | ip_hash,没有「最少连接」;草稿写了 random,分布相近但不等价",
-                );
             }
             "ip_hash" => {
                 algorithm = Some("ip_hash");
@@ -1235,6 +1244,16 @@ fn translate_upstream(ctx: &mut Ctx, b: &Blk) {
     y.push_str(&servers);
     if let Some(a) = algorithm {
         y.push_str(&format!("    algorithm: {a}\n"));
+    }
+    if let Some(c) = max_conns {
+        y.push_str(&format!("    max_conns: {c}\n"));
+        if mixed_cap {
+            ctx.dif(
+                "upstream server max_conns",
+                b.line,
+                "nginx 的上限是每台 server 一个数,orbweb 是整组一个数;草稿写了其中最小的那个",
+            );
+        }
     }
     if let Some((fall, ft)) = passive {
         y.push_str("    passive:\n");
@@ -2398,6 +2417,39 @@ mod tests {
         );
         assert_eq!(d.sites, 1);
         assert_eq!(d.count(Kind::Unsupported), 0, "{:?}", d.notes);
+    }
+
+    #[test]
+    fn the_server_cap_and_least_conn_come_across() {
+        // `max_conns` 写在每台 server 上,`least_conn` 写在 upstream 里:两样都要落地,而且
+        // `least_conn` 不再被降级成 random(orbweb 有自己的最少连接,见 `pool::LeastConn`)。
+        let d = t(r#"
+            upstream api { least_conn; server 10.0.0.11:8080 max_conns=20; server 10.0.0.12:8080 max_conns=20; }
+            server { listen 80; server_name a.example.com; location / { proxy_pass http://api; } }
+            "#);
+        assert!(d.yaml.contains("algorithm: least_conn"), "{}", d.yaml);
+        assert!(d.yaml.contains("max_conns: 20"), "{}", d.yaml);
+        assert!(
+            !tags(&d, Kind::Differs)
+                .iter()
+                .any(|x| x.contains("max_conns")),
+            "两台写的一样就不该报差异: {:?}",
+            tags(&d, Kind::Differs)
+        );
+
+        // 两台写得不一样:orbweb 的键是整组一个数,草稿取最小的那个,并把这一笔记在账上。
+        let m = t(r#"
+            upstream api { server 10.0.0.11:8080 max_conns=20; server 10.0.0.12:8080 max_conns=5; }
+            server { listen 80; server_name a.example.com; location / { proxy_pass http://api; } }
+            "#);
+        assert!(m.yaml.contains("max_conns: 5"), "{}", m.yaml);
+        assert!(
+            tags(&m, Kind::Differs)
+                .iter()
+                .any(|x| x.contains("max_conns")),
+            "压平成一个数这件事必须说出来: {:?}",
+            tags(&m, Kind::Differs)
+        );
     }
 
     /// 验收口径浓缩成一条测试:翻不动的指令必须**点名并带行号**,不许悄悄丢掉。

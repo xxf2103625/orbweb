@@ -1058,6 +1058,11 @@ pub struct UpstreamConfig {
     #[serde(with = "humantime_serde")]
     pub write_timeout: Option<Duration>,
     pub retries: usize,
+    /// 每个后端同时在途的请求数上限,`0` 是不限(默认)。选路会绕开已经满了的后端;全满了就直接
+    /// 503,而不是把请求堆到那条慢连接上。
+    pub max_conns: usize,
+    /// 重试预算:最近 100 个尝试里允许有多大占比是重试(`0` = 不限,默认)。`100` 就是不设预算。
+    pub retry_budget: u8,
     pub health_check: Option<HealthCheckConfig>,
     pub passive: Option<PassiveConfig>,
     /// 熔断。缺省等于关掉这一层(`passive:` 那一层照旧)。
@@ -1080,6 +1085,8 @@ impl Default for UpstreamConfig {
             read_timeout: Some(Duration::from_secs(30)),
             write_timeout: Some(Duration::from_secs(30)),
             retries: 2,
+            max_conns: 0,
+            retry_budget: 0,
             health_check: None,
             passive: Some(PassiveConfig::default()),
             circuit: None,
@@ -2765,6 +2772,12 @@ impl Config {
                         "upstream `{name}`: `circuit.window` 与 `circuit.open_for` 都不能是 0(0 秒的窗口每发都是新的,0 秒的开闸等于没熔断)"
                     ));
                 }
+            }
+            if u.retry_budget > 100 {
+                err(format!(
+                    "upstream `{name}`: `retry_budget` 是「最近 100 个尝试里重试的占比上限」,要在 0..=100 之间,实得 {}(0 就是不设预算)",
+                    u.retry_budget
+                ));
             }
 
             if let Some(p) = &u.passive {

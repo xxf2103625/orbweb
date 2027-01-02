@@ -30,7 +30,7 @@ http {
     upstream api {
         least_conn;
         server 10.0.0.11:8080;
-        server 10.0.0.12:8080 weight=3 max_fails=2 fail_timeout=15s;
+        server 10.0.0.12:8080 weight=3 max_fails=2 fail_timeout=15s max_conns=20;
         keepalive 32;
     }
     server {
@@ -114,9 +114,14 @@ has "能留的请求头留着" "$draft" "X-Tenant: keep-me"
 has "410 留着" "$draft" "return: 410"
 has "permanent 跳转变 301" "$draft" "status: 301"
 has "proxy_pass 写地址时合成 upstream" "$draft" "up-10-0-0-9-8080"
+# `least_conn` 从前被降级成 random 并报语义差异,现在 orbweb 自己有最少连接,是等价映射;
+# `max_conns` 从 server 行上落到整组那一个键上(两台写得不一样时取最小的,单台声明就直接用)。
+has "least_conn 落成等价算法" "$draft" "algorithm: least_conn"
+has "server 的 max_conns 落成整组上限" "$draft" "max_conns: 20"
+hasnt "least_conn 不再被报成语义差异" "$err" "语义差异: least_conn"
 
 # --- 报告:翻不动的必须点名 ----------------------------------------------------
-for want_tag in fastcgi_pass proxy_cache sub_filter if keepalive least_conn "空的 location"; do
+for want_tag in fastcgi_pass proxy_cache sub_filter if keepalive "空的 location"; do
   has "报告点名 $want_tag" "$err" "$want_tag"
 done
 hasnt "翻得动的 zone 没被报成未支持" "$err" "未支持: limit_req_zone"

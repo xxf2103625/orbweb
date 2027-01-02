@@ -97,6 +97,63 @@ impl InflightTable {
         }
         InflightGuard { slot }
     }
+
+    /// 数一个在途,但如果这一数就越过 `cap`,立刻退回去并回答「满了」。
+    ///
+    /// 先加再看是故意的:先读再加会给每一条并发请求一次越界的机会,那样上限只是个建议而不是上限。
+    /// 代价是满了的时候多一次自增自减,而那正是本来就该被拒的请求。
+    pub fn try_track(&self, addr: &SocketAddr, cap: u64) -> Option<InflightGuard> {
+        let guard = self.track(addr);
+        if guard.slot.load(Ordering::Relaxed) > cap {
+            drop(guard);
+            None
+        } else {
+            Some(guard)
+        }
+    }
+}
+
+/// 重试预算的账本:最近一窗里发了多少尝试、其中多少是重试。
+///
+/// 窗口按**尝试数**而不是时间数:低流量的池里「最近 10 秒」可能只有三发,按比例限制等于随机拒绝,
+/// 而按尝试数,同样的抖动在高流量下才配得上「风暴」这个名字。窗口滚满就两本账一起清零,与熔断窗口
+/// 「滚掉就重新数」同一口径。头 [`RETRY_FREE`] 个尝试免检:一上来就按比例算,第一发失败连试都不试。
+#[derive(Default)]
+pub struct RetryBudget {
+    attempts: AtomicU64,
+    retries: AtomicU64,
+}
+
+/// 一窗多少个尝试。
+const RETRY_WINDOW: u64 = 100;
+/// 占比检查生效之前免检的尝试数。
+const RETRY_FREE: u64 = 10;
+
+impl RetryBudget {
+    /// 记一个尝试。`retry` 表示「这一发是重试」——之前已经至少试过一条后端。
+    pub fn note_attempt(&self, retry: bool) {
+        let n = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        if retry {
+            self.retries.fetch_add(1, Ordering::Relaxed);
+        }
+        if n >= RETRY_WINDOW {
+            // 两条线程同时看到窗口滚满也无所谓:清两次和清一次是同一件事。
+            self.attempts.store(0, Ordering::Relaxed);
+            self.retries.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// 预算还够不够再重试一次。`budget` 是 0 就是没设预算,永远允许(现状行为)。
+    pub fn allows(&self, budget: u8) -> bool {
+        if budget == 0 {
+            return true;
+        }
+        let attempts = self.attempts.load(Ordering::Relaxed);
+        if attempts < RETRY_FREE {
+            return true;
+        }
+        self.retries.load(Ordering::Relaxed) * 100 < (budget as u64) * attempts
+    }
 }
 
 /// `least_conn`: the backend with the fewest requests in flight per unit of weight.
@@ -238,6 +295,10 @@ pub struct UpstreamOptions {
     pub read_timeout: Option<Duration>,
     pub write_timeout: Option<Duration>,
     pub retries: usize,
+    /// 每个后端同时在途的请求数上限,`0` 不限。见 [`InflightTable::try_track`]。
+    pub max_conns: usize,
+    /// 最近 100 个尝试里重试占比的上限,`0` 不限。状态在 [`UpstreamGroup::retry_budget`]。
+    pub retry_budget: u8,
     /// Which upstream responses make a request go to another backend.
     pub next_upstream: NextUpstreamConfig,
     pub passive: PassiveConfig,
@@ -296,6 +357,8 @@ impl UpstreamOptions {
             read_timeout: u.read_timeout,
             write_timeout: u.write_timeout,
             retries: u.retries,
+            max_conns: u.max_conns,
+            retry_budget: u.retry_budget,
             next_upstream: u.next_upstream.clone().unwrap_or_default(),
             passive: u.passive.clone().unwrap_or_default(),
             circuit: u.circuit.clone().unwrap_or_default(),
@@ -328,6 +391,9 @@ pub struct UpstreamGroup {
     /// Requests in flight per backend: what `least_conn` ranks on, and what `GET /status`
     /// reports for every pool whether or not that algorithm is configured.
     inflight: Arc<InflightTable>,
+    /// 重试预算的账本。整组一本,与熔断同一分工:阈值每次从 options 快照读,所以改
+    /// `retry_budget` 不需要重建池。
+    retry_budget: RetryBudget,
     /// Upstream timing and attempt counts; see [`crate::metrics`].
     pub metrics: Arc<crate::metrics::UpstreamMetrics>,
 }
@@ -655,14 +721,37 @@ impl UpstreamView {
     }
 
     pub fn select(&self, key: &[u8]) -> Option<Backend> {
+        let cap = self.opts.max_conns as u64;
         self.selector.pick(
             key,
             self.backends.len().saturating_mul(4).max(8),
             |backend| {
                 self.health.ready(backend)
                     && self.group.passive.available(backend, &self.opts.passive)
+                    // 满了的后端先绕开。真正的上限在 [`track_capped`] 上收口 —— 这里只是一次便宜的
+                    // 读,让「撞上限」只剩竞态那一点,而不是每个请求都要先撞一次再退回来。
+                    && (cap == 0 || self.group.inflight(backend) < cap)
             },
         )
+    }
+
+    /// 数一个在途,但超过 `max_conns` 就不数,回答「满了」。
+    pub fn track_capped(&self, backend: &Backend) -> Option<InflightGuard> {
+        let cap = self.opts.max_conns as u64;
+        if cap == 0 {
+            return Some(self.group.track(backend));
+        }
+        self.group.inflight.try_track(&backend.addr, cap)
+    }
+
+    /// 记一个尝试(第一次选后端 `retry = false`,之后都是 `true`)。
+    pub fn note_attempt(&self, retry: bool) {
+        self.group.retry_budget.note_attempt(retry);
+    }
+
+    /// 重试预算还够不够。
+    pub fn budget_allows_retry(&self) -> bool {
+        self.group.retry_budget.allows(self.opts.retry_budget)
     }
 
     /// 这个后端的指标。地址不在表里(名字型后端集合换过地址)才走注册表兜底 —— 那条路上多一次
@@ -682,9 +771,6 @@ impl UpstreamView {
 
     pub fn backend_count(&self) -> usize {
         self.backends.len()
-    }
-    pub fn track(&self, backend: &Backend) -> InflightGuard {
-        self.group.track(backend)
     }
     pub fn note_failure(&self, backend: &Backend) {
         self.group.passive.note_failure(backend, &self.opts.passive);
@@ -743,6 +829,7 @@ impl PoolGeneration {
             .map(|view| UpstreamStatus {
                 name: view.name.clone(),
                 circuit_open: view.group.breaker.is_open(),
+                max_conns: view.opts.max_conns,
                 algorithm: algorithm_name(view.opts.algorithm),
                 tls: view.opts.tls,
                 h2: view.opts.h2,
@@ -817,6 +904,9 @@ pub struct UpstreamStatus {
     /// 熔断现在开着吗。开着就意味着 `/status` 被读到的这一刻,这一组正在把请求 503 掉 —— 这一格要
     /// 在管理页上看得见,因为「后端是健康的但闸开着」是两种都要看的状态,而指标要等到抓取。
     pub circuit_open: bool,
+    /// `upstreams.<name>.max_conns`:每台后端同时在途的上限,`0` 不限。状态页要它才说得出
+    /// 「这台是 2/2 满了」而不是「这台在途 2」—— 前者才是决定要不要加机器的数。
+    pub max_conns: usize,
     pub backends: Vec<BackendStatus>,
 }
 
@@ -1052,6 +1142,7 @@ impl Pools {
             .map(|group| UpstreamStatus {
                 name: group.name.clone(),
                 circuit_open: group.breaker.is_open(),
+                max_conns: group.options().max_conns,
                 algorithm: match group.options().algorithm {
                     // `weighted` is not a separate algorithm: weights are honoured by the
                     // round-robin and random balancers, so this names the balancer.
@@ -1393,6 +1484,7 @@ pub fn build_pools(cfg: &Config, server: &mut Server) -> Result<Arc<Pools>, Vec<
             // `passive:` can be changed by a reload too.
             passive: Passive::default(),
             breaker: Breaker::new(name.clone(), crate::metrics::upstream(name)),
+            retry_budget: RetryBudget::default(),
             opts: ArcSwap::from_pointee(opts),
         });
         log::info!(
@@ -2052,6 +2144,72 @@ mod tests {
     }
 
     #[test]
+    fn the_connection_cap_is_a_cap_not_a_suggestion() {
+        let table = InflightTable::default();
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let first = table.try_track(&addr, 2).expect("第一条在途");
+        assert_eq!(table.count(&addr), 1);
+        let second = table.try_track(&addr, 2).expect("第二条在途");
+        assert!(
+            table.try_track(&addr, 2).is_none(),
+            "第三条就该被拒:上限是上限,不是建议"
+        );
+        assert_eq!(
+            table.count(&addr),
+            2,
+            "被拒的那一条要把刚拿到的计数退回去,不然拒一次就漏一格"
+        );
+        drop(first);
+        assert_eq!(table.count(&addr), 1);
+        let third = table.try_track(&addr, 2).expect("退了一个就该进一个");
+        assert_eq!(table.count(&addr), 2);
+        drop((second, third));
+        assert_eq!(table.count(&addr), 0);
+    }
+
+    #[test]
+    fn the_retry_budget_stops_amplifying_after_its_share() {
+        // 不设预算就是现状:永远允许。
+        let off = RetryBudget::default();
+        for _ in 0..50 {
+            off.note_attempt(true);
+        }
+        assert!(off.allows(0), "`retry_budget: 0` 就是不设限");
+
+        // 头 RETRY_FREE 个尝试免检:一上来就按比例算,第一发失败会连试都不试。
+        let fresh = RetryBudget::default();
+        for _ in 0..RETRY_FREE {
+            assert!(fresh.allows(1), "免检额度之内不该拦");
+            fresh.note_attempt(true);
+        }
+        assert!(!fresh.allows(1), "窗口里全是重试,占比 1% 的预算就该按住了");
+
+        // 占比本身。
+        let half = RetryBudget::default();
+        for i in 0..40 {
+            half.note_attempt(i % 2 == 0);
+        }
+        assert!(!half.allows(20), "重试占一半,20% 的预算该拦住");
+        let few = RetryBudget::default();
+        for i in 0..40 {
+            few.note_attempt(i == 0);
+        }
+        assert!(few.allows(20), "40 个尝试里只重试过一次,20% 的预算不该拦");
+
+        // 窗口滚满就重新数:风暴过去了别把闸门永久焊死。
+        let rolled = RetryBudget::default();
+        for i in 0..RETRY_WINDOW {
+            rolled.note_attempt(i % 2 == 0);
+        }
+        assert_eq!(
+            rolled.attempts.load(Ordering::Relaxed),
+            0,
+            "窗口滚满两本账都要清零"
+        );
+        assert!(rolled.allows(20), "新窗口从头数起");
+    }
+
+    #[test]
     fn a_numeric_pool_is_left_alone_by_the_refresh() {
         let u = upstream("servers: [127.0.0.1:8080]");
         let pools = pools(&[("plain", &u)]);
@@ -2386,6 +2544,7 @@ mod tests {
                     views: Mutex::new(Vec::new()),
                     passive: Passive::default(),
                     breaker: Breaker::new(name.clone(), crate::metrics::upstream(name)),
+                    retry_budget: RetryBudget::default(),
                     opts: ArcSwap::from_pointee(UpstreamOptions::new(u).expect("valid options")),
                     inflight: Arc::new(InflightTable::default()),
                     metrics: crate::metrics::upstream(name),

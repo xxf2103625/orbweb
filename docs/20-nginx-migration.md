@@ -39,7 +39,7 @@ orbweb from-nginx /etc/nginx/nginx.conf -o orbweb.yaml --strict   # 有未支持
 
 | nginx | orbweb | 注意 |
 | --- | --- | --- |
-| `upstream {}` + `server addr [weight=]` | `upstreams.<名>.servers` | `max_fails`/`fail_timeout` → `passive`;`least_conn` → `algorithm: random`(**语义差异**);`down`/`backup`/`unix:` 不收 |
+| `upstream {}` + `server addr [weight=][max_conns=]` | `upstreams.<名>.servers` | `max_fails`/`fail_timeout` → `passive`;`least_conn` → `algorithm: least_conn`(等价,orbweb 自己实现了最少连接);`max_conns` → `upstreams.<名>.max_conns` —— nginx 写在每台 server 上、orbweb 是整组一个数,**每台不一致时草稿取最小的那个并报语义差异**;`down`/`backup`/`unix:` 不收 |
 | `proxy_pass http://名字;` | `locations[].upstream` | 名字找不到 `upstream {}` 时按地址**合成**一个 upstream |
 | `proxy_pass https://…` | 合成的 upstream 带 `tls: true` | nginx 默认不校验后端证书,orbweb **默认校验** |
 | `listen 80` / `listen 443 ssl http2` | `listen[]` 一个口一条,站点用 id 引用 | 同口两个 server 共用一个 listener;`default_server` → `default_site: true` |

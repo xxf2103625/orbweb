@@ -39,6 +39,8 @@ export interface UpstreamRow {
   h2: boolean;
   /** 熔断此刻开着吗(`upstreams.*.circuit`)。开着 = 这一组正在被 503 拒答,一发都没联系后端 */
   circuit_open: boolean;
+  /** 每台后端同时在途的上限(`upstreams.*.max_conns`);0 是不限 */
+  max_conns: number;
   backends: BackendRow[];
 }
 

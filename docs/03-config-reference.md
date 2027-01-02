@@ -221,6 +221,8 @@ orbweb: conf/orbweb.yaml: sites[0].limits: unknown field `rat`, expected one of 
 | `read_timeout` | 时长 | `30s` | `0s` → error;`Upgrade` 隧道也受它管(空闲超过就断),WebSocket 站点必须设得大于客户端 ping 间隔,见 [04-features.md](04-features.md) 的隧道一节 | 热加载 |
 | `write_timeout` | 时长 | `30s` | `0s` → error | 热加载 |
 | `retries` | 整数 | `2` | `0..=10`,超出 error;`retries + 1 > server.max_retries` → warn(全局上限赢);配了 `next_upstream.statuses` 而 `retries: 0` → warn「has no effect」 | 热加载 |
+| `max_conns` | 整数 | `0`(不限) | **每个后端**同时在途的请求数上限。选路先绕开满了的后端;全组都满了这一发直接 **503 + `Retry-After: 1`**,一个字节都不往后端发。上限在「数在途」那一刻收口,同时在途不会越过它 | 热加载 |
+| `retry_budget` | 整数 | `0`(不设预算) | 最近 **100 个尝试**里允许有多大占比是重试,`0..=100`,`> 100` error。头 10 个尝试免检,窗口滚满重新数。被按住的重试记 `orbweb_upstream_retry_refusals_total` | 热加载 |
 | `health_check` | 映射 | 未配 = **没有主动检查**(warn) | 见下 | 正常重启 |
 | `passive` | 映射 | 未配 = `{enabled: true, fall: 3, fail_timeout: 10s}` | 见下 | 热加载 |
 | `next_upstream` | 映射 | 未配 = 不因状态换后端 | 见下 | 热加载 |

@@ -36,6 +36,8 @@
 | `orbweb_upstream_breaker_open` | gauge 0/1 | `upstream` | 熔断现在开着吗。`1` = 这一组正在把请求 503 掉,一发都没联系后端。**只有开过闸的上游发这一行**(见下面的口径) |
 | `orbweb_upstream_breaker_transitions_total` | counter | `upstream,to` | 开闸与合闸各一次:`to="open"`、`to="close"`。反复开合是后端在抖,不是配置太松 |
 | `orbweb_upstream_breaker_shed_total` | counter | `upstream` | 因为闸开着被拒的请求数:这些一发都没到后端,所以后端自己的计数里看不到它们 |
+| `orbweb_upstream_conn_rejected_total` | counter | `upstream` | 在途数撞上 `max_conns` 被拒的请求数:同样一发都没到后端 |
+| `orbweb_upstream_retry_refusals_total` | counter | `upstream` | 被 `retry_budget` 按住的重试数:请求拿到的是第一发后端的答复 |
 | `orbweb_rate_limit_keys` | gauge | — | `RateTable::len()` |
 | `orbweb_static_io_rejected_total` | counter | — | 静态文件阻塞任务槽已满而被拒绝的次数(答复 503;这是「过载」) |
 | `orbweb_static_io_cancelled_total` | counter | — | 进程已在退出、阻塞任务被丢弃的次数(答复同样是 503;这是「正在停机」。两条分开数才能把过载与停机区分开,见 [16-restart-semantics.md](16-restart-semantics.md) §9) |
@@ -65,6 +67,8 @@
 熔断那一族**只有开过闸的上游才发样本**。没配 `circuit:` 的上游、以及配了但从没到线的上游,整族不发 —— 发零会被读成「有一道从不跳闸的闸」,而真实情况是「这里根本没有闸」(`0` 与「没有这格」在 `avg_over_time` 里是两件事)。第一次开闸之后这一族就一直在,合闸后 `orbweb_upstream_breaker_open` 回到 `0`,那才是它真正该为 0 的时刻。
 
 告警按这一条来:`orbweb_upstream_breaker_open == 1` 就是要人看 —— 那一刻这一组的访客全在拿 503,不必再去状态码那一族里把 503 捞出来。`rate(orbweb_upstream_breaker_shed_total[1m])` 说的是拒答的量,而 `increase(orbweb_upstream_breaker_transitions_total{to="open"}[5m]) > 2` 说的是后端在抖:闸开了又合、合了又开,通常是 `error_rate` 或 `open_for` 没对上真实故障的形状。
+
+另两格韧性的读法:`orbweb_upstream_conn_rejected_total` 在涨而 `orbweb_backend_healthy` 全绿,说的是后端没坏、是 `max_conns` 压得太低(或者该加机器);`orbweb_upstream_retry_refusals_total` 在涨而 5xx 不涨,说的是预算在省钱 —— 它省掉的正是「每个请求都替那条死了的后端多付一次连接超时」。
 
 **追踪那一族(`orbweb_trace_*`)只有开了 `server.trace` 才发样本**,和熔断那一族同一口径:没起导出线程的
 进程整族不发。六个名字:`spans_total`(交进来的,含被丢的)、`exported_total`(collector 收下的)、

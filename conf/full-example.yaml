@@ -131,6 +131,8 @@ upstreams:
     read_timeout: 30s                   # 等后端响应的上限
     write_timeout: 30s                  # 发给后端的上限
     retries: 2                          # 这个池里最多换几次后端
+    max_conns: 0                        # 每个后端同时在途的上限;0 不限。满了直接 503,不排队
+    retry_budget: 0                     # 最近 100 个尝试里重试的占比上限(0..=100);0 不设预算
     health_check:                       # 主动探针
       enabled: true
       type: http                        # tcp | http
