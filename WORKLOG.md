@@ -1785,3 +1785,13 @@ docs/15 那条 P0 剩下的最后一格(「追踪采样及导出失败不阻塞�
 - **修法**:include 侧认「正在展开的链」上的同一个文件(`same_path`:能 canonicalize 就用它比,否则原样比 —— 合成路径与读不到的文件走后者,自引用在第二层被认出),再加 24 层兜底(通配展开出来的路径写法不同、认不出是同一个文件时靠层数停手);块嵌套 64 层上限。两处都是**停手 + 点名**,同层其余内容照样进草稿。汇总行以前写「include 读不到 N 处」,现在 `problems` 里也装环与深度,措辞改成「include 侧另有 N 条(读不到、成环或层数到线)」。
 - **这一条最值钱的不是修复,是夹具抓到修复本身是空的**:第一版把层数参数写成 `depth`,而 `Tok::Open` 分支里早就有一个数括号的 `let mut depth = 1usize` —— 参数被遮蔽,递归传的永远是 `depth + 1 == 2`,栈照旧吃光。夹具里 `深到几千层` 那一格直接把它量出来:`rc=134` 加 `has overflowed its stack`。改名 `nest` 之后同一格是 `rc=1` 加「嵌套超过 64 层」。**如果那一格只断言「退出码非零」,134 也算过,这个 bug 就带着一个全绿的夹具提上去了** —— 断言要区分「是个错误码」与「是被信号打死的」。
 - **验证**:`cargo fmt --check` 干净,`cargo clippy --all-targets --all-features -- -D warnings` 干净(它先抓到测试里一个 `useless_format`),`cargo test --offline --locked --all-features` **517 passed / 0 failed**(新增 `an_include_cycle_stops_instead_of_recursing`、`absurd_nesting_is_an_error_not_a_crash`;后者第一版就是红的,因为写成光一串 `{` 会先撞上「`{` 前面没有块名」那条,量不到深度 —— 得写成 `server {` 一层层套)。`tmp/nginx_check.sh` **54 checks / 0 failed**(新增成环 3 格 + 深括号 2 格)。其余夹具没跑:改的只有 `from-nginx` 这条离线路径,不碰运行时。
+
+## 6.177 追踪开着的代价:量过了,量不出来
+
+6.174 收工时留了一句「没量过追踪的每请求成本」。补上。
+
+- **夹具**:Linux 容器 `owlinux-rw`(宿主 10 核,`server.threads: 4`)、单监听口 `127.0.0.1:18131`、静态 200 字节文件、`ab -k -c 50`、每档 10 万发、`Failed requests: 0`;三档配置只差 `server.trace` 那一块,`enabled: true` 的两档都挂着在收的 collector(`tmp/collector.py`)。先打 2 万发预热再取数,每档两轮。
+- **数**:不写 `trace:` **26657.57 / 26615.34**;`sample_ratio: 1.0`(每发都导)**26643.92 / 26657.69**;`sample_ratio: 0.1` **26566.53 / 26542.13** req/s。六轮全距 **0.44%**,全采那一档与关掉几乎逐位相同。
+- **读法**:请求路径上多出来的只是几次原子加与一次 `try_send`,序列化与 POST 都在另一条线程上,所以在「网关自己的吞吐上限」这个口径上看不出来。**这条不是「导出线程在极端流量下不吃 CPU」** —— 那是队列上限与 `orbweb_trace_dropped_total` 的职责(`tmp/trace_check.sh` 里按住导出线程两秒、300 发全过而 dropped 涨到 456 那一格),不要把这句拿去当那件事的证据。
+- **过程里的两个夹具坑(都记下来,免得下次重踩)**:这台容器里的 `h2load` 不认 `-1`/`-k`(要 `--h1`,keepalive 是默认),而且它**不接受用 `-H` 覆盖 `Host`** —— 用它打过去全是 4xx,站点根本没命中,量的是 404 路径;换回 `ab`(仓库里基准一直在用的那个)才对得上。
+- 数字与口径同时写进 [docs/21-tracing.md](docs/21-tracing.md) 的「硬约束」一节。这轮只加文档,没跑代码检查(没碰代码)。
