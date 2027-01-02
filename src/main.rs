@@ -22,6 +22,7 @@ mod logger;
 mod logging;
 mod metrics;
 mod mime;
+mod nginx;
 mod onexit;
 mod pool;
 mod proxy;
@@ -126,6 +127,18 @@ enum Command {
         #[arg(short, long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
     },
+    /// Read an nginx configuration, draft the orbweb one, and name everything that did not
+    /// translate. Offline: it reads files, nothing else.
+    FromNginx {
+        /// The nginx configuration to read (`include` is followed).
+        file: PathBuf,
+        /// Where to write the draft; omitted means stdout.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Exit non-zero when anything was left untranslated or differs.
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -146,7 +159,69 @@ fn main() -> ExitCode {
             upgrade,
             test,
         } => cmd_run(&config, daemon, upgrade, test),
+        Command::FromNginx { file, out, strict } => cmd_from_nginx(&file, out.as_deref(), strict),
     }
+}
+
+/// `from-nginx`: the draft goes to stdout (or `--out`), the report goes to stderr, so
+/// `orbweb from-nginx /etc/nginx/nginx.conf -o orbweb.yaml` leaves the two apart and
+/// `orbweb check -c orbweb.yaml` can be run straight after it.
+fn cmd_from_nginx(file: &Path, out: Option<&Path>, strict: bool) -> ExitCode {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => return fail(vec![format!("{}: {e}", file.display())]),
+    };
+    let nodes = match nginx::parse(&text, &file.display().to_string()) {
+        Ok(n) => n,
+        Err(e) => return fail(vec![e]),
+    };
+    let base = file.parent().unwrap_or_else(|| Path::new("."));
+    let mut problems: Vec<String> = Vec::new();
+    let nodes = nginx::expand_includes(
+        nodes,
+        base,
+        &|p| std::fs::read_to_string(p).ok(),
+        &file.display().to_string(),
+        &mut problems,
+    );
+    let draft = nginx::translate(&nodes, &file.display().to_string());
+    let yaml = draft.yaml.clone();
+    let written = match out {
+        Some(path) => {
+            if let Err(e) = std::fs::write(path, yaml) {
+                return fail(vec![format!("{}: {e}", path.display())]);
+            }
+            path.display().to_string()
+        }
+        None => {
+            print!("{yaml}");
+            "stdout".to_string()
+        }
+    };
+    let label = file.display().to_string();
+    let report = draft.report(&label);
+    for p in &problems {
+        eprintln!("orbweb: {p}");
+    }
+    if !report.is_empty() {
+        eprint!("{report}");
+    }
+    let uns = draft.count(nginx::Kind::Unsupported);
+    let dif = draft.count(nginx::Kind::Differs);
+    eprintln!(
+        "orbweb: 草稿写到 {written};{} 个站点、翻出 {} 条指令,未支持 {uns} 条、语义差异 {dif} 条{}",
+        draft.sites,
+        draft.mapped,
+        if problems.is_empty() {
+            String::new()
+        } else {
+            format!(",include 读不到 {} 处", problems.len())
+        }
+    );
+    if strict && (uns + dif + problems.len() > 0) {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_check(path: &Path) -> ExitCode {

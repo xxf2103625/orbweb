@@ -14,7 +14,7 @@ Nginx 开源版、NGINX Plus、OpenResty 或外部控制面也能实现许多流
 
 | 优先级 | 方向 | 现有基础与新增目标 | 验收重点 |
 | --- | --- | --- | --- |
-| P0 | Nginx 迁移检查 | 提供常见站点、location、反代与 TLS 配置的离线检查和配置草稿 | 未支持指令、变量或语义差异必须点名,不能悄悄忽略;行为对照不默认重放可能有副作用的请求 |
+| ~~P0~~ **已做**(2027-01-02) | Nginx 迁移检查 | 提供常见站点、location、反代与 TLS 配置的离线检查和配置草稿。**已落**:`orbweb from-nginx`(6.173,`src/nginx.rs` + docs/20)—— 跟进 `include`(含 `*.conf` 通配),把 upstream / listen / server_name / location 四种匹配 / proxy_pass(含按地址合成 upstream)/ root / alias / try_files / 超时 / 限速 / 请求响应头 / return / rewrite / error_page / 证书 翻成草稿 | 未支持指令、变量或语义差异必须点名,不能悄悄忽略;行为对照不默认重放可能有副作用的请求 |
 | P0 | 后端与连接可观测性 | 现有站点请求、上游耗时和尝试数、后端健康指标上,增加每后端耗时/错误、故障转移原因、连接新建与复用观测 | 指标标签由配置限定基数;敏感信息脱敏;追踪采样及导出失败不阻塞请求。**已落(2027-01-02)**:`auth_request:` 那道闸的裁决与耗时(`orbweb_auth_request_total` / `orbweb_auth_request_duration_seconds`,6.165),每后端耗时 `orbweb_backend_duration_seconds`、故障转移原因 `orbweb_backend_failures_total{reason=connect|status}`、连接新建与复用 `orbweb_backend_connections_total{reused}`(6.167),口径都在 [10-metrics.md](10-metrics.md)。**只剩追踪采样与导出那一条验收项没做**(现在全部是 Prometheus 抓取式,没有 span) |
 | P1 | 灰度/蓝绿发布 | 现有后端权重只能在同一 upstream 内分配;增加预配置 upstream 间的条件和比例分流、版本指标、人工回滚 | 同一可信身份稳定落版本;权重变更可审计、回滚;在途请求和长连接遵循明确规则。**已落(2027-01-02)**:`locations[].split`(`key`/`salt`/`rules`/`weights`,热加载,6.170)—— 身份稳定落桶、改权重只动边界、回滚是改一份数字再 reload、长连接按建立时的桶不动;版本指标就是 `upstream` 标签(组名即版本),自动回滚仍按 15 的口径留给版本级指标之后 |
 | P1 | 上游韧性 | 在现有主动/被动健康检查、重试和 `least_conn` 上增加并发上限、重试预算、排空及可选慢启动/熔断 | 故障时重试不放大成风暴;不可重放或非幂等请求不被随意重试;默认行为兼容现有配置。**部分已落(2027-01-02)**:熔断 `upstreams.*.circuit`(错误率开闸 + 半开探测,默认关,6.169),「重试不放大成风暴」这一条从此有了闸;并发上限、重试预算、排空与慢启动的其余部分另计 |

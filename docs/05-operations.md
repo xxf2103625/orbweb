@@ -18,13 +18,14 @@
 
 ## 命令与退出码
 
-三个子命令,开关只有这些(`src/main.rs::Command`):
+四个子命令,开关只有这些(`src/main.rs::Command`):前三个围着服务,第四个是离线的迁移检查。
 
 | 命令 | 开关 | 行为 |
 | --- | --- | --- |
 | `orbweb check -c <file>` | `-c/--config`(默认 `conf/orbweb.yaml`) | 解析配置 + include 合并 + 全部语义校验,再解析每个 listener 的证书,打印 listener/upstream/站点摘要。**不绑端口**(运行中的实例已经占着)。 |
 | `orbweb run -c <file>` | `-c/--config`、`--daemon`、`--upgrade`、`--test` | 起服务。`--daemon` 与配置里的 `server.daemon` 取或;Linux 的 `--upgrade` 可从运行中的进程接管监听 fd,受下述身份与兼容性限制。 |
 | `orbweb reload -c <file>` | `-c/--config` | 先按该文件校验一遍,再从 `server.pid_file` 读出 pid 发 `SIGHUP`。真正的重载由运行中的进程做。 |
+| `orbweb from-nginx <file>` | `-o/--out`(默认 stdout)、`--strict` | 读一份 nginx 配置,产出 orbweb 草稿并**逐条点名翻不动的东西**。草稿走 stdout / `--out`,报告走 stderr;不联网、不重放请求,可以对着生产的 `nginx.conf` 直接跑。见 [20-nginx-migration.md](20-nginx-migration.md) |
 
 `-h/--help`、`-V/--version` 由 clap 提供。没有 `--workers`、`--reload`、`--stop` 这类参数。
 
