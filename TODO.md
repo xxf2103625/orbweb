@@ -82,7 +82,7 @@
 
 | 项 | 选项 | 建议 |
 | --- | --- | --- |
-| AI 代理要不要做预算与 token 计量 | 不做(现状)/ 进程内计数 + 落盘 / 引外部存储 | **待定,做之前必须先拍板存储**。同类里 LiteLLM 的花费核算要 DB、KrakenD 的预算控制是 EE、Kong 的 `metering-and-billing` 是付费插件 —— 没有一家靠进程内存做配额,因为重启就清零。orbweb 的构造是「配置即全部状态」,连 `--upgrade` 的零空窗重启都传 fd 不传计数,所以内存计数只能当观测、不能当配额;要做就得先回答「预算状态活不活得过重启」。见 [docs/19](docs/19-gateway-feature-map.md) §三 |
+| AI 代理要不要做预算与 token 计量 | 不做(现状)/ 进程内计数 + 落盘 / 引外部存储 | **已定(2027-01-02):做进程内「软预算」,不落盘、不引外部存储,并且明写它不是账单。** 别人不用内存做配额的理由是「重启就清零」—— 那是因为他们把它当**账单**(LiteLLM 的花费核算要 DB、KrakenD 的预算控制是 EE、Kong 的 `metering-and-billing` 是付费插件);账单要能对账追讨才必须权威存储,而权威账本来就在上游供应商那张发票上,计费侧本来就得算。orbweb 的构造是「配置即全部状态」,`--upgrade` 传 fd 不传计数,为一个重启清零的数引一个 DB 是把网关变成它不是的东西。所以语义定死:**软预算与 `limits.rate` 同族** —— 进程内、重启清零、多实例各自计,超了回 429 + `Retry-After` + 指标,文档与响应头都写明「本进程自启动以来」;要硬配额去计费侧做。**计量要读正文,这是这条唯一的真成本**:token 数只在响应的 `usage` 里(流式在最后一个 SSE 块),而网关在请求路径上不解析正文(MCP 那条边界同侧),所以计量按 location 显式打开(`ai_proxy.metering: true`),默认关,数不到就明写「未计量」而不是估一个数(估出来的 token 会被当账单看)。落盘等到真有人要「重启之后还要拦住」再说,到那一步也用已有的那一格(本地目录里的追加文件),不是新依赖。**口径已定,代码未写**。见 [docs/19](docs/19-gateway-feature-map.md) §三 与 [docs/11](docs/11-roadmap.md) 的 AI 一节 |
 | TLS 握手与回源握手能不能摘出 worker 线程 | 不摘(现状)/ 开 pingora 的 offload 线程池 | **已定:开成配置项,默认不开**(2026-12-28)。`server.upstream_connect_offload` 与 `server.downstream_tls_offload` 各是 `{pools, threads}`,两半都要 >= 1 才启用;下行侧要逐个 TLS 监听口调 `set_offload_threadpool_from_server_conf`,少一步就是配了不生效且不报错,所以这个键的说明里写明了这点。没量过收益,默认关着等测量,见 [WORKLOG.md](WORKLOG.md) 6.52 |
 | TLS 后端 | openssl / boringssl / s2n / rustls | `openssl`(生态最稳;rustls 仍标注 highly experimental) |
 | HTTP/3 (QUIC) | 首版做 / 预留 | **已定:预留**,首版只做 HTTP/1.1 + HTTP/2 + WebSocket |
