@@ -382,7 +382,7 @@ htpasswd 支持的哈希格式与加载期错误见 [04-features.md](04-features
 | `path` | 字符串 | `/` | 非 `regex` 时必须 `/` 开头;`regex` 时必须能编译;同一站点内 `(match, path)` 组合不能重复 | 热加载 |
 | `upstream` | 字符串 | 未配 | 必须指向已定义的 upstream | 热加载 |
 | `return` | 整数 或 映射 | 未配 | 整数 = 状态码;映射 = `{status, body, content_type}`;状态 `200..=599`;`content_type` 必须是合法 header value | 热加载 |
-| `request_headers` | 映射 | `{}` | 头名合法(见下);按名字**替换** | 热加载 |
+| `request_headers` | 映射 | `{}` | 头名合法(见下);按名字**替换**;**值是字面量** —— `$scheme`/`$host` 这类变量只在 `rewrite`/`redirect` 的目标里展开(见下「变量」),写在这里会原样发给后端(`orbweb from-nginx` 对 nginx 的 `proxy_set_header` 正是报这一条) | 热加载 |
 | `append_request_headers` | 映射 | `{}` | 同上;按名字**追加** | 热加载 |
 | `clear_request_headers` | 字符串列表 | `[]` | 头名合法 | 热加载 |
 | `response_headers` | 映射 | `{}` | 头名合法;按名字替换,只在 2xx/3xx 上生效 | 热加载 |

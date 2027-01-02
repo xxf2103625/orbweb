@@ -223,8 +223,8 @@ sites:
             content_type: text/plain; charset=utf-8
         proxy_headers: true             # 转发 X-Forwarded-* 与 Via
         host_rewrite: app.internal      # 改写发给后端的 Host
-        request_headers:                # 覆盖同名请求头
-          X-Scheme: "$scheme"
+        request_headers:                # 覆盖同名请求头(值是字面量,不展开变量)
+          X-Client-Scheme: "https"      # 写在四层 LB 后面时写死外部协议;`$scheme` 这类变量只在 rewrite/redirect 目标里展开
         append_request_headers:         # 追加,不覆盖
           X-Trace: appended
         clear_request_headers: [Postman-Token]   # 删掉这些请求头
