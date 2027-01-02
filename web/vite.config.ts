@@ -28,6 +28,9 @@ const API_PATHS = [
   "logout",
   "healthz",
   "readyz",
+  // 配置说明那页要读 `/docs/config`、`/docs/config.md`、`/docs/guide.md`:漏了它,开发期点「配置说明」
+  // 是 vite 的 404,而线上同源看不出问题。`deploy/check_admin_routes.py` 就是拿路由表对这份名单的。
+  "docs",
 ];
 
 export default defineConfig(({ mode }) => ({

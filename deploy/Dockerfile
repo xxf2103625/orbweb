@@ -30,6 +30,10 @@ WORKDIR /src
 # Dependencies first: this layer is reused as long as Cargo.toml/Cargo.lock do not change.
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY vendor/pingora-core vendor/pingora-core
+# Both patched crates must be present before any cargo command runs: `[patch.crates-io]` refuses
+# a patch location that does not contain the package, so a missing `pingora-proxy` fails the very
+# first `cargo build` with `patch location ... does not contain packages` (exit 101).
+COPY vendor/pingora-proxy vendor/pingora-proxy
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked --no-default-features \
     && rm -rf src target/release/orbweb target/release/deps/orbweb-* \
        target/release/.fingerprint/orbweb-*
@@ -38,6 +42,9 @@ COPY src src
 COPY conf conf
 # Before the crate compiles: `include_dir!` reads the directory while it expands.
 COPY --from=web /web/dist web/dist
+# `configdocs` embeds these two at compile time (`include_str!`) -- the admin page's 配置说明 is
+# rendered from them, so they are build inputs even though `docs/` is out of the build context.
+COPY docs/03-config-reference.md docs/17-config-guide.md docs/
 # `COPY` keeps each file's own mtime, and a checkout's files are older than the stub that was just
 # built -- so cargo calls the crate fresh, leaves the 457 KB `fn main(){}` in place, and the runtime
 # image gets that stub for a binary (it runs, exits 0, says nothing, and has no page). Touch what

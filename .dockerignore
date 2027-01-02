@@ -5,6 +5,10 @@ target/
 .git/
 tmp/
 docs/
+# Two of those docs are compiled into the binary (`configdocs` embeds them for the admin page's
+# 配置说明), so they are build inputs and must survive the exclusion above.
+!docs/03-config-reference.md
+!docs/17-config-guide.md
 web/node_modules/
 # The image builds the page itself (the `web` stage); a host `web/dist` must not stand in for it.
 web/dist/

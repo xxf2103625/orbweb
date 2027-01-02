@@ -1816,3 +1816,14 @@ docs/15 那条 P0 剩下的最后一格(「追踪采样及导出失败不阻塞�
 - **夹具**:`tmp/collector.py` 的 MODEFILE 多一种 `limit:N`(正文超 N 字节就 413,而且**不写进 OUTFILE**,因为它没被收下);`tmp/trace_check.sh` 加一段:实例三 `batch_size: 4096` + `batch_max_bytes: 4096`、接收端上限 8000 字节、40 发请求 → **`lost 0`、`export_failures 0`、交进来的 82 条全部导出、接收端收到 25 次 POST 而不是一整批、日志里有「拆成」那句**。整套 **55 checks / 0 failed**(原来 47)。
 - **单测**:`an_oversized_batch_is_split_without_losing_spans` 验拆分的两条性质 —— 每段都不超上限(单条那段除外)、一条都不丢。
 - **验证**:`cargo fmt --check` 干净、`cargo clippy --all-targets --all-features -- -D warnings` 干净、`cargo test --offline --locked --all-features` **518 passed / 0 failed**、`tmp/trace_check.sh` **55/0**、`tmp/metrics_check.sh` **66/0**。现网不受影响:`xg` 那份配置没写 `trace:`,这个键在不在都一样跑。
+
+## 6.180 最后一格验证欠账(`container_check`)结掉,结果镜像构建本身是坏的,而且坏两处
+
+`deploy/container_check.py` 是唯一没跑过的一套。跑它要先构建镜像 —— 镜像构建早就坏了。
+
+- **第一条**:`Cargo.toml` 的 `[patch.crates-io]` 有 `vendor/pingora-core` **和** `vendor/pingora-proxy`,而 `deploy/Dockerfile` 只 `COPY vendor/pingora-core`。于是最前面那步「预热依赖」就死:`error: patch location /src/vendor/pingora-proxy does not contain packages matching pingora-proxy`,cargo 退出码 **101**。`pingora-proxy` 是后来才 vendor 的(下行排空那一阵),Dockerfile 没跟上 —— 这类漂移只有真跑一遍镜像构建才会露出来,而这条路很久没人跑过。
+- **第二条**(修好第一条才撞见):`src/configdocs.rs` 用 `include_str!` 把 `docs/03-config-reference.md` 与 `docs/17-config-guide.md` 嵌进二进制(管理页「配置说明」的数据源),而 `.dockerignore` 把整个 `docs/` 排除在构建上下文之外 → `COPY docs/…` 报 `not found`。也就是说**镜像里那份二进制连编都编不出来**,不是运行时少一页。
+- **修法**:Dockerfile 补 `COPY vendor/pingora-proxy vendor/pingora-proxy`(并写明 `[patch.crates-io]` 对空补丁位置是直接报错,不是忽略);`.dockerignore` 给那两篇开 `!` 例外(其余 docs 仍不进上下文),Dockerfile 里显式 COPY 那两篇并注明它们是被 `include_str!` 嵌进去的构建输入。
+- **顺带把另外两个静态检查器也跑了,又抓到一条真的**:`deploy/check_admin_routes.py` 是红的 —— admin 路由表注册了 `/docs/config`、`/docs/config.md`、`/docs/guide.md`,而 `web/vite.config.ts` 的 `API_PATHS` 里没有 `docs`。后果是**开发期点「配置说明」拿到的是 vite 的 404**,而线上页面与接口同源、不经这个代理,所以永远看不出。补上 `"docs"` 并写明这条名单要和 `src/admin.rs` 对齐。
+- **验证**:`docker build -f deploy/Dockerfile -t orbweb:ci .` **rc=0**(122 s);`ORBWEB_IMAGE=orbweb:ci python3 deploy/container_check.py` **rc=0**(两条:默认业务口发布而管理口保持关闭;自定义存活检查跟着配置的端口走、与上游就绪无关、正文不对就判不健康);`check_admin_routes.py` rc=0(那句 `Admin roots are covered by the Vite development proxy`)、`check_vite_proxy.mjs` rc=0;`cd web && pnpm test`(19 个文件)/ `pnpm lint` / `pnpm build` 全部 rc=0。
+- **没做**:没在镜像里再跑一遍管理页的运行时验证 —— 编译期的保证更强(`build.rs` 见到空的 `web/dist` 直接拒绝构建,`include_str!` 缺文件也直接编译失败),这两条坏掉的方式本来就是「编不过」。xg 不受这两条影响:它是原生构建树,`docs/` 与 `vendor/` 都在树里。
